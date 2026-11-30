@@ -13,8 +13,12 @@ interface ClaudeConnectionViewProps {
  * guard hooks) and shows what it last reported.
  */
 export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ settings, onPatchSettings }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const live = settings.claudeLivePolling;
+  const observe = settings.claudeCacheObservation;
+  const locale = i18n.resolvedLanguage;
+  const formatTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(locale);
+  const formatTokens = (tokens: number) => tokens.toLocaleString(locale);
 
   return (
     <BridgeConnectionCard<ClaudeConnectionStatus>
@@ -69,6 +73,50 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
           : t('claudeNoSnapshot')
       }
       noSnapshotKey="claudeNoSnapshot"
-    />
+    >
+      {(status) => (
+        <div className="space-y-1.5 border-t border-slate-200 dark:border-slate-700 pt-2">
+          <label className="flex items-center justify-between gap-3 text-sm font-medium">
+            {t('claudeCacheObserve')}
+            <input
+              type="checkbox"
+              checked={observe}
+              onChange={(e) => onPatchSettings({ claudeCacheObservation: e.target.checked }, false)}
+              className="w-4 h-4 rounded accent-cyan-500 cursor-pointer"
+            />
+          </label>
+          {observe && (
+            <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+              <p>{t('claudeCacheObserveHint')}</p>
+              {status?.cacheObservations?.length ? (
+                <ul aria-label={t('claudeCacheObserve')} className="space-y-1">
+                  {status.cacheObservations.map(sample => (
+                    <li key={sample.sessionId} className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1">
+                      <p className="font-medium">
+                        {t('claudeCacheSession', { id: sample.sessionId.slice(-8) })} · {t(`claudeCacheState.${sample.state}`)}
+                      </p>
+                      <p>
+                        {t('claudeCacheObservedAt', { time: formatTime(sample.capturedAt) })}
+                        {sample.expiresAt !== null && sample.ttl && (
+                          <> · {t('claudeCacheExpiresAt', {
+                            time: formatTime(sample.expiresAt), ttl: t(`claudeCacheTtl.${sample.ttl}`),
+                          })}</>
+                        )}
+                      </p>
+                      {(sample.cacheReadTokens !== null || sample.cacheWriteTokens !== null) && (
+                        <p>{t('claudeCacheTokens', {
+                          read: sample.cacheReadTokens === null ? '—' : formatTokens(sample.cacheReadTokens),
+                          write: sample.cacheWriteTokens === null ? '—' : formatTokens(sample.cacheWriteTokens),
+                        })}</p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p>{t('claudeCacheNoObservation')}</p>}
+            </div>
+          )}
+        </div>
+      )}
+    </BridgeConnectionCard>
   );
 };

@@ -118,6 +118,7 @@ export interface OverlaySettings {
   dshAccountId: string;
   dshSessionIds: string[];
   claudeLivePolling: boolean;
+  claudeCacheObservation: boolean;
   antigravityLivePolling?: boolean;
   antigravityPool?: AntigravityPool;
   showProviderLogo: boolean;
@@ -175,6 +176,7 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   dshAccountId: '',
   dshSessionIds: [],
   claudeLivePolling: false,
+  claudeCacheObservation: false,
   antigravityLivePolling: true,
   antigravityPool: 'auto',
   showProviderLogo: true,
@@ -278,7 +280,18 @@ export interface DshConnectionStatus {
   error: string | null;
 }
 
+export interface ClaudeCacheObservation {
+  sessionId: string;
+  capturedAt: number;
+  state: 'unknown' | 'cold' | 'warm' | 'expired';
+  ttl: '5m' | '1h' | null;
+  expiresAt: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+}
+
 export interface ClaudeConnectionStatus {
+  cacheObservations: ClaudeCacheObservation[];
   statusLine: boolean;
   hooks: boolean;
   bridgeAvailable: boolean;

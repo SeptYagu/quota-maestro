@@ -316,6 +316,8 @@ pub struct OverlaySettings {
     /// Off by default: it reads a credential, so it is never armed silently.
     #[serde(default)]
     pub claude_live_polling: bool,
+    #[serde(default)]
+    pub claude_cache_observation: bool,
     /// Whether the Antigravity provider queries `agy -p "/usage"` periodically
     /// (zero turns / zero tokens) so desktop and IDE sessions see live quotas.
     #[serde(default = "default_true")]
@@ -414,6 +416,7 @@ impl Default for OverlaySettings {
             dsh_account_id: String::new(),
             dsh_session_ids: Vec::new(),
             claude_live_polling: false,
+            claude_cache_observation: false,
             antigravity_live_polling: default_true(),
             antigravity_pool: AntigravityPool::default(),
             show_provider_logo: default_true(),

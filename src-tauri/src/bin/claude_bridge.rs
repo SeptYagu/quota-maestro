@@ -103,9 +103,18 @@ fn statusline() {
     let now = unix_now();
     let dir = shared::runtime_dir();
     let stored = shared::read_snapshot(&dir);
-    let snapshot = match shared::parse_statusline(&input, now) {
+    let quota = shared::parse_statusline(&input, now);
+    let observe_cache = read_json::<shared::GuardConfig>(&dir.join(shared::GUARD_FILE))
+        .is_some_and(|config| config.observe_cache);
+    let account_id = (observe_cache || quota.is_some()).then(shared::account_identity).flatten();
+    if observe_cache {
+        if let Err(error) = shared::cache::record(&dir, &input, account_id.clone(), now) {
+            eprintln!("Could not store the Claude cache observation: {error}");
+        }
+    }
+    let snapshot = match quota {
         Some(mut next) => {
-            next.account_id = shared::account_identity();
+            next.account_id = account_id;
             if shared::should_write(stored.as_ref(), &next) {
                 if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &next) {
                     eprintln!("Could not store the Claude rate limits: {error}");

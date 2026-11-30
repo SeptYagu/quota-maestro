@@ -88,6 +88,8 @@ Claude Code 会自行续期登录。浮窗发现登录已过期时，会请 Clau
 
 卸载前请先断开连接，否则 Claude Code 会继续调用已删除的助手。
 
+开发版的 Claude 设置可开启**观察提示缓存**。它从已连接的 Claude Code 2.1.251 或更新版本的状态栏读取各会话主对话的缓存状态、预计到期时间和最近一次响应的缓存读写 token。缓存观测只读取本机状态栏数据。
+
 ### Antigravity
 
 默认通过 Antigravity CLI（`agy /usage`）实时读取额度。可选择监控额度池：

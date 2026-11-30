@@ -282,6 +282,46 @@ describe('Claude Code sign-in', () => {
   });
 });
 
+describe('Claude Code cache observations', () => {
+  it('asks to enable observation separately and displays recent sessions without their full IDs', async () => {
+    const observed = {
+      sessionId: '00000000-0000-4000-8000-000000000001',
+      capturedAt: 1_800_000_000,
+      state: 'warm',
+      ttl: '1h',
+      expiresAt: 1_800_003_600,
+      cacheReadTokens: 30_000,
+      cacheWriteTokens: 0,
+    };
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'claude_connection_status') {
+        return {
+          statusLine: true, hooks: true, bridgeAvailable: true,
+          snapshotCapturedAt: null, blockedCount: 0, lastBlockedAt: null, error: null,
+          cacheObservations: [observed],
+        };
+      }
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('claude');
+    await act(async () => {});
+    const toggle = panel.getByRole('checkbox', { name: 'Observe prompt cache' }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(panel.queryByText(/Session …00000001/)).toBeNull();
+    fireEvent.click(toggle);
+    expect(view.onPatchSettings).toHaveBeenCalledWith({ claudeCacheObservation: true }, false);
+    await act(async () => {
+      view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, claudeCacheObservation: true }}
+        onPatchSettings={view.onPatchSettings} />);
+    });
+    expect(panel.getByText('Session …00000001 · Warm at last observation')).toBeTruthy();
+    expect(panel.getByText('Last response tokens read 30,000, written 0')).toBeTruthy();
+    expect(panel.getByText(/Estimated expiry .*\(1 hour\)/)).toBeTruthy();
+    expect(panel.queryByText(observed.sessionId)).toBeNull();
+  });
+});
+
 describe('theme', () => {
   it('follows Windows by default and saves a fixed choice', async () => {
     const view = await mount();

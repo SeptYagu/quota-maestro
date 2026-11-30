@@ -20,6 +20,7 @@ pub struct ClaudeConnectionStatus {
     pub settings_path: Option<String>,
     pub snapshot_captured_at: Option<i64>,
     pub claude_version: Option<String>,
+    pub cache_observations: Vec<shared::cache::CacheView>,
     pub blocked_count: u64,
     pub last_blocked_at: Option<i64>,
     pub error: Option<String>,
@@ -66,6 +67,7 @@ pub fn status(settings_path: Option<&Path>, runtime_dir: &Path, bridge: Option<&
         settings_path: settings_path.map(|p| p.display().to_string()),
         snapshot_captured_at: snapshot.as_ref().map(|s| s.captured_at),
         claude_version: snapshot.and_then(|s| s.claude_version),
+        cache_observations: Vec::new(),
         blocked_count: guard.blocked_count,
         last_blocked_at: guard.last_blocked_at,
         error,
@@ -112,6 +114,7 @@ pub fn disconnect(settings_path: &Path, runtime_dir: &Path) -> Result<(), String
 pub fn write_guard_config(runtime_dir: &Path, settings: &OverlaySettings) -> Result<(), String> {
     let claude = settings.preference(crate::config::Provider::Claude);
     let config = GuardConfig {
+        observe_cache: settings.claude_cache_observation,
         enabled: claude.monitor_enabled && claude.protection_enabled,
         five_hour_threshold_percent: claude.five_hour_threshold_percent,
         weekly_threshold_percent: claude.weekly_threshold_percent,
@@ -196,10 +199,12 @@ mod tests {
         assert!(!read().enabled);
         settings.preference_mut(crate::config::Provider::Claude).protection_enabled = true;
         write_guard_config(&runtime, &settings).unwrap();
-        assert_eq!(read(), GuardConfig { enabled: true, five_hour_threshold_percent: 5, weekly_threshold_percent: 2, locale: "zh-CN".into() });
+        assert_eq!(read(), GuardConfig { observe_cache: false, enabled: true, five_hour_threshold_percent: 5, weekly_threshold_percent: 2, locale: "zh-CN".into() });
         settings.preference_mut(crate::config::Provider::Claude).monitor_enabled = false;
+        settings.claude_cache_observation = true;
         write_guard_config(&runtime, &settings).unwrap();
         assert!(!read().enabled);
+        assert!(read().observe_cache);
         let _ = fs::remove_dir_all(runtime.parent().unwrap());
     }
 }

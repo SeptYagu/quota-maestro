@@ -248,6 +248,8 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub claude_live_polling: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub claude_cache_observation: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub antigravity_live_polling: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_strict_pool")]
     pub antigravity_pool: Option<crate::config::AntigravityPool>,
@@ -321,6 +323,9 @@ impl SettingsPatch {
         }
         if let Some(v) = self.claude_live_polling {
             settings.claude_live_polling = v;
+        }
+        if let Some(v) = self.claude_cache_observation {
+            settings.claude_cache_observation = v;
         }
         if let Some(v) = self.antigravity_live_polling {
             settings.antigravity_live_polling = v;
@@ -736,9 +741,15 @@ mod settings_patch_tests {
         // An older settings file has none of these keys.
         let upgraded: OverlaySettings = serde_json::from_str("{}").unwrap();
         assert!(!upgraded.claude_live_polling && upgraded.antigravity_live_polling && upgraded.show_provider_logo);
+        assert!(!defaults.claude_cache_observation && !upgraded.claude_cache_observation);
         let patch = serde_json::json!({"claudeLivePolling": true, "antigravityLivePolling": false, "showProviderLogo": false});
         assert!(validate_settings_patch(&patch, false).is_ok());
         assert!(validate_settings_patch(&serde_json::json!({"claudeLivePolling": 1}), false).is_err());
+        assert!(validate_settings_patch(&serde_json::json!({"claudeCacheObservation": 1}), false).is_err());
+        let mut otherwise_unchanged = upgraded;
+        merge_settings_patch(&mut otherwise_unchanged, &serde_json::json!({"claudeCacheObservation": true})).unwrap();
+        assert!(otherwise_unchanged.claude_cache_observation);
+        assert!(!otherwise_unchanged.claude_live_polling);
         assert!(validate_settings_patch(&serde_json::json!({"antigravityLivePolling": "yes"}), false).is_err());
     }
 

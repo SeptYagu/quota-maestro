@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::Path;
 
+pub mod cache;
+
 pub use crate::{
     disconnect_status_line, evaluate_guard_windows, parse_timestamp, runtime_dir, safe_version,
     write_json_atomic, BridgeConfig, Connection, GuardDecision, GuardState, WindowSnapshot,
@@ -123,6 +125,8 @@ pub fn should_write(previous: Option<&Snapshot>, next: &Snapshot) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardConfig {
+    #[serde(default)]
+    pub observe_cache: bool,
     pub enabled: bool,
     pub five_hour_threshold_percent: u32,
     pub weekly_threshold_percent: u32,
@@ -272,6 +276,7 @@ mod tests {
 
     fn guard(five: u32, week: u32) -> GuardConfig {
         GuardConfig {
+            observe_cache: false,
             enabled: true,
             five_hour_threshold_percent: five,
             weekly_threshold_percent: week,

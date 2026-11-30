@@ -90,6 +90,8 @@ Claude Code renews its login on its own. When the overlay finds it expired, it a
 
 Disconnect before uninstalling, or Claude Code keeps calling the removed bridge.
 
+Development builds offer **Observe prompt cache** in Claude settings. With the Claude Code 2.1.251 or later statusline connected, it shows each recent main conversation's cache state, estimated expiry, and cache tokens read or written in the last response. Observation uses local statusline data.
+
 ### Antigravity
 
 By default the overlay reads limits live from the Antigravity CLI (`agy /usage`). Choose a **Quota pool**:

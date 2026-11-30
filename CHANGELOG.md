@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Claude settings can show opt-in, read-only prompt cache observations per recent terminal session, with estimated expiry and the latest response's cache token counts.
+
 ## [1.11.3]
 
 ### Changed

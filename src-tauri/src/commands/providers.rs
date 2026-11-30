@@ -422,6 +422,14 @@ pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result
     let mut status = crate::claude::install::status(settings_path.as_deref(), state.config_manager.runtime_dir(), bridge.as_deref());
     let runtime = state.monitors.get(Provider::Claude);
     let settings = runtime.settings.lock().await.clone();
+    if settings.claude_cache_observation && status.status_line && status.bridge_available {
+        let account_id = crate::claude::shared::account_identity();
+        status.cache_observations = crate::claude::shared::cache::recent(
+            state.config_manager.runtime_dir(),
+            account_id.as_deref(),
+            agent_bridge::unix_now(),
+        );
+    }
     // A failed live read falls back to the stored reading, which clears
     // the read failure; the live failure is what needs attention then.
     let live_failure = settings.claude_live_polling
