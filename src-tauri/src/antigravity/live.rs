@@ -30,23 +30,11 @@ pub fn cli_path() -> Option<PathBuf> {
         .unwrap_or_default();
 
     #[cfg(windows)]
-    let candidates = {
-        let mut extra = Vec::new();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            extra.push(local.join("Microsoft").join("WinGet").join("Links").join("agy.exe"));
-            extra.push(local.join("Programs").join("Antigravity").join("bin").join("agy.exe"));
-            extra.push(local.join("Programs").join("Antigravity").join("bin").join("agy.cmd"));
-        }
-        if let Some(home) = dirs::home_dir() {
-            extra.push(home.join(".local").join("bin").join("agy.exe"));
-            extra.push(home.join(".local").join("bin").join("agy.cmd"));
-        }
-        on_path
-            .iter()
-            .flat_map(|dir| [dir.join("agy.exe"), dir.join("agy.cmd")])
-            .chain(extra)
-            .collect::<Vec<_>>()
-    };
+    let candidates = windows_cli_candidates(
+        &on_path,
+        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        dirs::home_dir().as_deref(),
+    );
 
     #[cfg(not(windows))]
     let candidates = {
@@ -59,6 +47,26 @@ pub fn cli_path() -> Option<PathBuf> {
     };
 
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn windows_cli_candidates(
+    on_path: &[PathBuf],
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let scripts_in = |dir: &Path| [dir.join("agy.exe"), dir.join("agy.cmd")];
+    let mut paths: Vec<_> = on_path.iter().flat_map(|dir| scripts_in(dir)).collect();
+    if let Some(local) = local_app_data {
+        // The Windows installer uses this path before other processes inherit its PATH update.
+        paths.push(local.join(r"agy\bin\agy.exe"));
+        paths.push(local.join(r"Microsoft\WinGet\Links\agy.exe"));
+        paths.extend(scripts_in(&local.join(r"Programs\Antigravity\bin")));
+    }
+    if let Some(home) = home {
+        paths.extend(scripts_in(&home.join(r".local\bin")));
+    }
+    paths
 }
 
 pub fn cli_available() -> bool {
@@ -230,6 +238,25 @@ mod tests {
     use super::*;
     use crate::antigravity::shared::{PoolWindows, WindowSnapshot};
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_finds_the_official_cli_directory_after_path() {
+        let local = Path::new(r"C:\profile\AppData\Local");
+        let home = Path::new(r"C:\profile");
+        let fallback = windows_cli_candidates(&[], Some(local), Some(home));
+        assert_eq!(fallback.first(), Some(&local.join(r"agy\bin\agy.exe")));
+        assert!(fallback.contains(&local.join(r"Microsoft\WinGet\Links\agy.exe")));
+        assert!(fallback.contains(&home.join(r".local\bin\agy.cmd")));
+
+        let custom = PathBuf::from(r"D:\cli");
+        let paths = windows_cli_candidates(std::slice::from_ref(&custom), Some(local), None);
+        assert_eq!(paths[..3], [
+            custom.join("agy.exe"),
+            custom.join("agy.cmd"),
+            local.join(r"agy\bin\agy.exe"),
+        ]);
+    }
 
     #[tokio::test]
     async fn fetch_with_combines_usage_and_optional_credits_and_ignores_credits_failure() {

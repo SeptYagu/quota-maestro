@@ -76,6 +76,8 @@ Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目�
 
 本机 Codex CLI `0.171.0-alpha.13.2` 生成的协议定义中，App Server 的 `thread/list` 支持 `currentAccountOnly`、`cwd` 和 `includedThreadIds`。线程回执包含 `model` 和 `reasoningEffort`。单独的 `turn/start` 回执只包含轮次信息。端到端验收需在原宿主上将账号和目标线程绑定，再将发送回执与实际生效的模型和档位关联。
 
+Windows x64 临时目录中的官方 `agy 1.5.20` 通过了发布清单 SHA-512 与 Google LLC Authenticode 验证。该版本的帮助列出 `--conversation`、`--model`、`--effort`、`--disable-slash-commands` 和 `stream-json` 输出。`conversations list --help` 只列出排序与条数选项，实际本机只读列表为空。结构化会话发现和原会话投递仍需带现有会话的授权环境验收。QuotaMaestro 在当前 PATH 后检查安装器的默认目录 `%LOCALAPPDATA%\agy\bin`，已有的旧路径继续作为备用。 [Google Antigravity 安装文档](https://antigravity.google/docs/getting-started?tab=cli) · [CLI 发现代码](../src-tauri/src/antigravity/live.rs)
+
 ## 周窗口观测实现
 
 - Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应中的账号与额度池。自动选池只接受新样本中可辨识的模型归属。缓存、状态栏回退和展示层补齐的数据继续供额度显示。
@@ -94,3 +96,5 @@ Windows x64 本机用同一读取路径检查了正在运行的桌面桥。报�
 $env:QUOTA_MAESTRO_TEST_WORKSPACE = '<当前 Codex 会话的绝对工作目录>'
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_codex_workspace_reports_the_current_caller -- --ignored --nocapture
 ```
+
+提交 `634150e` 通过本机构建、240 个前端测试、488 个 Rust 自动测试以及 Windows x64 和 ARM64 CI。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46342599495)
