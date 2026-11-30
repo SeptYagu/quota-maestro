@@ -157,6 +157,7 @@ pub struct PendingSample {
     pub usage: CodexUsage,
     pub account_id: String,
     generation: u64,
+    resume_generation: u64,
     received_at: tokio::time::Instant,
 }
 
@@ -180,6 +181,8 @@ pub struct AutoPauseController {
     pending: Vec<DeliveryKey>,
     /// Accepted pause requests available for manual resume (in-memory only).
     paused_threads: Vec<Arc<ResumeTarget>>,
+    /// A clear also invalidates future resume entries from older pause batches.
+    resume_generation: u64,
     running: bool,
     queued: Option<PendingSample>,
     generation: u64,
@@ -215,6 +218,7 @@ impl AutoPauseController {
             cycle_attempts: Vec::new(),
             pending: Vec::new(),
             paused_threads: Vec::new(),
+            resume_generation: 0,
             running: false,
             queued: None,
             generation: 0,
@@ -293,6 +297,7 @@ impl AutoPauseController {
 
     pub fn clear_paused_threads(&mut self) {
         self.paused_threads.clear();
+        self.resume_generation = self.resume_generation.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -349,7 +354,7 @@ impl AutoPauseController {
             self.sent.clear();
             self.pending.clear();
             self.periods.clear();
-            self.paused_threads.clear();
+            self.clear_paused_threads();
             self.current_account = Some(account.to_owned());
         }
         let still_relevant = |key: &DeliveryKey| {
@@ -570,7 +575,7 @@ pub fn schedule(
         .as_deref()
         .map(str::trim)
         .filter(|account| !account.is_empty());
-    let generation = {
+    let (generation, resume_generation) = {
         let mut controller = lock_controller(state);
         controller.telemetry.account_known = account_id.is_some();
         if let Some(account_id) = account_id {
@@ -579,7 +584,7 @@ pub fn schedule(
             controller.telemetry.targets.clear();
         }
         controller.invalidate_pending();
-        controller.generation
+        (controller.generation, controller.resume_generation)
     };
     let Some(account_id) = account_id else {
         state.status_wake.notify_one();
@@ -612,6 +617,7 @@ pub fn schedule(
         usage,
         account_id: account_id.to_owned(),
         generation,
+        resume_generation,
         received_at: timing
             .map(|v| v.quota_started)
             .unwrap_or_else(tokio::time::Instant::now),
@@ -944,7 +950,9 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
                     "accepted",
                     Some("stoppingUnconfirmed"),
                 );
-                controller.record_paused_thread(thread, &candidate);
+                if controller.resume_generation == sample.resume_generation {
+                    controller.record_paused_thread(thread, &candidate);
+                }
             }
         } else if lock_controller(state).generation == sample.generation {
             let unknown = guard.started.load(Ordering::Acquire);

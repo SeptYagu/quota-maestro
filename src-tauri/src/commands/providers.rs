@@ -1876,6 +1876,34 @@ mod auto_pause_tests {
     }
 
     #[tokio::test]
+    async fn clearing_resume_targets_survives_a_late_pause_confirmation() {
+        let (state, transport, dir) = armed_state("clear-pending-pause").await;
+        let gate = transport.hold_sends();
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
+            .await.unwrap();
+        wait_for_prompts(&transport, 1).await;
+
+        state.auto_pause.lock().unwrap().clear_paused_threads();
+        let repeated = quota_usage_at(Some("acct-1"), FETCHED_AT + 1, FETCHED_AT + 3_600);
+        refresh_usage(&OfflineSink::with_usage(repeated), &state).await.unwrap();
+        gate.notify_one();
+        wait_for_pause_worker(&state).await;
+
+        let status = crate::pause_control::status::snapshot(&state).await;
+        assert_eq!(status.accepted_request_count, 1);
+        assert!(status.paused_threads.is_empty());
+        assert_eq!(transport.sent_prompts().len(), 1);
+
+        let new_window = quota_usage_at(Some("acct-1"), FETCHED_AT + 3_601, FETCHED_AT + 7_200);
+        refresh_usage(&OfflineSink::with_usage(new_window), &state).await.unwrap();
+        wait_for_prompts(&transport, 2).await;
+        gate.notify_one();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_slow_target_does_not_starve_later_chats_after_a_deadline() {
         let (state, transport, dir) = armed_state("fair-batches").await;
         transport.set_list_threads(crate::pause_control::ToolCallOutcome {
