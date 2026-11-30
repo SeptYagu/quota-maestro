@@ -84,6 +84,7 @@ pub struct ProviderRuntime {
     pub settings: Mutex<OverlaySettings>,
     pub settings_revision: AtomicU64,
     pub reset_state: Mutex<ResetStateFile>,
+    pub(crate) weekly_window: StdMutex<crate::weekly_window::Tracker>,
     pub pending_reset_fetches: Mutex<PendingResetFetches>,
     pub auto_pause: StdMutex<crate::pause_control::AutoPauseController>,
 }
@@ -113,6 +114,14 @@ impl ProviderRuntime {
         settings.provider = provider;
         let scoped_config = config_manager.for_source(&settings);
         let monitor_enabled = settings.preference(provider).monitor_enabled;
+        let weekly_window = if generation == 0 && monitor_enabled
+            && (provider == Provider::Codex
+                || (provider == Provider::Antigravity && settings.antigravity_live_polling))
+        {
+            crate::weekly_window::Tracker::load(&scoped_config, provider)
+        } else {
+            crate::weekly_window::Tracker::default()
+        };
         Self {
             services,
             provider,
@@ -140,6 +149,7 @@ impl ProviderRuntime {
             settings: Mutex::new(settings),
             settings_revision: AtomicU64::new(0),
             reset_state: Mutex::new(crate::notify::load_reset_state(&scoped_config)),
+            weekly_window: StdMutex::new(weekly_window),
             pending_reset_fetches: Mutex::new(PendingResetFetches::default()),
             auto_pause: StdMutex::new(crate::pause_control::AutoPauseController::new()),
         }
@@ -147,6 +157,16 @@ impl ProviderRuntime {
 
     pub(crate) fn is_displayed(&self) -> bool {
         self.is_current() && self.displayed_provider.load(Ordering::Acquire) == self.provider.index()
+    }
+
+    pub(crate) fn record_weekly_read(
+        &self, reading: Option<crate::weekly_window::Reading>, at: i64,
+    ) {
+        if let Err(error) = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
+            .record(&self.config_manager, self.provider, reading, at, crate::codex::reader::unix_now())
+        {
+            eprintln!("Could not store weekly window evidence: {error}");
+        }
     }
 
     pub(crate) fn is_current(&self) -> bool {

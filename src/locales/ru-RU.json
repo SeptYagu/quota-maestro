@@ -92,6 +92,8 @@
   "autoStart": "Запускать при входе в Windows",
   "refreshInterval": "Интервал обновления",
   "refreshIntervalHint": "Возле порога проверки учащаются. Запросы лимита Claude выполняются не чаще раза в минуту.",
+  "weeklyWindowEvidenceTitle": "Обнаружен новый недельный период",
+  "weeklyWindowEvidenceTimes": "Предыдущий период закончился {{oldEnd}}. Новый закончится {{newEnd}}. Время наблюдения {{observed}}.",
   "sec30": "30 секунд",
   "sec60": "60 секунд (по умолчанию)",
   "min2": "2 минуты",

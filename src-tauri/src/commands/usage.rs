@@ -51,6 +51,13 @@ impl UsageSource for AppHandle {
         let result = client.fetch_usage(&mut observer).await;
         let _source_commit = state.source_commit.lock().await;
         if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
+        if let Ok(value) = &result {
+            if value.timing.action_eligible() && state.is_current()
+                && state.monitor_enabled.load(Ordering::Acquire)
+            {
+                state.record_weekly_read(crate::weekly_window::Reading::codex(&value.usage), value.usage.fetched_at);
+            }
+        }
         let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
         match result {
             Ok(value) => {
@@ -115,9 +122,13 @@ async fn read_claude_usage(state: &ProviderRuntime, generation: u64) -> Result<R
 async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
     let now = reader::unix_now();
     let dir = state.config_manager.runtime_dir();
+    let mut fresh_weekly = None;
     let result = if settings.antigravity_live_polling {
-        match read_antigravity_live(state, settings.show_credits, now).await {
-            Ok(snapshot) => Ok(crate::antigravity::source::sample(&snapshot, settings.antigravity_pool, now)),
+        match read_antigravity_live(state, settings, now).await {
+            Ok(live) => {
+                fresh_weekly = live.weekly;
+                Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, now))
+            }
             Err(failure) => crate::antigravity::source::read_usage(dir, settings.antigravity_pool, now).map_err(|_| failure),
         }
     } else {
@@ -126,6 +137,14 @@ async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySetti
     let _source_commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation {
         return Err("Usage source changed during the read".into());
+    }
+    if let Some((at, reading)) = fresh_weekly {
+        let current = state.settings.lock().await;
+        if current.antigravity_live_polling && current.antigravity_pool == settings.antigravity_pool
+            && state.is_current() && state.monitor_enabled.load(Ordering::Acquire)
+        {
+            state.record_weekly_read(reading, at);
+        }
     }
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     status.observation = None;
@@ -143,11 +162,16 @@ async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySetti
     }
 }
 
+struct AntigravityLiveRead {
+    snapshot: crate::antigravity::shared::Snapshot,
+    weekly: Option<(i64, Option<crate::weekly_window::Reading>)>,
+}
+
 async fn read_antigravity_live(
     state: &ProviderRuntime,
-    include_credits: bool,
+    settings: &OverlaySettings,
     now: i64,
-) -> Result<crate::antigravity::shared::Snapshot, ReadFailure> {
+) -> Result<AntigravityLiveRead, ReadFailure> {
     use crate::antigravity::live::{self, LiveStep};
     use crate::antigravity::shared;
     let dir = state.config_manager.runtime_dir();
@@ -172,18 +196,21 @@ async fn read_antigravity_live(
                     snapshot.account_id = stored.account_id;
                 }
             }
-            return Ok(snapshot);
+            return Ok(AntigravityLiveRead { snapshot, weekly: None });
         }
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let result = live::fetch(now, include_credits).await;
+    let result = live::fetch(now, settings.show_credits).await;
     state
         .antigravity_live
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .record(std::time::Instant::now(), &result);
     let mut stored = result?;
+    // Older local snapshots can fill display fields below. Keep them out of
+    // the live observation's account and pool identity.
+    let weekly = crate::weekly_window::Reading::antigravity(&stored, settings.antigravity_pool);
     if let Some(previous) = shared::read_snapshot(dir) {
         if stored.active_model_id.is_none() && stored.active_model_name.is_none() {
             stored.active_model_id = previous.active_model_id;
@@ -204,7 +231,7 @@ async fn read_antigravity_live(
     if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Antigravity limits: {error}");
     }
-    Ok(stored)
+    Ok(AntigravityLiveRead { weekly: Some((stored.captured_at, weekly)), snapshot: stored })
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {

@@ -356,7 +356,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
   monitors: ReturnType<typeof useProviderMonitors>;
   displayed: Provider;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const preference = providerPreference(settings, provider);
   const patchPreference = (patch: Partial<ProviderPreference>, debounce = false) => {
     savePatch({ providerPreferences: { [provider]: patch } }, debounce);
@@ -371,6 +371,11 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
   const claude = provider === 'claude';
   const antigravity = provider === 'antigravity';
   const dsh = provider === 'dsh';
+  const monitor = monitors[provider];
+  const weeklyEvidence = preference.monitorEnabled && (!antigravity
+    || (settings.antigravityLivePolling && monitor?.sourceKey === `antigravity-${settings.antigravityPool ?? 'auto'}`))
+    ? monitor?.weeklyWindowEvidence : undefined;
+  const weeklyTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
   const guardLabel = t(claude ? 'claudeGuardOnLowQuota' : antigravity ? 'antigravityGuardOnLowQuota' : 'autoPauseOnLowQuota');
   const sectionId = (name: string) => `${provider}-${name}-title`;
 
@@ -408,6 +413,19 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
           </select>
         </div>
         <p id={`${provider}-refresh-interval-hint`} className={hint}>{t('refreshIntervalHint')}</p>
+        {weeklyEvidence && (
+          <div className="space-y-1 text-xs" aria-label={t('weeklyWindowEvidenceTitle')} role="group">
+            <p className="font-medium">
+              {t('weeklyWindowEvidenceTitle')}
+              {weeklyEvidence.pool !== 'codex' && <> · {t(`antigravityPool_${weeklyEvidence.pool}`)}</>}
+            </p>
+            <p className={hint}>{t('weeklyWindowEvidenceTimes', {
+              oldEnd: weeklyTime(weeklyEvidence.priorEndedAt),
+              newEnd: weeklyTime(weeklyEvidence.newEndsAt),
+              observed: weeklyTime(weeklyEvidence.observedAt),
+            })}</p>
+          </div>
+        )}
       </Section>
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,

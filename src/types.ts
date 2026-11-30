@@ -95,6 +95,12 @@ export interface MonitorSnapshot {
   usage: CodexUsage | null;
   /** Claude Code's terminal login needs the person (Claude live reading). */
   signIn?: SignInAlert | null;
+  weeklyWindowEvidence?: {
+    pool: Exclude<AntigravityPool, 'auto'> | 'codex';
+    priorEndedAt: number;
+    newEndsAt: number;
+    observedAt: number;
+  };
 }
 
 /** `expiresAt` is when the login stops (expiring) or stopped (expired)

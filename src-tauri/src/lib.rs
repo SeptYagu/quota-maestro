@@ -21,6 +21,7 @@ mod monitor;
 mod tray;
 mod update_channel;
 mod webview_recovery;
+mod weekly_window;
 
 use std::sync::Arc;
 use std::time::Duration;

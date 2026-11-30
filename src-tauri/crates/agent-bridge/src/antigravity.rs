@@ -115,6 +115,10 @@ impl Snapshot {
         if selection != PoolKind::Auto {
             return selection;
         }
+        self.detected_pool().unwrap_or(PoolKind::Gemini)
+    }
+
+    pub fn detected_pool(&self) -> Option<PoolKind> {
         let haystack = format!(
             "{} {}",
             self.active_model_id.as_deref().unwrap_or(""),
@@ -124,14 +128,16 @@ impl Snapshot {
         // Orchestrators name their base model ("Orchestrator (Argon)",
         // "Orchestrator (Neon)"), and only the Argon one draws on Argon quota.
         if haystack.contains("argon") {
-            PoolKind::Argon
+            Some(PoolKind::Argon)
         } else if ["claude", "gpt", "sonnet", "opus", "haiku", "anthropic"]
             .iter()
             .any(|needle| haystack.contains(needle))
         {
-            PoolKind::ThirdParty
+            Some(PoolKind::ThirdParty)
+        } else if haystack.contains("gemini") {
+            Some(PoolKind::Gemini)
         } else {
-            PoolKind::Gemini
+            None
         }
     }
 

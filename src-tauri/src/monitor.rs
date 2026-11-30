@@ -57,6 +57,8 @@ pub struct Snapshot {
     pub usage: Option<SnapshotUsage>,
     /// Claude Code's terminal login needs the person (Claude live reading).
     pub sign_in: Option<crate::claude::live::SignInAlert>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) weekly_window_evidence: Option<crate::weekly_window::Evidence>,
 }
 
 fn runtime(
@@ -153,6 +155,15 @@ impl Registry {
                 && old.claude_live_polling != next.claude_live_polling;
             let antigravity_live_changed = provider == Provider::Antigravity
                 && old.antigravity_live_polling != next.antigravity_live_polling;
+            if matches!(provider, Provider::Codex | Provider::Antigravity)
+                && (binding_changed || antigravity_live_changed || old_pref.monitor_enabled != enabled)
+            {
+                if let Err(error) = previous.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
+                    .reset(&previous.config_manager, provider)
+                {
+                    eprintln!("Could not reset weekly window evidence: {error}");
+                }
+            }
             let dsh_sessions_changed =
                 provider == Provider::Dsh && old.dsh_session_ids != next.dsh_session_ids;
             let urgent = message_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
@@ -402,6 +413,9 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         error: error.or(last_error),
         usage: usage.map(|usage| snapshot_usage(state, &settings, usage)),
         sign_in,
+        weekly_window_evidence: enabled.then(|| {
+            state.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).evidence()
+        }).flatten(),
     })
 }
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Codex and Antigravity settings can show when fresh server readings confirm a weekly window rollover.
 - Claude settings can show opt-in, read-only prompt cache observations per recent terminal session, with estimated expiry and the latest response's cache token counts.
 
 ## [1.11.3]

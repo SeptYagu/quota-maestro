@@ -1,0 +1,400 @@
+//! Evidence of an account's weekly window changing in successive service reads.
+
+use std::{fs, io, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    antigravity::shared::{PoolKind, Snapshot},
+    codex::RawCodexUsage,
+    config::{ConfigManager, Provider},
+};
+
+const WEEK_MINUTES: u32 = 7 * 24 * 60;
+const WEEK_SECONDS: i64 = WEEK_MINUTES as i64 * 60;
+const MAX_SAMPLE_AGE: i64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    starts_at: i64,
+    ends_at: i64,
+}
+
+impl Window {
+    fn observed(ends_at: i64, observed_at: i64) -> Option<Self> {
+        let starts_at = ends_at.checked_sub(WEEK_SECONDS)?;
+        (starts_at > 0 && starts_at <= observed_at && observed_at < ends_at)
+            .then_some(Self { starts_at, ends_at })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    account: String,
+    pool: String,
+}
+
+pub(crate) struct Reading {
+    identity: Identity,
+    window: Option<Window>,
+}
+
+impl Reading {
+    pub(crate) fn codex(raw: &RawCodexUsage) -> Option<Self> {
+        let weekly = &raw.weekly;
+        Self::from_provider(
+            raw.account_id.as_deref(),
+            "codex",
+            weekly.window_duration_mins == Some(WEEK_MINUTES),
+            weekly.used_percent,
+            weekly.resets_at,
+            raw.fetched_at,
+        )
+    }
+
+    pub(crate) fn antigravity(raw: &Snapshot, selection: PoolKind) -> Option<Self> {
+        let selection = if selection == PoolKind::Auto {
+            raw.detected_pool()?
+        } else {
+            selection
+        };
+        let pool = raw.resolve_pool(selection);
+        let weekly = raw.windows_for(pool).weekly;
+        Self::from_provider(
+            raw.account_id.as_deref(),
+            pool.key(),
+            true,
+            weekly.map(|reading| reading.used_percent),
+            weekly.and_then(|reading| reading.resets_at),
+            raw.captured_at,
+        )
+    }
+
+    fn from_provider(
+        account: Option<&str>,
+        pool: &str,
+        weekly: bool,
+        usage: Option<f64>,
+        ends_at: Option<i64>,
+        at: i64,
+    ) -> Option<Self> {
+        let account = account.map(str::trim).filter(|id| !id.is_empty())?;
+        let window = if weekly && usage.is_some_and(|used| (0.0..=100.0).contains(&used)) {
+            ends_at.and_then(|end| Window::observed(end, at))
+        } else {
+            None
+        };
+        Some(Self {
+            identity: Identity {
+                account: account.into(),
+                pool: pool.into(),
+            },
+            window,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Evidence {
+    pool: String,
+    prior_ended_at: i64,
+    new_ends_at: i64,
+    observed_at: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    observed_at: Option<i64>,
+    identity: Option<Identity>,
+    window: Option<Window>,
+    rollover: Option<Evidence>,
+}
+
+#[derive(Default)]
+pub(crate) struct Tracker {
+    saved: Saved,
+    checked_identity: bool,
+}
+
+fn path(config: &ConfigManager, provider: Provider) -> PathBuf {
+    config
+        .runtime_dir()
+        .join(format!("weekly-window-{}.json", provider.key()))
+}
+
+impl Tracker {
+    pub(crate) fn load(config: &ConfigManager, provider: Provider) -> Self {
+        Self {
+            saved: agent_bridge::read_json(&path(config, provider)).unwrap_or_default(),
+            checked_identity: false,
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> Option<Evidence> {
+        self.checked_identity
+            .then(|| self.saved.rollover.clone())
+            .flatten()
+    }
+
+    pub(crate) fn reset(&mut self, config: &ConfigManager, provider: Provider) -> io::Result<()> {
+        *self = Self::default();
+        match fs::remove_file(path(config, provider)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        config: &ConfigManager,
+        provider: Provider,
+        reading: Option<Reading>,
+        at: i64,
+        now: i64,
+    ) -> io::Result<()> {
+        if at <= 0
+            || !(0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at))
+            || self
+                .saved
+                .observed_at
+                .is_some_and(|previous| at <= previous)
+        {
+            return Ok(());
+        }
+        let mut next = self.saved.clone();
+        next.observed_at = Some(at);
+        let identity_seen = reading.is_some();
+        match reading {
+            Some(reading) if next.identity.as_ref() == Some(&reading.identity) => {
+                if let Some(window) = reading.window {
+                    if let Some(previous) = next.window {
+                        // A correction to an overlapping window cannot establish
+                        // a new period, even after the prior deadline passes.
+                        let crossed = window.starts_at >= previous.ends_at;
+                        if crossed {
+                            next.rollover = Some(Evidence {
+                                pool: reading.identity.pool,
+                                prior_ended_at: previous.ends_at,
+                                new_ends_at: window.ends_at,
+                                observed_at: at,
+                            });
+                        }
+                        if crossed || (at < previous.ends_at && window.ends_at >= previous.ends_at)
+                        {
+                            next.window = Some(window);
+                        }
+                    } else {
+                        next.window = Some(window);
+                    }
+                }
+            }
+            other => {
+                next.identity = other.as_ref().map(|reading| reading.identity.clone());
+                next.window = other.and_then(|reading| reading.window);
+                next.rollover = None;
+            }
+        }
+        if let Err(error) = agent_bridge::write_json_atomic(&path(config, provider), &next) {
+            *self = Self::default();
+            return Err(error);
+        }
+        self.saved = next;
+        self.checked_identity = identity_seen;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex::QuotaSnapshot;
+    use serde_json::json;
+
+    const END: i64 = 1_800_000_000;
+
+    fn config() -> ConfigManager {
+        ConfigManager::with_runtime_dir(
+            std::env::temp_dir().join(format!("weekly-window-{}", uuid::Uuid::new_v4())),
+        )
+    }
+
+    fn codex(account: Option<&str>, end: Option<i64>, at: i64) -> RawCodexUsage {
+        RawCodexUsage {
+            account_id: account.map(str::to_owned),
+            five_hour: QuotaSnapshot::default(),
+            weekly: QuotaSnapshot {
+                used_percent: Some(30.0),
+                resets_at: end,
+                window_duration_mins: Some(WEEK_MINUTES),
+            },
+            credits_display: String::new(),
+            credits_balance: None,
+            has_credits: false,
+            fetched_at: at,
+            antigravity_weekly: None,
+            quota_pool: None,
+            notification_five_hour: None,
+        }
+    }
+
+    fn use_codex(tracker: &mut Tracker, config: &ConfigManager, raw: RawCodexUsage, now: i64) {
+        tracker
+            .record(
+                config,
+                Provider::Codex,
+                Reading::codex(&raw),
+                raw.fetched_at,
+                now,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn verifies_a_rollover_once_across_restart_and_preserves_a_baseline_through_read_gaps() {
+        let config = config();
+        let mut tracker = Tracker::load(&config, Provider::Codex);
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(END), END - 2),
+            END - 2,
+        );
+        assert_eq!(tracker.evidence(), None);
+        let mut tracker = Tracker::load(&config, Provider::Codex);
+        // Time passing and unusable readouts do not produce an event.
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(END), END + 30),
+            END + 30,
+        );
+        let mut idle = codex(Some("account"), None, END + 31);
+        idle.weekly.used_percent = Some(0.0);
+        use_codex(&mut tracker, &config, idle, END + 31);
+        assert_eq!(tracker.evidence(), None);
+        let next = codex(Some("account"), Some(END + WEEK_SECONDS), END + 60);
+        use_codex(&mut tracker, &config, next.clone(), END + 60);
+        let event = tracker.evidence().unwrap();
+        assert_eq!(event.prior_ended_at, END);
+        assert_eq!(event.new_ends_at, END + WEEK_SECONDS);
+        assert_eq!(event.observed_at, END + 60);
+        use_codex(&mut tracker, &config, next, END + 61);
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(END + WEEK_SECONDS), END + 90),
+            END + 90,
+        );
+        assert_eq!(tracker.evidence(), Some(event.clone()));
+        let mut after_restart = Tracker::load(&config, Provider::Codex);
+        assert_eq!(after_restart.evidence(), None);
+        use_codex(
+            &mut after_restart,
+            &config,
+            codex(Some("account"), Some(END + WEEK_SECONDS), END + 100),
+            END + 100,
+        );
+        assert_eq!(after_restart.evidence(), Some(event));
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
+    }
+
+    #[test]
+    fn excludes_stale_future_overlapping_and_wrong_account_readings() {
+        let config = config();
+        let mut tracker = Tracker::load(&config, Provider::Codex);
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(END), END - 2),
+            END - 2,
+        );
+        let next_end = END + WEEK_SECONDS;
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(next_end), END + 1),
+            END + 80,
+        );
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(next_end), END + 81),
+            END + 80,
+        );
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(END + 100), END + 90),
+            END + 90,
+        );
+        assert!(tracker.evidence().is_none());
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("account"), Some(next_end), END + 100),
+            END + 100,
+        );
+        assert!(tracker.evidence().is_some());
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(None, Some(next_end), END + 101),
+            END + 101,
+        );
+        assert!(tracker.evidence().is_none());
+        use_codex(
+            &mut tracker,
+            &config,
+            codex(Some("other"), Some(next_end), END + 102),
+            END + 102,
+        );
+        assert!(tracker.evidence().is_none());
+        tracker.reset(&config, Provider::Codex).unwrap();
+        assert!(!path(&config, Provider::Codex).exists());
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
+    }
+
+    #[test]
+    fn antigravity_requires_reported_identity_and_rebaselines_on_pool_changes() {
+        let config = config();
+        let mut tracker = Tracker::load(&config, Provider::Antigravity);
+        let raw = |at: i64, end: i64, model: &str, account: Option<&str>| -> Snapshot {
+            serde_json::from_value(json!({
+                "schemaVersion": 1,
+                "activeModelId": model,
+                "accountId": account,
+                "capturedAt": at,
+                "gemini": {"weekly": {"usedPercent": 26.0, "resetsAt": end}},
+                "thirdParty": {"weekly": {"usedPercent": 32.0, "resetsAt": end}}
+            }))
+            .unwrap()
+        };
+        let mut observe = |sample: Snapshot| {
+            tracker
+                .record(
+                    &config,
+                    Provider::Antigravity,
+                    Reading::antigravity(&sample, PoolKind::Auto),
+                    sample.captured_at,
+                    sample.captured_at,
+                )
+                .unwrap()
+        };
+        observe(raw(END - 5, END, "gemini", Some("a")));
+        observe(raw(END + 60, END + WEEK_SECONDS, "gpt", Some("a")));
+        observe(raw(END + 61, END + WEEK_SECONDS, "gemini", Some("a")));
+        assert_eq!(tracker.evidence(), None);
+        let unknown = raw(END + 62, END + WEEK_SECONDS, "unrecognized", Some("a"));
+        assert!(Reading::antigravity(&unknown, PoolKind::Auto).is_none());
+        let missing_account = raw(END + 63, END + WEEK_SECONDS, "gemini", None);
+        assert!(Reading::antigravity(&missing_account, PoolKind::Gemini).is_none());
+        assert_eq!(
+            Tracker::load(&config, Provider::Codex).saved.observed_at,
+            None
+        );
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
+    }
+}
