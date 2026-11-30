@@ -1,12 +1,14 @@
 //! Read-only checks of the workspace and session information a Codex bridge reports.
 
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde_json::Value;
 use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
+
+use crate::workspace::{
+    pick_directory, workspace_key, SessionStatus, WorkspaceReport, WorkspaceSession,
+};
 
 use super::transport::{
     build_candidates, default_transport, discover_bridge, looks_like_thread_id,
@@ -15,41 +17,13 @@ use super::transport::{
 };
 use super::DELIVERY_DEADLINE;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum SessionStatus {
-    Active,
-    Idle,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkspaceSession {
-    thread_id: String,
-    host_id: String,
-    title: Option<String>,
-    status: SessionStatus,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkspaceReport {
-    workspace: String,
-    sessions: Vec<WorkspaceSession>,
-}
-
 #[tauri::command]
 pub(crate) async fn inspect_codex_workspace(
     app: AppHandle,
 ) -> Result<Option<WorkspaceReport>, String> {
-    let picked =
-        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
-            .await
-            .map_err(|_| "workspaceUnavailable")?;
-    let Some(picked) = picked else {
+    let Some(path) = pick_directory(app).await? else {
         return Ok(None);
     };
-    let path = picked.into_path().map_err(|_| "workspaceUnavailable")?;
     inspect_workspace(&path).await.map(Some)
 }
 
@@ -99,18 +73,6 @@ fn field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
 }
 
-fn workspace_key(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let components = path.components();
-    // Compare the reported namespace without opening paths supplied by the bridge.
-    if components.clone().any(|part| part == Component::ParentDir) {
-        return None;
-    }
-    Some(components.collect())
-}
-
 fn observation(row: &Value, thread_id: &str, host_id: &str) -> Option<(PathBuf, WorkspaceSession)> {
     let status = match field(row, "status")? {
         "active" => SessionStatus::Active,
@@ -121,9 +83,9 @@ fn observation(row: &Value, thread_id: &str, host_id: &str) -> Option<(PathBuf, 
     let title = field(row, "title").map(|name| name.chars().take(160).collect());
     let session = WorkspaceSession {
         thread_id: thread_id.into(),
-        host_id: host_id.into(),
+        host_id: Some(host_id.into()),
         title,
-        status,
+        status: Some(status),
     };
     Some((workspace, session))
 }
@@ -204,10 +166,10 @@ mod tests {
         let workspace = workspace_key(Path::new(WORKSPACE)).unwrap();
         let sessions = match_workspace(&listing.to_string(), &workspace).unwrap();
         assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].host_id, "host-one");
-        assert_eq!(sessions[0].status, SessionStatus::Idle);
-        assert_eq!(sessions[1].host_id, "host-two");
-        assert_eq!(sessions[1].status, SessionStatus::Active);
+        assert_eq!(sessions[0].host_id.as_deref(), Some("host-one"));
+        assert_eq!(sessions[0].status, Some(SessionStatus::Idle));
+        assert_eq!(sessions[1].host_id.as_deref(), Some("host-two"));
+        assert_eq!(sessions[1].status, Some(SessionStatus::Active));
         assert!(sessions.iter().all(|session| session.thread_id == THREAD));
     }
 

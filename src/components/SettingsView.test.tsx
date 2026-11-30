@@ -332,7 +332,45 @@ describe('weekly window evidence', () => {
     expect(panel.queryByText('Working session')).toBeNull();
     expect(panel.getByRole('alert').textContent).toContain('Could not read the Codex desktop session list.');
     expect(view.onPatchSettings).not.toHaveBeenCalled();
-    expect(view.panel('antigravity').queryByRole('button', { name: 'Check workspace sessions' })).toBeNull();
+    expect(view.panel('claude').queryByRole('button', { name: 'Check workspace sessions' })).toBeNull();
+  });
+
+  it('shows Antigravity saved sessions without inferring live activity', async () => {
+    const workspace = 'D:\\source\\project';
+    const inspect = vi.fn()
+      .mockResolvedValueOnce({ workspace, sessions: [{
+        threadId: 'session-opaque-id', title: 'Saved conversation', hostId: null, status: null,
+      }] })
+      .mockResolvedValueOnce({ workspace, sessions: [] })
+      .mockRejectedValueOnce('authenticationRequired');
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'inspect_antigravity_workspace') return inspect();
+      return null;
+    });
+    const view = await mount({
+      providerPreferences: {
+        ...DEFAULT_SETTINGS.providerPreferences,
+        antigravity: { ...DEFAULT_SETTINGS.providerPreferences.antigravity, monitorEnabled: true },
+      },
+    });
+    const panel = view.panel('antigravity');
+    expect(inspect).not.toHaveBeenCalled();
+    const check = () => act(async () => {
+      fireEvent.click(panel.getByRole('button', { name: 'Check workspace sessions' }));
+    });
+    await check();
+    const report = panel.getByRole('group', { name: 'Antigravity workspace sessions' });
+    expect(within(report).getByText('Saved conversation')).toBeTruthy();
+    expect(within(report).getByText('paque-id')).toBeTruthy();
+    expect(within(report).queryByText(/idle|active/i)).toBeNull();
+    expect(within(report).queryByText('session-opaque-id')).toBeNull();
+    await check();
+    expect(within(report).getByText('Antigravity reported no saved sessions in this workspace.')).toBeTruthy();
+    await check();
+    expect(within(report).getByRole('alert').textContent).toContain('Sign in to Antigravity CLI');
+    expect(within(report).queryByText(workspace)).toBeNull();
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+    expect(tauri.invoke.mock.calls.some(([command]) => command === 'inspect_codex_workspace')).toBe(false);
   });
 });
 

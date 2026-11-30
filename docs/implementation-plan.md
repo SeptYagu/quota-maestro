@@ -63,7 +63,7 @@ Codex 手动继续保留暂停请求获回执时的桥接和宿主信息。额�
 
 ## M4　GPT／Gemini 周额度窗口激活
 
-已接入周窗口换周观测。Codex 使用及时的 App Server 回复，Antigravity 使用新完成的 `agy /usage` 结果。观测按账号和实际额度池保存可信的旧截止时间及新窗口边界，设置页显示最近一次确认的换周证据。Codex 设置可按绝对工作区检查桌面桥报告的活动和空闲会话。账号绑定、原会话投递和服务端激活仍待验证。见[周窗口观测实现](weekly-reset-target-session-message-requirements.md#周窗口观测实现)。
+已接入周窗口换周观测。Codex 使用及时的 App Server 回复，Antigravity 使用新完成的 `agy /usage` 结果。观测按账号和实际额度池保存可信的旧截止时间及新窗口边界，设置页显示最近一次确认的换周证据。两个来源都可按绝对工作区检查会话。Codex 读取桌面桥报告的活动和空闲会话，Antigravity 读取 ACP 报告的已保存 CLI 会话。账号绑定、原会话投递和服务端激活仍待验证。见[周窗口观测实现](weekly-reset-target-session-message-requirements.md#周窗口观测实现)。
 
 同一份 Codex v2 协议显示 `turn/start` 接受原线程 ID、模型及思考档位，模型目录包含支持的档位。额度快照的账号标识可为空，窗口字段为重置时间、用量比例和时长。激活验收仍需目标账号与额度池的前后新鲜读数，以及实际投递的原会话回执。本机在临时目录核过官方 `agy 1.5.20` 二进制和帮助。Antigravity 的授权会话与服务端窗口仍待验证。
 

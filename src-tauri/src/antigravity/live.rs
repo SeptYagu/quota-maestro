@@ -16,7 +16,7 @@ use crate::codex::reader::{FailureKind, ReadFailure, ReadStage};
 #[cfg(test)]
 pub use crate::live_poll::MIN_INTERVAL;
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -106,10 +106,9 @@ fn parse_json_output(bytes: &[u8]) -> Option<Value> {
         .find_map(|line| serde_json::from_str::<Value>(line).ok())
 }
 
-fn cli_command(cli: &Path, prompt: &str) -> tokio::process::Command {
+pub(super) fn local_cli_command(cli: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(cli);
-    cmd.args(["-p", prompt, "--output-format", "json"])
-        .current_dir(std::env::temp_dir())
+    cmd.current_dir(std::env::temp_dir())
         // agy's self-updater re-launches itself with DETACHED_PROCESS and then
         // runs `agy --version` without hiding it, which escapes CREATE_NO_WINDOW
         // and opens a console. Quota polls never need to update the CLI;
@@ -124,12 +123,18 @@ fn cli_command(cli: &Path, prompt: &str) -> tokio::process::Command {
     cmd
 }
 
+fn cli_command(cli: &Path, prompt: &str) -> tokio::process::Command {
+    let mut cmd = local_cli_command(cli);
+    cmd.args(["-p", prompt, "--output-format", "json"]);
+    cmd
+}
+
 /// Terminates every process a CLI poll started when the poll times out or is
 /// cancelled. `kill_on_drop` only reaches the direct child, which for an
 /// `agy.cmd` shim is `cmd.exe` rather than `agy.exe`. A poll that finishes
 /// normally disarms the guard, leaving any descendants alone.
 #[cfg(windows)]
-struct ProcessTreeGuard {
+pub(super) struct ProcessTreeGuard {
     job: windows::Win32::Foundation::HANDLE,
     armed: bool,
 }
@@ -141,7 +146,7 @@ unsafe impl Send for ProcessTreeGuard {}
 
 #[cfg(windows)]
 impl ProcessTreeGuard {
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
+    pub(super) fn attach(child: &tokio::process::Child) -> Option<Self> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};

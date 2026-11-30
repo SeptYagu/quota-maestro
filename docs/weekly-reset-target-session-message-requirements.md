@@ -92,7 +92,7 @@ Windows CLI 路径修复 `5246a34` 通过本机构建、240 个前端测试、48
 
 ## Codex 工作区会话检查
 
-Codex 设置里的「检查工作区会话」使用目录选择器和一次只读桌面桥会话列表。返回的 RPC ID 必须匹配请求。界面只列出带宿主 ID、属于所选绝对路径且处于活动或空闲状态的 Codex 会话，并显示标题和会话 ID 后八位。同宿主同 ID 的重复项会合并，工作目录或状态冲突时会排除该项。账号归属与实际模型、思考档位仍待原宿主验证。 [工作区匹配](../src-tauri/src/pause_control/workspace.rs) · [设置界面](../src/components/CodexWorkspaceSessions.tsx)
+Codex 设置里的「检查工作区会话」使用目录选择器和一次只读桌面桥会话列表。返回的 RPC ID 必须匹配请求。界面只列出带宿主 ID、属于所选绝对路径且处于活动或空闲状态的 Codex 会话，并显示标题和会话 ID 后八位。同宿主同 ID 的重复项会合并，工作目录或状态冲突时会排除该项。账号归属与实际模型、思考档位仍待原宿主验证。 [工作区匹配](../src-tauri/src/pause_control/workspace.rs) · [设置界面](../src/components/WorkspaceSessions.tsx)
 
 Windows x64 本机用同一读取路径检查了正在运行的桌面桥。报告列出三条所选工作区中的会话，包含当前调用会话。自动用例还覆盖同名目录、不同宿主、冲突条目与不匹配回执。要在连接桌面桥的环境复测，可在仓库根目录运行以下命令。
 
@@ -102,3 +102,15 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_codex_worksp
 ```
 
 提交 `634150e` 通过本机构建、240 个前端测试、488 个 Rust 自动测试以及 Windows x64 和 ARM64 CI。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46342599495)
+
+## Antigravity 工作区会话检查
+
+Antigravity 设置里的「检查工作区会话」按所选绝对路径调用 ACP v1 的 `session/list`。程序先核对列表能力，再按游标读取各页，逐条核对回执 ID 和工作目录。同一 ID 的工作目录冲突时排除该项，重复游标视为查询失败。界面显示已保存会话的标题和 ID 后八位。要开放原会话投递，仍需实测授权账号、原会话和实际执行结果。 [ACP 实现](../src-tauri/src/antigravity/workspace.rs) · [ACP 会话列表规范](https://agentclientprotocol.com/protocol/v1/session-list)
+
+本机用经过签名验证的官方 `agy 1.5.20` 跑通应用的读取路径，测试目录返回空列表。自动回放覆盖翻页、同名目录、重复游标、账号错误和缺少列表能力。本机通过构建、发布夹具、241 个前端测试和 492 个 Rust 自动测试。
+
+```powershell
+$env:QUOTA_MAESTRO_TEST_AGY = '<已验证的 agy.exe 绝对路径>'
+$env:QUOTA_MAESTRO_TEST_WORKSPACE = '<待查询的绝对工作目录>'
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_antigravity_workspace_reports_existing_sessions -- --ignored --nocapture
+```

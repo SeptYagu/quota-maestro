@@ -94,17 +94,22 @@
   "refreshIntervalHint": "Возле порога проверки учащаются. Запросы лимита Claude выполняются не чаще раза в минуту.",
   "weeklyWindowEvidenceTitle": "Обнаружен новый недельный период",
   "weeklyWindowEvidenceTimes": "Предыдущий период закончился {{oldEnd}}. Новый закончится {{newEnd}}. Время наблюдения {{observed}}.",
-  "codexWorkspaceSessions": {
-    "label": "Сеансы Codex в рабочей папке",
+  "workspaceSessions": {
+    "label": "Сеансы {{provider}} в рабочей папке",
     "check": "Проверить сеансы в рабочей папке",
     "checking": "Проверяем сеансы в рабочей папке…",
-    "empty": "Мост не сообщил об активных или ожидающих сеансах в этой папке.",
+    "emptyCodex": "Мост не сообщил об активных или ожидающих сеансах в этой папке.",
+    "emptyAntigravity": "Antigravity не сообщил о сохранённых сеансах в этой папке.",
     "untitled": "Сеанс без названия",
     "active": "Активен",
     "idle": "Ожидает",
     "readOnly": "Перед отправкой необходимо проверить учётную запись, модель и уровень рассуждений на исходном хосте.",
     "workspaceUnavailable": "Не удалось прочитать выбранную рабочую папку.",
-    "bridgeUnavailable": "Не удалось прочитать список сеансов Codex."
+    "bridgeUnavailable": "Не удалось прочитать список сеансов Codex.",
+    "acpUnavailable": "Не удалось прочитать список сеансов Antigravity CLI.",
+    "cliUnavailable": "Не удалось найти Antigravity CLI.",
+    "listingUnsupported": "Эта версия Antigravity CLI не поддерживает список сеансов по рабочей папке.",
+    "authenticationRequired": "Войдите в Antigravity CLI, чтобы получить список сохранённых сеансов."
   },
   "sec30": "30 секунд",
   "sec60": "60 секунд (по умолчанию)",

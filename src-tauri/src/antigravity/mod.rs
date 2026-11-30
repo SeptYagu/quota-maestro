@@ -4,3 +4,4 @@ pub mod install;
 pub mod live;
 pub use agent_bridge::antigravity as shared;
 pub mod source;
+pub(crate) mod workspace;

@@ -8,7 +8,7 @@ import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
 import { CodexOptions } from './CodexOptions';
-import { CodexWorkspaceSessions } from './CodexWorkspaceSessions';
+import { WorkspaceSessions } from './WorkspaceSessions';
 import { BurnRateOptions } from './BurnRateOptions';
 import { SoundPicker } from './SoundPicker';
 import { ProtectionStatusView } from './ProtectionStatus';
@@ -427,7 +427,8 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
             })}</p>
           </div>
         )}
-        {provider === 'codex' && preference.monitorEnabled && <CodexWorkspaceSessions />}
+        {(provider === 'codex' || provider === 'antigravity') && preference.monitorEnabled
+          && <WorkspaceSessions provider={provider} />}
       </Section>
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,

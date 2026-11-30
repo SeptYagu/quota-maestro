@@ -22,6 +22,7 @@ mod tray;
 mod update_channel;
 mod webview_recovery;
 mod weekly_window;
+mod workspace;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,6 +163,7 @@ pub fn run() {
             commands::dsh_bind_targets,
             commands::get_auto_pause_status,
             pause_control::workspace::inspect_codex_workspace,
+            antigravity::workspace::inspect_antigravity_workspace,
             commands::cancel_resume_plans,
             commands::resume_chat,
             commands::patch_settings,
