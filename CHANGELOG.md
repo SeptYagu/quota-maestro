@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.3]
+
+### Changed
+
+- QuotaMaestro's first release from the new repository carries forward the Windows installer identity, updater signing trust and local data layout used by the bridge.
+- The main window, settings, startup tray tooltip, update notices, and quota guard messages display the new brand.
+
 ### Added
 - A **Theme** choice in Settings → Overlay → Appearance: **Follow Windows** (the default, as before), **Light** or **Dark**. It applies to every window, including the title bars of Settings and Usage history and windows opened later, and takes effect immediately.
 

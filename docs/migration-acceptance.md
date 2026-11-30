@@ -30,6 +30,8 @@
 
 跳版包的精确下载地址与对应平台键见上表的 tag 清单。`v1.10.0` 的 x64 和 `v1.10.1` 的 ARM64 跳版包已下载验签。
 
+`X-P` 已在独立临时目录运行从签名 `v1.11.1` x64 ZIP 提取的更新助手。助手把提取出的 `v1.10.0` 主程序替换成 `v1.11.1`，替换后哈希与目标一致。重启分支使用测试程序验证进程启动和参数转交。桥接版本的应用内下载、验签和原生两跳仍待测。
+
 ### 独立 Windows 环境与证据
 
 1. 在可快照恢复的 x64 和 ARM64 Windows 环境中为每个形态安装旧样本。在快照记录写下用例 ID、应用和系统架构、安装路径、Windows 卸载项、启动项、Tauri 应用身份、`%LOCALAPPDATA%\CodexUsageOverlay` 的文件列表、便携包内部条目。保留基线快照。主机的现有用户配置不用于安装演练。
@@ -52,18 +54,26 @@
 
 预测回放使用[消耗估算测试](../src-tauri/src/codex/burn_rate.rs)及[算法对照样本](../src-tauri/src/codex/burn_rate/shadow_tests.rs)，覆盖旧状态、样本过期或缺失、换号、跨窗口以及异常回退。[配置回放](../src-tauri/src/config.rs)核对旧配置反序列化和偏好保留。[保护状态测试](../src-tauri/src/pause_control/status.rs)核对过期读数与暂停请求回执。 [设置渲染](../src/components/SettingsView.test.tsx)与[通知文案测试](../src-tauri/src/commands/settings.rs)核对四种语言的标题及版本通知。原生窗口、托盘和通知中心留待独立 Windows 环境取证。
 
-本机 x64 通过前端构建、234 个前端测试、469 个 Rust 测试（5 个保持忽略）、16 个 DSH 适配层测试、Claude 续期子进程回归及 Windows 打包回归夹具。
+本机 x64 通过前端构建、234 个前端测试、469 个 Rust 测试（5 个保持忽略）、16 个 DSH 适配层测试、Claude 续期子进程回归及 Windows 打包回归夹具。品牌提交 `e50b777` 的 x64、ARM64 Windows CI 通过。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46325768546)
 
 ## 桥接构建与放行顺序
 
 | 发布 | 发布仓库 | 应用版本 | 应用稳定和预览的检查仓库 | 清单内包的下载仓库 |
 | --- | --- | --- | --- | --- |
-| 桥接包 | `SeptYagu/codex-usage-overlay` | `1.11.2` | `SeptYagu/quota-maestro` | `SeptYagu/codex-usage-overlay` |
+| 桥接包 | [旧仓库桥接分支](https://github.com/SeptYagu/codex-usage-overlay/tree/quota-maestro-bridge) | `1.11.2` | `SeptYagu/quota-maestro` | `SeptYagu/codex-usage-overlay` |
 | 后续首发 | `SeptYagu/quota-maestro` | `1.11.3` | `SeptYagu/quota-maestro` | `SeptYagu/quota-maestro` |
 
 本机两仓库的清单生成、完整六平台合并、签名文件和清单字段一致、错误仓库拒绝、运行时预览筛选与草稿发布保护均已通过回放。路径变更后 Rust 工作区 470 个测试通过，5 个测试保持忽略。正式和预览入口、签名公钥及安装身份需在两份签名发布包上再核对。代码、历史版本和安装数据处理见[实施计划](implementation-plan.md)。
 
+已经对比两仓库的 57 个 tag 引用，全部一致。候选应用版本为 `1.11.0-preview.2 < 1.11.1 < 1.11.2 < 1.11.3`，对应 WiX 数值为 `1.11.0.2 < 1.11.1 < 1.11.2 < 1.11.3`。两个候选沿用正式旧版的 Tauri 产品名、应用标识和更新公钥。
+
 1. 在新仓库配置与内置公钥相匹配的 GitHub Actions 签名密钥。GitHub Secrets 元数据在本轮核查时显示旧仓库已配置 `TAURI_SIGNING_PRIVATE_KEY`，新仓库未配置。确认可用性以签名资产通过验签为准。密钥由有权的维护者从安全备份配置。若原密钥无法恢复，可评估[签名换键方案](product-renaming-plan.md)并单独验证桥接信任。
-2. 对两仓库各自的候选提交查看 x64、ARM64 Windows CI，确认通过后使用其完整 SHA 创建对应草稿及 tag。按 [RELEASING.md](../RELEASING.md) 构建，两边分别核对六个包、六个签名、合并清单、校验文件和 DSH 适配层。可先用隔离入口访问受保护的草稿资产，按矩阵演练。
+2. 旧仓库及新仓库的待签源码均以各自的 `main` 通过 x64、ARM64 Windows CI 为准。旧仓库先在桥接分支预检，准备放行源码后快进至 `main`。确认通过后使用完整 SHA 创建对应草稿及 tag。按 [RELEASING.md](../RELEASING.md) 构建，两边分别核对六个包、六个签名、合并清单、校验文件和 DSH 适配层。可先用隔离入口访问受保护的草稿资产，按矩阵演练。
 3. 先公开新仓库后续版本，复核其 `releases/latest`、预览 API、资产和签名。旧仓库的桥接草稿保持私有，待安装矩阵、生产影响和授权核对后，再把桥接版本标为旧仓库最新正式版。旧仓库长期保留桥接资产。
 4. 生产切换后检查新旧通道分别指到正确的 tag，补一次后续更新发现证据。发现数据或安装身份异常时暂停扩大分发，对已安装版本准备更高的修复版。
+
+### 本机可复测与交接
+
+- 本机 x64 Windows 可完成源码构建、回放、发布夹具、真实旧版验签和包结构核对。原生升级需可快照的独立 x64 与 ARM64 Windows 环境，按本页六个用例留存证据。
+- 本机发现 Codex CLI `0.171.0-alpha.13.2`，可做无订阅消耗的桥接与回放检查。现有暂停回执只能证明请求被接收，原会话确认和自动继续还需授权测试会话。Windows 命名管道、账户及来源级边界见[实施计划](implementation-plan.md)。
+- 本机 PATH 未发现 `agy`，Claude Code 为 `2.1.152`，低于计划所需的状态栏 `prompt_cache` 字段版本。M4 的原会话投递和服务端额度验证、M5 的真实缓存样本与保温对照，需要具备相应版本和授权订阅的环境。[周窗口投递要求](weekly-reset-target-session-message-requirements.md) · [Claude 缓存要求](anthropic-cache-keeper-requirements.md)
