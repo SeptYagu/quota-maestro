@@ -34,6 +34,8 @@
 
 `X-P` 已在独立临时目录运行从签名 `v1.11.1` x64 ZIP 提取的更新助手。助手把提取出的 `v1.10.0` 主程序替换成 `v1.11.1`，替换后哈希与目标一致。重启分支使用测试程序验证进程启动和参数转交。桥接版本的应用内下载、验签和原生两跳仍待测。
 
+现行候选的便携助手在接受新版启动后才替换 Claude 和 Antigravity 桥接。Windows x64 以编译所得助手在独立目录直接回放旧参数、启动成功、启动失败和桥接文件被占用四种情况。启动失败时保留旧助手及两个桥接，主程序回滚。旧参数仍可完成替换。桥接缺失或被占用时保留已有文件。已发布的旧客户端仍按自身流程暂存首跳更新。应用内两跳及设置和历史的连续性留待安装矩阵验证。 [便携助手和回归](../src-tauri/src/bin/portable_updater.rs)
+
 ### 独立 Windows 环境与证据
 
 1. 在可快照恢复的 x64 和 ARM64 Windows 环境中为每个形态安装旧样本。在快照记录写下用例 ID、应用和系统架构、安装路径、Windows 卸载项、启动项、Tauri 应用身份、`%LOCALAPPDATA%\CodexUsageOverlay` 的文件列表、便携包内部条目。保留基线快照。主机的现有用户配置不用于安装演练。
@@ -79,6 +81,8 @@
 | 首发 `1.11.3` · [`b2691ed`](https://github.com/SeptYagu/quota-maestro/commit/b2691edbb0e210171b8ff5abc673d5371355404b) | 新仓库 `main` | [x64、ARM64 通过](https://github.com/SeptYagu/quota-maestro/actions/runs/46327092184) |
 
 两份候选均在本机通过 234 个前端测试和 470 个 Rust 测试（5 个保持忽略）。本机离线诊断生成了两个版本的 x64 MSI 与 NSIS。MSI 的 `ProductVersion` 分别为 `1.11.2` 和 `1.11.3`，产品名、UpgradeCode 和 6 条安装目录记录与已签名的 x64 正式版 `1.11.1` 一致。诊断构建为无签名调试包。正式签名资产与应用内升级结果仍待验。
+
+便携更新修复已合入新仓库 `main@413516a` 和旧仓库 `quota-maestro-bridge@86f6423`，两边的 Windows x64 和 ARM64 CI 均通过。本机新仓库通过 241 个前端、494 个 Rust 自动测试，桥接仓库通过 234 个前端、475 个 Rust 自动测试，两个发布夹具均通过。新仓库一次本地 DSH 回放失败，源文件未改动的全量重跑通过，两项 Windows CI 未复现。 [新仓库 Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46374401238) · [桥接分支 Windows CI](https://github.com/SeptYagu/codex-usage-overlay/actions/runs/46374697525)
 
 1. 2026-11-30 在本机用原 Tauri 私钥签名测试文件。旧正式版 `v1.11.1` 的内置公钥通过验签，公钥包 SHA-256 与样本基线一致。新仓库源码和桥接源码均内置同一公钥。已用 GitHub CLI 将验证过的原私钥配置到新仓库，并核对两个仓库的 Actions 均存在 `TAURI_SIGNING_PRIVATE_KEY`。两个发布工作流的签名资产仍需逐一验签。
 2. 旧仓库及新仓库的待签源码均以各自的 `main` 通过 x64、ARM64 Windows CI 为准。旧仓库先在桥接分支预检，准备放行源码后快进至 `main`。确认通过后使用完整 SHA 创建对应草稿及 tag。按 [RELEASING.md](../RELEASING.md) 构建，两边分别核对六个包、六个签名、合并清单、校验文件和 DSH 适配层。可先用隔离入口访问受保护的草稿资产，按矩阵演练。
