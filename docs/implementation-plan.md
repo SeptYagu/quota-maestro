@@ -48,6 +48,12 @@
 
 已通过本机临时 App Server 线程探测。创建临时空闲线程后，同一进程的 `thread/read` 返回同一 ID 和空闲状态，`turn/interrupt` 拒绝不存在的轮次。探测未启动模型轮次。桌面原会话的中断与接续仍待授权环境验证。
 
+已在 Windows x64 使用本机 Codex CLI `0.171.0-alpha.13.2` 回放真实 App Server 的轮次状态。测试指定临时配置和回环模型，收到两次本地请求。第一轮从 `active` 进入 `interrupted`，线程回到 `idle`，再中断已结束的轮次被拒绝。同一线程的第二轮取得新轮次 ID，收到了继续文本，完成后再次回到 `idle`。这为自有 App Server 宿主提供了可复测的协议证据。桌面真实会话的宿主绑定、由额度保护触发的中断和人工停止验证仍待完成。 [本机回放脚本](../scripts/Test-CodexAppServerTurnLifecycle.cjs) · [上游回环夹具](https://github.com/openai/codex/blob/main/sdk/python/tests/app_server_harness.py)
+
+```powershell
+node scripts/Test-CodexAppServerTurnLifecycle.cjs (Get-Command codex.exe).Source
+```
+
 本机的 `codex app-server daemon version` 未能连接到受管理的 App Server 控制套接字。可见的 App Server 进程未传 `--listen`，本机 CLI 帮助列出的默认传输为 `stdio://`。经配置的桌面命名管道执行了一次只读 `list_threads`，回执 ID 匹配，唯一活动条目与调用会话一致，并携带宿主 ID 和工作目录。该条目未返回 `turnId`。仍需在授权环境确认承载轮次的宿主及中断事件。
 
 Codex 手动继续保留暂停请求获回执时的桥接和宿主信息。额度恢复后，继续消息只发往记录中的原桥接和会话。写入前若同一会话 ID 对应多个宿主、账号改变或记录已取消，就停止投递。每条记录同时只处理一个继续请求。写入开始后若没有可信回执，界面提示消息可能已发送，并保留记录供用户核对。自动继续仍需验证真实中断及同一任务接续。
