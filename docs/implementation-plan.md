@@ -48,9 +48,9 @@
 
 已通过本机临时 App Server 线程探测。创建临时空闲线程后，同一进程的 `thread/read` 返回同一 ID 和空闲状态，`turn/interrupt` 拒绝不存在的轮次。探测未启动模型轮次。桌面原会话的中断与接续仍待授权环境验证。
 
-本机的 `codex app-server daemon version` 未能连接到受管理的 App Server 控制套接字。现有桌面桥与原会话之间的宿主关系仍需在测试环境核对。
+本机的 `codex app-server daemon version` 未能连接到受管理的 App Server 控制套接字。可见的 App Server 进程未传 `--listen`，本机 CLI 帮助列出的默认传输为 `stdio://`。经配置的桌面命名管道执行了一次只读 `list_threads`，回执 ID 匹配，唯一活动条目与调用会话一致，并携带宿主 ID 和工作目录。该条目未返回 `turnId`。仍需在授权环境确认承载轮次的宿主及中断事件。
 
-现有 Codex 手动继续已接入桥接回执关联和投递前再校验。桥接调用在写入前失败时可尝试下一候选。写入开始后若没有得到可信回执，界面提示消息可能已经发送，并保留待继续会话供用户核对。自动继续需进一步验证真实中断及同一任务接续。
+Codex 手动继续保留暂停请求获回执时的桥接和宿主信息。额度恢复后，继续消息只发往记录中的原桥接和会话。写入前若同一会话 ID 对应多个宿主、账号改变或记录已取消，就停止投递。每条记录同时只处理一个继续请求。写入开始后若没有可信回执，界面提示消息可能已发送，并保留记录供用户核对。自动继续仍需验证真实中断及同一任务接续。
 
 实现提交 `9f8130e` 在本机回放了命名管道打开失败、回执 ID 不匹配、明确拒绝、写入后断连及超时。前端验证了不确定提示。本机构建、237 个前端测试、477 个 Rust 测试及 Windows x64 和 ARM64 CI 均通过。 [桥接回放](../src-tauri/src/pause_control/transport.rs) · [状态界面测试](../src/components/ProtectionStatus.test.tsx) · [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46330910840)
 

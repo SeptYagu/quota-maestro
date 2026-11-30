@@ -37,15 +37,19 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('protection status', () => {
-  it('asks the user to check the chat after an uncertain resume delivery', async () => {
+  it.each([
+    ['resumeDeliveryUncertain', 'Check the chat before trying again.'],
+    ['noResumePlanAvailable', 'Could not confirm the original chat to resume.'],
+    ['resumeInProgress', 'A resume request is already in progress for this chat.'],
+  ])('explains the resume error %s', async (error, message) => {
     tauri.invoke.mockImplementation(async (cmd) => {
       if (cmd === 'get_auto_pause_status') return snapshot({ pausedThreads: ['chat-abc'] });
-      if (cmd === 'resume_chat') throw 'resumeDeliveryUncertain';
+      if (cmd === 'resume_chat') throw error;
       return null;
     });
     render(<ProtectionStatusView settings={settings} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Resume chat' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('Check the chat before trying again.');
+    expect((await screen.findByRole('alert')).textContent).toContain(message);
     expect(tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'resume_chat')).toHaveLength(1);
   });
   it.each([

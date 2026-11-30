@@ -713,8 +713,8 @@ pub(super) fn session_targets(threads: &[ActiveThread]) -> Vec<&ActiveThread> {
     targets
 }
 
-/// Sends the pause request to one target.
-pub(super) async fn send_pause(
+/// Sends a cooperative message to one thread on the specified bridge.
+pub(super) async fn send_thread_message(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
     target: &ActiveThread,
@@ -747,65 +747,25 @@ pub(super) async fn send_pause(
     Ok(outcome.success)
 }
 
-/// Sends a resume message to the specified thread over an available bridge candidate.
+/// Sends a resume message over the same route that accepted the pause request.
 pub async fn send_resume_to_thread(
     transport: &dyn BridgeTransport,
-    target_thread_id: &str,
+    target: &ActiveThread,
+    bridge: &BridgeCandidate,
     prompt: &str,
     is_current: impl Fn() -> bool + Send + Sync,
 ) -> Result<String, String> {
     if !is_current() {
         return Err("quotaStale".into());
     }
-    let discovery = discover_bridge().await;
-    let candidates = build_candidates(
-        discovery.explicit_pipe_path.as_deref(),
-        &discovery.pipe_names,
-        &discovery.caller_thread_ids,
-    );
-    send_resume_with_candidates(transport, target_thread_id, prompt, &candidates, is_current).await
-}
-
-async fn send_resume_with_candidates(
-    transport: &dyn BridgeTransport,
-    target_thread_id: &str,
-    prompt: &str,
-    candidates: &[BridgeCandidate],
-    is_current: impl Fn() -> bool + Send + Sync,
-) -> Result<String, String> {
-    if candidates.is_empty() {
-        return Err("bridgeUnavailable".into());
+    let submitted = AtomicBool::new(false);
+    match send_thread_message(transport, bridge, target, prompt, &submitted, &is_current).await {
+        Ok(true) => Ok(prompt.to_owned()),
+        Ok(false) => Err("resumeDeliveryFailed".into()),
+        Err(_) if submitted.load(Ordering::Acquire) => Err("resumeDeliveryUncertain".into()),
+        Err(_) if !is_current() => Err("quotaStale".into()),
+        Err(_) => Err("resumeDeliveryFailed".into()),
     }
-    let arguments = json!({
-        "threadId": target_thread_id,
-        "prompt": prompt,
-    });
-    for candidate in candidates {
-        if !is_current() {
-            return Err("quotaStale".into());
-        }
-        let caller = if looks_like_thread_id(target_thread_id) {
-            target_thread_id
-        } else {
-            &candidate.caller_thread_id
-        };
-        let submitted = AtomicBool::new(false);
-        let call = transport.call_tool_observed(
-            &candidate.pipe,
-            caller,
-            "send_message_to_thread",
-            arguments.clone(),
-            &submitted,
-            &is_current,
-        );
-        match tokio::time::timeout(CALL_TIMEOUT, call).await {
-            Ok(Ok(outcome)) if outcome.success => return Ok(prompt.to_string()),
-            Ok(Ok(_)) => return Err("resumeDeliveryFailed".into()),
-            _ if submitted.load(Ordering::Acquire) => return Err("resumeDeliveryUncertain".into()),
-            _ => {}
-        }
-    }
-    Err(if is_current() { "resumeDeliveryFailed" } else { "quotaStale" }.into())
 }
 
 #[cfg(test)]
@@ -814,27 +774,25 @@ mod tests {
     use crate::pause_control::testing;
     use serde_json::json;
 
+    fn resume_route() -> (ActiveThread, BridgeCandidate) {
+        (
+            ActiveThread { id: "fixture-thread".into(), host_id: Some("original-host".into()), turn_id: None },
+            BridgeCandidate { pipe: "original-pipe".into(), caller_thread_id: "caller".into() },
+        )
+    }
+
     #[tokio::test(start_paused = true)]
     async fn manual_resume_stops_after_a_matching_rejection() {
         let transport = testing::ScriptedTransport::new();
         transport.set_send_success(false);
         transport.set_send_delay_ms(1500);
-        let candidates = vec![
-            BridgeCandidate {
-                pipe: "first".into(),
-                caller_thread_id: "caller".into(),
-            },
-            BridgeCandidate {
-                pipe: "second".into(),
-                caller_thread_id: "caller".into(),
-            },
-        ];
+        let (target, bridge) = resume_route();
         let started = tokio::time::Instant::now();
-        let result = send_resume_with_candidates(
+        let result = send_resume_to_thread(
             &transport,
-            "test-thread",
+            &target,
+            &bridge,
             "Continue",
-            &candidates,
             || started.elapsed() < Duration::from_secs(1),
         )
         .await;
@@ -844,9 +802,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn manual_resume_stops_after_a_disconnect_or_timeout_once_submission_starts() {
-        let candidates = ["first", "second"].map(|pipe| BridgeCandidate {
-            pipe: pipe.into(), caller_thread_id: "caller".into(),
-        });
+        let (target, bridge) = resume_route();
         for timeout in [false, true] {
             let transport = testing::ScriptedTransport::new();
             if timeout {
@@ -854,8 +810,8 @@ mod tests {
             } else {
                 transport.set_send_error("peer disconnected");
             }
-            let result = send_resume_with_candidates(
-                &transport, "test-thread", "Continue", &candidates, || true,
+            let result = send_resume_to_thread(
+                &transport, &target, &bridge, "Continue", || true,
             ).await;
             assert_eq!(result, Err("resumeDeliveryUncertain".into()));
             assert_eq!(transport.calls().len(), 1);
@@ -1285,19 +1241,31 @@ mod windows_protocol_tests {
     }
 
     #[tokio::test]
-    async fn manual_resume_can_try_another_pipe_before_any_submission() {
+    async fn manual_resume_uses_the_recorded_pipe_and_host() {
         let received = Arc::new(StdMutex::new(Vec::new()));
-        let working = spawn_server(json!({"jsonrpc":"2.0","result":{"success":true}}), received.clone()).await;
-        let candidates = [unique_pipe_name("missing"), working].map(|pipe| BridgeCandidate {
-            pipe, caller_thread_id: "caller".into(),
-        });
-        let result = send_resume_with_candidates(
-            &NamedPipeTransport, "fixture-thread", "Continue", &candidates, || true,
+        let working = spawn_server(
+            json!({"jsonrpc":"2.0","result":{"success":true}}), received.clone(),
         ).await;
+        let target = ActiveThread {
+            id: "fixture-thread".into(),
+            host_id: Some("fixture-original-host".into()),
+            turn_id: None,
+        };
+        let mut bridge = BridgeCandidate {
+            pipe: unique_pipe_name("missing"), caller_thread_id: "caller".into(),
+        };
+        let result = send_resume_to_thread(&NamedPipeTransport, &target, &bridge, "Continue", || true).await;
+        assert_eq!(result, Err("resumeDeliveryFailed".into()));
+        assert!(received.lock().unwrap().is_empty());
+
+        bridge.pipe = working;
+        let result = send_resume_to_thread(&NamedPipeTransport, &target, &bridge, "Continue", || true).await;
         assert_eq!(result, Ok("Continue".into()));
         let calls = received.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["params"]["arguments"]["threadId"], "fixture-thread");
+        assert_eq!(calls[0]["params"]["arguments"], json!({
+            "threadId": "fixture-thread", "hostId": "fixture-original-host", "prompt": "Continue",
+        }));
     }
 
     #[tokio::test]

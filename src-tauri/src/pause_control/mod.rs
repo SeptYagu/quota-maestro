@@ -142,6 +142,13 @@ struct ThreadPeriod {
     host_id: Option<String>,
 }
 
+/// The original route for a session whose cooperative pause request was accepted.
+pub(crate) struct ResumeTarget {
+    pub thread: ActiveThread,
+    pub bridge: BridgeCandidate,
+    pub dispatch: tokio::sync::Mutex<()>,
+}
+
 /// The snapshot a delivery worker consumes.
 #[derive(Debug, Clone)]
 pub struct PendingSample {
@@ -170,8 +177,8 @@ pub struct AutoPauseController {
     sent: Vec<DeliveryKey>,
     cycle_attempts: Vec<DeliveryKey>,
     pending: Vec<DeliveryKey>,
-    /// Thread IDs confirmed paused during the current session (in-memory only).
-    paused_threads: Vec<String>,
+    /// Accepted pause requests available for manual resume (in-memory only).
+    paused_threads: Vec<Arc<ResumeTarget>>,
     running: bool,
     queued: Option<PendingSample>,
     generation: u64,
@@ -237,22 +244,50 @@ impl AutoPauseController {
     }
 
     pub fn paused_threads(&self) -> Vec<String> {
-        self.paused_threads.clone()
+        let mut seen = HashSet::new();
+        self.paused_threads
+            .iter()
+            .filter(|target| seen.insert(target.thread.id.as_str()))
+            .map(|target| target.thread.id.clone())
+            .collect()
     }
 
-    pub fn record_paused_thread(&mut self, thread_id: &str) {
-        if thread_id.is_empty() {
+    fn record_paused_thread(&mut self, thread: &ActiveThread, bridge: &BridgeCandidate) {
+        if thread.id.is_empty() {
             return;
         }
-        self.paused_threads.retain(|id| id != thread_id);
-        self.paused_threads.push(thread_id.to_owned());
+        self.paused_threads.retain(|target| {
+            target.thread.id != thread.id
+                || target.thread.host_id != thread.host_id
+                || !target.bridge.pipe.eq_ignore_ascii_case(&bridge.pipe)
+        });
+        self.paused_threads.push(Arc::new(ResumeTarget {
+            thread: thread.clone(),
+            bridge: bridge.clone(),
+            dispatch: tokio::sync::Mutex::new(()),
+        }));
         while self.paused_threads.len() > MAX_COLLECTION_ENTRIES {
             self.paused_threads.remove(0);
         }
     }
 
-    pub fn remove_paused_thread(&mut self, thread_id: &str) {
-        self.paused_threads.retain(|id| id != thread_id);
+    pub(crate) fn resume_target(&self, thread_id: Option<&str>) -> Option<&Arc<ResumeTarget>> {
+        let id = thread_id.or_else(|| {
+            self.paused_threads.first().map(|target| target.thread.id.as_str())
+        })?;
+        let mut matching = self.paused_threads.iter().filter(|target| target.thread.id == id);
+        let target = matching.next()?;
+        matching.next().is_none().then_some(target)
+    }
+
+    pub(crate) fn resume_target_is_current(&self, target: &Arc<ResumeTarget>) -> bool {
+        self.telemetry.account_known
+            && self.resume_target(Some(&target.thread.id))
+                .is_some_and(|pending| Arc::ptr_eq(pending, target))
+    }
+
+    pub(crate) fn remove_resume_target(&mut self, target: &Arc<ResumeTarget>) {
+        self.paused_threads.retain(|pending| !Arc::ptr_eq(pending, target));
     }
 
     pub fn clear_paused_threads(&mut self) {
@@ -530,20 +565,22 @@ pub fn schedule(
     usage: CodexUsage,
     account_id: Option<String>,
 ) {
+    let account_id = account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|account| !account.is_empty());
     let generation = {
         let mut controller = lock_controller(state);
-        controller.telemetry.account_known =
-            account_id.as_ref().is_some_and(|id| !id.trim().is_empty());
-        if controller.current_account.as_deref() != account_id.as_deref().map(str::trim) {
+        controller.telemetry.account_known = account_id.is_some();
+        if let Some(account_id) = account_id {
+            controller.prune(account_id, usage.fetched_at);
+        } else {
             controller.telemetry.targets.clear();
         }
         controller.invalidate_pending();
         controller.generation
     };
-    let Some(account_id) = account_id
-        .map(|account| account.trim().to_owned())
-        .filter(|account| !account.is_empty())
-    else {
+    let Some(account_id) = account_id else {
         state.status_wake.notify_one();
         return;
     };
@@ -553,7 +590,6 @@ pub fn schedule(
         .unwrap_or_else(|p| p.into_inner())
         .observation;
     if timing.is_some_and(|timing| !timing.action_eligible()) {
-        lock_controller(state).prune(&account_id, usage.fetched_at);
         state.status_wake.notify_one();
         return;
     }
@@ -573,7 +609,7 @@ pub fn schedule(
     let sample = PendingSample {
         settings,
         usage,
-        account_id,
+        account_id: account_id.to_owned(),
         generation,
         received_at: timing
             .map(|v| v.quota_started)
@@ -585,7 +621,6 @@ pub fn schedule(
         if controller.generation != generation {
             return;
         }
-        controller.prune(&sample.account_id, sample.usage.fetched_at);
         controller.queued = Some(sample);
         if controller.running {
             None
@@ -866,7 +901,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
             .telemetry
             .record(thread, &period_id, "requested", None);
         let may_submit = || lock_controller(state).generation == sample.generation;
-        let result = transport::send_pause(
+        let result = transport::send_thread_message(
             transport.as_ref(),
             &candidate,
             thread,
@@ -908,7 +943,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
                     "accepted",
                     Some("stoppingUnconfirmed"),
                 );
-                controller.record_paused_thread(&thread.id);
+                controller.record_paused_thread(thread, &candidate);
             }
         } else if lock_controller(state).generation == sample.generation {
             let unknown = guard.started.load(Ordering::Acquire);
@@ -1478,7 +1513,7 @@ mod tests {
     #[test]
     fn an_account_switch_clears_the_ledger() {
         let mut controller = AutoPauseController::new();
-        controller.record_paused_thread("session-1");
+        record_resume_fixture(&mut controller, "session-1", "first-host");
         let triggers = vec![Trigger {
             quota: QuotaKind::FiveHour,
             resets_at: Some(2_000),
@@ -1500,20 +1535,51 @@ mod tests {
     #[test]
     fn in_session_paused_threads_survive_quota_recovery_until_resumed_or_cleared() {
         let mut controller = AutoPauseController::new();
-        controller.record_paused_thread("session-1");
-        controller.record_paused_thread("session-2");
-        controller.record_paused_thread("session-1");
+        record_resume_fixture(&mut controller, "session-1", "first-host");
+        record_resume_fixture(&mut controller, "session-2", "first-host");
+        record_resume_fixture(&mut controller, "session-1", "first-host");
         assert_eq!(controller.paused_threads(), vec!["session-2", "session-1"]);
 
         // Clearing active periods on quota recovery preserves paused threads for manual resume.
         controller.clear_active_periods();
         assert_eq!(controller.paused_threads(), vec!["session-2", "session-1"]);
 
-        controller.remove_paused_thread("session-2");
+        let target = controller.resume_target(Some("session-2")).unwrap().clone();
+        controller.remove_resume_target(&target);
         assert_eq!(controller.paused_threads(), vec!["session-1"]);
 
         controller.clear_paused_threads();
         assert!(controller.paused_threads().is_empty());
+    }
+
+    fn record_resume_fixture(controller: &mut AutoPauseController, id: &str, host: &str) {
+        let thread = ActiveThread {
+            id: id.into(), host_id: Some(host.into()), turn_id: None,
+        };
+        let bridge = BridgeCandidate {
+            pipe: "fixture-pipe".into(), caller_thread_id: "fixture-caller".into(),
+        };
+        controller.record_paused_thread(&thread, &bridge);
+    }
+
+    #[test]
+    fn a_thread_id_cannot_select_between_hosts_or_reuse_a_cleared_target() {
+        let mut controller = AutoPauseController::new();
+        controller.telemetry.account_known = true;
+        record_resume_fixture(&mut controller, "shared-id", "first-host");
+        let first = controller.resume_target(Some("shared-id")).unwrap().clone();
+        assert!(controller.resume_target_is_current(&first));
+
+        record_resume_fixture(&mut controller, "shared-id", "second-host");
+        assert!(controller.resume_target(Some("shared-id")).is_none());
+        assert!(!controller.resume_target_is_current(&first));
+        assert_eq!(controller.paused_threads(), vec!["shared-id"]);
+
+        controller.clear_paused_threads();
+        record_resume_fixture(&mut controller, "shared-id", "first-host");
+        controller.remove_resume_target(&first);
+        assert!(controller.resume_target(Some("shared-id")).is_some());
+        assert!(!controller.resume_target_is_current(&first));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::config::{OverlaySettings, Provider};
 use crate::tray::TrayPresentationSink;
 
 use super::{
-    refresh_usage, validate_settings_patch, AppState, ProviderRuntime, SettingsEnvelope,
+    refresh_usage, validate_settings_patch, AppState, ProviderRuntime, SettingsEnvelope, UsageSource,
 };
 
 #[derive(Serialize)]
@@ -335,9 +335,33 @@ pub async fn resume_chat(
 ) -> Result<String, String> {
     let provider = provider.unwrap_or_else(||crate::display::effective(&state));
     let runtime = state.monitors.get(provider);
-    let state = &runtime;
+    let outcome = resume_codex_chat(&app, &runtime, thread_id.as_deref()).await;
+    crate::pause_control::status::publish(&app, &runtime).await;
+    runtime.status_wake.notify_one();
+    outcome
+}
+
+async fn resume_codex_chat(
+    sink: &impl UsageSource,
+    state: &Arc<ProviderRuntime>,
+    thread_id: Option<&str>,
+) -> Result<String, String> {
     if state.provider != Provider::Codex { return Err("Resume is only supported for the local Codex source".into()); }
-    refresh_usage(&app, state).await?;
+    let (target, transport) = {
+        let controller = state.auto_pause.lock().unwrap_or_else(|p| p.into_inner());
+        let target = controller.resume_target(thread_id).cloned().ok_or("noResumePlanAvailable")?;
+        (target, controller.transport())
+    };
+    let _dispatch = target.dispatch.try_lock().map_err(|_| "resumeInProgress")?;
+    let target_is_current = || {
+        state.auto_pause.lock().unwrap_or_else(|p| p.into_inner())
+            .resume_target_is_current(&target)
+    };
+    let source_generation = state.source_generation.load(Ordering::Acquire);
+    refresh_usage(sink, state).await?;
+    if !target_is_current() {
+        return Err("noResumePlanAvailable".into());
+    }
     // A newer refresh may finish while this caller is being resumed. Capture
     // matching cached values/timing under the refresh guard, then release it
     // before bridge I/O. The dispatch guard rejects subsequent observations.
@@ -350,30 +374,25 @@ pub async fn resume_chat(
             reader.observation.filter(|o| reader.failure.is_none() && o.action_eligible()))
     };
     resume_quota_gate(&settings, &usage, observation.is_some())?;
-    let target_thread_id = if let Some(tid) = thread_id {
-        tid
-    } else {
-        let controller = state.auto_pause.lock().unwrap_or_else(|p| p.into_inner());
-        controller
-            .paused_threads()
-            .into_iter()
-            .next()
-            .ok_or_else(|| "noResumePlanAvailable".to_string())?
-    };
     let prompt = crate::pause_control::resume_message_for_language(&settings.language);
-    let transport = {
-        let controller = state.auto_pause.lock().unwrap();
-        controller.transport()
-    };
     let outcome = crate::pause_control::send_resume_to_thread(
         transport.as_ref(),
-        &target_thread_id,
+        &target.thread,
+        &target.bridge,
         prompt,
         || {
-            let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
-            state.settings_revision.load(Ordering::Acquire) == settings_revision
-                && reader.failure.is_none()
-                && reader.observation.is_some_and(|o| o.action_eligible() && observation.is_some_and(|original| original.quota_started == o.quota_started))
+            let observation_is_current = {
+                let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
+                reader.failure.is_none()
+                    && reader.observation.is_some_and(|o| o.action_eligible()
+                        && observation.is_some_and(|original| original.quota_started == o.quota_started))
+            };
+            observation_is_current
+                && state.is_current()
+                && state.monitor_enabled.load(Ordering::Acquire)
+                && state.source_generation.load(Ordering::Acquire) == source_generation
+                && state.settings_revision.load(Ordering::Acquire) == settings_revision
+                && target_is_current()
         },
     )
     .await;
@@ -382,10 +401,11 @@ pub async fn resume_chat(
             .auto_pause
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove_paused_thread(&target_thread_id);
+            .remove_resume_target(&target);
     }
-    crate::pause_control::status::publish(&app, state).await;
-    state.status_wake.notify_one();
+    if matches!(&outcome, Err(error) if error == "quotaStale") && !target_is_current() {
+        return Err("noResumePlanAvailable".into());
+    }
     outcome
 }
 
@@ -1920,6 +1940,87 @@ mod auto_pause_tests {
             .await
             .paused_threads
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_resume_uses_the_accepted_pause_route_and_rejects_a_concurrent_click() {
+        let (state, transport, dir) = armed_state("resume-original-route").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
+            .await.unwrap();
+        wait_for_pause_worker(&state).await;
+        let now = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: now, received: now,
+        });
+
+        let release = transport.hold_sends();
+        let first = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+                resume_codex_chat(&sink, &state, Some("session-1")).await
+            }
+        });
+        wait_for_prompts(&transport, 2).await;
+        let second = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+        assert_eq!(resume_codex_chat(&second, &state, Some("session-1")).await, Err("resumeInProgress".into()));
+        assert_eq!(second.reads.load(Ordering::Relaxed), 0);
+        release.notify_one();
+        assert_eq!(first.await.unwrap(), Ok(crate::pause_control::RESUME_MESSAGE_ZH_CN.into()));
+
+        let sends: Vec<_> = transport.calls().into_iter()
+            .filter(|call| call.tool_name == "send_message_to_thread").collect();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1].pipe, sends[0].pipe);
+        assert_eq!(sends[1].arguments["threadId"], "session-1");
+        assert_eq!(sends[1].arguments["hostId"], "host-1");
+        assert!(state.auto_pause.lock().unwrap().paused_threads().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_resume_disallows_an_untracked_thread_or_a_recovered_different_account() {
+        let (state, transport, dir) = armed_state("resume-account-change").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
+            .await.unwrap();
+        wait_for_pause_worker(&state).await;
+        let now = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: now, received: now,
+        });
+
+        let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-2")));
+        assert_eq!(resume_codex_chat(&sink, &state, Some("untracked")).await, Err("noResumePlanAvailable".into()));
+        assert_eq!(sink.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("noResumePlanAvailable".into()));
+        assert_eq!(sink.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.sent_prompts().len(), 1);
+        assert!(state.auto_pause.lock().unwrap().paused_threads().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_resume_target_during_quota_refresh_prevents_dispatch() {
+        let (state, transport, dir) = armed_state("resume-cancelled").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
+            .await.unwrap();
+        wait_for_pause_worker(&state).await;
+
+        let refresh = state.refresh_guard.lock().await;
+        let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+        let resume = resume_codex_chat(&sink, &state, Some("session-1"));
+        tokio::pin!(resume);
+        tokio::select! {
+            biased;
+            result = &mut resume => panic!("resume did not wait for the quota refresh: {result:?}"),
+            _ = std::future::ready(()) => {},
+        }
+        state.auto_pause.lock().unwrap().clear_paused_threads();
+        drop(refresh);
+
+        assert_eq!(resume.await, Err("noResumePlanAvailable".into()));
+        assert_eq!(transport.sent_prompts().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

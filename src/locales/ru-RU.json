@@ -246,6 +246,8 @@
   "quotaStillLow": "Остаток всё ещё ниже порога паузы.",
   "resumeFailed": "Не удалось продолжить чат.",
   "resumeDeliveryUncertain": "Сообщение могло быть отправлено. Проверьте чат перед повторной попыткой.",
+  "noResumePlanAvailable": "Не удалось подтвердить исходный чат для продолжения.",
+  "resumeInProgress": "Запрос на продолжение этого чата уже выполняется.",
   "quotaReadReading": "Чтение лимита…",
   "quotaReadRetrying": "Повторное чтение лимита…",
   "quotaReadRetryCountdown": "Следующая проверка через {{seconds}} с.",

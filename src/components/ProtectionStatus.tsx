@@ -20,7 +20,10 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const dsh = targetProvider === 'dsh';
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [resumingThreadId, setResumingThreadId] = useState<string | null>(null);
-  const [resumeError, setResumeError] = useState<'quotaStillLow' | 'protectionReasons.quotaStale' | 'resumeDeliveryUncertain' | 'resumeFailed' | null>(null);
+  const [resumeError, setResumeError] = useState<
+    'quotaStillLow' | 'protectionReasons.quotaStale' | 'resumeDeliveryUncertain' |
+    'noResumePlanAvailable' | 'resumeInProgress' | 'resumeFailed' | null
+  >(null);
   useEffect(() => {
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(timer);
@@ -49,6 +52,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
       const errMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
       if (errMsg.includes('quotaStillLow')) setResumeError('quotaStillLow');
       else if (errMsg.includes('quotaStale')) setResumeError('protectionReasons.quotaStale');
+      else if (errMsg === 'noResumePlanAvailable' || errMsg === 'resumeInProgress') setResumeError(errMsg);
       else setResumeError(errMsg.includes('resumeDeliveryUncertain') ? 'resumeDeliveryUncertain' : 'resumeFailed');
     } finally {
       setResumingThreadId(null);
