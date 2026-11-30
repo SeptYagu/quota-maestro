@@ -67,6 +67,13 @@
 
 已经对比两仓库的 57 个 tag 引用，全部一致。候选应用版本为 `1.11.0-preview.2 < 1.11.1 < 1.11.2 < 1.11.3`，对应 WiX 数值为 `1.11.0.2 < 1.11.1 < 1.11.2 < 1.11.3`。两个候选沿用正式旧版的 Tauri 产品名、应用标识和更新公钥。
 
+| 候选源码 | 推送位置 | Windows CI |
+| --- | --- | --- |
+| 桥接 `1.11.2` · [`8457320`](https://github.com/SeptYagu/codex-usage-overlay/commit/8457320b8af3b1a6195b5bf9f55e8ce6c565a97c) | 旧仓库 `quota-maestro-bridge` | [x64、ARM64 通过](https://github.com/SeptYagu/codex-usage-overlay/actions/runs/46327171236) |
+| 首发 `1.11.3` · [`b2691ed`](https://github.com/SeptYagu/quota-maestro/commit/b2691edbb0e210171b8ff5abc673d5371355404b) | 新仓库 `main` | [x64、ARM64 通过](https://github.com/SeptYagu/quota-maestro/actions/runs/46327092184) |
+
+两份候选均在本机通过 234 个前端测试和 470 个 Rust 测试（5 个保持忽略）。本机离线诊断生成了两个版本的 x64 MSI 与 NSIS。MSI 的 `ProductVersion` 分别为 `1.11.2` 和 `1.11.3`，产品名、UpgradeCode 和 6 条安装目录记录与已签名的 x64 正式版 `1.11.1` 一致。诊断构建为无签名调试包。正式签名资产与应用内升级结果仍待验。
+
 1. 在新仓库配置与内置公钥相匹配的 GitHub Actions 签名密钥。GitHub Secrets 元数据在本轮核查时显示旧仓库已配置 `TAURI_SIGNING_PRIVATE_KEY`，新仓库未配置。确认可用性以签名资产通过验签为准。密钥由有权的维护者从安全备份配置。若原密钥无法恢复，可评估[签名换键方案](product-renaming-plan.md)并单独验证桥接信任。
 2. 旧仓库及新仓库的待签源码均以各自的 `main` 通过 x64、ARM64 Windows CI 为准。旧仓库先在桥接分支预检，准备放行源码后快进至 `main`。确认通过后使用完整 SHA 创建对应草稿及 tag。按 [RELEASING.md](../RELEASING.md) 构建，两边分别核对六个包、六个签名、合并清单、校验文件和 DSH 适配层。可先用隔离入口访问受保护的草稿资产，按矩阵演练。
 3. 先公开新仓库后续版本，复核其 `releases/latest`、预览 API、资产和签名。旧仓库的桥接草稿保持私有，待安装矩阵、生产影响和授权核对后，再把桥接版本标为旧仓库最新正式版。旧仓库长期保留桥接资产。
