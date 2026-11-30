@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Codex and Antigravity settings can show when fresh server readings confirm a weekly window rollover.
 - Claude settings can show opt-in, read-only prompt cache observations per recent terminal session, with estimated expiry and the latest response's cache token counts.
 
+### Fixed
+
+- Codex manual resume stops after a possible submission without a matching delivery receipt and asks the user to check the chat before trying again.
+
 ## [1.11.3]
 
 ### Changed

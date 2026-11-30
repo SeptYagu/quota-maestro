@@ -20,7 +20,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const dsh = targetProvider === 'dsh';
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [resumingThreadId, setResumingThreadId] = useState<string | null>(null);
-  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState<'quotaStillLow' | 'protectionReasons.quotaStale' | 'resumeDeliveryUncertain' | 'resumeFailed' | null>(null);
   useEffect(() => {
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(timer);
@@ -38,7 +38,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const cancel = async () => {
     setResumeError(null);
     try { await invoke('cancel_resume_plans', { provider: targetProvider }); }
-    catch { setResumeError('generic'); }
+    catch { setResumeError('resumeFailed'); }
   };
   const resume = async (threadId: string) => {
     setResumingThreadId(threadId);
@@ -47,7 +47,9 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
       await invoke('resume_chat', { threadId, provider: targetProvider });
     } catch (err: unknown) {
       const errMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
-      setResumeError(errMsg.includes('quotaStillLow') ? 'quotaStillLow' : errMsg.includes('quotaStale') ? 'quotaStale' : 'generic');
+      if (errMsg.includes('quotaStillLow')) setResumeError('quotaStillLow');
+      else if (errMsg.includes('quotaStale')) setResumeError('protectionReasons.quotaStale');
+      else setResumeError(errMsg.includes('resumeDeliveryUncertain') ? 'resumeDeliveryUncertain' : 'resumeFailed');
     } finally {
       setResumingThreadId(null);
     }
@@ -95,7 +97,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
         {!dsh && (status?.pausedThreads.length ?? 0) > 0
           && <button type="button" onClick={cancel} className="underline">{t('cancelResumePlans')}</button>}
         {resumeError && <p role="alert" className="text-amber-700 dark:text-amber-300">
-          {resumeError === 'quotaStillLow' ? t('quotaStillLow') : resumeError === 'quotaStale' ? t('protectionReasons.quotaStale') : t('resumeFailed')}
+          {t(resumeError)}
         </p>}
       </div>
     </details>

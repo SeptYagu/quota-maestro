@@ -37,6 +37,17 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('protection status', () => {
+  it('asks the user to check the chat after an uncertain resume delivery', async () => {
+    tauri.invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'get_auto_pause_status') return snapshot({ pausedThreads: ['chat-abc'] });
+      if (cmd === 'resume_chat') throw 'resumeDeliveryUncertain';
+      return null;
+    });
+    render(<ProtectionStatusView settings={settings} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume chat' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Check the chat before trying again.');
+    expect(tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'resume_chat')).toHaveLength(1);
+  });
   it.each([
     ['en-US', 'Retrying quota read…'],
     ['zh-CN', '正在重试读取额度…'],

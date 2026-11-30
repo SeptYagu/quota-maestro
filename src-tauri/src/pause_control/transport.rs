@@ -556,6 +556,9 @@ fn parse_matching_tool_outcome(
             "response ID does not match the submitted request".into(),
         ));
     }
+    if value.get("result").is_some_and(|result| result.get("success").and_then(Value::as_bool).is_none()) {
+        return Err(BridgeError::Protocol("bridge response carries no delivery outcome".into()));
+    }
     parse_tool_outcome(payload)
 }
 
@@ -749,7 +752,7 @@ pub async fn send_resume_to_thread(
     transport: &dyn BridgeTransport,
     target_thread_id: &str,
     prompt: &str,
-    is_current: impl Fn() -> bool + Send,
+    is_current: impl Fn() -> bool + Send + Sync,
 ) -> Result<String, String> {
     if !is_current() {
         return Err("quotaStale".into());
@@ -768,7 +771,7 @@ async fn send_resume_with_candidates(
     target_thread_id: &str,
     prompt: &str,
     candidates: &[BridgeCandidate],
-    is_current: impl Fn() -> bool + Send,
+    is_current: impl Fn() -> bool + Send + Sync,
 ) -> Result<String, String> {
     if candidates.is_empty() {
         return Err("bridgeUnavailable".into());
@@ -786,19 +789,23 @@ async fn send_resume_with_candidates(
         } else {
             &candidate.caller_thread_id
         };
-        let call = transport.call_tool(
+        let submitted = AtomicBool::new(false);
+        let call = transport.call_tool_observed(
             &candidate.pipe,
             caller,
             "send_message_to_thread",
             arguments.clone(),
+            &submitted,
+            &is_current,
         );
-        if let Ok(Ok(outcome)) = tokio::time::timeout(CALL_TIMEOUT, call).await {
-            if outcome.success {
-                return Ok(prompt.to_string());
-            }
+        match tokio::time::timeout(CALL_TIMEOUT, call).await {
+            Ok(Ok(outcome)) if outcome.success => return Ok(prompt.to_string()),
+            Ok(Ok(_)) => return Err("resumeDeliveryFailed".into()),
+            _ if submitted.load(Ordering::Acquire) => return Err("resumeDeliveryUncertain".into()),
+            _ => {}
         }
     }
-    Err("resumeDeliveryFailed".into())
+    Err(if is_current() { "resumeDeliveryFailed" } else { "quotaStale" }.into())
 }
 
 #[cfg(test)]
@@ -808,7 +815,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test(start_paused = true)]
-    async fn manual_resume_rechecks_freshness_before_each_candidate() {
+    async fn manual_resume_stops_after_a_matching_rejection() {
         let transport = testing::ScriptedTransport::new();
         transport.set_send_success(false);
         transport.set_send_delay_ms(1500);
@@ -831,8 +838,28 @@ mod tests {
             || started.elapsed() < Duration::from_secs(1),
         )
         .await;
-        assert_eq!(result, Err("quotaStale".into()));
+        assert_eq!(result, Err("resumeDeliveryFailed".into()));
         assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_resume_stops_after_a_disconnect_or_timeout_once_submission_starts() {
+        let candidates = ["first", "second"].map(|pipe| BridgeCandidate {
+            pipe: pipe.into(), caller_thread_id: "caller".into(),
+        });
+        for timeout in [false, true] {
+            let transport = testing::ScriptedTransport::new();
+            if timeout {
+                transport.set_send_delay_ms(CALL_TIMEOUT.as_millis() as u64 + 1);
+            } else {
+                transport.set_send_error("peer disconnected");
+            }
+            let result = send_resume_with_candidates(
+                &transport, "test-thread", "Continue", &candidates, || true,
+            ).await;
+            assert_eq!(result, Err("resumeDeliveryUncertain".into()));
+            assert_eq!(transport.calls().len(), 1);
+        }
     }
 
     #[test]
@@ -1166,6 +1193,7 @@ mod tests {
         let good = br#"{"jsonrpc":"2.0","id":42,"result":{"success":true}}"#;
         assert!(parse_matching_tool_outcome(good, &json!(42)).unwrap().success);
         assert!(parse_matching_tool_outcome(good, &json!(43)).is_err());
+        assert!(parse_matching_tool_outcome(br#"{"id":42,"result":{}}"#, &json!(42)).is_err());
         assert!(
             parse_matching_tool_outcome(br#"{"result":{"success":true}}"#, &json!(42)).is_err()
         );
@@ -1187,7 +1215,7 @@ mod windows_protocol_tests {
         format!("{APP_TOOLS_PIPE_PREFIX}{tag}-{stamp}")
     }
 
-    async fn spawn_server(response: Value, received: Arc<StdMutex<Vec<Value>>>) -> String {
+    async fn spawn_server(mut response: Value, received: Arc<StdMutex<Vec<Value>>>) -> String {
         let name = unique_pipe_name("sim");
         let path = pipe_path(&name);
         let mut server = ServerOptions::new()
@@ -1209,6 +1237,9 @@ mod windows_protocol_tests {
                 return;
             }
             if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                if response.get("id").is_none() {
+                    response["id"] = value["id"].clone();
+                }
                 received.lock().unwrap().push(value);
             }
             let payload = serde_json::to_vec(&response).unwrap();
@@ -1251,6 +1282,22 @@ mod windows_protocol_tests {
         assert_eq!(recorded[0]["params"]["namespace"], "codex_app");
         assert_eq!(recorded[0]["params"]["threadId"], "caller-1");
         assert_eq!(recorded[0]["params"]["arguments"]["limit"], 50);
+    }
+
+    #[tokio::test]
+    async fn manual_resume_can_try_another_pipe_before_any_submission() {
+        let received = Arc::new(StdMutex::new(Vec::new()));
+        let working = spawn_server(json!({"jsonrpc":"2.0","result":{"success":true}}), received.clone()).await;
+        let candidates = [unique_pipe_name("missing"), working].map(|pipe| BridgeCandidate {
+            pipe, caller_thread_id: "caller".into(),
+        });
+        let result = send_resume_with_candidates(
+            &NamedPipeTransport, "fixture-thread", "Continue", &candidates, || true,
+        ).await;
+        assert_eq!(result, Ok("Continue".into()));
+        let calls = received.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["params"]["arguments"]["threadId"], "fixture-thread");
     }
 
     #[tokio::test]
