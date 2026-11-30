@@ -161,6 +161,7 @@ pub fn run() {
             commands::dsh_auto_setup,
             commands::dsh_bind_targets,
             commands::get_auto_pause_status,
+            pause_control::workspace::inspect_codex_workspace,
             commands::cancel_resume_plans,
             commands::resume_chat,
             commands::patch_settings,

@@ -23,6 +23,7 @@ use crate::config::OverlaySettings;
 
 pub mod status;
 pub mod transport;
+pub(crate) mod workspace;
 
 pub use status::AutoPauseStatus;
 #[cfg(test)]

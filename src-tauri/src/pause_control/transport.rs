@@ -91,37 +91,46 @@ fn collect_active_threads(
 /// survive, and the `pinnedThreads` and `threads` groups are merged and
 /// de-duplicated by `(hostId, id)`.
 pub fn parse_active_threads(text: &str) -> Result<Vec<ActiveThread>, BridgeError> {
-    let value = match serde_json::from_str::<Value>(text) {
-        Ok(Value::String(inner)) => serde_json::from_str::<Value>(&inner)
-            .map_err(|_| BridgeError::Protocol("invalid thread listing JSON".into()))?,
-        Ok(value) => value,
-        Err(_) => return Err(BridgeError::Protocol("invalid thread listing JSON".into())),
-    };
-
+    let value = parse_thread_listing(text)?;
     let mut threads = Vec::new();
-    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
-    match &value {
-        Value::Array(items) => collect_active_threads(items, &mut threads, &mut seen),
+    let mut seen = HashSet::new();
+    for items in thread_groups(&value)? {
+        collect_active_threads(items, &mut threads, &mut seen);
+    }
+    Ok(threads)
+}
+
+pub(super) fn parse_thread_listing(text: &str) -> Result<Value, BridgeError> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::String(inner)) => serde_json::from_str::<Value>(&inner)
+            .map_err(|_| BridgeError::Protocol("invalid thread listing JSON".into())),
+        Ok(value) => Ok(value),
+        Err(_) => Err(BridgeError::Protocol("invalid thread listing JSON".into())),
+    }
+}
+
+pub(super) fn thread_groups(value: &Value) -> Result<Vec<&[Value]>, BridgeError> {
+    match value {
+        Value::Array(items) => Ok(vec![items.as_slice()]),
         Value::Object(_) => {
-            let mut has_group = false;
+            let mut groups = Vec::new();
             for key in ["pinnedThreads", "threads"] {
                 if let Some(items) = value.get(key) {
                     let items = items.as_array().ok_or_else(|| {
                         BridgeError::Protocol(format!("invalid thread listing group: {key}"))
                     })?;
-                    has_group = true;
-                    collect_active_threads(items, &mut threads, &mut seen);
+                    groups.push(items.as_slice());
                 }
             }
-            if !has_group {
+            if groups.is_empty() {
                 return Err(BridgeError::Protocol(
                     "thread listing carries no thread groups".into(),
                 ));
             }
+            Ok(groups)
         }
-        _ => return Err(BridgeError::Protocol("invalid thread listing shape".into())),
+        _ => Err(BridgeError::Protocol("invalid thread listing shape".into())),
     }
-    Ok(threads)
 }
 
 /// Strictly checks the 8-4-4-4-12 UUID shape used by local Codex thread identities.
@@ -669,32 +678,50 @@ pub(super) async fn handshake(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
 ) -> Result<Handshake, BridgeError> {
-    let outcome = tokio::time::timeout(
-        CALL_TIMEOUT,
-        transport.call_tool(
-            &candidate.pipe,
-            &candidate.caller_thread_id,
-            "list_threads",
-            json!({ "limit": 50 }),
-        ),
-    )
-    .await
-    .map_err(|_| BridgeError::Unavailable("the list_threads call timed out".into()))??;
-    if !outcome.success {
-        return Err(BridgeError::Protocol(
-            "the list_threads call was not confirmed".into(),
-        ));
-    }
-    let Some(text) = outcome.text else {
-        return Err(BridgeError::Protocol(
-            "the list_threads result carries no content".into(),
-        ));
-    };
+    let text = read_thread_listing(transport.call_tool(
+        &candidate.pipe,
+        &candidate.caller_thread_id,
+        "list_threads",
+        json!({ "limit": 50 }),
+    ))
+    .await?;
     let threads = parse_active_threads(&text)?;
     if threads.is_empty() {
         return Ok(Handshake::NoActiveSession);
     }
     Ok(Handshake::Targets(threads))
+}
+
+pub(super) async fn request_thread_listing(
+    transport: &dyn BridgeTransport,
+    candidate: &BridgeCandidate,
+) -> Result<String, BridgeError> {
+    let requested = AtomicBool::new(false);
+    read_thread_listing(transport.call_tool_observed(
+        &candidate.pipe,
+        &candidate.caller_thread_id,
+        "list_threads",
+        json!({ "limit": 50 }),
+        &requested,
+        &|| true,
+    ))
+    .await
+}
+
+async fn read_thread_listing(
+    request: impl Future<Output = Result<ToolCallOutcome, BridgeError>>,
+) -> Result<String, BridgeError> {
+    let outcome = tokio::time::timeout(CALL_TIMEOUT, request)
+        .await
+        .map_err(|_| BridgeError::Unavailable("the list_threads call timed out".into()))??;
+    if !outcome.success {
+        return Err(BridgeError::Protocol(
+            "the list_threads call was not confirmed".into(),
+        ));
+    }
+    outcome.text.ok_or_else(|| {
+        BridgeError::Protocol("the list_threads result carries no content".into())
+    })
 }
 
 /// Reduces the listed records to one target per session, preferring entries with `hostId`.
@@ -1212,7 +1239,6 @@ mod windows_protocol_tests {
         let received = Arc::new(StdMutex::new(Vec::new()));
         let response = json!({
             "jsonrpc": "2.0",
-            "id": 1,
             "result": {
                 "success": true,
                 "contentItems": [{"text": "{\"threads\":[{\"id\":\"s1\",\"kind\":\"codex\",\"status\":\"active\"}]}"}],
@@ -1238,6 +1264,19 @@ mod windows_protocol_tests {
         assert_eq!(recorded[0]["params"]["namespace"], "codex_app");
         assert_eq!(recorded[0]["params"]["threadId"], "caller-1");
         assert_eq!(recorded[0]["params"]["arguments"]["limit"], 50);
+    }
+
+    #[tokio::test]
+    async fn read_only_listings_reject_mismatched_receipts() {
+        let received = Arc::new(StdMutex::new(Vec::new()));
+        let name = spawn_server(
+            json!({"jsonrpc": "2.0", "id": -1, "result": {"success": true, "contentItems": [{"text": "[]"}]}}),
+            received,
+        )
+        .await;
+        let bridge = BridgeCandidate { pipe: name, caller_thread_id: "caller".into() };
+        let outcome = request_thread_listing(&NamedPipeTransport, &bridge).await;
+        assert!(matches!(outcome, Err(BridgeError::Protocol(_))));
     }
 
     #[tokio::test]

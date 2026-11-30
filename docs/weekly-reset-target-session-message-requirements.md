@@ -83,3 +83,14 @@ Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目�
 - 设置页显示观测时间、旧窗口结束时间和新窗口结束时间。这项信息表示在服务端读数中看到了新的周窗口。原会话投递及由消息产生的额度激活有单独的验收条件。 [周窗口比较](../src-tauri/src/weekly_window.rs) · [来源读取](../src-tauri/src/commands/usage.rs)
 - Windows x64 本机通过了重启、重复及过期样本、重叠边界、换号及 Antigravity 换池回放。前端、Rust 工作区和发布夹具均通过。真实使用 GPT 或 Gemini 后的窗口读数仍待采集。
 - 实现提交 `e060ce9` 通过 Windows x64 和 ARM64 CI。本机前端及 Rust 工作区分别通过 236 和 475 个测试。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46330179041)
+
+## Codex 工作区会话检查
+
+Codex 设置里的「检查工作区会话」使用目录选择器和一次只读桌面桥会话列表。返回的 RPC ID 必须匹配请求。界面只列出带宿主 ID、属于所选绝对路径且处于活动或空闲状态的 Codex 会话，并显示标题和会话 ID 后八位。同宿主同 ID 的重复项会合并，工作目录或状态冲突时会排除该项。账号归属与实际模型、思考档位仍待原宿主验证。 [工作区匹配](../src-tauri/src/pause_control/workspace.rs) · [设置界面](../src/components/CodexWorkspaceSessions.tsx)
+
+Windows x64 本机用同一读取路径检查了正在运行的桌面桥。报告列出三条所选工作区中的会话，包含当前调用会话。自动用例还覆盖同名目录、不同宿主、冲突条目与不匹配回执。要在连接桌面桥的环境复测，可在仓库根目录运行以下命令。
+
+```powershell
+$env:QUOTA_MAESTRO_TEST_WORKSPACE = '<当前 Codex 会话的绝对工作目录>'
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_codex_workspace_reports_the_current_caller -- --ignored --nocapture
+```

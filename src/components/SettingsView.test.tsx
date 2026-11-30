@@ -298,6 +298,42 @@ describe('weekly window evidence', () => {
     expect(evidence.textContent).toContain('New window ends');
     expect(view.panel('claude').queryByText('Weekly window rollover observed')).toBeNull();
   });
+
+  it('checks Codex workspace sessions on demand and leaves settings unchanged', async () => {
+    const workspace = 'D:\\source\\project';
+    const session = {
+      threadId: '4a55300d-ab0a-4651-a6d0-61f56a7d756b',
+      hostId: 'host-one', title: 'Working session', status: 'idle',
+    };
+    const inspect = vi.fn()
+      .mockResolvedValueOnce({ workspace, sessions: [session] })
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce('bridgeUnavailable');
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'inspect_codex_workspace') return inspect();
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('codex');
+    expect(inspect).not.toHaveBeenCalled();
+    const check = () => act(async () => {
+      fireEvent.click(panel.getByRole('button', { name: 'Check workspace sessions' }));
+    });
+    await check();
+    expect(panel.getByText(workspace)).toBeTruthy();
+    expect(panel.getByText('Working session')).toBeTruthy();
+    expect(panel.getByText('Idle · host-one · 6a7d756b')).toBeTruthy();
+    expect(panel.queryByText(session.threadId)).toBeNull();
+    expect(panel.getByText(/Sending requires verification/)).toBeTruthy();
+
+    await check();
+    expect(panel.getByText('Working session')).toBeTruthy();
+    await check();
+    expect(panel.queryByText('Working session')).toBeNull();
+    expect(panel.getByRole('alert').textContent).toContain('Could not read the Codex desktop session list.');
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+    expect(view.panel('antigravity').queryByRole('button', { name: 'Check workspace sessions' })).toBeNull();
+  });
 });
 
 describe('Claude Code cache observations', () => {
