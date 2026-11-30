@@ -70,9 +70,12 @@
 
 **交付门槛：** 两个来源分别完成真实目标会话的端到端验收后，才在公开版界面标为可用。若 Antigravity 仅证实 CLI 会话可原位续接，则先将可选目标限定为 CLI 会话，并在界面明确说明 Desktop/IDE 会话暂不支持；不得把克隆会话的成功当作原会话投递成功。
 
+Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目录及显式指定的模型，再用终止 `result` 核对会话 ID 和执行状态。官方文档披露的字段未确认实际思考档位，这项需另从宿主取证。Desktop/IDE 原会话能否接续也需单独验证。 [Antigravity CLI Headless Mode](https://antigravity.google/docs/cli/headless/)
+
 ## 周窗口观测实现
 
 - Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应中的账号与额度池。自动选池只接受新样本中可辨识的模型归属。缓存、状态栏回退和展示层补齐的数据继续供额度显示。
 - 每个来源独立持久化最近一次已确认的换周证据及比较所需的窗口。重启后先用同账号、同额度池的新样本恢复观测。账号或有效池切换时建立新基线，暂停监控或改变 Antigravity 读取模式时清除基线。时钟到点和边界重叠的读数不足以确认换周。
 - 设置页显示观测时间、旧窗口结束时间和新窗口结束时间。这项信息表示在服务端读数中看到了新的周窗口。原会话投递及由消息产生的额度激活有单独的验收条件。 [周窗口比较](../src-tauri/src/weekly_window.rs) · [来源读取](../src-tauri/src/commands/usage.rs)
 - Windows x64 本机通过了重启、重复及过期样本、重叠边界、换号及 Antigravity 换池回放。前端、Rust 工作区和发布夹具均通过。真实使用 GPT 或 Gemini 后的窗口读数仍待采集。
+- 实现提交 `e060ce9` 通过 Windows x64 和 ARM64 CI。本机前端及 Rust 工作区分别通过 236 和 475 个测试。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46330179041)
