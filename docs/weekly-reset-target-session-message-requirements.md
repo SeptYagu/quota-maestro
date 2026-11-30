@@ -109,6 +109,8 @@ Antigravity 设置里的「检查工作区会话」按所选绝对路径调用 A
 
 本机用经过签名验证的官方 `agy 1.5.20` 跑通应用的读取路径，测试目录返回空列表。自动回放覆盖翻页、同名目录、重复游标、账号错误和缺少列表能力。本机通过构建、发布夹具、241 个前端测试和 492 个 Rust 自动测试。
 
+提交 `771c3fd` 通过 Windows x64 和 ARM64 CI。提取共享工作区逻辑后，Codex 桌面桥的本机复测也通过，仍能匹配当前调用会话。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46371193024)
+
 ```powershell
 $env:QUOTA_MAESTRO_TEST_AGY = '<已验证的 agy.exe 绝对路径>'
 $env:QUOTA_MAESTRO_TEST_WORKSPACE = '<待查询的绝对工作目录>'
