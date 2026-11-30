@@ -67,9 +67,13 @@
 
 本机两仓库的清单生成、完整六平台合并、签名文件和清单字段一致、错误仓库拒绝、运行时预览筛选与草稿发布保护均已通过回放。路径变更后 Rust 工作区 470 个测试通过，5 个测试保持忽略。正式和预览入口、签名公钥及安装身份需在两份签名发布包上再核对。代码、历史版本和安装数据处理见[实施计划](implementation-plan.md)。
 
+两套发布流程在上传前用对应源码配置的更新公钥验证全套六个安装包和便携包。验签通过后再比较经过认证的签名版本、清单版本与源码版本。本机用公开 `1.11.1` 的六个包和签名验证了这一步。改动包内容、替换清单签名、错配架构文件和使用不同公钥的样本均被拒绝。预览版被标成正式版、受信任注释被改动和签名缺少版本字段的回归也通过。 [验签器](../src-tauri/crates/release-verifier/src/main.rs) · [发布工作流](../.github/workflows/release.yml)
+
+验签改动已进入新仓库 `main@e0668da` 与旧仓库 `quota-maestro-bridge@1d701b6`。两份提交的 Windows x64 和 ARM64 CI 均通过。本机 Rust 工作区分别通过 484 和 473 个测试，两边的前端构建、测试和发布夹具也通过。 [新仓库 Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46340568041) · [桥接分支 Windows CI](https://github.com/SeptYagu/codex-usage-overlay/actions/runs/46340834421)
+
 已经对比两仓库的 57 个 tag 引用，全部一致。候选应用版本为 `1.11.0-preview.2 < 1.11.1 < 1.11.2 < 1.11.3`，对应 WiX 数值为 `1.11.0.2 < 1.11.1 < 1.11.2 < 1.11.3`。两个候选沿用正式旧版的 Tauri 产品名、应用标识和更新公钥。
 
-| 候选源码 | 推送位置 | Windows CI |
+| 初次诊断构建源码 | 推送位置 | Windows CI |
 | --- | --- | --- |
 | 桥接 `1.11.2` · [`8457320`](https://github.com/SeptYagu/codex-usage-overlay/commit/8457320b8af3b1a6195b5bf9f55e8ce6c565a97c) | 旧仓库 `quota-maestro-bridge` | [x64、ARM64 通过](https://github.com/SeptYagu/codex-usage-overlay/actions/runs/46327171236) |
 | 首发 `1.11.3` · [`b2691ed`](https://github.com/SeptYagu/quota-maestro/commit/b2691edbb0e210171b8ff5abc673d5371355404b) | 新仓库 `main` | [x64、ARM64 通过](https://github.com/SeptYagu/quota-maestro/actions/runs/46327092184) |

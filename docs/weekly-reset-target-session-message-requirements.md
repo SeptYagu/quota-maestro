@@ -72,6 +72,10 @@
 
 Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目录及显式指定的模型，再用终止 `result` 核对会话 ID 和执行状态。官方文档披露的字段未确认实际思考档位，这项需另从宿主取证。Desktop/IDE 原会话能否接续也需单独验证。 [Antigravity CLI Headless Mode](https://antigravity.google/docs/cli/headless/)
 
+本机 Codex 桌面桥的只读 `list_threads` 回执中，1 个活动会话和 7 个空闲会话均包含 `hostId` 和绝对工作目录。该列表没有逐会话的账号、模型和思考档位字段。目标归属和实际模型、档位仍需从承载原会话的宿主核对。
+
+本机 Codex CLI `0.171.0-alpha.13.2` 生成的协议定义中，App Server 的 `thread/list` 支持 `currentAccountOnly`、`cwd` 和 `includedThreadIds`。线程回执包含 `model` 和 `reasoningEffort`。单独的 `turn/start` 回执只包含轮次信息。端到端验收需在原宿主上将账号和目标线程绑定，再将发送回执与实际生效的模型和档位关联。
+
 ## 周窗口观测实现
 
 - Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应中的账号与额度池。自动选池只接受新样本中可辨识的模型归属。缓存、状态栏回退和展示层补齐的数据继续供额度显示。
