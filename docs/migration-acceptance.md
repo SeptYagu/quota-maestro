@@ -21,7 +21,7 @@
 
 | 用例 | 形态 | 最新正式旧样本 | 预览旧样本 | 跳版起点 | 目标版本 | 预期 | 产物／模拟／原生实测 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| X-N | x64 NSIS | [1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/codex-usage-overlay_1.11.1_x64-setup.exe) | [1.11.0-preview.2](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.0-preview.2/codex-usage-overlay_1.11.0-preview.2_x64-setup.exe) | 1.10.0 | 1.11.2 → 1.11.3 | 原目录内升级，一条卸载项 | 旧包通过／打包夹具通过／待测 |
+| X-N | x64 NSIS | [1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/codex-usage-overlay_1.11.1_x64-setup.exe) | [1.11.0-preview.2](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.0-preview.2/codex-usage-overlay_1.11.0-preview.2_x64-setup.exe) | 1.10.0 | 1.11.2 → 1.11.3 | 原目录内升级，一条卸载项 | 旧包通过／打包和下载验签夹具通过／待测 |
 | X-M | x64 MSI | [1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/codex-usage-overlay_1.11.1_x64_en-US.msi) | [1.11.0-preview.2](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.0-preview.2/codex-usage-overlay_1.11.0-preview.2_x64_en-US.msi) | 1.10.0 | 1.11.2 → 1.11.3 | 原目录内升级，沿用 UpgradeCode，一条卸载项 | 旧包通过／打包夹具通过／待测 |
 | X-P | x64 便携 | [1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/CodexUsageOverlay-v1.11.1-Windows-x64.zip) | [1.11.0-preview.2](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.0-preview.2/CodexUsageOverlay-v1.11.0-preview.2-Windows-x64.zip) | 1.10.0 | 1.11.2 → 1.11.3 | 原目录内由助手替换，随后启动同一文件名 | 旧包通过／打包夹具通过／待测 |
 | A-N | ARM64 NSIS | [1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/codex-usage-overlay_1.11.1_arm64-setup.exe) | [1.11.0-preview.2](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.0-preview.2/codex-usage-overlay_1.11.0-preview.2_arm64-setup.exe) | 1.10.1 | 1.11.2 → 1.11.3 | 原生 ARM64、原目录内升级，一条卸载项 | 旧包通过／打包夹具通过／待测 |
@@ -30,6 +30,8 @@
 
 跳版包的精确下载地址与对应平台键见上表的 tag 清单。`v1.10.0` 的 x64 和 `v1.10.1` 的 ARM64 跳版包已下载验签。
 
+`X-N` 在 Windows x64 用仓库锁定的 `tauri-plugin-updater 2.13.0`、内置公钥及 `requireSignedVersion=true` 做了下载验签回放。回环服务把公开 `1.11.1` 提供给版本为 `1.10.0` 的模拟客户端。原 NSIS（SHA-256 `1040f7294f2466851a8b2c889ebfd169e263935f5fd5353715b91bd0fbfcc4f5`）通过验签。包内容改动一个字节后返回 `Minisign`。把原包及签名在清单中标成 `1.11.2` 时返回 `SignedVersionMismatch`。夹具停在下载验签阶段，原生安装和两跳仍待实测。 [公开清单](https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.1/latest.json)
+
 `X-P` 已在独立临时目录运行从签名 `v1.11.1` x64 ZIP 提取的更新助手。助手把提取出的 `v1.10.0` 主程序替换成 `v1.11.1`，替换后哈希与目标一致。重启分支使用测试程序验证进程启动和参数转交。桥接版本的应用内下载、验签和原生两跳仍待测。
 
 ### 独立 Windows 环境与证据
@@ -37,7 +39,7 @@
 1. 在可快照恢复的 x64 和 ARM64 Windows 环境中为每个形态安装旧样本。在快照记录写下用例 ID、应用和系统架构、安装路径、Windows 卸载项、启动项、Tauri 应用身份、`%LOCALAPPDATA%\CodexUsageOverlay` 的文件列表、便携包内部条目。保留基线快照。主机的现有用户配置不用于安装演练。
 2. 预置易辨识且无敏感信息的窗口位置、主题、保护阈值、记录过的两段额度历史和一个开机启动项。在测试配置中建立 Claude／Antigravity 钩子及 DSH 连接。记录桥接版本、钩子条目数量和脱敏连接结果。凭据及含认证数据的快照留在测试环境。
 3. 每次升级分别记录发现的 tag、清单和平台键、下载地址、文件 SHA-256、签名结果、安装日志和重启后的应用版号。与基线对比卸载项和启动项数量、配置及历史、钩子及 DSH 连接。另在隔离下载入口测试损坏签名和后续一次更高版本发现。ARM 主机上的 x64 仿真用例记录为 x64。
-4. 用 `用例 ID / 起始 tag / 通道 / 跳次` 命名证据并在矩阵补链接。打包夹具通过只覆盖标签、签名结构、架构与合并校验。真实安装、用户数据连续性和应用层的签名拒绝须另行取证。
+4. 用 `用例 ID / 起始 tag / 通道 / 跳次` 命名证据并在矩阵补链接。打包夹具通过只覆盖标签、签名结构、架构与合并校验。真实安装、用户数据连续性和迁移候选的应用层签名拒绝须另行取证。
 
 首次采样在 x64 Windows 开发主机完成，尚未配置可复原的独立 Windows 快照或 ARM64 环境。原生栏仍待验，分发门槛见[实施计划](implementation-plan.md)及[发布流程](../RELEASING.md)。
 

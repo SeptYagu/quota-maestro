@@ -54,6 +54,8 @@ Codex 手动继续保留暂停请求获回执时的桥接和宿主信息。额�
 
 实现提交 `9f8130e` 在本机回放了命名管道打开失败、回执 ID 不匹配、明确拒绝、写入后断连及超时。前端验证了不确定提示。本机构建、237 个前端测试、477 个 Rust 测试及 Windows x64 和 ARM64 CI 均通过。 [桥接回放](../src-tauri/src/pause_control/transport.rs) · [状态界面测试](../src/components/ProtectionStatus.test.tsx) · [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46330910840)
 
+宿主绑定提交 `e17ab13` 回放了原管道投递、同一 ID 的多个宿主、换号、额度刷新期间取消和并发点击。本机构建、发布夹具、239 个前端测试、481 个 Rust 测试及 Windows x64 和 ARM64 CI 均通过。 [命令回放](../src-tauri/src/commands/providers.rs) · [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46339229182)
+
 - 先为 Codex、Claude Code、Antigravity、DSH 分别核对现有保护机制、账号／会话身份、暂停证据、恢复或解除拦截接口。逐项标记可观察、可解除拦截、可续接原任务的范围。优先选择有可靠原会话回执的来源做通第一个闭环。
 - 默认由用户选择来源与目标。只对本软件因额度触发且有证据的暂停安排接续；记录保护事件、账号、宿主、会话与最近一次投递结果。用户手动停止、关闭开关、换号、会话关闭或有待确认操作时取消。用新鲜额度样本确认恢复，避免边界波动反复触发。
 - 验证重复采样、睡眠和重启、投递前失败、投递后断连、人工抢先继续、两个同名会话。结果不确定时向用户显示状态；重复事件至多发送一次。将解除钩子拦截和任务真正继续分别展示。
