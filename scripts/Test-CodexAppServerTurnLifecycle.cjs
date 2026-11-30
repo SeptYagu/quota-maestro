@@ -39,7 +39,7 @@ const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
-    requests.push({ model: body.model, input: body.input });
+    requests.push({ model: body.model, effort: body.reasoning?.effort, input: body.input });
     const id = 'local-response-' + requests.length;
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     sse(response, 'response.created', { response: { id } });
@@ -143,18 +143,32 @@ async function main() {
         assert.equal(await status(), 'idle');
         await rpc('turn/interrupt', { threadId, turnId: first.turn.id }, true);
         allowCompletion = true;
-        const second = await start('isolated continuation');
+        const secondModel = 'gpt-5.4-mini';
+        const secondEffort = 'low';
+        const secondPrompt = '/fixture-literal';
+        const second = await rpc('turn/start', {
+            threadId,
+            input: [{ type: 'text', text: secondPrompt }],
+            model: secondModel,
+            effort: secondEffort,
+        });
         assert.notEqual(second.turn.id, first.turn.id);
         await notification('turn/started', second.turn.id);
         await notification('turn/completed', second.turn.id, 'completed');
         assert.equal(await status(), 'idle');
         assert.equal(requests.length, 2);
-        assert.ok(requests.every(r => r.model === 'fixture-model'));
-        assert.match(JSON.stringify(requests[1].input), /isolated continuation/);
+        assert.equal(requests[0].model, 'fixture-model');
+        assert.equal(requests[1].model, secondModel);
+        assert.equal(requests[1].effort, secondEffort);
+        assert.ok(requests[1].input.some(item =>
+            item.type === 'message' && item.role === 'user' &&
+            item.content.some(part => part.type === 'input_text' && part.text === secondPrompt)
+        ), 'provider did not receive the exact user text');
         const proof = {
             isolated: true, usedProvider: 'local_fixture', providerRequests: requests.length,
             firstTurn: 'interrupted', secondTurn: 'completed', oldTurnRejectedWhileIdle: true,
-            sameThread: true, distinctTurns: true, returnedIdle: true
+            sameThread: true, distinctTurns: true, returnedIdle: true,
+            modelOverrideHonored: true, effortOverrideHonored: true, literalUserTextHonored: true
         };
         fs.writeFileSync(path.join(root, 'proof.json'), JSON.stringify(proof, null, 2));
         console.log(JSON.stringify(proof));

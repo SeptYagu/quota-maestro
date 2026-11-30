@@ -76,6 +76,8 @@ Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目�
 
 本机 Codex CLI `0.171.0-alpha.13.2` 生成的协议定义中，App Server 的 `thread/list` 支持 `currentAccountOnly`、`cwd` 和 `includedThreadIds`。线程回执包含 `model` 和 `reasoningEffort`。单独的 `turn/start` 回执只包含轮次信息。端到端验收需在原宿主上将账号和目标线程绑定，再将发送回执与实际生效的模型和档位关联。
 
+本机用同版本 App Server 的只读额度响应确认 Codex 桶报告了稳定账号 ID、七天窗口和重置时间。隔离的回环测试在同一会话开启新轮次，模型端收到指定模型、`low` 思考档位和逐字匹配的斜杠开头用户文本。测试使用本地模拟模型。桌面宿主的账号绑定和服务端周额度激活仍需实测。 [App Server 回环回放](../scripts/Test-CodexAppServerTurnLifecycle.cjs)
+
 Windows x64 临时目录中的官方 `agy 1.5.20` 通过了发布清单 SHA-512 与 Google LLC Authenticode 验证。该版本的帮助列出 `--conversation`、`--model`、`--effort`、`--disable-slash-commands` 和 `stream-json` 输出。`conversations list --help` 只列出排序与条数选项，实际本机只读列表为空。结构化会话发现和原会话投递仍需带现有会话的授权环境验收。QuotaMaestro 在当前 PATH 后检查安装器的默认目录 `%LOCALAPPDATA%\agy\bin`，已有的旧路径继续作为备用。 [Google Antigravity 安装文档](https://antigravity.google/docs/getting-started?tab=cli) · [CLI 发现代码](../src-tauri/src/antigravity/live.rs)
 
 同一二进制的 `agy acp` 以 JSON-RPC 标准输入输出接受了 ACP v1 初始化，声明支持会话列表、恢复和加载。随后按绝对 `cwd` 调用只读 `session/list`，取得有 `sessions` 数组的回执，测试目录的数组为空。带现有会话和授权账号的环境仍需确认同一会话的 ID、工作区和实际执行结果。 [Google ACP 文档](https://antigravity.google/docs/cli/acp) · [ACP v1 会话列表](https://agentclientprotocol.com/protocol/v1/session-list)
