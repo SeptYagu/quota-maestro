@@ -78,6 +78,10 @@ Antigravity CLI 的验收可用 `stream-json` 的 `init` 事件核对工作目�
 
 Windows x64 临时目录中的官方 `agy 1.5.20` 通过了发布清单 SHA-512 与 Google LLC Authenticode 验证。该版本的帮助列出 `--conversation`、`--model`、`--effort`、`--disable-slash-commands` 和 `stream-json` 输出。`conversations list --help` 只列出排序与条数选项，实际本机只读列表为空。结构化会话发现和原会话投递仍需带现有会话的授权环境验收。QuotaMaestro 在当前 PATH 后检查安装器的默认目录 `%LOCALAPPDATA%\agy\bin`，已有的旧路径继续作为备用。 [Google Antigravity 安装文档](https://antigravity.google/docs/getting-started?tab=cli) · [CLI 发现代码](../src-tauri/src/antigravity/live.rs)
 
+同一二进制的 `agy acp` 以 JSON-RPC 标准输入输出接受了 ACP v1 初始化，声明支持会话列表、恢复和加载。随后按绝对 `cwd` 调用只读 `session/list`，取得有 `sessions` 数组的回执，测试目录的数组为空。带现有会话和授权账号的环境仍需确认同一会话的 ID、工作区和实际执行结果。 [Google ACP 文档](https://antigravity.google/docs/cli/acp) · [ACP v1 会话列表](https://agentclientprotocol.com/protocol/v1/session-list)
+
+Windows CLI 路径修复 `5246a34` 通过本机构建、240 个前端测试、489 个 Rust 自动测试、发布夹具以及 Windows x64 和 ARM64 CI。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46343244743)
+
 ## 周窗口观测实现
 
 - Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应中的账号与额度池。自动选池只接受新样本中可辨识的模型归属。缓存、状态栏回退和展示层补齐的数据继续供额度显示。
