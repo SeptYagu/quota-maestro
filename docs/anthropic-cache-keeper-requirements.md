@@ -58,4 +58,5 @@ API 方案按实际模型费率统计普通输入、5 分钟写入、1 小时写
 - 观测使用单独的本机文件，每个会话只保留最后一次读数。列表最多显示过去两小时的 12 个会话。后续写入时清理超过 24 小时的观测文件。文件只保留会话标识、账户标识、时间和结构化缓存字段。
 - 额度缺失时仍能读取缓存字段。旧版状态栏或缺少可信字段时显示「无法判断」。到期状态由报告时间推算。现有状态栏输出和额度保护沿用原有逻辑。
 - 本机 Windows x64 完成编译助手的隔离目录回放，覆盖同名会话、5 分钟与 1 小时、额度缺失、停用后停止记录，以及已有状态栏和拦截输出。Rust 测试覆盖账号切换、缺失到期时间和缓存消失。设置界面通过前端回放。 [状态栏采集](../src-tauri/src/bin/claude_bridge.rs) · [缓存回放](../src-tauri/crates/agent-bridge/src/claude/cache.rs) · [设置渲染测试](../src/components/SettingsView.test.tsx)
+- 实现提交 `cf8aa90` 的 Windows x64、ARM64 CI 通过。本机通过 235 个前端测试、472 个 Rust 测试、DSH 适配层测试、Claude 续期进程回归及发布夹具。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46328622620)
 - 本机 Claude Code 版本低于状态栏字段所需的版本。M5 的实际会话观测与自动保温仍需要有新版本和授权测试账号的环境。
