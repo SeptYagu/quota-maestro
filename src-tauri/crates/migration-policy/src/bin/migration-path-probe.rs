@@ -328,6 +328,74 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(target_parent);
     drop(source_parent);
+
+    let tree = root.join("inventory-tree");
+    fs::create_dir(&tree)?;
+    fs::create_dir(tree.join("empty"))?;
+    fs::create_dir(tree.join("nested"))?;
+    fs::write(tree.join("unknown.bin"), b"fixture")?;
+    fs::write(tree.join("nested").join("child"), b"fixture")?;
+    let mut tree_handle = migration_policy::leaf_guard::acquire_leaf_directory(&tree)
+        .map_err(|error| format!("Could not open inventory fixture: {error:?}"))?;
+    let limits = migration_policy::directory_inventory::Limits {
+        entries: 100,
+        depth: 8,
+        path_units: 4096,
+    };
+    let inventory = migration_policy::directory_inventory::inventory_tree(&mut tree_handle, limits)
+        .map_err(|error| format!("Could not inventory fixture: {error:?}"))?;
+    if inventory.entries().len() != 4 {
+        return Err("Inventory did not include the fixture files and directories".into());
+    }
+    println!("relative directory inventory: included unknown files and empty directories");
+    drop(tree_handle);
+
+    let stream_dir = root.join("inventory-stream");
+    fs::create_dir(&stream_dir)?;
+    let stream = format!("{}:fixture", stream_dir.display());
+    match fs::write(&stream, b"synthetic directory stream") {
+        Ok(()) => {
+            let mut handle = migration_policy::leaf_guard::acquire_leaf_directory(&stream_dir)
+                .map_err(|error| format!("Could not open directory stream fixture: {error:?}"))?;
+            if !matches!(
+                migration_policy::directory_inventory::inventory_tree(&mut handle, limits),
+                Err(migration_policy::directory_inventory::InventoryError::Unsupported)
+            ) {
+                return Err("Directory with an alternate stream was accepted".into());
+            }
+            drop(handle);
+            if fs::read(&stream)? != b"synthetic directory stream" {
+                return Err("Directory stream changed".into());
+            }
+            println!("directory inventory alternate stream: rejected and preserved");
+        }
+        Err(error) => println!(
+            "directory alternate stream test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    let link_dir = root.join("inventory-link");
+    fs::create_dir(&link_dir)?;
+    let link_target = link_dir.join("target");
+    let link = link_dir.join("link");
+    fs::create_dir(&link_target)?;
+    match std::os::windows::fs::symlink_dir(&link_target, &link) {
+        Ok(()) => {
+            let mut handle = migration_policy::leaf_guard::acquire_leaf_directory(&link_dir)
+                .map_err(|error| format!("Could not open directory link fixture: {error:?}"))?;
+            if !matches!(
+                migration_policy::directory_inventory::inventory_tree(&mut handle, limits),
+                Err(migration_policy::directory_inventory::InventoryError::Unsupported)
+            ) {
+                return Err("Inventory accepted a directory link".into());
+            }
+            println!("directory inventory reparse point: rejected");
+        }
+        Err(error) => println!(
+            "directory inventory link test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
 }

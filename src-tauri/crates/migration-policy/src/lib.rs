@@ -6,6 +6,8 @@
 //! It is not connected to production startup.
 
 pub mod bounded_user_check;
+#[cfg(windows)]
+pub mod directory_inventory;
 pub mod gate;
 pub mod journal;
 pub mod journal_log;

@@ -80,7 +80,7 @@ impl CopyReceipt {
     }
 }
 
-fn valid_name(name: &OsStr) -> Result<Vec<u16>, StageError> {
+pub(crate) fn valid_name(name: &OsStr) -> Result<Vec<u16>, StageError> {
     let units: Vec<u16> = name.encode_wide().collect();
     if units.is_empty()
         || units == [46]

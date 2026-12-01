@@ -74,9 +74,9 @@ mod windows_impl {
                 CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
                 DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
                 FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-                FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                FILE_TYPE_DISK, FILE_WRITE_DATA, OPEN_EXISTING, SYNCHRONIZE,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+                FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_DATA, OPEN_EXISTING, SYNCHRONIZE,
             },
             System::IO::IO_STATUS_BLOCK,
         },
@@ -370,7 +370,7 @@ mod windows_impl {
         let mut handle = HANDLE::default();
         let mut status_block = IO_STATUS_BLOCK::default();
         let access = if protect_rename {
-            FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE
         } else {
             FILE_READ_ATTRIBUTES | SYNCHRONIZE
         };
@@ -442,7 +442,7 @@ mod windows_impl {
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(name.as_ptr()),
-                FILE_READ_ATTRIBUTES.0 | DELETE.0,
+                FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0 | DELETE.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
