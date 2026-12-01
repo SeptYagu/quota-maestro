@@ -13,6 +13,8 @@ use std::{
 };
 
 const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];
+const UPDATE_LOCK_NAME: &str = ".quota-maestro-portable-update.lock";
+const UPDATE_LOCK_MARKER: &[u8] = b"QuotaMaestro portable update lock v1\n";
 
 struct StagedUpdate<'a> {
     directory: &'a Path,
@@ -104,6 +106,77 @@ fn move_without_replace(_current: &Path, _backup: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only"))
 }
 
+/// Serializes cooperating new helpers for one installation directory. This is
+/// not a migration writer barrier: old helpers and other processes ignore it.
+#[cfg(windows)]
+fn acquire_update_lock(current: &Path) -> io::Result<fs::File> {
+    use std::{
+        io::{Read, Write},
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    if !current.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update path must be absolute",
+        ));
+    }
+    let path = current
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing update directory"))?
+        .join(UPDATE_LOCK_NAME);
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    match options.create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(UPDATE_LOCK_MARKER)?;
+            file.sync_all()?;
+            Ok(file)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut options = fs::OpenOptions::new();
+            let mut file = options
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || metadata.len() != UPDATE_LOCK_MARKER.len() as u64
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unrecognized update lock",
+                ));
+            }
+            let mut marker = [0; UPDATE_LOCK_MARKER.len()];
+            file.read_exact(&mut marker)?;
+            if marker != UPDATE_LOCK_MARKER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unrecognized update lock",
+                ));
+            }
+            Ok(file)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_update_lock(_current: &Path) -> io::Result<fs::File> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only"))
+}
+
 #[cfg(windows)]
 fn wait_for_process(pid: u32) -> Result<(), Box<dyn Error>> {
     use windows::Win32::Foundation::CloseHandle;
@@ -174,6 +247,7 @@ fn install_update(
     restart_args: Option<&[std::ffi::OsString]>,
     staging: Option<&StagedUpdate<'_>>,
 ) -> Result<(), Box<dyn Error>> {
+    let _update_lock = acquire_update_lock(current)?;
     // A successful spawn, a short-lived process, or an update on exit is not
     // proof of application health. Keep a distinct old executable for every
     // attempt until a future, verified recovery/retention policy can retire it.
@@ -458,5 +532,124 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn concurrent_helper_is_refused_until_the_lock_is_released() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let lock = acquire_update_lock(&current).unwrap();
+        assert!(install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging)
+        )
+        .is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+        assert!(retained_backups(&current).is_empty());
+        drop(lock);
+        install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"new executable");
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn unrecognized_lock_file_is_not_modified_or_reused() {
+        let (fixture, current, staged) = Fixture::new();
+        fs::write(&staged, b"new executable").unwrap();
+        let lock = fixture.0.join(UPDATE_LOCK_NAME);
+        fs::write(&lock, b"unrecognized user data").unwrap();
+        assert!(
+            install_update(&current, &staged, &fixture.0.join("helper.exe"), None, None).is_err()
+        );
+        assert_eq!(fs::read(lock).unwrap(), b"unrecognized user data");
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+    }
+
+    #[test]
+    fn child_holds_update_lock() {
+        let Some(root) = env::var_os("QM_TEST_UPDATE_LOCK_DIR") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let name = root.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("portable-updater-test-"));
+        assert_eq!(
+            fs::canonicalize(root.parent().unwrap()).unwrap(),
+            fs::canonicalize(env::temp_dir()).unwrap()
+        );
+        let _lock = acquire_update_lock(&root.join("CustomOverlay.exe")).unwrap();
+        fs::write(root.join("lock-ready"), b"ready").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !root.join("lock-release").exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            root.join("lock-release").exists(),
+            "parent did not release fixture"
+        );
+    }
+
+    #[test]
+    fn separate_process_blocks_another_helper_and_release_allows_retry() {
+        let (fixture, current, staged) = Fixture::new();
+        fs::write(&staged, b"new executable").unwrap();
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::child_holds_update_lock", "--nocapture"])
+            .env("QM_TEST_UPDATE_LOCK_DIR", &fixture.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !fixture.0.join("lock-ready").exists() && std::time::Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "fixture process exited before acquiring the lock"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            fixture.0.join("lock-ready").exists(),
+            "fixture process did not acquire the lock"
+        );
+        assert!(
+            install_update(&current, &staged, &fixture.0.join("helper.exe"), None, None).is_err()
+        );
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+        fs::write(fixture.0.join("lock-release"), b"release").unwrap();
+        assert!(child.wait().unwrap().success());
+        install_update(&current, &staged, &fixture.0.join("helper.exe"), None, None).unwrap();
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn reparse_lock_is_rejected_when_symlinks_are_available() {
+        let (fixture, current, staged) = Fixture::new();
+        let target = fixture.0.join("unrelated-file");
+        fs::write(&target, UPDATE_LOCK_MARKER).unwrap();
+        let lock = fixture.0.join(UPDATE_LOCK_NAME);
+        if std::os::windows::fs::symlink_file(&target, &lock).is_err() {
+            return;
+        }
+        fs::write(&staged, b"new executable").unwrap();
+        assert!(
+            install_update(&current, &staged, &fixture.0.join("helper.exe"), None, None).is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), UPDATE_LOCK_MARKER);
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
     }
 }
