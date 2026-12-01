@@ -407,6 +407,24 @@ fn hash_file(file: &mut File, maximum: u64) -> Result<(u64, [u8; 32]), StageErro
     Ok((size, hash.finalize().into()))
 }
 
+/// Read a held file without modifying it. This fingerprint is not a lock or
+/// proof against mapped writers, replay, or changes after this check.
+pub(crate) fn fingerprint_existing(
+    source: &mut SourceFile<'_>,
+    maximum: u64,
+) -> Result<CopyReceipt, StageError> {
+    let size = inspect(&source.file)?;
+    let times = file_times(&source.file)?;
+    if size > maximum {
+        return Err(StageError::TooLarge);
+    }
+    let (read_size, hash) = hash_file(&mut source.file, maximum)?;
+    if read_size != size || inspect(&source.file)? != size || file_times(&source.file)? != times {
+        return Err(StageError::Changed);
+    }
+    Ok(CopyReceipt { size, hash, times })
+}
+
 /// Copies only the default stream into a new file, flushes it and re-reads
 /// both handles. On any error the staged file remains for manual recovery.
 pub fn copy_verified(

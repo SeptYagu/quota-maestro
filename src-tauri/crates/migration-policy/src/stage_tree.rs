@@ -20,6 +20,7 @@ use crate::{
     stage_file::{self, CopyReceipt, FileTimes, StageError},
     user_context::UserContext,
 };
+use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use windows::{
@@ -132,7 +133,35 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
         if !self.staged.same_as(&current) || !self.barrier_still_valid() {
             return Err(PublishError::Refused);
         }
-        log.advance_staged_with_identity(current.root_identity())
+        for (path, receipt) in &self.receipts {
+            if !self.barrier_still_valid() {
+                return Err(PublishError::Refused);
+            }
+            verify_root_entry(
+                self.source,
+                &self._directory,
+                path,
+                receipt,
+                self.max_file_bytes,
+                &acl,
+                user,
+            )
+            .map_err(|_| PublishError::Refused)?;
+        }
+        if !self
+            .original
+            .same_as(&inventory_tree(self.source, self.limits).map_err(|_| PublishError::Refused)?)
+            || !self.staged.same_as(
+                &inventory_child_tree(&mut self._directory, self.limits)
+                    .map_err(|_| PublishError::Refused)?,
+            )
+            || !self.barrier_still_valid()
+        {
+            return Err(PublishError::Refused);
+        }
+        let digest = fingerprint_inventory(&self.staged, &self.receipts)
+            .map_err(|_| PublishError::Refused)?;
+        log.advance_staged_with_evidence(current.root_identity(), digest)
             .map_err(|_| PublishError::OutcomeUncertain)?;
         if !self.barrier_still_valid() || self._directory.validate_private(&acl, user).is_err() {
             return Err(PublishError::OutcomeUncertain);
@@ -163,9 +192,17 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
             return Err(PublishError::Refused);
         }
         self.attempted_publish = true;
+        let expected_digest = fingerprint_inventory(&self.staged, &self.receipts)
+            .map_err(|_| PublishError::Refused)?;
         if !history_verified
             || user.user_binding() != self.user_binding
-            || !prepared_matches(log, user, self.transaction_id, self.staged.root_identity())
+            || !prepared_matches(
+                log,
+                user,
+                self.transaction_id,
+                self.staged.root_identity(),
+                expected_digest,
+            )
         {
             return Err(PublishError::Refused);
         }
@@ -219,7 +256,13 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
                 &inventory_child_tree(&mut self._directory, self.limits)
                     .map_err(|_| PublishError::Refused)?,
             )
-            || !prepared_matches(log, user, self.transaction_id, self.staged.root_identity())
+            || !prepared_matches(
+                log,
+                user,
+                self.transaction_id,
+                self.staged.root_identity(),
+                expected_digest,
+            )
         {
             return Err(PublishError::Refused);
         }
@@ -241,10 +284,11 @@ fn prepared_matches(
     user: &UserContext,
     transaction: [u8; 16],
     identity: StageIdentity,
+    digest: [u8; 32],
 ) -> bool {
     matches!(log.validated_current(), Ok(journal) if journal.phase() == Phase::Prepared
         && journal.origin() == Origin::Legacy && journal.belongs_to(user) && journal.transaction_id() == transaction
-        && journal.stage_identity() == Some(identity))
+        && journal.stage_identity() == Some(identity) && journal.stage_content_digest() == Some(digest))
 }
 
 fn rename_to_new_root(source: windows::Win32::Foundation::HANDLE) -> Result<(), ()> {
@@ -411,6 +455,99 @@ fn verify_child_entry(
     let src = source.open_child(first)?;
     let dst = stage.open_private_child(first, acl, user)?;
     verify_child_entry(&src, &dst, rest, receipt, maximum, acl, user)
+}
+
+// A canonical, versioned digest of relative UTF-16 names, entry kinds, file
+// lengths and SHA-256 content. Paths and contents are never emitted or stored.
+fn fingerprint_inventory(
+    inventory: &TreeInventory,
+    receipts: &[(Vec<OsString>, CopyReceipt)],
+) -> Result<[u8; 32], TreeStageError> {
+    let mut hash = Sha256::new();
+    hash.update(b"QuotaMaestro-tree-content-v1\0");
+    hash.update((inventory.entries().len() as u64).to_le_bytes());
+    let mut files = receipts.iter();
+    for entry in inventory.entries() {
+        hash.update((entry.components().len() as u64).to_le_bytes());
+        for part in entry.components() {
+            let units: Vec<u16> = part.encode_wide().collect();
+            hash.update((units.len() as u64).to_le_bytes());
+            for unit in units {
+                hash.update(unit.to_le_bytes());
+            }
+        }
+        match entry.kind() {
+            EntryKind::Directory => hash.update([0]),
+            EntryKind::File => {
+                hash.update([1]);
+                let (path, receipt) = files.next().ok_or(TreeStageError::Changed)?;
+                if path != entry.components() || receipt.size() != entry.size() {
+                    return Err(TreeStageError::Changed);
+                }
+                hash.update(receipt.size().to_le_bytes());
+                hash.update(receipt.sha256());
+            }
+        }
+    }
+    if files.next().is_some() {
+        return Err(TreeStageError::Changed);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn fingerprint_child_file(
+    parent: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    maximum: u64,
+) -> Result<CopyReceipt, TreeStageError> {
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        let mut file = stage_file::open_source_in_child(parent, first)?;
+        return Ok(stage_file::fingerprint_existing(&mut file, maximum)?);
+    }
+    let child = parent.open_child(first)?;
+    fingerprint_child_file(&child, rest, maximum)
+}
+
+/// Recompute content evidence from a held target root. Caller must validate
+/// identity, ACL, trusted ancestry, barriers and anti-replay independently.
+pub(crate) fn fingerprint_existing_tree(
+    root: &mut LeafDirectoryLease,
+    limits: Limits,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<[u8; 32], TreeStageError> {
+    let before = inventory_tree(root, limits)?;
+    let mut total = 0u64;
+    let mut receipts = Vec::new();
+    for entry in before
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind() == EntryKind::File)
+    {
+        total = total
+            .checked_add(entry.size())
+            .ok_or(TreeStageError::Limit)?;
+        if entry.size() > max_file_bytes || total > max_total_bytes {
+            return Err(TreeStageError::Limit);
+        }
+        let (first, rest) = entry
+            .components()
+            .split_first()
+            .ok_or(TreeStageError::Changed)?;
+        let receipt = if rest.is_empty() {
+            let mut file = stage_file::open_source(root, first)?;
+            stage_file::fingerprint_existing(&mut file, max_file_bytes)?
+        } else {
+            let child = root.open_child(first)?;
+            fingerprint_child_file(&child, rest, max_file_bytes)?
+        };
+        receipts.push((entry.components().to_vec(), receipt));
+    }
+    if !before.same_as(&inventory_tree(root, limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    fingerprint_inventory(&before, &receipts)
 }
 
 fn apply_directory_times(
@@ -747,6 +884,13 @@ mod tests {
             let final_path = target_path.join("QuotaMaestro");
             assert_eq!(final_path.file_name(), Some(OsStr::new("QuotaMaestro")));
             fs::write(source_path.join("data"), b"old data").unwrap();
+            fs::create_dir(source_path.join("目录")).unwrap();
+            fs::create_dir(source_path.join("目录").join("空")).unwrap();
+            fs::write(
+                source_path.join("目录").join("私密"),
+                b"opaque fixture contents",
+            )
+            .unwrap();
             let user = crate::user_context::current_user_context().unwrap();
             let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
             let barrier = barrier(&user);
@@ -811,9 +955,17 @@ mod tests {
             );
             drop(stage);
             drop(log);
+            let journal_bytes =
+                fs::read(target_path.join("quota-maestro-migration.journal")).unwrap();
+            assert!(!journal_bytes
+                .windows(b"opaque fixture contents".len())
+                .any(|part| part == b"opaque fixture contents"));
+            assert!(!journal_bytes
+                .windows("私密".as_bytes().len())
+                .any(|part| part == "私密".as_bytes()));
             let mut recovered = JournalLog::recover(target.open_journal().unwrap(), &user).unwrap();
             if mode == "success" || mode == "collision" {
-                let published = acquire_leaf_directory(&final_path).unwrap();
+                let mut published = acquire_leaf_directory(&final_path).unwrap();
                 assert_eq!(
                     crate::recovery::prepared_target_identity_matches(
                         &mut recovered,
@@ -822,7 +974,61 @@ mod tests {
                     ),
                     mode == "success"
                 );
+                assert_eq!(
+                    crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ),
+                    mode == "success"
+                );
                 drop(published);
+                if mode == "success" {
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(!crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        8
+                    ));
+                    drop(published);
+                    fs::write(final_path.join("data"), b"bad data").unwrap();
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(crate::recovery::prepared_target_identity_matches(
+                        &mut recovered,
+                        &user,
+                        &published
+                    ));
+                    assert!(!crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    fs::write(final_path.join("data"), b"old data").unwrap();
+                    fs::remove_dir(final_path.join("目录").join("空")).unwrap();
+                    fs::create_dir(final_path.join("目录").join("different")).unwrap();
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(!crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    fs::remove_dir(final_path.join("目录").join("different")).unwrap();
+                    fs::create_dir(final_path.join("目录").join("空")).unwrap();
+                }
             }
             if mode == "no_stage_identity" {
                 let unpublished = acquire_leaf_directory(&staged_path).unwrap();
@@ -840,6 +1046,9 @@ mod tests {
                 assert!(!staged_path.exists());
                 assert_eq!(fs::read(final_path.join("data")).unwrap(), b"old data");
                 fs::remove_file(final_path.join("data")).unwrap();
+                fs::remove_file(final_path.join("目录").join("私密")).unwrap();
+                fs::remove_dir(final_path.join("目录").join("空")).unwrap();
+                fs::remove_dir(final_path.join("目录")).unwrap();
                 fs::remove_dir(&final_path).unwrap();
             } else {
                 assert_eq!(
@@ -851,6 +1060,9 @@ mod tests {
                     }
                 );
                 fs::remove_file(staged_path.join("data")).unwrap();
+                fs::remove_file(staged_path.join("目录").join("私密")).unwrap();
+                fs::remove_dir(staged_path.join("目录").join("空")).unwrap();
+                fs::remove_dir(staged_path.join("目录")).unwrap();
                 fs::remove_dir(&staged_path).unwrap();
                 if mode == "collision" {
                     assert_eq!(
@@ -863,6 +1075,9 @@ mod tests {
             }
             fs::remove_file(target_path.join("quota-maestro-migration.journal")).unwrap();
             fs::remove_file(source_path.join("data")).unwrap();
+            fs::remove_file(source_path.join("目录").join("私密")).unwrap();
+            fs::remove_dir(source_path.join("目录").join("空")).unwrap();
+            fs::remove_dir(source_path.join("目录")).unwrap();
             finish(root, source_path, target_path);
         }
     }

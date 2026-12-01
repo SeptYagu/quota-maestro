@@ -122,6 +122,13 @@ fn decode(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
                         && record.stage_identity().is_some_and(|identity| {
                             prior.advance_staged_with_identity(identity).ok().as_ref()
                                 == Some(&record)
+                                || record.stage_content_digest().is_some_and(|digest| {
+                                    prior
+                                        .advance_staged_with_evidence(identity, digest)
+                                        .ok()
+                                        .as_ref()
+                                        == Some(&record)
+                                })
                         })) => {}
             _ => return Err(LogError::Invalid),
         }
@@ -265,16 +272,17 @@ impl<'a> JournalLog<'a> {
 
     /// Only used after the staging directory's identity was read from its
     /// retained handle; a flush does not establish directory durability.
-    pub(crate) fn advance_staged_with_identity(
+    pub(crate) fn advance_staged_with_evidence(
         &mut self,
         identity: StageIdentity,
+        digest: [u8; 32],
     ) -> Result<&Journal, LogError> {
         if self.poisoned {
             return Err(LogError::Poisoned);
         }
         let next = self
             .current
-            .advance_staged_with_identity(identity)
+            .advance_staged_with_evidence(identity, digest)
             .map_err(|_| LogError::InvalidTransition)?;
         self.append_transition(next)
     }

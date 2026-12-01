@@ -9,9 +9,10 @@ use crate::user_context::UserContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Version 1 lacked an origin and is rejected. Version 2 remains readable;
-// its journals lack a staged identity and cannot authorize publication.
-const SCHEMA_VERSION: u32 = 3;
+// Version 1 lacked an origin and is rejected. Versions 2 and 3 remain
+// readable but lack the newer content fingerprint required for publication.
+const SCHEMA_VERSION: u32 = 4;
+const IDENTITY_SCHEMA_VERSION: u32 = 3;
 const LEGACY_SCHEMA_VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 4096;
 
@@ -60,6 +61,8 @@ struct JournalData {
     phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_identity: Option<StageIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage_content_digest: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -116,6 +119,7 @@ impl Journal {
                 sequence: 1,
                 phase: Phase::Discovered,
                 stage_identity: None,
+                stage_content_digest: None,
             },
         })
     }
@@ -140,15 +144,37 @@ impl Journal {
         self.data.stage_identity
     }
 
+    pub fn stage_content_digest(&self) -> Option<[u8; 32]> {
+        self.data.stage_content_digest
+    }
+
     pub(crate) fn advance_staged_with_identity(
         &self,
         identity: StageIdentity,
     ) -> Result<Self, JournalError> {
-        if self.data.schema_version != SCHEMA_VERSION || identity.id == [0; 16] {
+        if !matches!(
+            self.data.schema_version,
+            SCHEMA_VERSION | IDENTITY_SCHEMA_VERSION
+        ) || identity.id == [0; 16]
+        {
             return Err(JournalError::Invalid);
         }
         let mut next = self.advance(Phase::Staged)?;
         next.data.stage_identity = Some(identity);
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub(crate) fn advance_staged_with_evidence(
+        &self,
+        identity: StageIdentity,
+        digest: [u8; 32],
+    ) -> Result<Self, JournalError> {
+        if self.data.schema_version != SCHEMA_VERSION || digest == [0; 32] {
+            return Err(JournalError::Invalid);
+        }
+        let mut next = self.advance_staged_with_identity(identity)?;
+        next.data.stage_content_digest = Some(digest);
         next.validate()?;
         Ok(next)
     }
@@ -250,11 +276,15 @@ impl Journal {
         };
         if !matches!(
             self.data.schema_version,
-            SCHEMA_VERSION | LEGACY_SCHEMA_VERSION
+            SCHEMA_VERSION | IDENTITY_SCHEMA_VERSION | LEGACY_SCHEMA_VERSION
         ) || self.data.transaction_id == [0; 16]
             || self.data.user_binding == [0; 32]
             || (self.data.schema_version == LEGACY_SCHEMA_VERSION
                 && self.data.stage_identity.is_some())
+            || (self.data.schema_version != SCHEMA_VERSION
+                && self.data.stage_content_digest.is_some())
+            || (self.data.stage_content_digest.is_some() && self.data.stage_identity.is_none())
+            || self.data.stage_content_digest == Some([0; 32])
             || self
                 .data
                 .stage_identity
@@ -310,6 +340,24 @@ mod tests {
         );
         old.data.stage_identity = Some(identity);
         assert_eq!(old.encode(), Err(JournalError::Invalid));
+    }
+
+    #[test]
+    fn version_three_identity_is_readable_but_not_a_content_fingerprint() {
+        let mut old = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
+        old.data.schema_version = IDENTITY_SCHEMA_VERSION;
+        let identity = StageIdentity {
+            volume: 17,
+            id: [3; 16],
+        };
+        assert!(old.advance_staged_with_evidence(identity, [4; 32]).is_err());
+        let staged = old.advance_staged_with_identity(identity).unwrap();
+        let prepared = staged.advance(Phase::Prepared).unwrap();
+        assert_eq!(
+            Journal::decode_bound(&prepared.encode().unwrap(), [2; 32]).unwrap(),
+            prepared
+        );
+        assert_eq!(prepared.stage_content_digest(), None);
     }
 
     #[test]

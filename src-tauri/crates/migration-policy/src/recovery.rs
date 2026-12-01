@@ -97,3 +97,42 @@ pub fn prepared_target_identity_matches(
     crate::directory_inventory::directory_identity(target.raw_directory_handle())
         .is_ok_and(|actual| actual.as_stage_identity() == expected)
 }
+
+/// Re-read an already-held target and compare its identity and content/layout
+/// digest with the prepared journal. Matching is evidence only, not permission
+/// to write: ACLs, all metadata, anti-replay, trusted paths, durability and a
+/// continuous writer barrier remain separate requirements.
+#[cfg(windows)]
+pub fn prepared_target_content_matches(
+    log: &mut JournalLog<'_>,
+    user: &UserContext,
+    target: &mut crate::leaf_guard::LeafDirectoryLease,
+    limits: crate::directory_inventory::Limits,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> bool {
+    if !prepared_target_identity_matches(log, user, target) {
+        return false;
+    }
+    let digest = match log.validated_current() {
+        Ok(journal) => match journal.stage_content_digest() {
+            Some(value) => value,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    match crate::stage_tree::fingerprint_existing_tree(
+        target,
+        limits,
+        max_file_bytes,
+        max_total_bytes,
+    ) {
+        Ok(actual) if actual == digest => {
+            prepared_target_identity_matches(log, user, target)
+                && log
+                    .validated_current()
+                    .is_ok_and(|journal| journal.stage_content_digest() == Some(digest))
+        }
+        _ => false,
+    }
+}
