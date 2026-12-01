@@ -8,7 +8,24 @@
 //! initial root's trust or a writer barrier. Read-only ancestor references
 //! intentionally do not prevent rename. This is not connected to production.
 
-use std::path::Path;
+use std::{fs::File, marker::PhantomData, path::Path};
+
+/// A single fixed-name file relative to a held parent directory. This holds
+/// the parent borrow and never exposes its handle outside this crate.
+pub struct RelativeJournalFile<'a> {
+    file: File,
+    created: bool,
+    _parent: PhantomData<&'a ()>,
+}
+
+impl RelativeJournalFile<'_> {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+    pub(crate) fn was_created(&self) -> bool {
+        self.created
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafError {
@@ -16,15 +33,17 @@ pub enum LeafError {
     OpenFailed,
     NotDirectory,
     ReparsePoint,
+    NotRegularFile,
+    MultipleLinks,
 }
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::LeafError;
+    use super::{LeafError, RelativeJournalFile};
     use std::{
         ffi::OsStr,
         marker::PhantomData,
-        os::windows::ffi::OsStrExt,
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
         path::{Component, Path, Prefix},
     };
     use windows::{
@@ -32,17 +51,19 @@ mod windows_impl {
         Wdk::{
             Foundation::OBJECT_ATTRIBUTES,
             Storage::FileSystem::{
-                NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-                FILE_SYNCHRONOUS_IO_NONALERT,
+                NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
             },
         },
         Win32::{
             Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
             Storage::FileSystem::{
-                CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
+                CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+                DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+                FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_TYPE_DISK, FILE_WRITE_DATA, OPEN_EXISTING, SYNCHRONIZE,
             },
             System::IO::IO_STATUS_BLOCK,
         },
@@ -81,6 +102,14 @@ mod windows_impl {
     }
 
     impl LeafDirectoryLease {
+        pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.0, true)
+        }
+
+        pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.0, false)
+        }
+
         pub fn open_child<'a>(
             &'a self,
             name: &OsStr,
@@ -103,6 +132,14 @@ mod windows_impl {
     }
 
     impl RelativeDirectoryLease<'_> {
+        pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.handle.0, true)
+        }
+
+        pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.handle.0, false)
+        }
+
         pub fn open_child<'a>(
             &'a self,
             name: &OsStr,
@@ -179,6 +216,72 @@ mod windows_impl {
             return Err(LeafError::NotDirectory);
         }
         Ok(handle)
+    }
+
+    fn open_journal<'a>(
+        parent: HANDLE,
+        created: bool,
+    ) -> Result<RelativeJournalFile<'a>, LeafError> {
+        let mut units: Vec<u16> = "quota-maestro-migration.journal".encode_utf16().collect();
+        let bytes = u16::try_from(units.len() * 2).map_err(|_| LeafError::UnsupportedPath)?;
+        let name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: PWSTR(units.as_mut_ptr()),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent,
+            ObjectName: &name,
+            ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                None,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_SHARE_MODE(0),
+                if created { FILE_CREATE } else { FILE_OPEN },
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+                0,
+            )
+        };
+        if status.0 != 0 {
+            if !handle.is_invalid() {
+                let _ = unsafe { CloseHandle(handle) };
+            }
+            return Err(LeafError::OpenFailed);
+        }
+        let owned = DirectoryHandle(handle);
+        if unsafe { GetFileType(owned.0) } != FILE_TYPE_DISK {
+            return Err(LeafError::NotRegularFile);
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(owned.0, &mut info) }
+            .map_err(|_| LeafError::OpenFailed)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(LeafError::ReparsePoint);
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            return Err(LeafError::NotRegularFile);
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(LeafError::MultipleLinks);
+        }
+        let raw = owned.0 .0;
+        std::mem::forget(owned);
+        let file = unsafe { std::fs::File::from_raw_handle(raw.cast()) };
+        Ok(RelativeJournalFile {
+            file,
+            created,
+            _parent: PhantomData,
+        })
     }
 
     pub fn volume_anchor(drive: char) -> Result<VolumeAnchor, LeafError> {
@@ -370,6 +473,12 @@ pub fn acquire_volume_anchor(_drive: char) -> Result<VolumeAnchor, LeafError> {
 
 #[cfg(not(windows))]
 impl LeafDirectoryLease {
+    pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+    pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
     pub fn open_child<'a>(
         &'a self,
         _name: &std::ffi::OsStr,
@@ -386,6 +495,12 @@ impl LeafDirectoryLease {
 
 #[cfg(not(windows))]
 impl RelativeDirectoryLease<'_> {
+    pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+    pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
     pub fn open_child<'a>(
         &'a self,
         _name: &std::ffi::OsStr,
@@ -446,6 +561,48 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn relative_journal_refuses_hardlinks_and_preserves_existing_data() {
+        let root =
+            std::env::temp_dir().join(format!("quota-journal-links-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("original");
+        let journal = root.join("quota-maestro-migration.journal");
+        fs::write(&target, b"preserve fixture data").unwrap();
+        fs::hard_link(&target, &journal).unwrap();
+        let parent = acquire_leaf_directory(&root).unwrap();
+        assert!(matches!(
+            parent.open_journal(),
+            Err(LeafError::MultipleLinks)
+        ));
+        assert!(parent.create_journal().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"preserve fixture data");
+        drop(parent);
+        fs::remove_file(journal).unwrap();
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn relative_journal_refuses_file_symlinks_when_available() {
+        let root =
+            std::env::temp_dir().join(format!("quota-journal-symlink-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("original");
+        let journal = root.join("quota-maestro-migration.journal");
+        fs::write(&target, b"preserve fixture data").unwrap();
+        if std::os::windows::fs::symlink_file(&target, &journal).is_ok() {
+            let parent = acquire_leaf_directory(&root).unwrap();
+            assert!(parent.open_journal().is_err());
+            assert!(parent.create_journal().is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"preserve fixture data");
+            drop(parent);
+            fs::remove_file(journal).unwrap();
+        }
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn held_leaf_blocks_competing_rename_then_releases() {

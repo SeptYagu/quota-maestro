@@ -181,6 +181,81 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             error.raw_os_error()
         ),
     }
+    let hard_root = root.join("journal-hardlink");
+    fs::create_dir(&hard_root)?;
+    let original = hard_root.join("original");
+    let journal = hard_root.join("quota-maestro-migration.journal");
+    fs::write(&original, b"synthetic fixture")?;
+    fs::hard_link(&original, &journal)?;
+    let parent = migration_policy::leaf_guard::acquire_leaf_directory(&hard_root)
+        .map_err(|error| format!("Could not open hardlink fixture: {error:?}"))?;
+    if !matches!(
+        parent.open_journal(),
+        Err(migration_policy::leaf_guard::LeafError::MultipleLinks)
+    ) {
+        return Err("Journal hard link was not rejected".into());
+    }
+    if parent.create_journal().is_ok() || fs::read(&original)? != b"synthetic fixture" {
+        return Err("Existing hard-linked file was changed".into());
+    }
+    drop(parent);
+    println!("relative journal hard link: rejected and target preserved");
+
+    let symlink_root = root.join("journal-symlink");
+    fs::create_dir(&symlink_root)?;
+    let original = symlink_root.join("original");
+    let journal = symlink_root.join("quota-maestro-migration.journal");
+    fs::write(&original, b"synthetic fixture")?;
+    match std::os::windows::fs::symlink_file(&original, &journal) {
+        Ok(()) => {
+            let parent = migration_policy::leaf_guard::acquire_leaf_directory(&symlink_root)
+                .map_err(|error| format!("Could not open symlink fixture: {error:?}"))?;
+            if parent.open_journal().is_ok() || parent.create_journal().is_ok() {
+                return Err("Journal file symlink was accepted".into());
+            }
+            if fs::read(&original)? != b"synthetic fixture" {
+                return Err("Journal symlink target changed".into());
+            }
+            println!("relative journal file symlink: rejected and target preserved");
+        }
+        Err(error) => println!(
+            "journal file symlink test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    let held_root = root.join("journal-held");
+    fs::create_dir(&held_root)?;
+    let journal = held_root.join("quota-maestro-migration.journal");
+    let alias = held_root.join("alias");
+    let moved = held_root.join("renamed");
+    let held_parent = fs::canonicalize(&held_root)?;
+    for path in [&journal, &alias, &moved] {
+        if fs::canonicalize(path.parent().ok_or("Missing journal fixture parent")?)? != held_parent
+        {
+            return Err("Journal diagnostic escaped its fixture".into());
+        }
+    }
+    let parent = migration_policy::leaf_guard::acquire_leaf_directory(&held_root)
+        .map_err(|error| format!("Could not open journal fixture: {error:?}"))?;
+    let file = parent
+        .create_journal()
+        .map_err(|error| format!("Could not create journal fixture: {error:?}"))?;
+    match fs::hard_link(&journal, &alias) {
+        Ok(()) => println!("hard link while journal handle held: allowed"),
+        Err(error) => println!(
+            "hard link while journal handle held: blocked (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    match fs::rename(&journal, &moved) {
+        Ok(()) => println!("rename while journal handle held: allowed"),
+        Err(error) => println!(
+            "rename while journal handle held: blocked (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    drop(file);
+    drop(parent);
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
 }
