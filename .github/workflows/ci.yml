@@ -58,6 +58,10 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-TauriRelease.ps1
 
+      - name: Release draft policy tests
+        shell: pwsh
+        run: ./scripts/Test-ReleaseDraftPolicy.ps1
+
       - name: Frontend Typecheck & Tests
         shell: pwsh
         run: |

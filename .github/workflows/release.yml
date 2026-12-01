@@ -21,7 +21,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  draft-preflight:
+    name: Require release draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Check release draft and policy tests
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./scripts/ReleaseDraftPolicy.ps1
+          $null = Get-GitHubReleaseDraft -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG
+          ./scripts/Test-ReleaseDraftPolicy.ps1
+
   build:
+    needs: draft-preflight
     name: Build ${{ matrix.arch }}
     # Each architecture builds and runs its tests natively on its own runner.
     strategy:
@@ -151,30 +169,10 @@ jobs:
           cargo run --manifest-path src-tauri/Cargo.toml --locked -p release-verifier -- src-tauri/tauri.conf.json "$env:RUNNER_TEMP\codex-usage-release"
           if ($LASTEXITCODE -ne 0) { throw 'Updater signature verification failed.' }
 
-      - name: Publish GitHub Release
+      - name: Upload verified assets to draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $releaseTag = $env:RELEASE_TAG
-          $releaseDirectory = Join-Path $env:RUNNER_TEMP 'codex-usage-release'
-          $assets = @(Get-ChildItem -LiteralPath $releaseDirectory -File | ForEach-Object { $_.FullName })
-          if ($assets.Count -lt 2) { throw 'Release assets are missing.' }
-          $existingRelease = gh release view $releaseTag --json isDraft 2>$null
-          $releaseExists = $LASTEXITCODE -eq 0
-          $migrationDraft = ($env:GITHUB_REPOSITORY -eq 'SeptYagu/codex-usage-overlay' -and $releaseTag -eq 'v1.11.2') -or
-            ($env:GITHUB_REPOSITORY -eq 'SeptYagu/quota-maestro' -and $releaseTag -eq 'v1.11.3')
-          if ($migrationDraft -and (-not $releaseExists -or -not ($existingRelease | ConvertFrom-Json).isDraft)) {
-            throw 'Create a draft release for this migration tag before uploading assets.'
-          }
-          if ($releaseExists) {
-            gh release upload $releaseTag @assets --clobber
-          } else {
-            $previewArgs = @()
-            if ($releaseTag -match '-') { $previewArgs = @('--prerelease', '--latest=false') }
-            $notesArgs = @('--generate-notes')
-            $notesPath = Join-Path $env:GITHUB_WORKSPACE "docs/releases/$releaseTag.md"
-            if (Test-Path -LiteralPath $notesPath) { $notesArgs = @('--notes-file', $notesPath) }
-            gh release create $releaseTag @assets --verify-tag @notesArgs --title $releaseTag @previewArgs
-          }
-          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed.' }
+          ./scripts/Upload-ReleaseDraft.ps1 -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG `
+            -AssetDirectory "$env:RUNNER_TEMP\codex-usage-release"

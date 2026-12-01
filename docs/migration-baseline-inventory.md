@@ -1,0 +1,31 @@
+# QuotaMaestro 迁移基线与写入者清点
+
+状态：P0 进行中。本文记录源码和公开 Release 的只读检查，不代表原生升级或屏障验收通过；不得据此切换用户数据。检查日期为 2026-12-01，源码基线 `main@33d69a6`，样本和通道会变化，发布前必须重查。
+
+## 已核对的入口与样本
+
+- GitHub Release API 显示旧仓库最新正式版为 `v1.11.2`，新仓库为 `v1.11.3`；两者各列出 x64 / ARM64 的 NSIS、MSI、portable 包及签名、DSH 包、`latest.json` 和校验文件。旧仓库最近 30 项含 `v1.11.2`，新仓库当前只有 `v1.11.3`。这是资产清单检查，不是下载、验签或安装证据。
+- 旧样本 `v1.11.1` 的已验签资产、MSI UpgradeCode、两跳下载验签和便携助手回放见[既有验收记录](migration-acceptance.md)。其中各架构、包型的真实安装及设置和历史连续性仍未完成；文中 2026-11-30 草稿状态是历史记录，不代表目前的公开状态。
+- 已发布 `v1.11.3` 的预览发现地址和资产前缀硬编码在 [update_channel.rs](../src-tauri/src/update_channel.rs)，正式地址在 [tauri.conf.json](../src-tauri/tauri.conf.json)；不能通过修改当前源码改变已安装客户端。
+- 本机检查环境是 Windows 10 x64，具备 PowerShell、Node、GitHub CLI 和 Rust 工具链；尚未取得隔离快照环境或原生 ARM64 机器的验收证据。真实用户目录、凭据和活动桥接未被读取或修改。
+
+## 主要写入者和数据范围
+
+下表是源码静态清点的起点，不保证包含所有旧版本和所有写入点。路径均指当前用户旧根，非实际用户文件内容；数据可能包含账户、会话或用量信息，复制、记录和展示须遵守[迁移方案](full-product-migration-plan.md)。
+
+| 写入者 / 启动方式 | 对象与行为 | 来源与待验证事项 |
+| --- | --- | --- |
+| 主程序启动、后台监控和窗口操作 | `settings.json`、窗口位置、设置窗几何、停靠状态、来源命名空间下的状态、重置、额度历史及消耗估算状态；部分通过临时文件替换 | [ConfigManager](../src-tauri/src/config.rs) 初始化时即创建旧根；[主程序入口](../src-tauri/src/lib.rs)在单实例插件初始化前加载和写入设置及保护配置；必须把迁移门前移，不能只在窗口显示后执行。 |
+| 主程序历史记录 | `history/` 下按来源和月份组织的 JSONL、重写及备份文件 | [history/store.rs](../src-tauri/src/history/store.rs) 会追加、重写、恢复和清理；中断时备份与临时文件均须纳入清点。 |
+| Claude 独立 status line / prompt / tool helper | `claude-rate-limits.json`、`claude-guard-state.json`、`claude-cache-observations/`；读取保护与链式命令配置 | [claude_bridge.rs](../src-tauri/src/bin/claude_bridge.rs)、[agent-bridge](../src-tauri/crates/agent-bridge/src/lib.rs)；单次短进程可由外部宿主启动，不能假定遵守主程序单实例锁。 |
+| Antigravity 独立 status line / invocation helper | `antigravity-rate-limits.json`、`antigravity-guard-state.json`；读取保护与链式命令配置 | [antigravity_bridge.rs](../src-tauri/src/bin/antigravity_bridge.rs)、[常量](../src-tauri/crates/agent-bridge/src/antigravity.rs)；其调用和错误语义需真实宿主验证。 |
+| 主程序连接 / 断开 / 自动修复 | Claude / Antigravity 保护配置、链式配置、Antigravity shim，以及用户的外部设置和钩子文件 | [Claude installer](../src-tauri/src/claude/install.rs)、[Antigravity installer](../src-tauri/src/antigravity/install.rs)；多个文件独立修改，现有原子替换不能证明与第三方写入协调。 |
+| DSH 适配层独立进程及主程序 | `dsh-bridges/` 内发现记录、`dsh-setup/` 内本地适配层及 DSH profile 配置 | [适配层路径](../integrations/dsh-bridge/index.js)、[安全写入](../integrations/dsh-bridge/file-security.js)、[setup](../src-tauri/src/dsh/setup.rs)；JS 适配层自行解析旧根，迁移门须覆盖它，记录可能包含敏感连接信息。 |
+| 通知和其他运行态 | 通知状态及尚未清点的组件文件 | [notify.rs](../src-tauri/src/notify.rs)；须继续逐项盘点。未知文件保留，不按名称删除。 |
+
+## 当前可行性结论与未完成工作
+
+- 在已发布 `v1.11.1` 源码中，主程序和桥接同样自行解析旧根，DSH 适配层也硬编码旧目录；静态检查尚未发现覆盖全部这些进程的公共迁移屏障。这不是对 Windows 锁行为的实测结论。不能仅凭主程序的 Tauri 单实例插件或新锁认定迁移安全。
+- 需继续为每个受支持版本核对写入者、数据格式和启动入口；在隔离环境实测跨会话、短进程、进程崩溃及锁语义，形成可追溯样本清单。缺少屏障时依方案保持旧根权威或暂停写入。
+- 需完成完整数据清单、签名和安装身份复核、稳定 / 预览客户端实际发现与六形态原生实验。P0 尚未完成；P1 的旧写入者屏障、外部配置协调和多用户回退仍未验证。
+- 基线 `33d69a6` 的 Release 工作流仅对两个旧 tag 强制草稿，且已有 Release 会使用 `--clobber`。本次后续修改增加草稿预检和不覆盖上传的本地策略；跨仓库串行、CI 来源验证和隔离发布演练仍未完成，不能将完整的 M / M′ 发布保护视为已实现。
