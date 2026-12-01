@@ -127,12 +127,31 @@ fn verify_release(app_config: &Path, assets: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify one historical package for an isolated compatibility experiment.
+/// Production publication continues to use `verify_release` and all six assets.
+fn verify_sample(app_config: &Path, package: &Path, signature: &Path, version: &str) -> Result<()> {
+    let config: AppConfig = read_json(app_config)?;
+    let key = PublicKey::decode(&decode(&config.plugins.updater.pubkey)?)
+        .context("Invalid app updater public key")?;
+    let expected = Version::parse(version)?;
+    let bytes = fs::read(package).context("Could not read historical package")?;
+    let signature = fs::read_to_string(signature).context("Could not read historical signature")?;
+    verify_package(&key, &bytes, &signature, &expected)
+        .context("Historical package verification failed")?;
+    println!("Verified historical package version {expected}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [app_config, assets] = arguments.as_slice() else {
-        bail!("Usage: release-verifier <tauri.conf.json> <merged release directory>");
-    };
-    verify_release(Path::new(app_config), Path::new(assets))
+    match arguments.as_slice() {
+        [app_config, assets] => verify_release(Path::new(app_config), Path::new(assets)),
+        [flag, app_config, package, signature, version] if flag == "--sample" => {
+            let version = version.to_str().context("Historical version is not UTF-8")?;
+            verify_sample(Path::new(app_config), Path::new(package), Path::new(signature), version)
+        }
+        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> | --sample <tauri.conf.json> <package> <signature> <version>"),
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +222,39 @@ mod tests {
         let version = Version::parse("1.2.3").unwrap();
         let error = verify_package(&key, CONTENT, UNVERSIONED_SIGNATURE, &version).unwrap_err();
         assert_eq!(error.to_string(), "Signature has no signed app version");
+    }
+
+    #[test]
+    fn historical_sample_path_still_verifies_bytes_and_signed_version() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("qm-release-sample-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("config.json");
+        let package = root.join("sample.bin");
+        let signature = root.join("sample.sig");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "version": "1.2.3-preview.1",
+                "plugins": { "updater": { "pubkey": KEY } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&package, CONTENT).unwrap();
+        fs::write(&signature, PREVIEW_SIGNATURE).unwrap();
+        assert!(verify_sample(&config, &package, &signature, "1.2.3-preview.1").is_ok());
+        assert!(verify_sample(&config, &package, &signature, "1.2.3").is_err());
+        fs::write(&package, b"modified").unwrap();
+        assert!(verify_sample(&config, &package, &signature, "1.2.3-preview.1").is_err());
+        fs::remove_file(&signature).unwrap();
+        fs::remove_file(&package).unwrap();
+        fs::remove_file(&config).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 }
