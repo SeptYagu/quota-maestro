@@ -64,6 +64,10 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-ReleaseDraftPolicy.ps1
 
+      - name: Migration probe logic tests
+        shell: pwsh
+        run: node --test scripts/test-published-dsh-probe.test.mjs
+
       - name: Frontend Typecheck & Tests
         shell: pwsh
         run: |

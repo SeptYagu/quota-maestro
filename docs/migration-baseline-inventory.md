@@ -40,7 +40,9 @@
 
 ## 隔离旧写入者探针
 
-[手动工作流](../.github/workflows/migration-writer-probe.yml)与[探针](../scripts/Test-PublishedWriterProbe.ps1)仅接受全新 GitHub 托管 Windows 运行器：先检查运行器用户目录没有旧根、新根或 Claude 配置；下载 `v1.11.3`，固定旧公钥指纹并验签全部六个更新包，再持有旧应用单实例互斥对象，向签名旧 Claude helper 输入合成用量，只读检查签名 MSI 的目录表，并在一次性运行器的自定义目录安装 MSI。探针不主动启动或终止悬浮窗进程，不访问本机个人数据。本地执行须拒绝。该实验针对一个版本和一个写入者，x64 / ARM64 分别记录，不能代替完整屏障、安装或多用户验收；实际结果以工作流日志为准。
+[手动工作流](../.github/workflows/migration-writer-probe.yml)与[探针](../scripts/Test-PublishedWriterProbe.ps1)仅接受全新 GitHub 托管 Windows 运行器：先检查运行器用户目录没有旧根、新根或 Claude 配置；下载 `v1.11.3`，固定旧公钥指纹并验签全部六个更新包，再持有旧应用单实例互斥对象，向签名旧 Claude helper 输入合成用量，只读检查签名 MSI 的目录表，并在一次性运行器的自定义目录安装 MSI。探针不主动启动或终止悬浮窗进程，不访问本机个人数据。本地执行须拒绝。实验只覆盖列出的旧版本和写入入口，x64 / ARM64 分别记录，不能代替完整屏障、安装或多用户验收；实际结果以工作流日志为准。
+
+扩展探针还会以合成输入测试签名的旧 Antigravity helper 和固定哈希的旧 DSH 适配层，在独占旧根目录句柄持有前、持有期间和释放后分别观察；DSH 使用合成 Host 连接。持锁期间启动失败只说明该次启动失败，不能排除部分写入或证明屏障有效。独立环境安装、真实宿主和重启验收仍按用户要求跳过；真实实验结论以托管运行日志为准。
 
 2026-12-01 [隔离运行结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46598487728)：x64 和原生 ARM64 均通过。两个运行器分别用冻结公钥验签全部六个 `v1.11.3` 包，持有 `com.codex.usage.overlay-sim` 时，签名的 Claude status line helper 仍将合成观测写入旧根。x64 ZIP SHA-256 为 `0c9bce8a5ab17baf5f7962fc75e70dcd8a19c853e329cd467508e527771b7738`，ARM64 为 `b1daba0b5cbff3633ac76ece8b974e8ed4b8a5c1517dfc89510bc22146af1a1b`。这证实旧应用单实例互斥对象不足以阻止该 helper，不能推断其他屏障或其他版本已经安全。
 

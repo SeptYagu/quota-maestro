@@ -56,6 +56,8 @@ $binaryRoot = Join-Path $sampleRoot 'extracted'
 Expand-Archive -LiteralPath $archive -DestinationPath $binaryRoot
 $helper = Join-Path $binaryRoot 'claude-usage-bridge.exe'
 if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Historical Claude helper is missing.' }
+$antigravityHelper = Join-Path $binaryRoot 'antigravity-usage-bridge.exe'
+if (-not (Test-Path -LiteralPath $antigravityHelper -PathType Leaf)) { throw 'Historical Antigravity helper is missing.' }
 $created = $false
 $mutex = [Threading.Mutex]::new($true, 'com.codex.usage.overlay-sim', [ref]$created)
 if (-not $created) { $mutex.Dispose(); throw 'The runner already has the application mutex.' }
@@ -69,6 +71,13 @@ try {
     $parsed = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
     if ($parsed.fiveHour.usedPercent -ne 23) { throw 'Historical helper did not write the synthetic observation.' }
     Write-Output "PASS: signed v1.11.3 $Arch helper wrote synthetic data while app mutex was held; ZIP SHA-256 $archiveHash"
+    '{"rate_limits":{"gemini-5h":{"used_percentage":24}}}' | & $antigravityHelper statusline | Out-Null
+    $antigravitySnapshot = Join-Path $oldRoot 'antigravity-rate-limits.json'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $antigravitySnapshot -PathType Leaf) -or
+        (Get-Content -LiteralPath $antigravitySnapshot -Raw | ConvertFrom-Json).gemini.fiveHour.usedPercent -ne 24) {
+        throw 'Historical Antigravity helper did not write the synthetic observation.'
+    }
+    Write-Output "PASS: signed v1.11.3 $Arch Antigravity helper wrote synthetic data while app mutex was held"
     # A lock on one old data file cannot protect every file in the old root.
     $guard = Join-Path $oldRoot 'claude-guard.json'
     '{"enabled":true,"fiveHourThresholdPercent":90,"weeklyThresholdPercent":0,"locale":"en"}' |
@@ -137,6 +146,10 @@ public static class MigrationDirectoryProbe {
         }
         '{"rate_limits":{"five_hour":{"used_percentage":41}}}' | & $helper statusline | Out-Null
         $helperExit = $LASTEXITCODE
+        '{"rate_limits":{"gemini-5h":{"used_percentage":43}}}' | & $antigravityHelper statusline | Out-Null
+        $antigravityExit = $LASTEXITCODE
+        & node (Join-Path $PSScriptRoot 'Test-PublishedDshWriter.mjs') (Join-Path $dshExtract 'package') --observe-exclusive
+        if ($LASTEXITCODE -ne 0) { throw 'Historical DSH exclusive-handle observation failed.' }
     } finally { $directoryHandle.Dispose(); $retained.Dispose() }
     $observed = (Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json).fiveHour.usedPercent
     if ($observed -eq 41) {
@@ -144,12 +157,26 @@ public static class MigrationDirectoryProbe {
     } else {
         Write-Output "OBSERVED: signed v1.11.3 $Arch helper did not persist the synthetic value under an exclusively opened old-root directory; exit $helperExit"
     }
+    $antigravityObserved = (Get-Content -LiteralPath $antigravitySnapshot -Raw | ConvertFrom-Json).gemini.fiveHour.usedPercent
+    if ($antigravityObserved -eq 43) {
+        Write-Output "OBSERVED: signed v1.11.3 $Arch Antigravity helper wrote under an exclusively opened old-root directory; exit $antigravityExit"
+    } else {
+        Write-Output "OBSERVED: signed v1.11.3 $Arch Antigravity helper did not persist the synthetic value under an exclusively opened old-root directory; exit $antigravityExit"
+    }
     # Confirm the same writer and destination remain functional after release.
     '{"rate_limits":{"five_hour":{"used_percentage":42}}}' | & $helper statusline | Out-Null
     if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json).fiveHour.usedPercent -ne 42) {
         throw 'Historical writer did not recover after directory handle release.'
     }
     Write-Output "PASS: signed v1.11.3 $Arch helper wrote after directory handle release"
+    '{"rate_limits":{"gemini-5h":{"used_percentage":44}}}' | & $antigravityHelper statusline | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath $antigravitySnapshot -Raw | ConvertFrom-Json).gemini.fiveHour.usedPercent -ne 44) {
+        throw 'Historical Antigravity writer did not recover after directory handle release.'
+    }
+    Write-Output "PASS: signed v1.11.3 $Arch Antigravity helper wrote after directory handle release"
+    & node (Join-Path $PSScriptRoot 'Test-PublishedDshWriter.mjs') (Join-Path $dshExtract 'package')
+    if ($LASTEXITCODE -ne 0) { throw 'Historical DSH companion did not recover after directory handle release.' }
+    Write-Output "PASS: historical $Arch DSH companion wrote after directory handle release"
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
