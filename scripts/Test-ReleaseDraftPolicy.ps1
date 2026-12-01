@@ -22,6 +22,11 @@ try {
     Must-Fail { Get-DraftAssetsToUpload $release 'v1.2.3' $files } 'a different digest'
     $release.assets[0].digest = $null
     Must-Fail { Get-DraftAssetsToUpload $release 'v1.2.3' $files } 'a missing digest'
+    $release.assets = @([pscustomobject]@{ name = 'FIRST.zip'; digest = $digest })
+    Must-Fail { Get-DraftAssetsToUpload $release 'v1.2.3' $files } 'an asset whose name differs only by case'
+    $release.assets = @([pscustomobject]@{ name = 'first.zip'; digest = $digest },
+                        [pscustomobject]@{ name = 'FIRST.zip'; digest = $digest })
+    Must-Fail { Get-DraftAssetsToUpload $release 'v1.2.3' $files } 'a case-variant extra asset'
     $release.assets = @([pscustomobject]@{ name = 'unexpected'; digest = $digest })
     Must-Fail { Get-DraftAssetsToUpload $release 'v1.2.3' $files } 'an unexpected asset'
     $release.assets = @()

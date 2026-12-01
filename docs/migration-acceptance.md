@@ -1,5 +1,7 @@
 # QuotaMaestro 升级验收矩阵
 
+> **当前状态（2026-12-01）：本页的 1.11.2 / 1.11.3 候选、草稿及放行顺序是历史记录，不是待执行的发布步骤。** 两个版本现均已公开：旧仓库 [v1.11.2](https://github.com/SeptYagu/codex-usage-overlay/releases/tag/v1.11.2) 和新仓库 [v1.11.3](https://github.com/SeptYagu/quota-maestro/releases/tag/v1.11.3) 分别为其仓库的最新正式 Release。后续迁移版 M 及必要时的修复版 M′ 必须重新确认两条实际发现路径、版本顺序和资产；不得重用这两个已公开版本或按本页历史顺序直接发布。完整要求以[迁移方案](full-product-migration-plan.md)为准。用户已要求跳过不可用的隔离环境测试；原生安装、升级和重启项目仍未验证，不得按通过处理。
+
 ## 旧公开版样本（2026-11-29）
 
 | 用途 | 版本与源码提交 | 发布时间（UTC） | 实际发布的 Windows 架构 | 发布清单 | 校验文件 |
@@ -15,9 +17,9 @@
 - 用 Windows Installer 只读打开上述七份 MSI：产品名均为 `codex-usage-overlay`，UpgradeCode 均为 `{11409595-8169-536D-B99D-59B7831A5755}`。产品版本分别为 `1.10.0`、`1.10.1`、`1.11.0.2`、`1.11.1`。七个便携 ZIP 均包含 `CodexUsageOverlay.exe`、`CodexUsageUpdater.exe`、`claude-usage-bridge.exe`、`antigravity-usage-bridge.exe`、`README.md`、`README.en.md`，且各 EXE 的 PE machine 与下载架构一致。
 - 旧公开仓库的迁移基线 `6fc21e8` 与新仓库样本矩阵提交 `f0b7868` 的 x64、ARM64 Windows CI 均成功。新仓库基线 `9510086` 的运行被后续提交取代而取消。 [旧仓库 Windows CI](https://github.com/SeptYagu/codex-usage-overlay/actions/runs/46322548718) · [新仓库 Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46325121335)
 
-## 两跳安装验收
+## 历史两跳安装验收
 
-计划版本为 `1.11.2`（旧仓库稳定桥接）→ `1.11.3`（新仓库首发）。复测时重新解析两个已发布清单，并以源码应用版本和 MSI 实际 `ProductVersion` 验证排序。下表每行需独立回放正式和预览检查。真实安装及每次重启结果保存在该行对应的验收记录中。
+当时的计划版本为 `1.11.2`（旧仓库稳定桥接）→ `1.11.3`（新仓库首发），现在均已公开。复测时重新解析两个已发布清单，并以源码应用版本和 MSI 实际 `ProductVersion` 验证排序。下表每行需独立回放正式和预览检查。真实安装及每次重启结果保存在该行对应的验收记录中；这些历史样本不能替代未来 M / M′ 的验收。
 
 | 用例 | 形态 | 最新正式旧样本 | 预览旧样本 | 跳版起点 | 目标版本 | 预期 | 产物／模拟／原生实测 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -60,7 +62,9 @@
 
 本机 x64 通过前端构建、234 个前端测试、469 个 Rust 测试（5 个保持忽略）、16 个 DSH 适配层测试、Claude 续期子进程回归及 Windows 打包回归夹具。品牌提交 `e50b777` 的 x64、ARM64 Windows CI 通过。 [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46325768546)
 
-## 桥接构建与放行顺序
+## 历史桥接构建与放行顺序
+
+以下记录当时的构建和发布设想；草稿与入口状态已变化，不得作为当前发布指令。
 
 | 发布 | 发布仓库 | 应用版本 | 应用稳定和预览的检查仓库 | 清单内包的下载仓库 |
 | --- | --- | --- | --- | --- |

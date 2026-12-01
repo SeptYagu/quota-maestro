@@ -10,15 +10,17 @@ function Get-DraftAssetsToUpload {
     param($Release, [string]$Tag, [System.IO.FileInfo[]]$Files)
     Assert-ReleaseDraft $Release $Tag
     if (-not $Files -or $Files.Count -lt 2) { throw 'Release assets are missing.' }
-    $existing = @{}
+    # GitHub asset names and download URLs are case-sensitive. PowerShell's
+    # default hashtable is not, and would treat FIRST.zip as first.zip even
+    # though the manifest points at only one of those names.
+    $existing = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($asset in @($Release.assets)) {
         if (-not $asset.name -or $existing.ContainsKey($asset.name)) { throw 'Duplicate or unnamed remote asset.' }
         $existing[$asset.name] = $asset
     }
-    $local = @{}
+    $local = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($file in $Files) {
-        if ($local.ContainsKey($file.Name)) { throw 'Duplicate local asset name.' }
-        $local[$file.Name] = $true
+        if (-not $local.Add($file.Name)) { throw 'Duplicate local asset name.' }
         if ($existing.ContainsKey($file.Name)) {
             $digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($existing[$file.Name].digest -cne $digest) {
@@ -29,7 +31,7 @@ function Get-DraftAssetsToUpload {
         }
     }
     foreach ($name in $existing.Keys) {
-        if (-not $local.ContainsKey($name)) { throw "Unexpected remote asset: $name" }
+        if (-not $local.Contains($name)) { throw "Unexpected remote asset: $name" }
     }
 }
 
