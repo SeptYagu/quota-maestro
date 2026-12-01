@@ -14,6 +14,7 @@ pub mod journal_log;
 pub mod leaf_guard;
 #[cfg(windows)]
 mod private_acl;
+pub mod recovery;
 #[cfg(windows)]
 pub mod stage_file;
 #[cfg(windows)]
@@ -24,6 +25,8 @@ pub mod user_context;
 pub enum Record {
     /// Absence is usable only when a complete search proves no prior record.
     Absent,
+    /// A validated discovered journal exists, before a recorded staging phase.
+    Discovered,
     LegacyAuthoritative,
     /// A validated staged or prepared transaction has not published a new root.
     PreCommit,
@@ -110,6 +113,25 @@ pub fn decide(evidence: Evidence) -> Decision {
         Absent if evidence.old_root_exists && evidence.legacy_writing_safe => PrepareLegacyFallback,
         Absent if !evidence.old_root_exists && evidence.migration_barrier_held => InitializeFresh,
         Absent => Stop,
+        Discovered if !origin_matches_root || evidence.new_root_exists => Stop,
+        Discovered
+            if evidence.staging_exists
+                && evidence.staging_owned
+                && evidence.migration_barrier_held =>
+        {
+            RecoverPreCommit
+        }
+        Discovered if evidence.staging_exists => Stop,
+        Discovered if evidence.old_root_exists && evidence.migration_barrier_held => {
+            StageFromLegacy
+        }
+        Discovered if evidence.old_root_exists && evidence.legacy_writing_safe => {
+            PrepareLegacyFallback
+        }
+        Discovered if !evidence.old_root_exists && evidence.migration_barrier_held => {
+            InitializeFresh
+        }
+        Discovered => Stop,
         LegacyAuthoritative
             if evidence.origin != Some(journal::Origin::Legacy)
                 || !evidence.old_root_exists

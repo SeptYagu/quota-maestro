@@ -216,6 +216,13 @@ impl<'a> JournalLog<'a> {
         }
     }
 
+    /// Recheck the leased file against the bytes last recovered or flushed.
+    /// This cannot detect replay of a complete older log before it was opened.
+    pub(crate) fn validated_current(&mut self) -> Result<&Journal, LogError> {
+        self.check_unchanged()?;
+        Ok(&self.current)
+    }
+
     fn check_unchanged(&mut self) -> Result<(), LogError> {
         if self.poisoned {
             return Err(LogError::Poisoned);
@@ -448,6 +455,137 @@ mod tests {
         }
     }
 
+    fn observed_legacy() -> crate::recovery::RecoveryObservation {
+        crate::recovery::RecoveryObservation {
+            user_identity_verified: true,
+            history_complete_and_current: true,
+            legacy_fallback_details_verified: false,
+            roots_checked: true,
+            old_root_exists: true,
+            new_root_exists: false,
+            staging_exists: false,
+            staging_owned: false,
+            old_root_unchanged_since_switch: true,
+            migration_barrier_held: true,
+            migration_barrier_generation: 1,
+            legacy_writing_safe: true,
+        }
+    }
+
+    #[test]
+    fn recovered_log_phase_drives_conservative_recovery() {
+        use crate::{recovery::decide_recovered, Decision};
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([31; 32]);
+        let first = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        drop(JournalLog::initialize_unchecked(file, &user, first).unwrap());
+        let mut log = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        assert_eq!(
+            decide_recovered(&mut log, &user, observed_legacy()),
+            Decision::StageFromLegacy
+        );
+        let mut observation = observed_legacy();
+        observation.staging_exists = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::Stop
+        );
+        let mut observation = observed_legacy();
+        observation.staging_exists = true;
+        observation.staging_owned = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::RecoverPreCommit
+        );
+        log.advance(Phase::Staged).unwrap();
+        log.advance(Phase::Prepared).unwrap();
+        drop(log);
+        let mut log = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        let mut observation = observed_legacy();
+        observation.staging_exists = true;
+        observation.staging_owned = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::RecoverPreCommit
+        );
+        let mut observation = observed_legacy();
+        observation.new_root_exists = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::Stop
+        );
+        log.advance(Phase::Committed).unwrap();
+        drop(log);
+        let mut log = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        let mut observation = observed_legacy();
+        observation.new_root_exists = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::RecoverBeforeWrite
+        );
+        log.advance(Phase::WritePossible).unwrap();
+        drop(log);
+        let mut log = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        let mut observation = observed_legacy();
+        observation.new_root_exists = true;
+        observation.migration_barrier_held = false;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::Stop
+        );
+        let mut observation = observed_legacy();
+        observation.new_root_exists = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::ResumeNew
+        );
+    }
+
+    #[test]
+    fn recovery_refuses_unverified_history_wrong_user_and_changed_log() {
+        use crate::{recovery::decide_recovered, Decision};
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([32; 32]);
+        let other = UserContext::for_test([33; 32]);
+        let first = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let mut log = JournalLog::initialize_unchecked(file, &user, first).unwrap();
+        log.advance(Phase::LegacyAuthoritative).unwrap();
+        drop(log);
+        let mut log = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        assert_eq!(
+            decide_recovered(&mut log, &user, observed_legacy()),
+            Decision::Stop
+        );
+        let mut observation = observed_legacy();
+        observation.legacy_fallback_details_verified = true;
+        observation.migration_barrier_held = false;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::ContinueLegacy
+        );
+        let mut observation = observed_legacy();
+        observation.legacy_fallback_details_verified = true;
+        observation.history_complete_and_current = false;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::Stop
+        );
+        let mut observation = observed_legacy();
+        observation.legacy_fallback_details_verified = true;
+        assert_eq!(
+            decide_recovered(&mut log, &other, observation),
+            Decision::Stop
+        );
+        fs::write(&fixture.0, b"changed").unwrap();
+        let mut observation = observed_legacy();
+        observation.legacy_fallback_details_verified = true;
+        assert_eq!(
+            decide_recovered(&mut log, &user, observation),
+            Decision::Stop
+        );
+        assert_eq!(log.current(), Err(LogError::Poisoned));
+    }
+
     #[test]
     fn write_gate_uses_flushed_file_marker_and_rejects_a_failed_marker_write() {
         let (fixture, file) = Fixture::new();
@@ -558,9 +696,17 @@ mod tests {
         fs::write(&fixture.0, corrupted).unwrap();
         assert!(JournalLog::recover_unchecked(fixture.open(), &user).is_err());
         fs::write(&fixture.0, &prefix).unwrap();
-        let replay = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
+        let mut replay = JournalLog::recover_unchecked(fixture.open(), &user).unwrap();
         assert_eq!(replay.current().unwrap().phase(), Phase::Committed);
         // A complete earlier prefix is not proof that writes never occurred.
+        let mut observation = observed_legacy();
+        observation.old_root_exists = false;
+        observation.new_root_exists = true;
+        observation.history_complete_and_current = false;
+        assert_eq!(
+            crate::recovery::decide_recovered(&mut replay, &user, observation),
+            crate::Decision::Stop
+        );
     }
 
     #[test]
