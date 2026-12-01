@@ -70,4 +70,25 @@ try {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }
+# The MSI is installed only after signature verification on this disposable
+# runner. The custom directory has no old default-path marker.
+$installDir = Join-Path $sampleRoot 'Custom MSI Install'
+$msiLog = Join-Path $sampleRoot 'msi-install.log'
+$msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
+$install = Start-Process -FilePath $msiexec -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+    '/i', ('"' + $msiPath + '"'), '/qn', '/norestart',
+    ('INSTALLDIR="' + $installDir + '"'), '/l*v', ('"' + $msiLog + '"')
+)
+if ($install.ExitCode -ne 0) { throw "Historical MSI custom installation failed with exit code $($install.ExitCode)." }
+$installedExe = Join-Path $installDir 'codex-usage-overlay.exe'
+if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { throw 'MSI did not install its app into the requested custom directory.' }
+if (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe')) { throw 'The custom MSI directory unexpectedly contains an NSIS uninstaller.' }
+$oldPath = $installedExe.ToLowerInvariant()
+if ($oldPath.Contains('\appdata\local\programs\codex-usage-overlay') -or
+    $oldPath.Contains('\program files\codex-usage-overlay') -or
+    $oldPath.Contains('\program files (x86)\codex-usage-overlay')) {
+    throw 'The chosen test directory accidentally matches an old default installation path.'
+}
+Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
+
 # The disposable hosted runner owns all created data; do not touch local user profiles.
