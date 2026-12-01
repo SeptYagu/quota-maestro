@@ -58,17 +58,37 @@ pub enum LegacyRootError {
     Indeterminate,
 }
 
+// Inspect the named entry itself, rather than following a redirected directory.
+// This is still not an ancestor, owner or ACL check and cannot prevent races.
+fn ordinary_directory_or_missing(path: &Path) -> Result<(), LegacyRootError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(LegacyRootError::Indeterminate);
+                }
+            }
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(LegacyRootError::Indeterminate);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(LegacyRootError::Indeterminate),
+    }
+}
+
 pub fn check_legacy_root(legacy: &Path) -> Result<(), LegacyRootError> {
     let parent = legacy.parent().filter(|parent| parent.is_absolute())
         .ok_or(LegacyRootError::Indeterminate)?;
     if !legacy.is_absolute() || legacy.file_name().is_none() {
         return Err(LegacyRootError::Indeterminate);
     }
-    match fs::metadata(parent) {
-        Ok(metadata) if metadata.is_dir() => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        _ => return Err(LegacyRootError::Indeterminate),
-    }
+    ordinary_directory_or_missing(parent)?;
+    ordinary_directory_or_missing(legacy)?;
     match fs::symlink_metadata(parent.join("QuotaMaestro")) {
         Ok(_) => Err(LegacyRootError::NewRootPresent),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -563,6 +583,56 @@ fn git_bash() -> Option<PathBuf> {
 mod guarded_write_tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn non_directory_legacy_root_is_indeterminate() {
+        let base = std::env::temp_dir().join(format!("bridge-root-file-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        fs::write(&legacy, b"keep").unwrap();
+        assert_eq!(check_legacy_root(&legacy), Err(LegacyRootError::Indeterminate));
+        assert_eq!(fs::read(&legacy).unwrap(), b"keep");
+        fs::remove_file(legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_at_legacy_root_or_parent_is_rejected_and_target_preserved() {
+        // Node is already a project build dependency; its Windows junction
+        // creation does not require symlink developer mode or elevation.
+        let base = std::env::temp_dir().join(format!("bridge-root-junction-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let target = base.join("external");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), b"keep").unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        let junction = |link: &Path| {
+            let status = Command::new("node")
+                .args(["-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"])
+                .arg(&target).arg(link).status().unwrap();
+            assert!(status.success());
+        };
+        junction(&legacy);
+        let guard = LegacyWriteGuard::new(legacy.clone());
+        assert_eq!(guard.check(), Err(LegacyRootError::Indeterminate));
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
+        fs::remove_dir(&legacy).unwrap();
+        fs::create_dir(&legacy).unwrap();
+        assert!(guard.check().is_err());
+        fs::remove_dir(&legacy).unwrap();
+
+        let parent_link = base.join("redirected-parent");
+        junction(&parent_link);
+        assert_eq!(check_legacy_root(&parent_link.join("CodexUsageOverlay")), Err(LegacyRootError::Indeterminate));
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
+        fs::remove_dir(parent_link).unwrap();
+        fs::remove_file(target.join("keep")).unwrap();
+        fs::remove_dir(target).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
 
     #[test]
     fn conflicts_at_each_write_boundary_preserve_old_file_and_temporary_data() {

@@ -470,7 +470,7 @@ fn abort_root_startup(error: agent_bridge::LegacyRootError) -> ! {
     unsafe {
         use windows::{core::w, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
         let _ = MessageBoxW(None,
-            w!("QuotaMaestro could not safely choose its data directory. The new directory may already exist or its state could not be checked. The app did not start. Keep both CodexUsageOverlay and QuotaMaestro folders, including backups; do not merge or overwrite them. Close other app copies and seek recovery help.\n\n无法安全确定数据目录：新目录可能已存在，或无法检查其状态。程序未启动。请保留 CodexUsageOverlay 和 QuotaMaestro 两个目录及备份，不要合并或覆盖；关闭其他程序副本并寻求恢复帮助。"),
+            w!("QuotaMaestro could not safely choose its data directory. The new directory may already exist, a data path may be redirected, or its state could not be checked. The app did not start. Keep both CodexUsageOverlay and QuotaMaestro folders, including backups; do not merge or overwrite them. Close other app copies and seek recovery help.\n\n无法安全确定数据目录：新目录可能已存在、数据路径可能被重定向，或无法检查其状态。程序未启动。请保留 CodexUsageOverlay 和 QuotaMaestro 两个目录及备份，不要合并或覆盖；关闭其他程序副本并寻求恢复帮助。"),
             w!("QuotaMaestro data / 数据"), MB_OK | MB_ICONERROR);
     }
     std::process::exit(1);

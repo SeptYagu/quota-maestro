@@ -128,3 +128,38 @@ fn helpers_keep_normal_legacy_behavior_when_new_root_is_absent() {
     fixture.assert_preserved();
     fixture.cleanup();
 }
+
+#[cfg(windows)]
+#[test]
+fn helpers_do_not_write_through_a_redirected_legacy_root() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.new.join("keep")).unwrap();
+    fs::remove_dir(&fixture.new).unwrap();
+    fs::remove_file(fixture.legacy.join("keep")).unwrap();
+    fs::remove_dir(&fixture.legacy).unwrap();
+    let target = fixture.base.join("external");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), b"external fixture").unwrap();
+    let status = Command::new("node")
+        .args(["-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"])
+        .arg(&target).arg(&fixture.legacy).status().unwrap();
+    assert!(status.success());
+
+    let claude = fixture.run(env!("CARGO_BIN_EXE_claude-usage-bridge"), &["statusline"],
+        br#"{"rate_limits":{"five_hour":{"used_percentage":23}}}"#);
+    assert!(String::from_utf8_lossy(&claude.stdout).contains("recovery"));
+    let antigravity = fixture.run(env!("CARGO_BIN_EXE_antigravity-usage-bridge"), &["statusline"],
+        br#"{"rate_limits":{"gemini-5h":{"used_percentage":24}}}"#);
+    assert!(String::from_utf8_lossy(&antigravity.stderr).contains("recovery"));
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"external fixture");
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+
+    fs::remove_dir(&fixture.legacy).unwrap();
+    fs::remove_file(target.join("keep")).unwrap();
+    fs::remove_dir(target).unwrap();
+    fs::create_dir(&fixture.legacy).unwrap();
+    fs::write(fixture.legacy.join("keep"), b"legacy fixture").unwrap();
+    fs::create_dir(&fixture.new).unwrap();
+    fs::write(fixture.new.join("keep"), b"new fixture").unwrap();
+    fixture.cleanup();
+}
