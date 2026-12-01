@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -111,6 +111,10 @@ impl LegacyWriteGuard {
 
     pub fn claim_warning(&self) -> bool {
         self.blocked.load(Ordering::Acquire) && !self.warning_claimed.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn check_write(&self) -> std::io::Result<()> {
+        self.check().map_err(|_| std::io::Error::other("Data location requires recovery; writes are paused"))
     }
 }
 
@@ -233,6 +237,39 @@ pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// Rechecks the process-local conflict guard around each write boundary.
+/// This cannot exclude older processes or prevent a change after a check.
+/// Failed or interrupted temporary files are retained, never overwritten.
+pub fn write_json_atomic_guarded(path: &Path, value: &impl Serialize, guard: &LegacyWriteGuard) -> std::io::Result<()> {
+    write_json_atomic_checked(path, value, || guard.check_write())
+}
+
+fn write_json_atomic_checked(path: &Path, value: &impl Serialize, mut check: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::Write;
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let data = serde_json::to_vec_pretty(value)?;
+    check()?;
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    check()?;
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{sequence}", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    check()?;
+    file.write_all(&data)?;
+    drop(file);
+    check()?;
+    fs::rename(&tmp, path)
+}
+
+pub fn record_block_guarded(dir: &Path, guard_state_file: &str, now: i64, guard: &LegacyWriteGuard) -> std::io::Result<()> {
+    guard.check_write()?;
+    let path = dir.join(guard_state_file);
+    let mut state: GuardState = read_json(&path).unwrap_or_default();
+    state.blocked_count = state.blocked_count.saturating_add(1);
+    state.last_blocked_at = Some(now);
+    write_json_atomic_guarded(&path, &state, guard)
 }
 
 pub fn record_block(dir: &Path, guard_state_file: &str, now: i64) {
@@ -520,4 +557,64 @@ fn git_bash() -> Option<PathBuf> {
                 }),
         )
         .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod guarded_write_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn conflicts_at_each_write_boundary_preserve_old_file_and_temporary_data() {
+        for conflict_at in 1..=4 {
+            let base = std::env::temp_dir().join(format!("bridge-write-conflict-{}-{}-{}", std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(), conflict_at));
+            fs::create_dir(&base).unwrap();
+            let legacy = base.join("CodexUsageOverlay");
+            let target = base.join("QuotaMaestro");
+            fs::create_dir(&legacy).unwrap();
+            let path = legacy.join("state.json");
+            fs::write(&path, b"old state").unwrap();
+            let guard = LegacyWriteGuard::new(legacy.clone());
+            let mut count = 0;
+            let result = write_json_atomic_checked(&path, &serde_json::json!({"test": 1}), || {
+                count += 1;
+                if count == conflict_at { fs::create_dir(&target)?; }
+                guard.check_write()
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"old state");
+            let temporary: Vec<_> = fs::read_dir(&legacy).unwrap().map(|entry| entry.unwrap().path())
+                .filter(|entry| entry != &path).collect();
+            assert_eq!(temporary.len(), if conflict_at >= 3 { 1 } else { 0 });
+            if conflict_at == 3 { assert!(fs::read(&temporary[0]).unwrap().is_empty()); }
+            if conflict_at == 4 { assert!(fs::read_to_string(&temporary[0]).unwrap().contains("\"test\"")); }
+            fs::remove_dir(&target).unwrap();
+            assert!(write_json_atomic_guarded(&path, &serde_json::json!({"test": 2}), &guard).is_err());
+            for file in temporary {
+                assert!(file.file_name().unwrap().to_string_lossy().starts_with(&format!("state.json.tmp-{}-", std::process::id())));
+                fs::remove_file(file).unwrap();
+            }
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(legacy).unwrap();
+            fs::remove_dir(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn guarded_write_replaces_existing_file_when_roots_are_unambiguous() {
+        let base = std::env::temp_dir().join(format!("bridge-write-ok-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        fs::create_dir(&legacy).unwrap();
+        let path = legacy.join("state.json");
+        fs::write(&path, b"old state").unwrap();
+        let guard = LegacyWriteGuard::new(legacy.clone());
+        write_json_atomic_guarded(&path, &serde_json::json!({"test": 1}), &guard).unwrap();
+        assert_eq!(read_json::<serde_json::Value>(&path).unwrap()["test"], 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
 }

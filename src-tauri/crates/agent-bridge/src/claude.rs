@@ -348,14 +348,16 @@ mod tests {
 
     #[test]
     fn atomic_writes_round_trip_through_the_reader() {
-        let dir = std::env::temp_dir().join(format!("claude-core-snapshot-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("claude-core-snapshot-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
         let snapshot = parse_statusline(&input(10.0, json!(NOW + 60), 20.0, json!(NOW + 600)), NOW).unwrap();
         write_json_atomic(&dir.join(SNAPSHOT_FILE), &snapshot).unwrap();
         assert_eq!(read_snapshot(&dir), Some(snapshot));
         fs::write(dir.join(SNAPSHOT_FILE), "{ broken").unwrap();
         assert_eq!(read_snapshot(&dir), None);
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_file(dir.join(SNAPSHOT_FILE)).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

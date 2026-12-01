@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{fs, io, path::Path};
 
 use super::valid_uuid;
-use crate::{read_json, write_json_atomic};
+use crate::{read_json, write_json_atomic, write_json_atomic_guarded, LegacyWriteGuard};
 
 const DIRECTORY: &str = "claude-cache-observations";
 const RECENT_SECS: i64 = 2 * 60 * 60;
@@ -113,14 +113,42 @@ pub fn record(
     account_id: Option<String>,
     now: i64,
 ) -> io::Result<()> {
+    record_inner(runtime, input, account_id, now, None)
+}
+
+pub fn record_guarded(
+    runtime: &Path,
+    input: &Value,
+    account_id: Option<String>,
+    now: i64,
+    guard: &LegacyWriteGuard,
+) -> io::Result<()> {
+    record_inner(runtime, input, account_id, now, Some(guard))
+}
+
+fn record_inner(
+    runtime: &Path,
+    input: &Value,
+    account_id: Option<String>,
+    now: i64,
+    guard: Option<&LegacyWriteGuard>,
+) -> io::Result<()> {
     let Some(sample) = parse(input, account_id, now) else {
         return Ok(());
     };
     let directory = runtime.join(DIRECTORY);
     let path = directory.join(format!("{}.json", sample.session_id));
-    write_json_atomic(&path, &sample)?;
+    if let Some(guard) = guard {
+        write_json_atomic_guarded(&path, &sample, guard)?;
+    } else {
+        write_json_atomic(&path, &sample)?;
+    }
+    retire_old_observations(&directory, guard)
+}
+
+fn retire_old_observations(directory: &Path, guard: Option<&LegacyWriteGuard>) -> io::Result<()> {
     // Retire old session files without touching any other bridge data.
-    if let Ok(entries) = fs::read_dir(&directory) {
+    if let Ok(entries) = fs::read_dir(directory) {
         for entry in entries.flatten() {
             if observation_file(&entry).is_some()
                 && entry
@@ -130,6 +158,7 @@ pub fn record(
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age.as_secs() > RETAIN_SECS)
             {
+                if let Some(guard) = guard { guard.check_write()?; }
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -244,8 +273,9 @@ mod tests {
 
     #[test]
     fn replays_separate_sessions_through_expiry_disappearance_and_account_switch() {
-        let runtime =
-            std::env::temp_dir().join(format!("claude-cache-replay-{}", std::process::id()));
+        let runtime = std::env::temp_dir().join(format!("claude-cache-replay-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&runtime).unwrap();
         record(
             &runtime,
             &fixture(A, "5m", NOW + 300),
@@ -278,6 +308,38 @@ mod tests {
         assert!(recent(&runtime, Some("second"), NOW + 302 + RECENT_SECS + 1).is_empty());
         let raw = fs::read_to_string(runtime.join(DIRECTORY).join(format!("{A}.json"))).unwrap();
         assert!(!raw.contains("Two sessions") && !raw.contains("unneeded path"));
-        fs::remove_dir_all(runtime).unwrap();
+        fs::remove_file(runtime.join(DIRECTORY).join(format!("{A}.json"))).unwrap();
+        fs::remove_file(runtime.join(DIRECTORY).join(format!("{B}.json"))).unwrap();
+        fs::remove_dir(runtime.join(DIRECTORY)).unwrap();
+        fs::remove_dir(runtime).unwrap();
+    }
+
+    #[test]
+    fn guarded_record_keeps_old_observations_when_conflict_is_detected() {
+        let base = std::env::temp_dir().join(format!("claude-cache-conflict-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let runtime = base.join("CodexUsageOverlay");
+        let target = base.join("QuotaMaestro");
+        fs::create_dir(&runtime).unwrap();
+        fs::create_dir(runtime.join(DIRECTORY)).unwrap();
+        let old = runtime.join(DIRECTORY).join(format!("{A}.json"));
+        fs::write(&old, b"old observation").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(RETAIN_SECS + 60))).unwrap();
+        drop(file);
+        let guard = LegacyWriteGuard::new(runtime.clone());
+        assert!(guard.check().is_ok());
+        fs::create_dir(&target).unwrap();
+        assert!(record_guarded(&runtime, &fixture(B, "1h", NOW + 3600), None, NOW, &guard).is_err());
+        assert!(retire_old_observations(&runtime.join(DIRECTORY), Some(&guard)).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"old observation");
+        assert!(!runtime.join(DIRECTORY).join(format!("{B}.json")).exists());
+        fs::remove_dir(target).unwrap();
+        assert!(guard.check().is_err());
+        fs::remove_file(old).unwrap();
+        fs::remove_dir(runtime.join(DIRECTORY)).unwrap();
+        fs::remove_dir(runtime).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }
