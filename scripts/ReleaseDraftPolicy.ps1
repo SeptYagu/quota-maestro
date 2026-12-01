@@ -44,3 +44,32 @@ function Get-GitHubReleaseDraft {
     Assert-ReleaseDraft $release $Tag
     return $release
 }
+
+function Assert-ReleaseProvenance {
+    param([string]$Tag, [string]$Version, [string]$Commit, $Runs)
+    if ($Tag -cne "v$Version" -or $Commit -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'Release tag, application version, or source commit is invalid.'
+    }
+    $valid = @($Runs | Where-Object {
+        $_.head_sha -ceq $Commit -and $_.head_branch -ceq 'main' -and
+        $_.event -ceq 'push' -and $_.status -ceq 'completed' -and $_.conclusion -ceq 'success'
+    })
+    if ($valid.Count -eq 0) { throw 'No successful main-branch CI run matches the source commit.' }
+}
+
+function Get-ReleaseSourceCommit {
+    param([string]$Repository, [string]$Tag)
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$') {
+        throw 'Invalid repository or tag.'
+    }
+    $commit = (& git rev-parse "refs/tags/$Tag^{commit}").Trim().ToLowerInvariant()
+    if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Could not resolve release tag to a commit.' }
+    $head = (& git rev-parse 'HEAD^{commit}').Trim().ToLowerInvariant()
+    if ($LASTEXITCODE -ne 0 -or $head -cne $commit) { throw 'Checked-out source differs from the release tag.' }
+    $version = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+    $json = & gh api --method GET "repos/$Repository/actions/workflows/ci.yml/runs" -f "head_sha=$commit" -f 'per_page=100'
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to check source CI provenance.' }
+    $result = $json | ConvertFrom-Json
+    Assert-ReleaseProvenance -Tag $Tag -Version $version -Commit $commit -Runs $result.workflow_runs
+    return $commit
+}

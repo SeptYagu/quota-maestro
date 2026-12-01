@@ -30,10 +30,35 @@ try {
     $release.isDraft = $true
     Must-Fail { Get-DraftAssetsToUpload $release 'v9.9.9' $files } 'a different tag'
     Must-Fail { Get-DraftAssetsToUpload $null 'v1.2.3' $files } 'a missing release'
+    $commit = 'a' * 40
+    $run = [pscustomobject]@{ head_sha = $commit; head_branch = 'main'; event = 'push'; status = 'completed'; conclusion = 'success' }
+    Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run)
+    Must-Fail { Assert-ReleaseProvenance 'v1.2.4' '1.2.3' $commit @($run) } 'a tag/version mismatch'
+    Must-Fail { Assert-ReleaseProvenance 'v1.2.3' '1.2.3' ('b' * 40) @($run) } 'another source commit'
+    $run.conclusion = 'failure'
+    Must-Fail { Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run) } 'failed CI'
+    $run.conclusion = 'success'; $run.event = 'pull_request'
+    Must-Fail { Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run) } 'PR-only CI'
+    $run.event = 'push'; $run.head_branch = 'other'
+    Must-Fail { Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run) } 'another branch'
+
     # Exercise the upload script with a fake GitHub CLI, without network access.
     $global:releaseFixture = [pscustomobject]@{ tagName = 'v1.2.3'; isDraft = $true; assets = @() }
     $global:releaseUploadCalls = 0
+    $global:fixtureCommit = 'a' * 40
+    $global:fixtureHead = $global:fixtureCommit
+    function git {
+        if ($args[0] -cne 'rev-parse') { throw 'Unexpected git command.' }
+        $global:LASTEXITCODE = 0
+        if ($args[1] -ceq 'HEAD^{commit}') { return $global:fixtureHead }
+        return $global:fixtureCommit
+    }
     function gh {
+        if ($args[0] -ceq 'api') {
+            if ($args -cnotcontains "head_sha=$global:fixtureCommit") { throw 'CI query did not bind the commit.' }
+            $global:LASTEXITCODE = 0
+            return (@{ workflow_runs = @(@{ head_sha = $global:fixtureCommit; head_branch = 'main'; event = 'push'; status = 'completed'; conclusion = 'success' }) } | ConvertTo-Json -Depth 5 -Compress)
+        }
         if ($args[0] -cne 'release') { throw 'Unexpected gh command.' }
         if ($args[1] -ceq 'view') {
             $global:LASTEXITCODE = 0
@@ -50,6 +75,12 @@ try {
         }
         throw 'Unexpected gh operation.'
     }
+    $version = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+    $resolved = Get-ReleaseSourceCommit -Repository 'test/repo' -Tag "v$version"
+    if ($resolved -cne $global:fixtureCommit) { throw 'Preflight did not return the verified commit.' }
+    $global:fixtureHead = 'b' * 40
+    Must-Fail { Get-ReleaseSourceCommit -Repository 'test/repo' -Tag "v$version" } 'a checkout different from the tag'
+    $global:fixtureHead = $global:fixtureCommit
     & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot | Out-Null
     if ($global:releaseUploadCalls -ne 2) { throw 'Expected two asset uploads.' }
     & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot | Out-Null
@@ -60,7 +91,7 @@ try {
     $global:releaseFixture.isDraft = $false
     Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot } 'a published upload'
     if ($global:releaseUploadCalls -ne 2) { throw 'Published release upload was attempted.' }
-    Write-Output 'PASS: draft, tag, digest, incomplete, conflicting and published upload policy'
+    Write-Output 'PASS: draft, tag, CI provenance, digest and upload policy'
 } finally {
     $absolute = [IO.Path]::GetFullPath($testRoot)
     $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
