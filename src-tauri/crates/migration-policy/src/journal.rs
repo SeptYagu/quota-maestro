@@ -9,7 +9,9 @@ use crate::user_context::UserContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: u32 = 1;
+// Version 1 did not bind the transaction to a fresh or legacy origin.
+// It is intentionally rejected rather than guessed during recovery.
+const SCHEMA_VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +26,13 @@ pub enum Phase {
     Verified,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Fresh,
+    Legacy,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Journal {
     data: JournalData,
@@ -36,6 +45,7 @@ struct JournalData {
     schema_version: u32,
     transaction_id: [u8; 16],
     user_binding: [u8; 32],
+    origin: Origin,
     sequence: u64,
     phase: Phase,
 }
@@ -44,6 +54,7 @@ impl std::fmt::Debug for Journal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Journal")
             .field("schema_version", &self.data.schema_version)
+            .field("origin", &self.data.origin)
             .field("sequence", &self.data.sequence)
             .field("phase", &self.data.phase)
             .finish_non_exhaustive()
@@ -68,11 +79,19 @@ pub enum JournalError {
 impl Journal {
     /// Bind to the verified process context; the caller must still confirm
     /// that this account is the intended interactive user.
-    pub fn new_for_user(user: &UserContext) -> Result<Self, JournalError> {
-        Self::new_bound(*uuid::Uuid::new_v4().as_bytes(), user.user_binding())
+    pub fn new_for_user(user: &UserContext, origin: Origin) -> Result<Self, JournalError> {
+        Self::new_bound(
+            *uuid::Uuid::new_v4().as_bytes(),
+            user.user_binding(),
+            origin,
+        )
     }
 
-    fn new_bound(transaction_id: [u8; 16], user_binding: [u8; 32]) -> Result<Self, JournalError> {
+    fn new_bound(
+        transaction_id: [u8; 16],
+        user_binding: [u8; 32],
+        origin: Origin,
+    ) -> Result<Self, JournalError> {
         if transaction_id == [0; 16] || user_binding == [0; 32] {
             return Err(JournalError::Invalid);
         }
@@ -81,6 +100,7 @@ impl Journal {
                 schema_version: SCHEMA_VERSION,
                 transaction_id,
                 user_binding,
+                origin,
                 sequence: 1,
                 phase: Phase::Discovered,
             },
@@ -89,6 +109,10 @@ impl Journal {
 
     pub fn phase(&self) -> Phase {
         self.data.phase
+    }
+
+    pub fn origin(&self) -> Origin {
+        self.data.origin
     }
 
     pub fn sequence(&self) -> u64 {
@@ -117,7 +141,7 @@ impl Journal {
                 | (Phase::Committed, Phase::WritePossible)
                 | (Phase::WritePossible, Phase::Verified)
         );
-        if !valid {
+        if !valid || (self.data.origin == Origin::Fresh && next == Phase::LegacyAuthoritative) {
             return Err(JournalError::InvalidTransition);
         }
         let sequence = self
@@ -173,7 +197,7 @@ impl Journal {
     fn validate(&self) -> Result<(), JournalError> {
         // Each successful transition increments the sequence once. The optional
         // legacy-authoritative step accounts for the two valid paths.
-        let reachable = match self.data.phase {
+        let legacy_reachable = match self.data.phase {
             Phase::Discovered => self.data.sequence == 1,
             Phase::LegacyAuthoritative => self.data.sequence == 2,
             Phase::Staged => matches!(self.data.sequence, 2 | 3),
@@ -181,6 +205,18 @@ impl Journal {
             Phase::Committed => matches!(self.data.sequence, 4 | 5),
             Phase::WritePossible => matches!(self.data.sequence, 5 | 6),
             Phase::Verified => matches!(self.data.sequence, 6 | 7),
+        };
+        let reachable = match self.data.origin {
+            Origin::Legacy => legacy_reachable,
+            Origin::Fresh => match self.data.phase {
+                Phase::Discovered => self.data.sequence == 1,
+                Phase::LegacyAuthoritative => false,
+                Phase::Staged => self.data.sequence == 2,
+                Phase::Prepared => self.data.sequence == 3,
+                Phase::Committed => self.data.sequence == 4,
+                Phase::WritePossible => self.data.sequence == 5,
+                Phase::Verified => self.data.sequence == 6,
+            },
         };
         if self.data.schema_version != SCHEMA_VERSION
             || self.data.transaction_id == [0; 16]
@@ -199,7 +235,7 @@ mod tests {
 
     #[test]
     fn round_trip_is_bound_to_the_expected_user() {
-        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         let bytes = record.encode().unwrap();
         assert_eq!(Journal::decode_bound(&bytes, [2; 32]).unwrap(), record);
         assert_eq!(
@@ -207,7 +243,7 @@ mod tests {
             Err(JournalError::WrongUser)
         );
         assert_eq!(
-            Journal::new_bound([0; 16], [2; 32]),
+            Journal::new_bound([0; 16], [2; 32], Origin::Legacy),
             Err(JournalError::Invalid)
         );
         let debug = format!("{record:?}");
@@ -217,7 +253,7 @@ mod tests {
 
     #[test]
     fn corruption_or_an_unsupported_record_is_not_accepted() {
-        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         let encoded = String::from_utf8(record.encode().unwrap()).unwrap();
         let tampered = encoded.replace("\"sequence\":1", "\"sequence\":2");
         assert_ne!(tampered, encoded);
@@ -231,7 +267,7 @@ mod tests {
 
     #[test]
     fn phases_cannot_skip_the_write_marker_or_return_to_legacy() {
-        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         assert_eq!(
             record.advance(Phase::Committed),
             Err(JournalError::InvalidTransition)
@@ -259,7 +295,7 @@ mod tests {
 
     #[test]
     fn an_old_valid_record_is_not_proof_against_replay() {
-        let old = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let old = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         let new = old.advance(Phase::Staged).unwrap();
         assert!(new.sequence() > old.sequence());
         // Detecting replacement by this older valid record needs separate,
@@ -272,7 +308,7 @@ mod tests {
 
     #[test]
     fn inconsistent_phase_and_sequence_are_rejected_even_with_valid_checksum() {
-        let base = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let base = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         for (phase, sequence) in [
             (Phase::Discovered, 2),
             (Phase::LegacyAuthoritative, 1),
@@ -303,7 +339,7 @@ mod tests {
 
     #[test]
     fn both_reachable_phase_sequences_round_trip() {
-        let first = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        let first = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
         for initial in [
             first.clone(),
             first.advance(Phase::LegacyAuthoritative).unwrap(),
@@ -323,5 +359,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fresh_origin_cannot_become_legacy_and_allows_only_its_own_sequence() {
+        let mut journal = Journal::new_bound([1; 16], [2; 32], Origin::Fresh).unwrap();
+        assert_eq!(
+            journal.advance(Phase::LegacyAuthoritative),
+            Err(JournalError::InvalidTransition)
+        );
+        for phase in [
+            Phase::Staged,
+            Phase::Prepared,
+            Phase::Committed,
+            Phase::WritePossible,
+            Phase::Verified,
+        ] {
+            journal = journal.advance(phase).unwrap();
+            let restored = Journal::decode_bound(&journal.encode().unwrap(), [2; 32]).unwrap();
+            assert_eq!(restored.origin(), Origin::Fresh);
+            assert_eq!(restored, journal);
+        }
+        let invalid = Journal {
+            data: JournalData {
+                sequence: 7,
+                ..journal.data.clone()
+            },
+        };
+        assert_eq!(invalid.encode(), Err(JournalError::Invalid));
+    }
+
+    #[test]
+    fn prior_schema_cannot_be_reinterpreted_as_a_fresh_transaction() {
+        let record = Journal::new_bound([1; 16], [2; 32], Origin::Fresh).unwrap();
+        let data = JournalData {
+            schema_version: 1,
+            ..record.data.clone()
+        };
+        let checksum = Sha256::digest(serde_json::to_vec(&data).unwrap()).into();
+        let encoded = serde_json::to_vec(&Envelope {
+            journal: data,
+            checksum,
+        })
+        .unwrap();
+        assert_eq!(
+            Journal::decode_bound(&encoded, [2; 32]),
+            Err(JournalError::Invalid)
+        );
+
+        #[derive(Serialize)]
+        struct VersionOne {
+            schema_version: u32,
+            transaction_id: [u8; 16],
+            user_binding: [u8; 32],
+            sequence: u64,
+            phase: Phase,
+        }
+        #[derive(Serialize)]
+        struct OldEnvelope {
+            journal: VersionOne,
+            checksum: [u8; 32],
+        }
+        let old = VersionOne {
+            schema_version: 1,
+            transaction_id: [1; 16],
+            user_binding: [2; 32],
+            sequence: 1,
+            phase: Phase::Discovered,
+        };
+        let checksum = Sha256::digest(serde_json::to_vec(&old).unwrap()).into();
+        let bytes = serde_json::to_vec(&OldEnvelope {
+            journal: old,
+            checksum,
+        })
+        .unwrap();
+        assert_eq!(
+            Journal::decode_bound(&bytes, [2; 32]),
+            Err(JournalError::Corrupt)
+        );
     }
 }

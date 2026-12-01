@@ -7,7 +7,7 @@
 
 use crate::{
     decide,
-    journal::{Journal, Phase},
+    journal::{Journal, Origin, Phase},
     user_context::UserContext,
     Decision, Evidence, Record,
 };
@@ -28,6 +28,7 @@ pub trait DurableWriteMarker {
 pub trait BarrierEvidence {
     fn is_held(&self) -> bool;
     fn generation(&self) -> u64;
+    /// For a fresh origin, revalidate that the old root is still absent.
     fn old_baseline_unchanged(&self) -> bool;
     /// Revalidate both the active identity and the intended interactive user.
     fn current_user_matches(&self, user_binding: [u8; 32]) -> bool;
@@ -46,6 +47,7 @@ pub struct GateEvidence<'a, B: BarrierEvidence> {
     generation: u64,
     transaction_id: [u8; 16],
     user_binding: [u8; 32],
+    origin: Origin,
 }
 
 impl<B: BarrierEvidence> GateEvidence<'_, B> {
@@ -53,6 +55,7 @@ impl<B: BarrierEvidence> GateEvidence<'_, B> {
     /// this check alone does not establish durability or prevent replay.
     pub fn valid_for(&self, journal: &Journal, user: &UserContext) -> bool {
         self.transaction_id == journal.transaction_id()
+            && self.origin == journal.origin()
             && matches!(journal.phase(), Phase::WritePossible | Phase::Verified)
             && self.user_binding == user.user_binding()
             && journal.belongs_to(user)
@@ -84,6 +87,7 @@ pub fn prepare_write_gate<'a, M: DurableWriteMarker, B: BarrierEvidence>(
             )
     );
     if !phase_matches
+        || evidence.origin != Some(journal.origin())
         || evidence.transaction_id != Some(journal.transaction_id())
         || !journal.belongs_to(user)
         || !recovery_complete
@@ -115,6 +119,7 @@ pub fn prepare_write_gate<'a, M: DurableWriteMarker, B: BarrierEvidence>(
         generation,
         transaction_id: journal.transaction_id(),
         user_binding: user.user_binding(),
+        origin: journal.origin(),
     })
 }
 
@@ -185,6 +190,7 @@ mod tests {
     fn committed(transaction_id: [u8; 16]) -> Evidence {
         Evidence {
             record: Record::NewCommittedBeforeWrite,
+            origin: Some(Origin::Legacy),
             transaction_id: Some(transaction_id),
             user_identity_verified: true,
             record_matches_user: true,
@@ -202,7 +208,7 @@ mod tests {
     }
 
     fn journal_for(user: &UserContext) -> Journal {
-        Journal::new_for_user(user)
+        Journal::new_for_user(user, Origin::Legacy)
             .unwrap()
             .advance(Phase::Staged)
             .unwrap()
@@ -210,6 +216,58 @@ mod tests {
             .unwrap()
             .advance(Phase::Committed)
             .unwrap()
+    }
+
+    #[test]
+    fn fresh_write_gate_requires_matching_origin_and_confirmed_old_root_absence() {
+        let held = Cell::new(true);
+        let generation = Cell::new(1);
+        let unchanged = Cell::new(true);
+        let identity_valid = Cell::new(true);
+        let barrier = Barrier {
+            held: &held,
+            generation: &generation,
+            unchanged: &unchanged,
+            identity_valid: &identity_valid,
+        };
+        let user = UserContext::for_test([2; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Fresh)
+            .unwrap()
+            .advance(Phase::Staged)
+            .unwrap()
+            .advance(Phase::Prepared)
+            .unwrap()
+            .advance(Phase::Committed)
+            .unwrap();
+        let mut marker = Marker {
+            expected_transaction: journal.transaction_id(),
+            expected_user: user.user_binding(),
+            calls: 0,
+            fail: false,
+            release_barrier: None,
+            change_generation: None,
+            invalidate_identity: None,
+        };
+        let fresh = Evidence {
+            origin: Some(Origin::Fresh),
+            old_root_exists: false,
+            ..committed(journal.transaction_id())
+        };
+        let wrong_origin = Evidence {
+            origin: Some(Origin::Legacy),
+            old_root_exists: true,
+            ..fresh
+        };
+        assert!(matches!(
+            prepare_write_gate(wrong_origin, true, &journal, &user, &mut marker, &barrier),
+            Err(GateError::Refused)
+        ));
+        assert_eq!(marker.calls, 0);
+        let gate = prepare_write_gate(fresh, true, &journal, &user, &mut marker, &barrier).unwrap();
+        let written = journal.advance(Phase::WritePossible).unwrap();
+        assert!(gate.valid_for(&written, &user));
+        unchanged.set(false);
+        assert!(!gate.valid_for(&written, &user));
     }
 
     #[test]
@@ -440,7 +498,7 @@ mod tests {
             ),
             Err(GateError::Refused)
         ));
-        let wrong_phase = Journal::new_for_user(&user)
+        let wrong_phase = Journal::new_for_user(&user, Origin::Legacy)
             .unwrap()
             .advance(Phase::Staged)
             .unwrap();

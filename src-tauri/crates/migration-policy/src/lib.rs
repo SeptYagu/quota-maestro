@@ -29,6 +29,9 @@ pub enum Record {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Evidence {
     pub record: Record,
+    /// A present, verified journal's origin. Callers must bind this to the
+    /// journal; this pure function cannot validate evidence by itself.
+    pub origin: Option<journal::Origin>,
     /// Transaction identified while collecting the evidence, if a record exists.
     pub transaction_id: Option<[u8; 16]>,
     /// The active user identity was obtained from a trusted token.
@@ -42,7 +45,7 @@ pub struct Evidence {
     pub staging_exists: bool,
     /// A pre-commit staging directory belongs to this transaction and user.
     pub staging_owned: bool,
-    /// The old-root baseline remains intact after a switch, when applicable.
+    /// The old-root baseline remains intact, or its absence remains proven for a fresh user.
     pub old_root_unchanged_since_switch: bool,
     /// An actually held, validated barrier covers all relevant old writers.
     pub migration_barrier_held: bool,
@@ -78,9 +81,17 @@ pub fn decide(evidence: Evidence) -> Decision {
         || (evidence.record != Absent && !evidence.record_matches_user)
         || (evidence.record != Absent && evidence.transaction_id.is_none_or(|id| id == [0; 16]))
         || (evidence.record == Absent && evidence.transaction_id.is_some())
+        || (evidence.record == Absent && evidence.origin.is_some())
+        || (evidence.record != Absent && evidence.origin.is_none())
     {
         return Stop;
     }
+
+    let origin_matches_root = match evidence.origin {
+        Some(journal::Origin::Fresh) => !evidence.old_root_exists,
+        Some(journal::Origin::Legacy) => evidence.old_root_exists,
+        None => false,
+    };
 
     match evidence.record {
         Absent if !evidence.record_absence_proven => Stop,
@@ -91,7 +102,10 @@ pub fn decide(evidence: Evidence) -> Decision {
         Absent if !evidence.old_root_exists && evidence.migration_barrier_held => InitializeFresh,
         Absent => Stop,
         LegacyAuthoritative
-            if !evidence.old_root_exists || evidence.new_root_exists || evidence.staging_exists =>
+            if evidence.origin != Some(journal::Origin::Legacy)
+                || !evidence.old_root_exists
+                || evidence.new_root_exists
+                || evidence.staging_exists =>
         {
             Stop
         }
@@ -99,7 +113,7 @@ pub fn decide(evidence: Evidence) -> Decision {
         LegacyAuthoritative if evidence.legacy_writing_safe => ContinueLegacy,
         LegacyAuthoritative => Stop,
         PreCommit
-            if evidence.old_root_exists
+            if origin_matches_root
                 && !evidence.new_root_exists
                 && evidence.staging_exists
                 && evidence.staging_owned
@@ -108,7 +122,7 @@ pub fn decide(evidence: Evidence) -> Decision {
             RecoverPreCommit
         }
         NewCommittedBeforeWrite
-            if evidence.old_root_exists
+            if origin_matches_root
                 && evidence.new_root_exists
                 && !evidence.staging_exists
                 && evidence.old_root_unchanged_since_switch
@@ -117,7 +131,7 @@ pub fn decide(evidence: Evidence) -> Decision {
             RecoverBeforeWrite
         }
         NewMayBeWritten
-            if evidence.old_root_exists
+            if origin_matches_root
                 && evidence.new_root_exists
                 && !evidence.staging_exists
                 && evidence.old_root_unchanged_since_switch
@@ -136,6 +150,7 @@ mod tests {
     fn clean() -> Evidence {
         Evidence {
             record: Record::Absent,
+            origin: None,
             transaction_id: None,
             user_identity_verified: true,
             record_matches_user: true,
@@ -230,6 +245,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                origin: Some(journal::Origin::Legacy),
                 transaction_id: None,
                 ..safe
             }),
@@ -238,6 +254,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                origin: Some(journal::Origin::Legacy),
                 transaction_id: Some([0; 16]),
                 ..safe
             }),
@@ -246,6 +263,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                origin: Some(journal::Origin::Legacy),
                 transaction_id: Some([1; 16]),
                 ..safe
             }),
@@ -254,6 +272,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                origin: Some(journal::Origin::Legacy),
                 transaction_id: Some([1; 16]),
                 new_root_exists: true,
                 ..safe
@@ -263,6 +282,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                origin: Some(journal::Origin::Legacy),
                 transaction_id: Some([1; 16]),
                 record_matches_user: false,
                 ..safe
@@ -284,6 +304,7 @@ mod tests {
             old_root_exists: true,
             new_root_exists: true,
             record: Record::NewMayBeWritten,
+            origin: Some(journal::Origin::Legacy),
             transaction_id: Some([1; 16]),
             ..clean()
         };
@@ -330,6 +351,7 @@ mod tests {
     fn interrupted_staging_requires_owned_directory_and_barrier() {
         let base = Evidence {
             record: Record::PreCommit,
+            origin: Some(journal::Origin::Legacy),
             transaction_id: Some([1; 16]),
             old_root_exists: true,
             staging_exists: true,
@@ -375,6 +397,86 @@ mod tests {
     }
 
     #[test]
+    fn fresh_transaction_recovers_only_while_legacy_root_remains_absent() {
+        let staged = Evidence {
+            record: Record::PreCommit,
+            origin: Some(journal::Origin::Fresh),
+            transaction_id: Some([1; 16]),
+            staging_exists: true,
+            staging_owned: true,
+            ..clean()
+        };
+        assert_eq!(decide(staged), Decision::RecoverPreCommit);
+        assert_eq!(
+            decide(Evidence {
+                old_root_exists: true,
+                ..staged
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                migration_barrier_held: false,
+                ..staged
+            }),
+            Decision::Stop
+        );
+        let committed = Evidence {
+            record: Record::NewCommittedBeforeWrite,
+            staging_exists: false,
+            new_root_exists: true,
+            ..staged
+        };
+        assert_eq!(decide(committed), Decision::RecoverBeforeWrite);
+        let written = Evidence {
+            record: Record::NewMayBeWritten,
+            ..committed
+        };
+        assert_eq!(decide(written), Decision::ResumeNew);
+        for record in [Record::NewCommittedBeforeWrite, Record::NewMayBeWritten] {
+            assert_eq!(
+                decide(Evidence {
+                    record,
+                    old_root_exists: true,
+                    ..committed
+                }),
+                Decision::Stop
+            );
+            assert_eq!(
+                decide(Evidence {
+                    record,
+                    old_root_unchanged_since_switch: false,
+                    ..committed
+                }),
+                Decision::Stop
+            );
+            assert_eq!(
+                decide(Evidence {
+                    record,
+                    origin: None,
+                    ..committed
+                }),
+                Decision::Stop
+            );
+            assert_eq!(
+                decide(Evidence {
+                    record,
+                    origin: Some(journal::Origin::Legacy),
+                    ..committed
+                }),
+                Decision::Stop
+            );
+        }
+        assert_eq!(
+            decide(Evidence {
+                origin: Some(journal::Origin::Fresh),
+                ..clean()
+            }),
+            Decision::Stop
+        );
+    }
+
+    #[test]
     fn every_combination_after_possible_new_writes_preserves_new_authority() {
         for roots_checked in [false, true] {
             for old_root_exists in [false, true] {
@@ -383,6 +485,7 @@ mod tests {
                         for legacy_writing_safe in [false, true] {
                             let evidence = Evidence {
                                 record: Record::NewMayBeWritten,
+                                origin: Some(journal::Origin::Legacy),
                                 transaction_id: Some([1; 16]),
                                 user_identity_verified: true,
                                 record_matches_user: true,
