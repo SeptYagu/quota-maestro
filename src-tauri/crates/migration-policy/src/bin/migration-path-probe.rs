@@ -274,6 +274,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(log);
     drop(parent);
+
+    let copy_source = root.join("copy-source");
+    let copy_target = root.join("copy-target");
+    fs::create_dir(&copy_source)?;
+    fs::create_dir(&copy_target)?;
+    fs::write(copy_source.join("sample"), b"synthetic file contents")?;
+    let source_parent = migration_policy::leaf_guard::acquire_leaf_directory(&copy_source)
+        .map_err(|error| format!("Could not open source fixture: {error:?}"))?;
+    let target_parent = migration_policy::leaf_guard::acquire_leaf_directory(&copy_target)
+        .map_err(|error| format!("Could not open staging fixture: {error:?}"))?;
+    let mut source =
+        migration_policy::stage_file::open_source(&source_parent, OsStr::new("sample"))
+            .map_err(|error| format!("Could not open fixture source: {error:?}"))?;
+    let mut stage =
+        migration_policy::stage_file::create_stage(&target_parent, OsStr::new("sample"))
+            .map_err(|error| format!("Could not create staging fixture: {error:?}"))?;
+    let receipt = migration_policy::stage_file::copy_verified(&mut source, &mut stage, 4096)
+        .map_err(|error| format!("Could not verify fixture copy: {error:?}"))?;
+    if receipt.size() != b"synthetic file contents".len() as u64 {
+        return Err("Fixture copy had an incorrect length".into());
+    }
+    drop(stage);
+    drop(source);
+    if fs::read(copy_target.join("sample"))? != b"synthetic file contents" {
+        return Err("Fixture copy changed content".into());
+    }
+    println!("relative staging copy: verified synthetic content");
+
+    let stream_file = copy_source.join("with-stream");
+    fs::write(&stream_file, b"synthetic main stream")?;
+    let stream_path = format!("{}:fixture", stream_file.display());
+    match fs::write(&stream_path, b"synthetic extra stream") {
+        Ok(()) => {
+            if !matches!(
+                migration_policy::stage_file::open_source(
+                    &source_parent,
+                    OsStr::new("with-stream")
+                ),
+                Err(migration_policy::stage_file::StageError::UnsupportedMetadata)
+            ) {
+                return Err("Source with an alternate stream was accepted".into());
+            }
+            if fs::read(&stream_path)? != b"synthetic extra stream" {
+                return Err("Source alternate stream changed".into());
+            }
+            println!("staging source with alternate stream: rejected and preserved");
+        }
+        Err(error) => println!(
+            "staging alternate stream test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    drop(target_parent);
+    drop(source_parent);
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
 }

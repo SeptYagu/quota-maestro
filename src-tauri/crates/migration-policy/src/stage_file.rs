@@ -1,0 +1,569 @@
+//! File-content staging primitive for controlled Windows migration experiments.
+//!
+//! This cannot authorize a migration: the caller must prove root identity,
+//! private ACLs, ownership, full directory inventory, a continuous old-writer
+//! barrier, metadata preservation, same-volume publication, recovery and power
+//! failure behavior. Checks before and after copying do not prevent races.
+//! Named streams, extended attributes and special file attributes are refused;
+//! they are never silently omitted. This module is not connected to the app.
+
+use crate::leaf_guard::{LeafDirectoryLease, RelativeDirectoryLease};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    marker::PhantomData,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+};
+use windows::{
+    core::PWSTR,
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FileEaInformation, NtCreateFile, NtQueryInformationFile, FILE_CREATE,
+            FILE_EA_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+        },
+    },
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
+        Storage::FileSystem::{
+            FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_COMPRESSED,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_TYPE_DISK,
+            FILE_WRITE_DATA, SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageError {
+    InvalidName,
+    OpenFailed,
+    UnsupportedMetadata,
+    NotEmpty,
+    AlreadyAttempted,
+    TooLarge,
+    Changed,
+    Io,
+}
+
+pub struct SourceFile<'a> {
+    file: File,
+    _parent: PhantomData<&'a ()>,
+}
+pub struct StagedFile<'a> {
+    file: File,
+    attempted: bool,
+    _parent: PhantomData<&'a ()>,
+}
+
+/// Content fingerprint only; it is not proof of safe publication or metadata.
+pub struct CopyReceipt {
+    size: u64,
+    hash: [u8; 32],
+}
+impl CopyReceipt {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn sha256(&self) -> [u8; 32] {
+        self.hash
+    }
+}
+
+fn valid_name(name: &OsStr) -> Result<Vec<u16>, StageError> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    if units.is_empty()
+        || units == [46]
+        || units == [46, 46]
+        || units.iter().any(|&value| {
+            value < 0x20 || matches!(value, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124)
+        })
+        || matches!(units.last(), Some(46 | 32))
+        || units
+            .len()
+            .checked_mul(2)
+            .is_none_or(|value| value > u16::MAX as usize)
+    {
+        return Err(StageError::InvalidName);
+    }
+    // Avoid DOS device aliases, including their extension forms.
+    let base = String::from_utf16_lossy(&units)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(
+            &base[3..],
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        ))
+    {
+        return Err(StageError::InvalidName);
+    }
+    Ok(units)
+}
+
+fn open_relative(parent: HANDLE, name: &OsStr, create: bool) -> Result<File, StageError> {
+    let mut units = valid_name(name)?;
+    let bytes = u16::try_from(units.len() * 2).map_err(|_| StageError::InvalidName)?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(units.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent,
+        ObjectName: &name,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let access = FILE_READ_DATA
+        | FILE_READ_ATTRIBUTES
+        | DELETE
+        | SYNCHRONIZE
+        | if create {
+            FILE_WRITE_DATA
+        } else {
+            Default::default()
+        };
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            if create {
+                FILE_SHARE_MODE(0)
+            } else {
+                FILE_SHARE_READ
+            },
+            if create { FILE_CREATE } else { FILE_OPEN },
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status.0 != 0 {
+        if !handle.is_invalid() {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        return Err(StageError::OpenFailed);
+    }
+    // The File assumes ownership immediately, including on validation failure.
+    let file = unsafe { File::from_raw_handle(handle.0.cast()) };
+    inspect(&file)?;
+    Ok(file)
+}
+
+pub fn open_source<'a>(
+    parent: &'a LeafDirectoryLease,
+    name: &OsStr,
+) -> Result<SourceFile<'a>, StageError> {
+    Ok(SourceFile {
+        file: open_relative(parent.raw_directory_handle(), name, false)?,
+        _parent: PhantomData,
+    })
+}
+pub fn open_source_in_child<'a>(
+    parent: &'a RelativeDirectoryLease<'_>,
+    name: &OsStr,
+) -> Result<SourceFile<'a>, StageError> {
+    Ok(SourceFile {
+        file: open_relative(parent.raw_directory_handle(), name, false)?,
+        _parent: PhantomData,
+    })
+}
+pub fn create_stage<'a>(
+    parent: &'a LeafDirectoryLease,
+    name: &OsStr,
+) -> Result<StagedFile<'a>, StageError> {
+    Ok(StagedFile {
+        file: open_relative(parent.raw_directory_handle(), name, true)?,
+        attempted: false,
+        _parent: PhantomData,
+    })
+}
+pub fn create_stage_in_child<'a>(
+    parent: &'a RelativeDirectoryLease<'_>,
+    name: &OsStr,
+) -> Result<StagedFile<'a>, StageError> {
+    Ok(StagedFile {
+        file: open_relative(parent.raw_directory_handle(), name, true)?,
+        attempted: false,
+        _parent: PhantomData,
+    })
+}
+
+fn inspect(file: &File) -> Result<u64, StageError> {
+    let handle = HANDLE(file.as_raw_handle());
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return Err(StageError::UnsupportedMetadata);
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| StageError::Io)?;
+    let forbidden = FILE_ATTRIBUTE_DIRECTORY
+        | FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_ENCRYPTED
+        | FILE_ATTRIBUTE_COMPRESSED
+        | FILE_ATTRIBUTE_SPARSE_FILE
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if info.dwFileAttributes & forbidden.0 != 0 || info.nNumberOfLinks != 1 {
+        return Err(StageError::UnsupportedMetadata);
+    }
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut ea = FILE_EA_INFORMATION::default();
+    let result = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut status,
+            (&mut ea as *mut FILE_EA_INFORMATION).cast(),
+            std::mem::size_of::<FILE_EA_INFORMATION>() as u32,
+            FileEaInformation,
+        )
+    };
+    if result.0 != 0 || ea.EaSize != 0 {
+        return Err(StageError::UnsupportedMetadata);
+    }
+    // The aligned, bounded buffer contains a FILE_STREAM_INFO list. Require
+    // exactly one unnamed default stream; unsupported/oversized queries fail.
+    let mut storage = vec![0u64; 8192];
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStreamInfo,
+            storage.as_mut_ptr().cast(),
+            (storage.len() * 8) as u32,
+        )
+    }
+    .map_err(|_| StageError::UnsupportedMetadata)?;
+    let bytes =
+        unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), storage.len() * 8) };
+    let next = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let name_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let default: Vec<u8> = "::$DATA"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    if next != 0
+        || (name_len != 0
+            && (name_len != default.len()
+                || bytes.get(24..24 + name_len) != Some(default.as_slice())))
+    {
+        return Err(StageError::UnsupportedMetadata);
+    }
+    Ok((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
+}
+
+fn hash_file(file: &mut File, maximum: u64) -> Result<(u64, [u8; 32]), StageError> {
+    file.seek(SeekFrom::Start(0)).map_err(|_| StageError::Io)?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| StageError::Io)?;
+        if count == 0 {
+            break;
+        }
+        size = size.checked_add(count as u64).ok_or(StageError::TooLarge)?;
+        if size > maximum {
+            return Err(StageError::TooLarge);
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok((size, hash.finalize().into()))
+}
+
+/// Copies only the default stream into a new file, flushes it and re-reads
+/// both handles. On any error the staged file remains for manual recovery.
+pub fn copy_verified(
+    source: &mut SourceFile<'_>,
+    stage: &mut StagedFile<'_>,
+    maximum: u64,
+) -> Result<CopyReceipt, StageError> {
+    if stage.attempted {
+        return Err(StageError::AlreadyAttempted);
+    }
+    // Even an apparently empty file may be an uncertain partial write after
+    // failure. Never reuse this staging handle for another attempt.
+    stage.attempted = true;
+    let original_size = inspect(&source.file)?;
+    if original_size > maximum {
+        return Err(StageError::TooLarge);
+    }
+    if inspect(&stage.file)? != 0 {
+        return Err(StageError::NotEmpty);
+    }
+    source
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| StageError::Io)?;
+    stage
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| StageError::Io)?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = source.file.read(&mut buffer).map_err(|_| StageError::Io)?;
+        if count == 0 {
+            break;
+        }
+        size = size.checked_add(count as u64).ok_or(StageError::TooLarge)?;
+        if size > maximum {
+            return Err(StageError::TooLarge);
+        }
+        stage
+            .file
+            .write_all(&buffer[..count])
+            .map_err(|_| StageError::Io)?;
+        hash.update(&buffer[..count]);
+    }
+    stage.file.sync_all().map_err(|_| StageError::Io)?;
+    let expected: [u8; 32] = hash.finalize().into();
+    if size != original_size
+        || inspect(&source.file)? != size
+        || inspect(&stage.file)? != size
+        || hash_file(&mut source.file, maximum)? != (size, expected)
+        || hash_file(&mut stage.file, maximum)? != (size, expected)
+        || inspect(&source.file)? != size
+        || inspect(&stage.file)? != size
+    {
+        return Err(StageError::Changed);
+    }
+    Ok(CopyReceipt {
+        size,
+        hash: expected,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leaf_guard::acquire_leaf_directory;
+    use std::{fs, path::PathBuf};
+
+    struct Fixture {
+        root: PathBuf,
+        source: PathBuf,
+        stage: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("quota-stage-file-{}", uuid::Uuid::new_v4()));
+            let source = root.join("source");
+            let stage = root.join("stage");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&stage).unwrap();
+            Self {
+                root,
+                source,
+                stage,
+            }
+        }
+        fn cleanup(self, source_names: &[&str], stage_names: &[&str]) {
+            for name in source_names {
+                fs::remove_file(self.source.join(name)).unwrap();
+            }
+            for name in stage_names {
+                fs::remove_file(self.stage.join(name)).unwrap();
+            }
+            fs::remove_dir(self.source).unwrap();
+            fs::remove_dir(self.stage).unwrap();
+            fs::remove_dir(self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn copies_and_verifies_content_without_overwriting_existing_files() {
+        let fixture = Fixture::new();
+        let name = OsStr::new("历史 with spaces.jsonl");
+        let source_path = fixture.source.join(name);
+        let payload: Vec<u8> = (0..150_000).map(|index| (index % 251) as u8).collect();
+        fs::write(&source_path, &payload).unwrap();
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let mut source = open_source(&source_parent, name).unwrap();
+        let mut stage = create_stage(&stage_parent, name).unwrap();
+        let receipt = copy_verified(&mut source, &mut stage, payload.len() as u64).unwrap();
+        assert_eq!(receipt.size(), payload.len() as u64);
+        assert_eq!(receipt.sha256(), <[u8; 32]>::from(Sha256::digest(&payload)));
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .open(&source_path)
+            .is_err());
+        assert!(fs::read(fixture.stage.join(name)).is_err());
+        drop(stage);
+        drop(source);
+        assert!(create_stage(&stage_parent, name).is_err());
+        assert_eq!(fs::read(fixture.stage.join(name)).unwrap(), payload);
+        assert_eq!(fs::read(&source_path).unwrap(), payload);
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["历史 with spaces.jsonl"], &["历史 with spaces.jsonl"]);
+    }
+
+    #[test]
+    fn refuses_size_limit_existing_destination_and_open_writer() {
+        let fixture = Fixture::new();
+        fs::write(fixture.source.join("sample"), b"abcde").unwrap();
+        fs::write(fixture.stage.join("existing"), b"preserve").unwrap();
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.source.join("sample"))
+            .unwrap();
+        assert!(open_source(&source_parent, OsStr::new("sample")).is_err());
+        drop(writer);
+        assert!(create_stage(&stage_parent, OsStr::new("existing")).is_err());
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage(&stage_parent, OsStr::new("new")).unwrap();
+        assert!(matches!(
+            copy_verified(&mut source, &mut stage, 4),
+            Err(StageError::TooLarge)
+        ));
+        assert!(matches!(
+            copy_verified(&mut source, &mut stage, 100),
+            Err(StageError::AlreadyAttempted)
+        ));
+        drop(stage);
+        drop(source);
+        assert_eq!(
+            fs::read(fixture.stage.join("existing")).unwrap(),
+            b"preserve"
+        );
+        assert_eq!(fs::read(fixture.stage.join("new")).unwrap(), b"");
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["sample"], &["existing", "new"]);
+    }
+
+    #[test]
+    fn refuses_named_streams_when_supported() {
+        let fixture = Fixture::new();
+        let source_path = fixture.source.join("sample");
+        fs::write(&source_path, b"original").unwrap();
+        let stream = PathBuf::from(format!("{}:extra", source_path.display()));
+        let has_stream = fs::write(&stream, b"private stream").is_ok();
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        if has_stream {
+            assert!(matches!(
+                open_source(&source_parent, OsStr::new("sample")),
+                Err(StageError::UnsupportedMetadata)
+            ));
+            assert_eq!(fs::read(&stream).unwrap(), b"private stream");
+        }
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["sample"], &[]);
+    }
+
+    #[test]
+    fn refuses_stream_added_after_source_open_when_supported() {
+        let fixture = Fixture::new();
+        let source_path = fixture.source.join("sample");
+        fs::write(&source_path, b"original").unwrap();
+        let stream = PathBuf::from(format!("{}:later", source_path.display()));
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage(&stage_parent, OsStr::new("staged")).unwrap();
+        if fs::write(&stream, b"late stream").is_ok() {
+            assert!(matches!(
+                copy_verified(&mut source, &mut stage, 100),
+                Err(StageError::UnsupportedMetadata)
+            ));
+        }
+        drop(stage);
+        drop(source);
+        assert_eq!(fs::read(fixture.stage.join("staged")).unwrap(), b"");
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["sample"], &["staged"]);
+    }
+
+    #[test]
+    fn copies_relative_to_retained_child_directories() {
+        let fixture = Fixture::new();
+        fs::write(fixture.source.join("sample"), b"nested content").unwrap();
+        let root = acquire_leaf_directory(&fixture.root).unwrap();
+        let source_dir = root.open_child(OsStr::new("source")).unwrap();
+        let stage_dir = root.open_child(OsStr::new("stage")).unwrap();
+        let mut source = open_source_in_child(&source_dir, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage_in_child(&stage_dir, OsStr::new("sample")).unwrap();
+        let receipt = copy_verified(&mut source, &mut stage, 100).unwrap();
+        assert_eq!(receipt.size(), 14);
+        drop(stage);
+        drop(source);
+        drop(stage_dir);
+        drop(source_dir);
+        drop(root);
+        assert_eq!(
+            fs::read(fixture.stage.join("sample")).unwrap(),
+            b"nested content"
+        );
+        fixture.cleanup(&["sample"], &["sample"]);
+    }
+
+    #[test]
+    fn refuses_new_hardlink_before_copy_when_supported() {
+        let fixture = Fixture::new();
+        let source_path = fixture.source.join("sample");
+        fs::write(&source_path, b"original").unwrap();
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage(&stage_parent, OsStr::new("staged")).unwrap();
+        let alias = fixture.source.join("alias");
+        let linked = fs::hard_link(&source_path, &alias).is_ok();
+        if linked {
+            assert!(matches!(
+                copy_verified(&mut source, &mut stage, 100),
+                Err(StageError::UnsupportedMetadata)
+            ));
+        }
+        drop(stage);
+        drop(source);
+        if linked {
+            fs::remove_file(alias).unwrap();
+        }
+        assert_eq!(fs::read(fixture.stage.join("staged")).unwrap(), b"");
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["sample"], &["staged"]);
+    }
+
+    #[test]
+    fn single_component_names_reject_traversal_streams_and_devices() {
+        for name in [
+            "", ".", "..", "a/b", "a\\b", "a:stream", "COM1.txt", "nul", "LPT².x", "bad.", "bad ",
+        ] {
+            assert!(valid_name(OsStr::new(name)).is_err());
+        }
+        assert!(valid_name(OsStr::new("目录 和 空格.json")).is_ok());
+    }
+}

@@ -10,6 +10,8 @@ pub mod gate;
 pub mod journal;
 pub mod journal_log;
 pub mod leaf_guard;
+#[cfg(windows)]
+pub mod stage_file;
 pub mod user_context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

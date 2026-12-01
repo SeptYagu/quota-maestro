@@ -115,6 +115,10 @@ mod windows_impl {
     }
 
     impl LeafDirectoryLease {
+        pub(crate) fn raw_directory_handle(&self) -> HANDLE {
+            self.0
+        }
+
         pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
             open_journal(self.0, true)
         }
@@ -145,6 +149,10 @@ mod windows_impl {
     }
 
     impl RelativeDirectoryLease<'_> {
+        pub(crate) fn raw_directory_handle(&self) -> HANDLE {
+            self.handle.0
+        }
+
         pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
             open_journal(self.handle.0, true)
         }
