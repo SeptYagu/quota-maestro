@@ -268,15 +268,13 @@ impl Registry {
             if urgent {previous.poll_wake.notify_one();}
         }
         owner.services.status_wake.notify_one();
-        if let Err(error) =
-            crate::claude::install::write_guard_config(owner.config_manager.runtime_dir(), settings)
+        if let Err(error) = owner.config_manager.check_root_for_write().map_err(|error| error.to_string())
+            .and_then(|_| crate::claude::install::write_guard_config(owner.config_manager.runtime_dir(), settings))
         {
             eprintln!("Could not update Claude guard preferences: {error}");
         }
-        if let Err(error) = crate::antigravity::install::write_guard_config(
-            owner.config_manager.runtime_dir(),
-            settings,
-        ) {
+        if let Err(error) = owner.config_manager.check_root_for_write().map_err(|error| error.to_string())
+            .and_then(|_| crate::antigravity::install::write_guard_config(owner.config_manager.runtime_dir(), settings)) {
             eprintln!("Could not update Antigravity guard preferences: {error}");
         }
         changed_providers

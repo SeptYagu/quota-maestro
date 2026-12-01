@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -79,6 +80,38 @@ pub fn checked_runtime_dir() -> Result<PathBuf, LegacyRootError> {
     let legacy = runtime_dir();
     check_legacy_root(&legacy)?;
     Ok(legacy)
+}
+
+/// Process-local, conservative recheck. Once a conflict is observed, writes
+/// stay blocked until restart; this is not an interprocess or filesystem lock.
+pub struct LegacyWriteGuard {
+    legacy: PathBuf,
+    blocked: AtomicBool,
+    warning_claimed: AtomicBool,
+}
+
+impl LegacyWriteGuard {
+    pub fn new(legacy: PathBuf) -> Self {
+        Self { legacy, blocked: AtomicBool::new(false), warning_claimed: AtomicBool::new(false) }
+    }
+
+    pub fn check(&self) -> Result<(), LegacyRootError> {
+        if self.blocked.load(Ordering::Acquire) {
+            return Err(LegacyRootError::Indeterminate);
+        }
+        match check_legacy_root(&self.legacy) {
+            Ok(()) if !self.blocked.load(Ordering::Acquire) => Ok(()),
+            Ok(()) => Err(LegacyRootError::Indeterminate),
+            Err(error) => {
+                self.blocked.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn claim_warning(&self) -> bool {
+        self.blocked.load(Ordering::Acquire) && !self.warning_claimed.swap(true, Ordering::AcqRel)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

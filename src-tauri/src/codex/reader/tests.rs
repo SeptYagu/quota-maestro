@@ -194,3 +194,24 @@ fn diagnostics_roundtrip_and_corruption_are_nonfatal_and_reject_sensitive_versio
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_dir(dir);
 }
+
+#[test]
+fn guarded_history_refuses_a_new_root_and_keeps_existing_bytes() {
+    let base = std::env::temp_dir().join(format!("quota-reader-guard-{}", uuid::Uuid::new_v4()));
+    let legacy = base.join("CodexUsageOverlay");
+    let target = base.join("QuotaMaestro");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::create_dir(&legacy).unwrap();
+    let path = legacy.join("history.json");
+    std::fs::write(&path, b"original").unwrap();
+    let guard = agent_bridge::LegacyWriteGuard::new(legacy.clone());
+    std::fs::create_dir(&target).unwrap();
+    assert!(ReadHistory::default().save_guarded(&path, &guard).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert!(!path.with_extension("json.tmp").exists());
+    std::fs::remove_dir(target).unwrap();
+    assert!(ReadHistory::default().save_guarded(&path, &guard).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(legacy).unwrap();
+    std::fs::remove_dir(base).unwrap();
+}

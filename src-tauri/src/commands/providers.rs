@@ -464,6 +464,7 @@ pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result
 
 #[tauri::command]
 pub async fn claude_connect(state: State<'_, Arc<AppState>>) -> Result<crate::claude::install::ClaudeConnectionStatus, String> {
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let settings_path = crate::claude::install::claude_settings_path().ok_or("Could not locate the Claude Code settings folder")?;
     let bridge = crate::claude::install::bridge_path().ok_or("Could not locate the overlay executable")?;
     crate::claude::install::connect(&settings_path, state.config_manager.runtime_dir(), &bridge)?;
@@ -475,6 +476,7 @@ pub async fn claude_connect(state: State<'_, Arc<AppState>>) -> Result<crate::cl
 
 #[tauri::command]
 pub async fn claude_disconnect(state: State<'_, Arc<AppState>>) -> Result<crate::claude::install::ClaudeConnectionStatus, String> {
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let settings_path = crate::claude::install::claude_settings_path().ok_or("Could not locate the Claude Code settings folder")?;
     crate::claude::install::disconnect(&settings_path, state.config_manager.runtime_dir())?;
     claude_connection_status(state).await
@@ -520,6 +522,7 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
 
 #[tauri::command]
 pub async fn antigravity_connect(state: State<'_, Arc<AppState>>) -> Result<crate::antigravity::install::AntigravityConnectionStatus, String> {
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let settings_path = crate::antigravity::install::cli_settings_path().ok_or("Could not locate the Antigravity CLI settings folder")?;
     let hooks_path = crate::antigravity::install::hooks_path().ok_or("Could not locate the Antigravity hooks folder")?;
     let bridge = crate::antigravity::install::bridge_path().ok_or("Could not locate the overlay executable")?;
@@ -538,6 +541,7 @@ pub async fn antigravity_connect(state: State<'_, Arc<AppState>>) -> Result<crat
 
 #[tauri::command]
 pub async fn antigravity_disconnect(state: State<'_, Arc<AppState>>) -> Result<crate::antigravity::install::AntigravityConnectionStatus, String> {
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let settings_path = crate::antigravity::install::cli_settings_path().ok_or("Could not locate the Antigravity CLI settings folder")?;
     let hooks_path = crate::antigravity::install::hooks_path().ok_or("Could not locate the Antigravity hooks folder")?;
     crate::antigravity::install::disconnect(&settings_path, &hooks_path, state.config_manager.runtime_dir())?;

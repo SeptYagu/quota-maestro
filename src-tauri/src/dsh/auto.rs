@@ -561,6 +561,11 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
     let Some(before) = state.dsh_auto.ticket() else {
         return;
     };
+    if let Err(error) = state.config_manager.check_root_for_write() {
+        state.dsh_auto.phase(before, "error", Some(&error.to_string()));
+        publish_status(sink, state);
+        return;
+    }
     {
         let mut control = state
             .dsh_auto

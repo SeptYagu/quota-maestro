@@ -704,6 +704,7 @@ pub struct DockPersistence {
 #[derive(Clone)]
 pub struct ConfigManager {
     runtime_dir: PathBuf,
+    root_guard: Arc<agent_bridge::LegacyWriteGuard>,
     /// Shared by every clone. DSH uses a source/connection/account namespace,
     /// never the original Codex files, even before it has been configured.
     namespace: Arc<Mutex<String>>,
@@ -713,24 +714,41 @@ pub struct ConfigManager {
     bound_estimator_namespace: Option<String>,
 }
 
+pub(crate) fn report_root_conflict(guard: &agent_bridge::LegacyWriteGuard) {
+    if !guard.claim_warning() { return; }
+    eprintln!("Data location requires recovery; some writes are paused.");
+    #[cfg(all(windows, not(test)))]
+    {
+        // Do not block the polling or history writer that detected the conflict.
+        let _ = std::thread::Builder::new().name("data-root-warning".into()).spawn(|| unsafe {
+            use windows::{core::w, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+            let _ = MessageBoxW(None,
+                w!("QuotaMaestro detected a possible data-directory conflict. Some writes are paused; other processes may still write. Do not assume protection is active. Close known app copies and related hosts, preserve both data folders and backups, and seek recovery help.\n\n检测到可能的数据目录冲突。部分写入已暂停，其他进程仍可能写入；不要假定保护仍生效。请关闭已知程序副本和相关宿主，保留两个数据目录及备份并寻求恢复帮助。"),
+                w!("QuotaMaestro data / 数据"), MB_OK | MB_ICONERROR);
+        });
+    }
+}
+
 impl ConfigManager {
     pub fn new(runtime_dir: PathBuf) -> Self {
         // The caller must perform the startup conflict check before creating
         // the directory. This alone does not authorize a data-root migration.
         let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        let root_guard = Arc::new(agent_bridge::LegacyWriteGuard::new(runtime_dir.clone()));
+        Self { runtime_dir, root_guard, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
     }
 
     #[cfg(test)]
     pub fn with_runtime_dir(runtime_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        let root_guard = Arc::new(agent_bridge::LegacyWriteGuard::new(runtime_dir.clone()));
+        Self { runtime_dir, root_guard, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
     }
 
     pub fn for_provider(&self, provider: Provider, settings: &OverlaySettings) -> Self {
         let key = if provider == Provider::Codex { String::new() } else { source_key_for(provider, settings) };
         let estimator_key = if provider == Provider::Codex { String::new() } else { estimator_source_key_for(provider, settings) };
-        Self { runtime_dir: self.runtime_dir.clone(), namespace: Arc::default(), bound_namespace: Some(key), bound_estimator_namespace: Some(estimator_key) }
+        Self { runtime_dir: self.runtime_dir.clone(), root_guard: self.root_guard.clone(), namespace: Arc::default(), bound_namespace: Some(key), bound_estimator_namespace: Some(estimator_key) }
     }
 
     pub fn for_source(&self, settings: &OverlaySettings) -> Self {
@@ -742,6 +760,17 @@ impl ConfigManager {
     }
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    pub(crate) fn root_guard(&self) -> Arc<agent_bridge::LegacyWriteGuard> {
+        self.root_guard.clone()
+    }
+
+    pub(crate) fn check_root_for_write(&self) -> std::io::Result<()> {
+        self.root_guard.check().map_err(|_| {
+            report_root_conflict(&self.root_guard);
+            std::io::Error::other("Data location requires recovery; writes are paused")
+        })
     }
 
     pub fn set_source(&self, settings: &OverlaySettings) {
@@ -858,6 +887,7 @@ impl ConfigManager {
     }
 
     pub fn save_settings_checked(&self, settings: &OverlaySettings) -> Result<(), String> {
+        self.check_root_for_write().map_err(|error| error.to_string())?;
         let path = self.settings_path();
         if settings.schema_version > CURRENT_SCHEMA_VERSION {
             return Err("Settings were created by a newer application; refusing to overwrite them".into());
@@ -873,6 +903,7 @@ impl ConfigManager {
         file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
+        self.check_root_for_write().map_err(|error| error.to_string())?;
         fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
@@ -889,10 +920,11 @@ impl ConfigManager {
     }
 
     pub fn save_position(&self, pos: &WindowPosition) {
+        if self.check_root_for_write().is_err() { return; }
         let path = self.position_path();
         let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string(pos) {
-            if fs::write(&tmp, json).is_ok() {
+            if fs::write(&tmp, json).is_ok() && self.check_root_for_write().is_ok() {
                 let _ = fs::rename(tmp, path);
             }
         }
@@ -924,10 +956,11 @@ impl ConfigManager {
     }
 
     pub fn save_settings_geometry(&self, geometry: &SettingsWindowGeometry) {
+        if self.check_root_for_write().is_err() { return; }
         let path = self.settings_geometry_path();
         let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string(geometry) {
-            if fs::write(&tmp, json).is_ok() {
+            if fs::write(&tmp, json).is_ok() && self.check_root_for_write().is_ok() {
                 let _ = fs::rename(tmp, path);
             }
         }
@@ -939,16 +972,18 @@ impl ConfigManager {
     }
 
     pub fn save_dock_state(&self, state: &DockPersistence) {
+        if self.check_root_for_write().is_err() { return; }
         let path = self.dock_state_path();
         let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(state) {
-            if fs::write(&tmp, json).is_ok() {
+            if fs::write(&tmp, json).is_ok() && self.check_root_for_write().is_ok() {
                 let _ = fs::rename(tmp, path);
             }
         }
     }
 
     pub fn write_status(&self, state: &str, error_msg: Option<&str>) {
+        if self.check_root_for_write().is_err() { return; }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct StatusInfo<'a> {
@@ -973,6 +1008,45 @@ impl ConfigManager {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detected_root_conflict_stops_settings_and_remains_latched_across_clones() {
+        let base = std::env::temp_dir().join(format!("quota-config-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        let target = base.join("QuotaMaestro");
+        let manager = ConfigManager::with_runtime_dir(legacy.clone());
+        let settings = OverlaySettings::default();
+        manager.save_settings_checked(&settings).unwrap();
+        let original = fs::read(manager.settings_path()).unwrap();
+        manager.save_position(&WindowPosition { left: 10.0, top: 20.0 });
+        manager.save_settings_geometry(&SettingsWindowGeometry { x: 1.0, y: 2.0, width: 300.0, height: 200.0, scale_factor: None });
+        manager.save_dock_state(&DockPersistence::default());
+        manager.write_status("original", None);
+        let state_paths = [manager.position_path(), manager.settings_geometry_path(), manager.dock_state_path(), manager.status_path()];
+        let state_bytes: Vec<_> = state_paths.iter().map(|path| fs::read(path).unwrap()).collect();
+        let other = manager.for_provider(Provider::Claude, &settings);
+        fs::create_dir(&target).unwrap();
+        let mut changed = settings.clone();
+        changed.scale_percent = 150;
+        assert!(manager.save_settings_checked(&changed).is_err());
+        assert!(other.check_root_for_write().is_err());
+        manager.save_position(&WindowPosition { left: 99.0, top: 99.0 });
+        manager.save_settings_geometry(&SettingsWindowGeometry { x: 9.0, y: 9.0, width: 400.0, height: 400.0, scale_factor: None });
+        manager.save_dock_state(&DockPersistence { hidden: true, ..Default::default() });
+        manager.write_status("changed", None);
+        for (path, original_state) in state_paths.iter().zip(&state_bytes) {
+            assert_eq!(&fs::read(path).unwrap(), original_state);
+        }
+        assert_eq!(fs::read(manager.settings_path()).unwrap(), original);
+        fs::remove_dir(target).unwrap();
+        assert!(manager.save_settings_checked(&changed).is_err());
+        assert_eq!(fs::read(manager.settings_path()).unwrap(), original);
+        fs::remove_file(manager.settings_path()).unwrap();
+        for path in state_paths { fs::remove_file(path).unwrap(); }
+        fs::remove_dir(legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
 
     #[cfg(debug_assertions)]
     #[test]

@@ -50,8 +50,14 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     if let Err(error) = config_manager.save_settings_checked(&initial_settings) {
         abort_settings_startup(&error, config_manager.runtime_dir());
     }
+    if config_manager.check_root_for_write().is_err() {
+        abort_root_startup(agent_bridge::LegacyRootError::Indeterminate);
+    }
     if let Err(error) = claude::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
         eprintln!("Could not write the Claude guard preferences: {error}");
+    }
+    if config_manager.check_root_for_write().is_err() {
+        abort_root_startup(agent_bridge::LegacyRootError::Indeterminate);
     }
     if let Err(error) = antigravity::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
         eprintln!("Could not write the Antigravity guard preferences: {error}");
@@ -61,6 +67,9 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
         antigravity::install::hooks_path(),
         antigravity::install::bridge_path(),
     ) {
+        if config_manager.check_root_for_write().is_err() {
+            abort_root_startup(agent_bridge::LegacyRootError::Indeterminate);
+        }
         if let Err(error) = antigravity::install::repair_if_needed(&settings_path, &hooks_path, config_manager.runtime_dir(), &bridge) {
             eprintln!("Could not repair the Antigravity bridge registration: {error}");
         }

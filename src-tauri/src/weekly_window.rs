@@ -140,6 +140,7 @@ impl Tracker {
     }
 
     pub(crate) fn reset(&mut self, config: &ConfigManager, provider: Provider) -> io::Result<()> {
+        config.check_root_for_write()?;
         *self = Self::default();
         match fs::remove_file(path(config, provider)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -197,6 +198,7 @@ impl Tracker {
                 next.rollover = None;
             }
         }
+        config.check_root_for_write()?;
         if let Err(error) = agent_bridge::write_json_atomic(&path(config, provider), &next) {
             *self = Self::default();
             return Err(error);

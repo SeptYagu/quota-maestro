@@ -1,4 +1,4 @@
-use agent_bridge::{check_legacy_root, LegacyRootError};
+use agent_bridge::{check_legacy_root, LegacyRootError, LegacyWriteGuard};
 use std::{
     fs,
     path::Path,
@@ -20,6 +20,9 @@ fn unknown_new_root_is_refused_without_changing_either_root() {
     let legacy = base.join("CodexUsageOverlay");
     let target = base.join("QuotaMaestro");
     assert_eq!(check_legacy_root(&legacy), Ok(()));
+    let guard = LegacyWriteGuard::new(legacy.clone());
+    assert_eq!(guard.check(), Ok(()));
+    assert!(!guard.claim_warning());
     assert_eq!(
         check_legacy_root(Path::new("relative")),
         Err(LegacyRootError::Indeterminate)
@@ -39,12 +42,17 @@ fn unknown_new_root_is_refused_without_changing_either_root() {
         check_legacy_root(&legacy),
         Err(LegacyRootError::NewRootPresent)
     );
+    assert!(guard.check().is_err());
+    assert!(guard.claim_warning());
+    assert!(!guard.claim_warning());
     assert_eq!(fs::read(legacy.join("keep")).unwrap(), b"old fixture");
     assert_eq!(fs::read(target.join("keep")).unwrap(), b"new fixture");
     fs::remove_file(legacy.join("keep")).unwrap();
     fs::remove_file(target.join("keep")).unwrap();
     fs::remove_dir(legacy).unwrap();
     fs::remove_dir(&target).unwrap();
+    // An observed conflict stays latched even if the target disappears.
+    assert!(guard.check().is_err());
     fs::write(&target, b"unexpected file").unwrap();
     assert_eq!(
         check_legacy_root(&base.join("CodexUsageOverlay")),
