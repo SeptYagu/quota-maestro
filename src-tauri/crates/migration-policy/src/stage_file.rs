@@ -30,15 +30,15 @@ use windows::{
         },
     },
     Win32::{
-        Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
+        Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING},
         Storage::FileSystem::{
             FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_COMPRESSED,
+            SetFileTime, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_COMPRESSED,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_OFFLINE,
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAGS_AND_ATTRIBUTES,
             FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_TYPE_DISK,
-            FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -67,10 +67,53 @@ pub struct StagedFile<'a> {
     _parent: PhantomData<&'a ()>,
 }
 
-/// Content fingerprint only; it is not proof of safe publication or metadata.
+/// Content and selected timestamps only; not proof of safe publication or complete metadata.
 pub struct CopyReceipt {
     size: u64,
     hash: [u8; 32],
+    times: FileTimes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileTimes {
+    created: (u32, u32),
+    modified: (u32, u32),
+}
+
+fn file_times(file: &File) -> Result<FileTimes, StageError> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| StageError::Io)?;
+    Ok(FileTimes {
+        created: (
+            info.ftCreationTime.dwLowDateTime,
+            info.ftCreationTime.dwHighDateTime,
+        ),
+        modified: (
+            info.ftLastWriteTime.dwLowDateTime,
+            info.ftLastWriteTime.dwHighDateTime,
+        ),
+    })
+}
+
+fn set_file_times(file: &File, times: FileTimes) -> Result<(), StageError> {
+    let created = FILETIME {
+        dwLowDateTime: times.created.0,
+        dwHighDateTime: times.created.1,
+    };
+    let modified = FILETIME {
+        dwLowDateTime: times.modified.0,
+        dwHighDateTime: times.modified.1,
+    };
+    unsafe {
+        SetFileTime(
+            HANDLE(file.as_raw_handle()),
+            Some(&created),
+            None,
+            Some(&modified),
+        )
+    }
+    .map_err(|_| StageError::Io)
 }
 impl CopyReceipt {
     pub fn size(&self) -> u64 {
@@ -151,7 +194,7 @@ fn open_relative(
             Default::default()
         }
         | if create {
-            FILE_WRITE_DATA
+            FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES
         } else {
             Default::default()
         };
@@ -378,6 +421,7 @@ pub fn copy_verified(
     // failure. Never reuse this staging handle for another attempt.
     stage.attempted = true;
     let original_size = inspect(&source.file)?;
+    let original_times = file_times(&source.file)?;
     if original_size > maximum {
         return Err(StageError::TooLarge);
     }
@@ -419,12 +463,19 @@ pub fn copy_verified(
         || hash_file(&mut stage.file, maximum)? != (size, expected)
         || inspect(&source.file)? != size
         || inspect(&stage.file)? != size
+        || file_times(&source.file)? != original_times
     {
+        return Err(StageError::Changed);
+    }
+    set_file_times(&stage.file, original_times)?;
+    stage.file.sync_all().map_err(|_| StageError::Io)?;
+    if file_times(&source.file)? != original_times || file_times(&stage.file)? != original_times {
         return Err(StageError::Changed);
     }
     Ok(CopyReceipt {
         size,
         hash: expected,
+        times: original_times,
     })
 }
 
@@ -443,6 +494,8 @@ pub(crate) fn verify_against_receipt(
         || hash_file(&mut staged.file, maximum)? != (receipt.size, receipt.hash)
         || inspect(&source.file)? != receipt.size
         || inspect(&staged.file)? != receipt.size
+        || file_times(&source.file)? != receipt.times
+        || file_times(&staged.file)? != receipt.times
     {
         return Err(StageError::Changed);
     }
@@ -515,6 +568,66 @@ mod tests {
         drop(stage_parent);
         drop(source_parent);
         fixture.cleanup(&["历史 with spaces.jsonl"], &["历史 with spaces.jsonl"]);
+    }
+
+    #[test]
+    fn preserves_file_creation_and_modification_times_and_detects_later_change() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, UNIX_EPOCH};
+        let fixture = Fixture::new();
+        let source_path = fixture.source.join("sample");
+        let staged_path = fixture.stage.join("sample");
+        fs::write(&source_path, b"content").unwrap();
+        let source_handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&source_path)
+            .unwrap();
+        source_handle
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_created(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_100_000_000)),
+            )
+            .unwrap();
+        drop(source_handle);
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage(&stage_parent, OsStr::new("sample")).unwrap();
+        let receipt = copy_verified(&mut source, &mut stage, 100).unwrap();
+        drop(stage);
+        drop(source);
+        let before = fs::metadata(&source_path).unwrap();
+        let copied = fs::metadata(&staged_path).unwrap();
+        assert_eq!(before.created().unwrap(), copied.created().unwrap());
+        assert_eq!(before.modified().unwrap(), copied.modified().unwrap());
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut staged = open_source(&stage_parent, OsStr::new("sample")).unwrap();
+        verify_against_receipt(&mut source, &mut staged, &receipt, 100).unwrap();
+        drop(staged);
+        drop(source);
+        let staged_handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&staged_path)
+            .unwrap();
+        staged_handle
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_200_000_000)),
+            )
+            .unwrap();
+        drop(staged_handle);
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut staged = open_source(&stage_parent, OsStr::new("sample")).unwrap();
+        assert_eq!(
+            verify_against_receipt(&mut source, &mut staged, &receipt, 100),
+            Err(StageError::Changed)
+        );
+        drop(staged);
+        drop(source);
+        drop(stage_parent);
+        drop(source_parent);
+        fixture.cleanup(&["sample"], &["sample"]);
     }
 
     #[test]
