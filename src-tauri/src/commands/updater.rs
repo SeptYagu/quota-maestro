@@ -159,9 +159,10 @@ async fn attempt_install_update(app: &AppHandle, state: &AppState) -> Result<(),
 
 async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let _install_guard = state.update_install.lock().await;
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let prepared = state.prepared_update.lock().map_err(|error| error.to_string())?.take();
     if let Some(package) = prepared {
-        let result = install_verified_bytes(app, &package.update, &package.bytes, false);
+        let result = install_verified_bytes(app, state, &package.update, &package.bytes, false);
         if result.is_err() {
             *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
         }
@@ -174,25 +175,6 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
         .as_ref()
         .cloned()
         .ok_or_else(|| "No checked update is available".to_string())?;
-
-    if crate::config::is_installed_environment() {
-        let progress_app = app.clone();
-        let mut downloaded = 0_u64;
-        update
-            .download_and_install(
-                move |chunk, total| {
-                    downloaded += chunk as u64;
-                    let _ = progress_app.emit(
-                        "update_progress",
-                        UpdateProgress { downloaded, total },
-                    );
-                },
-                || {},
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
 
     let progress_app = app.clone();
     let mut downloaded = 0_u64;
@@ -210,15 +192,17 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
         .await
         .map_err(|error| error.to_string())?;
 
-    install_verified_bytes(app, &update, &bytes, false)
+    install_verified_bytes(app, state, &update, &bytes, false)
 }
 
 fn install_verified_bytes(
     app: &AppHandle,
+    state: &AppState,
     update: &tauri_plugin_updater::Update,
     bytes: &[u8],
     exiting: bool,
 ) -> Result<(), String> {
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     if crate::config::is_installed_environment() {
         let update = update.clone().restart_after_install(!exiting);
         return update.install(bytes).map_err(|error| error.to_string());
@@ -233,7 +217,7 @@ fn install_verified_bytes(
         .ok_or_else(|| "Could not locate the portable application directory".to_string())?;
     let staging = directory.join(format!(".quota-maestro-update-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&staging).map_err(|error| error.to_string())?;
-    if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting, expected_base) {
+    if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting, expected_base, &state.config_manager) {
         // Keep the uniquely named staging directory for diagnosis. It may
         // contain a partial archive; never launch it after a staging failure.
         return Err(format!("{error}; update staging was retained for recovery"));
@@ -259,8 +243,11 @@ fn start_portable_update(
     staging: &std::path::Path,
     exiting: bool,
     expected_base: [u8; 32],
+    config: &crate::config::ConfigManager,
 ) -> Result<(), String> {
+    config.check_root_for_write().map_err(|error| error.to_string())?;
     portable_update_archive::stage(bytes, staging)?;
+    config.check_root_for_write().map_err(|error| error.to_string())?;
     // The helper stays inside this update's unique staging directory. A fixed
     // shared .next.exe could be replaced by another process before it starts.
     let staged_helper = staging.join(PORTABLE_HELPER);
@@ -288,6 +275,7 @@ fn start_portable_update(
 
 async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let _install_guard = state.update_install.lock().await;
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     if !state.settings.lock().await.auto_install_updates {
         return Ok(());
     }
@@ -309,6 +297,7 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
             return Err(error.to_string());
         }
     };
+    state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     if !state.settings.lock().await.auto_install_updates
         || state.pending_update.lock().await.as_ref().is_none_or(|pending| pending.version != update.version)
     {
@@ -324,8 +313,15 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
 
 pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState) {
     if let Ok(mut prepared) = state.prepared_update.lock() {
+        if prepared.is_none() {
+            return;
+        }
+        if let Err(error) = state.config_manager.check_root_for_write() {
+            eprintln!("Could not install prepared update on exit: {error}");
+            return;
+        }
         if let Some(package) = prepared.take() {
-            if let Err(error) = install_verified_bytes(app, &package.update, &package.bytes, true) {
+            if let Err(error) = install_verified_bytes(app, state, &package.update, &package.bytes, true) {
                 eprintln!("Could not install prepared update on exit: {error}");
             }
         }
@@ -334,6 +330,29 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
 
 #[cfg(test)]
 mod portable_archive_contract_tests {
+    #[test]
+    fn conflict_stops_portable_staging_and_stays_latched() {
+        let root = std::env::temp_dir().join(format!("quota-update-conflict-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&root).unwrap();
+        let legacy = root.join("codex-usage-overlay");
+        let target = root.join("QuotaMaestro");
+        let staging = root.join("stage");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let app = root.join("app.exe");
+        std::fs::write(&app, b"existing app").unwrap();
+        let config = crate::config::ConfigManager::with_runtime_dir(legacy.clone());
+        assert!(super::start_portable_update(b"invalid archive", &app, &root, &staging, false, [0; 32], &config).unwrap_err().contains("Data location requires recovery"));
+        std::fs::remove_dir(&target).unwrap();
+        assert!(super::start_portable_update(b"invalid archive", &app, &root, &staging, false, [0; 32], &config).unwrap_err().contains("Data location requires recovery"));
+        assert_eq!(std::fs::read(&app).unwrap(), b"existing app");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        std::fs::remove_file(app).unwrap();
+        std::fs::remove_dir(staging).unwrap();
+        std::fs::remove_dir(legacy).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn staged_bridge_names_match_application_installers() {
         assert_eq!(portable_update_archive::BRIDGES, [
