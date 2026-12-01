@@ -35,6 +35,18 @@ $configPath = Join-Path $sampleRoot 'verification-config.json'
 $config | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
 & cargo run --manifest-path src-tauri/Cargo.toml --locked -p release-verifier -- $configPath $sampleRoot
 if ($LASTEXITCODE -ne 0) { throw 'Historical release signature verification failed.' }
+# Inspect the actual signed MSI without installing it or launching the app.
+$msiPath = Join-Path $sampleRoot "codex-usage-overlay_1.11.3_${Arch}_en-US.msi"
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$database = $installer.OpenDatabase($msiPath, 0)
+$view = $database.OpenView('SELECT * FROM `Directory`')
+$view.Execute()
+try {
+    while ($row = $view.Fetch()) {
+        Write-Output ("MSI directory: {0} | {1} | {2}" -f $row.StringData(1), $row.StringData(2), $row.StringData(3))
+    }
+} finally { $view.Close() }
+
 $archive = Join-Path $sampleRoot "CodexUsageOverlay-v1.11.3-Windows-$Arch.zip"
 $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 $binaryRoot = Join-Path $sampleRoot 'extracted'
