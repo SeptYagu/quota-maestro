@@ -17,7 +17,7 @@
 
 | 写入者 / 启动方式 | 对象与行为 | 来源与待验证事项 |
 | --- | --- | --- |
-| 主程序启动、后台监控和窗口操作 | `settings.json`、窗口位置、设置窗几何、停靠状态、来源命名空间下的状态、重置、额度历史及消耗估算状态；部分通过临时文件替换 | [ConfigManager](../src-tauri/src/config.rs) 初始化时即创建旧根；[主程序入口](../src-tauri/src/lib.rs)在单实例插件初始化前加载和写入设置及保护配置；必须把迁移门前移，不能只在窗口显示后执行。 |
+| 主程序启动、后台监控和窗口操作 | `settings.json`、窗口位置、设置窗几何、停靠状态、来源命名空间下的状态、重置、额度历史及消耗估算状态；部分通过临时文件替换 | 已发布旧版在单实例插件初始化前写设置和保护配置；当前源码已将这些初始化移到插件之后，但 [ConfigManager](../src-tauri/src/config.rs) 仍会创建旧根，迁移门尚未接入，不能只在窗口显示后执行。 |
 | 主程序历史记录 | `history/` 下按来源和月份组织的 JSONL、重写及备份文件 | [history/store.rs](../src-tauri/src/history/store.rs) 会追加、重写、恢复和清理；中断时备份与临时文件均须纳入清点。 |
 | Claude 独立 status line / prompt / tool helper | `claude-rate-limits.json`、`claude-guard-state.json`、`claude-cache-observations/`；读取保护与链式命令配置 | [claude_bridge.rs](../src-tauri/src/bin/claude_bridge.rs)、[agent-bridge](../src-tauri/crates/agent-bridge/src/lib.rs)；单次短进程可由外部宿主启动，不能假定遵守主程序单实例锁。 |
 | Antigravity 独立 status line / invocation helper | `antigravity-rate-limits.json`、`antigravity-guard-state.json`；读取保护与链式命令配置 | [antigravity_bridge.rs](../src-tauri/src/bin/antigravity_bridge.rs)、[常量](../src-tauri/crates/agent-bridge/src/antigravity.rs)；其调用和错误语义需真实宿主验证。 |
@@ -113,3 +113,5 @@
 2026-12-01 [受限 ACL 诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46633355906)：x64 和 ARM64 一次性托管运行器均能用卷根与相对只读引用打开测试路径；测试 ACL 拒绝 `DELETE` 时，只读子目录引用成功、需要 `DELETE` 的保护句柄失败。同一夹具中持有只读引用时改名仍成功。它不验证真实用户目录的权限、祖先身份、迁移期间的写入屏障或恢复。源码提交 `d9b6943` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46633344170)通过。
 
 启动设置保护：原流程在设置文件损坏或不可读取时回退默认值，并尝试保存，再写保护配置；这可能覆盖现有设置或以默认值改变保护状态。当前源码在启动前区分文件不存在与已有文件读取 / 解析失败；非对象、无效或更高的模式版本、无法解析的设置和保存失败都会停止启动并显示提示，保存前也会重新检查磁盘文件。保存采用独立临时文件、刷盘后替换；发现旧式或新版未完成的暂存文件时暂停并保留，不能推断哪个版本最新。该检查不能阻止旧进程在检查后并发写入，也不能识别每一种语义损坏或保留未知字段；刷盘和替换没有经过断电验证，它不是迁移门、写入屏障或自动恢复。测试覆盖缺失、损坏、未来版本、旧版本与中断暂存，但真实交互界面、多进程竞态和断电仍未验收。
+
+当前源码将主程序的设置、保护配置、外部修复和 `AppState` 初始化移至单实例插件之后；回调在状态尚未就绪时不访问不存在的状态。双架构 CI 增加一次性运行器测试：两个调试主程序使用不同的合成数据根，检查第二个实例退出前未创建自己的根；实际结果以 CI 日志为准。该插件只覆盖自身的主程序协议；其 Windows 实现遇到互斥对象存在但目标窗口不可用时仍可能继续启动，也不阻止旧 helper、不同会话或任意副本写入。因此此顺序改动不能替代 3.4 屏障或生产迁移门。

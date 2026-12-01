@@ -32,8 +32,9 @@ use commands::AppState;
 use config::ConfigManager;
 use tray::setup_tray;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+/// Called only after the single-instance plugin has initialized. This limits
+/// duplicate main-program startup writes; it is not a legacy writer barrier.
+fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     let config_manager = ConfigManager::new();
     let initial_settings = match config_manager.load_settings_checked() {
         Ok(settings) => settings,
@@ -60,17 +61,23 @@ pub fn run() {
         }
     }
 
-    let app_state = Arc::new(AppState::new(config_manager.clone(), initial_settings.clone()));
+    let app_state = Arc::new(AppState::new(config_manager, initial_settings.clone()));
+    (app_state, initial_settings)
+}
 
-    let app_state_clone = app_state.clone();
-    let window_state = app_state.clone();
+struct StartupSettings(config::OverlaySettings);
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
     tauri::Builder::default()
-        .on_window_event(move |window, event| {
+        .on_window_event(|window, event| {
+            let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
+                return;
+            };
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
                     api.prevent_close();
-                    let cached = cached_settings_geometry(&window_state);
+                    let cached = cached_settings_geometry(window_state.inner());
                     persist_settings_geometry(
                         &window_state.config_manager,
                         window.outer_position(),
@@ -103,7 +110,7 @@ pub fn run() {
                     if window.label() == "settings" =>
                 {
                     remember_valid_settings_geometry(
-                        &window_state,
+                        window_state.inner(),
                         window.outer_position(),
                         window.inner_size(),
                         window.scale_factor().unwrap_or(1.0),
@@ -121,7 +128,7 @@ pub fn run() {
                 }
                 tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
                     let app = window.app_handle().clone();
-                    let state = window_state.clone();
+                    let state = window_state.inner().clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         dock::keep_in_work_area(&app, &state).await;
@@ -136,13 +143,23 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let state = app.state::<Arc<AppState>>().inner().clone();
+                let Some(state) = app.try_state::<Arc<AppState>>().map(|value| value.inner().clone()) else { return; };
                 if let Some(window) = app.get_webview_window("main") {
                     if !window.is_visible().unwrap_or(false) { dock::toggle_overlay_window(&app, &state).await; }
                     let _ = window.set_focus();
                 }
             });
         }))
+        // Tauri initializes plugins in registration order, before windows.
+        // Do not move data access above the single-instance plugin.
+        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("prepare-user-state")
+            .setup(|app, _api| {
+                let (state, settings) = prepare_user_state();
+                app.manage(state);
+                app.manage(StartupSettings(settings));
+                Ok(())
+            })
+            .build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -150,7 +167,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::fetch_usage,
             commands::get_settings,
@@ -208,6 +224,8 @@ pub fn run() {
             commands::antigravity_disconnect,
         ])
         .setup(move |app| {
+            let app_state_clone = app.state::<Arc<AppState>>().inner().clone();
+            let initial_settings = app.state::<StartupSettings>().0.clone();
             // Every window, including ones opened later, takes this theme.
             app.handle().set_theme(initial_settings.theme.window_theme());
             // Setup system tray
