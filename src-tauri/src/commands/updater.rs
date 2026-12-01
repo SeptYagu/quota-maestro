@@ -232,8 +232,9 @@ fn install_verified_bytes(
     let staging = directory.join(format!(".quota-maestro-update-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&staging).map_err(|error| error.to_string())?;
     if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+        // Keep the uniquely named staging directory for diagnosis. It may
+        // contain a partial archive; never launch it after a staging failure.
+        return Err(format!("{error}; update staging was retained for recovery"));
     }
     if !exiting {
         app.exit(0);
@@ -257,9 +258,9 @@ fn start_portable_update(
     exiting: bool,
 ) -> Result<(), String> {
     portable_update_archive::stage(bytes, staging)?;
-    let staged_helper = directory.join("CodexUsageUpdater.next.exe");
-    std::fs::rename(staging.join(PORTABLE_HELPER), &staged_helper)
-        .map_err(|error| error.to_string())?;
+    // The helper stays inside this update's unique staging directory. A fixed
+    // shared .next.exe could be replaced by another process before it starts.
+    let staged_helper = staging.join(PORTABLE_HELPER);
 
     let mut command = std::process::Command::new(&staged_helper);
     command
@@ -277,10 +278,7 @@ fn start_portable_update(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    command.spawn().map_err(|error| {
-        let _ = std::fs::remove_file(&staged_helper);
-        error.to_string()
-    })?;
+    command.spawn().map_err(|error| error.to_string())?;
     Ok(())
 }
 

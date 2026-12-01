@@ -15,13 +15,17 @@ foreach ($mode in @('--no-restart', '--no-restart-staged')) {
     $current = Join-Path $case 'synthetic-app.exe'
     $staged = Join-Path $staging 'CodexUsageOverlay.exe'
     $helperTarget = Join-Path $case 'synthetic-updater.exe'
+    $stagedHelper = Join-Path $staging 'CodexUsageUpdater.exe'
+    Copy-Item -LiteralPath $helper -Destination $stagedHelper
+    $sharedNext = Join-Path $case 'CodexUsageUpdater.next.exe'
+    [IO.File]::WriteAllText($sharedNext, 'unrelated existing file')
     [IO.File]::WriteAllText($current, 'old synthetic executable')
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination $staged
     $expectedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
     $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 10') -WindowStyle Hidden -PassThru
     $arguments = @($sleeper.Id.ToString(), ('"' + $current + '"'), ('"' + $staged + '"'), ('"' + $helperTarget + '"'), $mode)
-    $updater = Start-Process -FilePath $helper -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    $updater = Start-Process -FilePath $stagedHelper -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (-not $updater.WaitForExit(90000)) {
         # This is the exact helper process created above, never the overlay.
         $updater.Kill()
@@ -30,6 +34,10 @@ foreach ($mode in @('--no-restart', '--no-restart-staged')) {
     if ($updater.ExitCode -ne 0) { throw "Synthetic updater failed in $mode with exit code $($updater.ExitCode)." }
     if ((Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash -cne $expectedHash) {
         throw "Synthetic replacement failed in $mode."
+    }
+    if (-not (Test-Path -LiteralPath $stagedHelper -PathType Leaf) -or
+        [IO.File]::ReadAllText($sharedNext) -cne 'unrelated existing file') {
+        throw "Staged helper was not retained or the unrelated fixed helper path was modified in $mode."
     }
     $backups = @(Get-ChildItem -LiteralPath $case -File -Filter 'synthetic-app.exe.previous-*')
     if ($backups.Count -ne 1 -or [IO.File]::ReadAllText($backups[0].FullName) -cne 'old synthetic executable') {
