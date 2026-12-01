@@ -9,8 +9,8 @@
 
 use crate::{
     directory_inventory::{
-        directory_identity, inventory_child_tree, inventory_tree, EntryKind, InventoryError,
-        Limits, TreeInventory,
+        directory_attributes, directory_identity, inventory_child_tree, inventory_tree, EntryKind,
+        InventoryError, Limits, TreeInventory,
     },
     gate::BarrierEvidence,
     journal::{Journal, Origin, Phase, StageIdentity},
@@ -28,7 +28,14 @@ use windows::{
         FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
         FILE_RENAME_INFORMATION_0,
     },
-    Win32::System::IO::IO_STATUS_BLOCK,
+    Win32::{
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_SYSTEM,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,10 +620,30 @@ pub(crate) fn fingerprint_existing_tree(
     ))
 }
 
-fn apply_directory_times(
+fn directory_settable_attributes(attributes: u32) -> Result<u32, TreeStageError> {
+    let writable = FILE_ATTRIBUTE_ARCHIVE.0
+        | FILE_ATTRIBUTE_HIDDEN.0
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+        | FILE_ATTRIBUTE_READONLY.0
+        | FILE_ATTRIBUTE_SYSTEM.0;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        || attributes & !(writable | FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        return Err(TreeStageError::Refused);
+    }
+    let flags = attributes & writable;
+    Ok(if flags == 0 {
+        FILE_ATTRIBUTE_NORMAL.0
+    } else {
+        flags
+    })
+}
+
+fn apply_directory_metadata(
     parent: &RelativeDirectoryLease<'_>,
     parts: &[OsString],
     times: FileTimes,
+    attributes: u32,
     acl: &PrivateAcl,
     user: &UserContext,
 ) -> Result<(), TreeStageError> {
@@ -625,13 +652,19 @@ fn apply_directory_times(
     if rest.is_empty() {
         let child = parent.open_private_child_for_metadata(first, acl, user)?;
         stage_file::set_handle_times(child.raw_directory_handle(), times)?;
-        if stage_file::handle_times(child.raw_directory_handle())? != times {
+        stage_file::set_handle_attributes(
+            child.raw_directory_handle(),
+            directory_settable_attributes(attributes)?,
+        )?;
+        if stage_file::handle_times(child.raw_directory_handle())? != times
+            || directory_attributes(child.raw_directory_handle())? != attributes
+        {
             return Err(TreeStageError::Changed);
         }
         child.validate_private(acl, user)?;
     } else {
         let child = parent.open_private_child(first, acl, user)?;
-        apply_directory_times(&child, rest, times, acl, user)?;
+        apply_directory_metadata(&child, rest, times, attributes, acl, user)?;
     }
     parent.validate_private(acl, user)?;
     Ok(())
@@ -681,6 +714,14 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
     let binding = user.user_binding();
     check_barrier(barrier, generation, binding)?;
     let before: TreeInventory = inventory_tree(source, inventory_limits)?;
+    directory_settable_attributes(before.root_attributes())?;
+    for entry in before
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind() == EntryKind::Directory)
+    {
+        directory_settable_attributes(entry.attributes())?;
+    }
     check_barrier(barrier, generation, binding)?;
     let parent_id = directory_identity(stage_parent.raw_directory_handle())?;
     if before.contains_directory(parent_id) {
@@ -766,25 +807,30 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
         .filter(|entry| entry.kind() == EntryKind::Directory)
     {
         check_barrier(barrier, generation, binding)?;
-        apply_directory_times(
+        apply_directory_metadata(
             &directory,
             entry.components(),
             entry.directory_times().ok_or(TreeStageError::Changed)?,
+            entry.attributes(),
             &acl,
             user,
         )?;
     }
     check_barrier(barrier, generation, binding)?;
     stage_file::set_handle_times(directory.raw_directory_handle(), before.root_times())?;
+    stage_file::set_handle_attributes(
+        directory.raw_directory_handle(),
+        directory_settable_attributes(before.root_attributes())?,
+    )?;
     if !before.same_as(&inventory_tree(source, inventory_limits)?)
-        || !before.same_directory_times(&inventory_child_tree(&mut directory, inventory_limits)?)
+        || !before.same_directory_metadata(&inventory_child_tree(&mut directory, inventory_limits)?)
     {
         return Err(TreeStageError::Changed);
     }
     check_barrier(barrier, generation, binding)?;
     directory.validate_private(&acl, user)?;
     let staged = inventory_child_tree(&mut directory, inventory_limits)?;
-    if !before.same_directory_times(&staged) {
+    if !before.same_directory_metadata(&staged) {
         return Err(TreeStageError::Changed);
     }
     check_barrier(barrier, generation, binding)?;
@@ -916,6 +962,23 @@ mod tests {
         drop(target);
         drop(source);
         finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn unsupported_directory_attributes_are_refused() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+        assert_eq!(
+            directory_settable_attributes(FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_TEMPORARY.0),
+            Err(TreeStageError::Refused)
+        );
+        assert_eq!(
+            directory_settable_attributes(FILE_ATTRIBUTE_HIDDEN.0),
+            Err(TreeStageError::Refused)
+        );
+        assert_eq!(
+            directory_settable_attributes(FILE_ATTRIBUTE_DIRECTORY.0).unwrap(),
+            FILE_ATTRIBUTE_NORMAL.0
+        );
     }
 
     #[test]
@@ -1070,7 +1133,10 @@ mod tests {
                 );
                 drop(published);
                 if mode == "success" {
-                    use std::os::windows::fs::OpenOptionsExt;
+                    use std::os::windows::{
+                        fs::{MetadataExt, OpenOptionsExt},
+                        io::AsRawHandle,
+                    };
                     use std::time::{Duration, UNIX_EPOCH};
                     use windows::Win32::Storage::FileSystem::{
                         FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
@@ -1121,6 +1187,42 @@ mod tests {
                         100
                     ));
                     drop(published);
+                    let original_attributes = fs::metadata(&directory).unwrap().file_attributes();
+                    let handle = open_directory();
+                    stage_file::set_handle_attributes(
+                        windows::Win32::Foundation::HANDLE(handle.as_raw_handle()),
+                        directory_settable_attributes(
+                            original_attributes | FILE_ATTRIBUTE_HIDDEN.0,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    drop(handle);
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    assert!(!crate::recovery::prepared_target_snapshot_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    let handle = open_directory();
+                    stage_file::set_handle_attributes(
+                        windows::Win32::Foundation::HANDLE(handle.as_raw_handle()),
+                        directory_settable_attributes(original_attributes).unwrap(),
+                    )
+                    .unwrap();
+                    drop(handle);
                     let data_path = final_path.join("data");
                     let mut permissions = fs::metadata(&data_path).unwrap().permissions();
                     permissions.set_readonly(true);
@@ -1275,8 +1377,11 @@ mod tests {
     }
 
     #[test]
-    fn stages_root_nested_and_empty_directory_times() {
-        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    fn stages_root_nested_and_empty_directory_metadata() {
+        use std::os::windows::{
+            fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
         use std::time::{Duration, UNIX_EPOCH};
         use windows::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
@@ -1288,6 +1393,27 @@ mod tests {
         fs::create_dir(&nested).unwrap();
         fs::create_dir(&empty).unwrap();
         fs::write(nested.join("data"), b"data").unwrap();
+        let set_attributes = |path: &std::path::Path, attributes: u32| {
+            let file = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(path)
+                .unwrap();
+            stage_file::set_handle_attributes(
+                windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+                attributes,
+            )
+            .unwrap();
+        };
+        set_attributes(
+            &source_path,
+            FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_ARCHIVE.0,
+        );
+        set_attributes(
+            &nested,
+            FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0,
+        );
+        set_attributes(&empty, FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_HIDDEN.0);
         for (index, path) in [&source_path, &nested, &empty].into_iter().enumerate() {
             let file = fs::OpenOptions::new()
                 .access_mode(FILE_WRITE_ATTRIBUTES.0)
@@ -1328,9 +1454,20 @@ mod tests {
             let copy = fs::metadata(new).unwrap();
             assert_eq!(original.created().unwrap(), copy.created().unwrap());
             assert_eq!(original.modified().unwrap(), copy.modified().unwrap());
+            assert_eq!(original.file_attributes(), copy.file_attributes());
         }
         drop(target);
         drop(source);
+        for path in [
+            &source_path,
+            &nested,
+            &empty,
+            &staged,
+            &staged.join("nested"),
+            &staged.join("nested").join("empty"),
+        ] {
+            set_attributes(path, FILE_ATTRIBUTE_NORMAL.0);
+        }
         fs::remove_file(staged.join("nested").join("data")).unwrap();
         fs::remove_dir(staged.join("nested").join("empty")).unwrap();
         fs::remove_dir(staged.join("nested")).unwrap();

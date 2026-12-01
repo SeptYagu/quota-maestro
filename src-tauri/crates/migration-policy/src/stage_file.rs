@@ -100,13 +100,17 @@ fn file_attributes(file: &File) -> Result<u32, StageError> {
 }
 
 fn set_file_attributes(file: &File, attributes: u32) -> Result<(), StageError> {
+    set_handle_attributes(HANDLE(file.as_raw_handle()), attributes)
+}
+
+pub(crate) fn set_handle_attributes(handle: HANDLE, attributes: u32) -> Result<(), StageError> {
     let info = FILE_BASIC_INFO {
         FileAttributes: attributes,
         ..Default::default()
     };
     unsafe {
         SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
+            handle,
             FileBasicInfo,
             (&info as *const FILE_BASIC_INFO).cast(),
             std::mem::size_of::<FILE_BASIC_INFO>() as u32,

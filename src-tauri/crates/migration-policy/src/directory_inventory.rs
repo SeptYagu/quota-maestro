@@ -137,8 +137,9 @@ impl TreeInventory {
                 })
     }
 
-    pub(crate) fn same_directory_times(&self, other: &Self) -> bool {
+    pub(crate) fn same_directory_metadata(&self, other: &Self) -> bool {
         self.root_times == other.root_times
+            && self.root_attributes == other.root_attributes
             && self.same_layout(other)
             && self
                 .entries
@@ -146,7 +147,8 @@ impl TreeInventory {
                 .zip(&other.entries)
                 .all(|(left, right)| {
                     left.kind != EntryKind::Directory
-                        || left.directory_times == right.directory_times
+                        || (left.directory_times == right.directory_times
+                            && left.attributes == right.attributes)
                 })
     }
 }
@@ -186,7 +188,7 @@ pub(crate) fn directory_identity(handle: HANDLE) -> Result<DirectoryIdentity, In
     })
 }
 
-fn directory_attributes(handle: HANDLE) -> Result<u32, InventoryError> {
+pub(crate) fn directory_attributes(handle: HANDLE) -> Result<u32, InventoryError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| InventoryError::Access)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 || forbidden(info.dwFileAttributes) {
@@ -633,7 +635,7 @@ mod tests {
         let second = inventory_tree(&mut lease, limits()).unwrap();
         assert!(first.same_layout(&second));
         assert!(!first.same_as(&second));
-        assert!(!first.same_directory_times(&second));
+        assert!(!first.same_directory_metadata(&second));
         drop(lease);
         fs::remove_dir(nested).unwrap();
         fs::remove_dir(path).unwrap();
