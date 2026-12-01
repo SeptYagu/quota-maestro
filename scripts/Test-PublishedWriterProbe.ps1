@@ -1,0 +1,61 @@
+param([Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch)
+
+# Run only on a fresh GitHub-hosted Windows runner. This deliberately invokes a
+# verified historical helper against that runner's disposable user profile.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or -not $env:RUNNER_TEMP) {
+    throw 'This probe requires a fresh GitHub-hosted runner; never run it on a user machine.'
+}
+if (($Arch -ceq 'x64' -and $env:RUNNER_ARCH -cne 'X64') -or ($Arch -ceq 'arm64' -and $env:RUNNER_ARCH -cne 'ARM64')) {
+    throw 'The historical sample architecture does not match the native runner.'
+}
+$localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+if (-not $localRoot -or [IO.Path]::GetFullPath($localRoot) -ine [IO.Path]::GetFullPath($env:LOCALAPPDATA)) {
+    throw 'The runner local profile could not be verified.'
+}
+$oldRoot = Join-Path $localRoot 'CodexUsageOverlay'
+$newRoot = Join-Path $localRoot 'QuotaMaestro'
+$claudeConfig = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) '.claude.json'
+if ((Test-Path -LiteralPath $oldRoot) -or (Test-Path -LiteralPath $newRoot) -or (Test-Path -LiteralPath $claudeConfig)) {
+    throw 'The runner profile is not empty; refusing to run the historical helper.'
+}
+$sampleRoot = Join-Path $env:RUNNER_TEMP ('migration-probe-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $sampleRoot | Out-Null
+& gh release download v1.11.3 --repo SeptYagu/quota-maestro --dir $sampleRoot
+if ($LASTEXITCODE -ne 0) { throw 'Could not download the historical release.' }
+$config = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+$keyText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($config.plugins.updater.pubkey))
+$keyBytes = [Convert]::FromBase64String(($keyText -split "`n")[1].Trim())
+$keyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($keyBytes)).ToLowerInvariant()
+if ($keyHash -cne 'b77f4aba4a91140e55d2ea953f41941b8236b18db882dc1d7613dd1ff8b33c81') {
+    throw 'The historical updater public key does not match the frozen baseline.'
+}
+$config.version = '1.11.3'
+$configPath = Join-Path $sampleRoot 'verification-config.json'
+$config | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
+& cargo run --manifest-path src-tauri/Cargo.toml --locked -p release-verifier -- $configPath $sampleRoot
+if ($LASTEXITCODE -ne 0) { throw 'Historical release signature verification failed.' }
+$archive = Join-Path $sampleRoot "CodexUsageOverlay-v1.11.3-Windows-$Arch.zip"
+$archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+$binaryRoot = Join-Path $sampleRoot 'extracted'
+Expand-Archive -LiteralPath $archive -DestinationPath $binaryRoot
+$helper = Join-Path $binaryRoot 'claude-usage-bridge.exe'
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Historical Claude helper is missing.' }
+$created = $false
+$mutex = [Threading.Mutex]::new($true, 'com.codex.usage.overlay-sim', [ref]$created)
+if (-not $created) { $mutex.Dispose(); throw 'The runner already has the application mutex.' }
+try {
+    # Synthetic input only. The old helper must write even while the app mutex
+    # is held, demonstrating that mutex alone cannot guard migration.
+    '{"rate_limits":{"five_hour":{"used_percentage":23}}}' | & $helper statusline | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Historical helper failed.' }
+    $snapshot = Join-Path $oldRoot 'claude-rate-limits.json'
+    if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) { throw 'No historical helper write observed.' }
+    $parsed = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
+    if ($parsed.fiveHour.usedPercent -ne 23) { throw 'Historical helper did not write the synthetic observation.' }
+    Write-Output "PASS: signed v1.11.3 $Arch helper wrote synthetic data while app mutex was held; ZIP SHA-256 $archiveHash"
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}
+# The disposable hosted runner owns all created data; do not touch local user profiles.
