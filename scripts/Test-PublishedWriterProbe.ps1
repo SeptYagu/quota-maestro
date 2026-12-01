@@ -136,6 +136,15 @@ Copy-Item -LiteralPath $installedExe -Destination $portableCopy
 $unknown = Find-LegacyMsiOwner -Executable $portableCopy
 if ($unknown.State -cne 'Unknown') { throw 'The ownership prototype misidentified an unrelated copy.' }
 Write-Output "PASS: read-only $Arch MSI ownership prototype identifies the installed path and leaves a separate copy unknown"
+$nativeOwner = & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p legacy-msi-owner -- $installedExe
+if ($LASTEXITCODE -ne 0 -or ($nativeOwner | Out-String).Trim() -cne 'msi') {
+    throw 'The native ownership prototype did not identify the installed MSI.'
+}
+$nativeUnknown = & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p legacy-msi-owner -- $portableCopy
+if ($LASTEXITCODE -ne 0 -or ($nativeUnknown | Out-String).Trim() -cne 'unknown') {
+    throw 'The native ownership prototype misidentified a separate copy.'
+}
+Write-Output "PASS: native $Arch MSI ownership identifies the installed path and leaves a separate copy unknown"
 Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
 
 # The disposable hosted runner owns all created data; do not touch local user profiles.

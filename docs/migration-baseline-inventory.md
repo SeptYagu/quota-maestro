@@ -41,3 +41,5 @@
 2026-12-01 [自定义 MSI 基线结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46599510868)：x64 和 ARM64 的签名 `v1.11.3` MSI 均成功安装到一次性运行器的自定义目录，该目录既无 `uninstall.exe`，也不匹配旧默认路径。结合已发布源码，可确认这类路径满足旧识别逻辑的 portable 分支条件；尚未运行应用内更新，不能声称跳版、安装记录修复或数据迁移通过。
 
 [只读 MSI 归属原型](../scripts/Find-LegacyMsiOwner.ps1)通过旧 UpgradeCode 列举当前可见的相关产品，读取已注册的 MSI 缓存并将程序组件路径与给定文件精确比对。未匹配返回 `Unknown`，无法读取或有多个归属时报错；它不会把未知文件当作便携版，也不修改安装记录。该原型尚未接入应用，跨用户、跨架构、损坏缓存、修复和卸载行为仍需验证。
+
+[原生 MSI 归属组件](../src-tauri/crates/legacy-msi-owner/src/lib.rs)是相同的只读验证原型，暂未接入更新器；没有匹配时返回 `Unknown`。禁止把 `Unknown` 当作 portable。真实已安装 MSI、独立副本、损坏缓存、多个产品及用户上下文仍须按矩阵分别验证。

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/agent-bridge", "crates/release-verifier"]
+members = [".", "crates/agent-bridge", "crates/release-verifier", "crates/legacy-msi-owner"]
 
 [profile.dev]
 # The test profile inherits these settings. Avoid retaining per-target object caches.
