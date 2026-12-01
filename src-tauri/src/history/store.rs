@@ -97,6 +97,38 @@ fn ends_mid_line(file: &mut fs::File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
+const PENDING_REWRITE: &str = "An interrupted history cleanup requires recovery; preserve the history files and backups";
+
+fn pending_rewrite(path: &std::path::Path) -> std::io::Result<bool> {
+    for suffix in ["jsonl.backup", "jsonl.rewrite"] {
+        match fs::symlink_metadata(path.with_extension(suffix)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn move_without_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS}};
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn move_without_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         Self::with_retention(dir, HistoryRetention::All)
@@ -104,40 +136,54 @@ impl Store {
 
     pub fn with_retention(dir: PathBuf, retention: HistoryRetention) -> Self {
         let store = Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }) };
-        store.recover_rewrites();
+        if let Err(error) = store.check_pending_rewrites() {
+            store.inner.lock().unwrap_or_else(|p| p.into_inner()).cleanup_error = Some(error.to_string());
+        }
         store
     }
 
-    fn recover_rewrites(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-            let Some(original_name) = name.strip_suffix(".jsonl.backup") else { continue };
-            if parse_file_name(&format!("{original_name}.jsonl")).is_none() { continue; }
-            let original = path.with_file_name(format!("{original_name}.jsonl"));
-            if original.exists() {
-                if let Err(error) = fs::remove_file(&path) { eprintln!("Could not remove history backup {}: {error}", path.display()); }
-            } else if let Err(error) = fs::rename(&path, &original) {
-                eprintln!("Could not restore history backup {}: {error}", path.display());
+    fn check_pending_rewrites(&self) -> std::io::Result<()> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(original) = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")) else { continue };
+            if parse_file_name(original).is_some() {
+                return Err(std::io::Error::other(PENDING_REWRITE));
             }
         }
+        Ok(())
     }
 
-    fn files(&self) -> Vec<(String, NaiveDate, PathBuf)> {
+    fn files(&self, include_backup: bool) -> Vec<(String, NaiveDate, PathBuf)> {
         let Ok(entries) = fs::read_dir(&self.dir) else { return Vec::new() };
         entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let (series, month) = parse_file_name(&name)?;
+                let original_name = if let Some(original) = name.strip_suffix(".backup") {
+                    if !include_backup { return None; }
+                    // A lone backup can be displayed read-only. Do not restore or
+                    // merge it, and never mistake an inaccessible original for absence.
+                    match fs::symlink_metadata(self.dir.join(original)) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => original,
+                        _ => return None,
+                    }
+                } else {
+                    &name
+                };
+                let (series, month) = parse_file_name(original_name)?;
                 Some((series.to_string(), month, entry.path()))
             })
             .collect()
     }
 
     fn load(&self, series: &str, now: i64, retention: HistoryRetention) -> Vec<Record> {
-        let mut files: Vec<_> = self.files().into_iter().filter(|(s, _, _)| s == series).collect();
+        let mut files: Vec<_> = self.files(true).into_iter().filter(|(s, _, _)| s == series).collect();
         files.sort_by_key(|(_, month, _)| *month);
         let cutoff = (now - RETENTION_SECS).max(retention.cutoff(now).unwrap_or(i64::MIN));
         let mut records: Vec<Record> = Vec::new();
@@ -192,8 +238,10 @@ impl Store {
     }
 
     fn prune(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
+        self.check_pending_rewrites()?;
         let Some(cutoff) = retention.cutoff(now) else { return Ok(()) };
-        for (_, month, path) in self.files() {
+        for (_, month, path) in self.files(false) {
+            if pending_rewrite(&path)? { return Err(std::io::Error::other(PENDING_REWRITE)); }
             if month_end(month) <= cutoff {
                 fs::remove_file(&path)?;
                 continue;
@@ -208,9 +256,9 @@ impl Store {
     fn rewrite_boundary(&self, path: &PathBuf, cutoff: i64) -> std::io::Result<()> {
         let temporary = path.with_extension("jsonl.rewrite");
         let backup = path.with_extension("jsonl.backup");
-        if backup.exists() { return Err(std::io::Error::other("history backup requires recovery")) }
+        if pending_rewrite(path)? { return Err(std::io::Error::other(PENDING_REWRITE)) }
         let source = fs::File::open(path)?;
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let mut changed = false;
         for line in BufReader::new(source).lines() {
             let line = line?;
@@ -229,18 +277,14 @@ impl Store {
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(path, &backup)?;
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::rename(&backup, path);
-            return Err(error);
-        }
+        move_without_replace(path, &backup)?;
+        move_without_replace(&temporary, path)?;
         fs::remove_file(backup)?;
         Ok(())
     }
 
     pub fn set_retention(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        self.recover_rewrites();
         inner.retention = retention;
         inner.last_prune = 0;
         inner.series.clear();
@@ -250,11 +294,18 @@ impl Store {
 
     pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
         let cutoff = target.cutoff(now);
+        let cleanup_error = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(error) = self.check_pending_rewrites() {
+                inner.cleanup_error = Some(error.to_string());
+            }
+            inner.cleanup_error.clone()
+        };
         let mut info = StorageInfo {
             as_of: now,
             total_bytes: 0, first_at: None, last_at: None, delete_bytes_estimate: 0,
             delete_records: 0, delete_before: cutoff,
-            cleanup_error: self.inner.lock().unwrap_or_else(|p| p.into_inner()).cleanup_error.clone(),
+            cleanup_error,
         };
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -292,12 +343,16 @@ impl Store {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.prune_if_due(&mut inner, now);
+        let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
+        if pending_rewrite(&path)? {
+            inner.cleanup_error = Some(PENDING_REWRITE.to_string());
+            return Err(std::io::Error::other(PENDING_REWRITE));
+        }
         let records = self.series_mut(&mut inner, series, now);
         if !should_record(records.last(), &record) {
             return Ok(false);
         }
         fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
         let mut line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
         line.push('\n');
         let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
@@ -327,7 +382,7 @@ impl Store {
 
     /// Every series that has history files or was recorded this session.
     pub fn series(&self) -> Vec<String> {
-        let mut names: BTreeSet<String> = self.files().into_iter().map(|(series, _, _)| series).collect();
+        let mut names: BTreeSet<String> = self.files(true).into_iter().map(|(series, _, _)| series).collect();
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         names.extend(inner.series.iter().filter(|(_, r)| !r.is_empty()).map(|(s, _)| s.clone()));
         names.into_iter().collect()
@@ -336,6 +391,10 @@ impl Store {
     /// Deletes every history file and forgets the cached records.
     pub fn clear(&self) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = self.check_pending_rewrites() {
+            inner.cleanup_error = Some(error.to_string());
+            return Err(error);
+        }
         inner.series.clear();
         let mut first_error = None;
         if self.dir.exists() {
@@ -343,16 +402,19 @@ impl Store {
                 let entry = entry?;
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-                let history_name = name.strip_suffix(".backup")
-                    .or_else(|| name.strip_suffix(".rewrite"))
-                    .unwrap_or(name);
-                if parse_file_name(history_name).is_none() { continue; }
+                if let Some(original) = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")) {
+                    if parse_file_name(original).is_some() {
+                        first_error.get_or_insert_with(|| std::io::Error::other(PENDING_REWRITE));
+                    }
+                    continue;
+                }
+                if parse_file_name(name).is_none() { continue; }
                 if let Err(error) = fs::remove_file(&path) {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        if first_error.is_none() { inner.cleanup_error = None; }
+        inner.cleanup_error = first_error.as_ref().map(ToString::to_string);
         first_error.map_or(Ok(()), Err)
     }
 }
@@ -366,9 +428,17 @@ mod tests {
     const NOW: i64 = 1_794_700_800;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuo-history-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("cuo-history-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn cleanup_fixture(dir: PathBuf) {
+        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = fs::canonicalize(&dir).unwrap();
+        assert_eq!(resolved.parent(), Some(parent.as_path()));
+        assert!(resolved.file_name().unwrap().to_string_lossy().starts_with("cuo-history-"));
+        fs::remove_dir_all(resolved).unwrap();
     }
 
     fn record(t: i64, five: f64) -> Record {
@@ -414,7 +484,7 @@ mod tests {
         let next = NOW + 120 + 2 * HEARTBEAT_SECS;
         assert!(reloaded.append("codex", record(next, 3.0), next).unwrap());
         assert_eq!(Store::new(dir.clone()).records("codex", next).last().map(|r| r.t), Some(next));
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
@@ -434,7 +504,7 @@ mod tests {
         assert_eq!(records.iter().map(|r| r.t).collect::<Vec<_>>(), vec![october]);
         assert!(!dir.join("claude-2026-07.jsonl").exists());
         assert!(dir.join("claude-2026-10.jsonl").is_file());
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
@@ -449,7 +519,7 @@ mod tests {
         upgraded.set_retention(HistoryRetention::All, NOW).unwrap();
         assert!(dir.join("codex-2026-07.jsonl").exists());
         assert_eq!(upgraded.records("codex", NOW).iter().map(|r| r.t).collect::<Vec<_>>(), vec![october]);
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
@@ -470,7 +540,7 @@ mod tests {
         assert_eq!(lines.lines().count(), 1);
         assert!(lines.contains(&(cutoff + 60).to_string()));
         assert!(!path.with_extension("jsonl.backup").exists());
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
@@ -492,19 +562,75 @@ mod tests {
         assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
         assert!(fs::read_to_string(&path).unwrap().contains("{broken"));
         assert_eq!(store.storage_info(HistoryRetention::All, NOW).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
-    fn a_backup_from_an_interrupted_rewrite_is_restored() {
+    fn interrupted_rewrite_preserves_backup_and_blocks_writes_and_cleanup() {
         let dir = temp_dir("restore-boundary");
         fs::create_dir_all(&dir).unwrap();
         let backup = dir.join("codex-2026-11.jsonl.backup");
         fs::write(&backup, format!("{}\n", serde_json::to_string(&record(NOW, 1.0)).unwrap())).unwrap();
         let store = Store::new(dir.clone());
-        assert!(!backup.exists());
+        let saved = fs::read(&backup).unwrap();
+        assert!(store.append("codex", record(NOW + 60, 2.0), NOW + 60).is_err());
+        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
+        assert!(store.clear().is_err());
+        assert_eq!(fs::read(&backup).unwrap(), saved);
+        assert!(!dir.join("codex-2026-11.jsonl").exists());
         assert_eq!(store.records("codex", NOW).len(), 1);
-        let _ = fs::remove_dir_all(dir);
+        assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_some());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn conflicting_history_artifacts_are_not_overwritten_or_deleted() {
+        let dir = temp_dir("conflicting-rewrite");
+        let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
+        let path = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
+        let backup = path.with_extension("jsonl.backup");
+        let rewrite = path.with_extension("jsonl.rewrite");
+        fs::write(&path, b"new original").unwrap();
+        fs::write(&backup, b"older backup").unwrap();
+        fs::write(&rewrite, b"unfinished rewrite").unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
+        assert!(store.rewrite_boundary(&path, cutoff).is_err());
+        assert!(store.clear().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new original");
+        assert_eq!(fs::read(&backup).unwrap(), b"older backup");
+        assert_eq!(fs::read(&rewrite).unwrap(), b"unfinished rewrite");
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn unfinished_rewrite_blocks_only_its_months_append() {
+        let dir = temp_dir("pending-rewrite");
+        let original = dir.join("codex-2026-11.jsonl");
+        let rewrite = original.with_extension("jsonl.rewrite");
+        let original_contents = format!("{}\n", serde_json::to_string(&record(NOW, 0.5)).unwrap());
+        fs::write(&original, &original_contents).unwrap();
+        fs::write(&rewrite, b"unfinished rewrite").unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.append("codex", record(NOW, 1.0), NOW).is_err());
+        assert!(store.append("claude", record(NOW, 1.0), NOW).unwrap());
+        assert_eq!(fs::read_to_string(&original).unwrap(), original_contents);
+        assert_eq!(fs::read(&rewrite).unwrap(), b"unfinished rewrite");
+        assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_some());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn existing_move_destination_is_never_replaced() {
+        let dir = temp_dir("move-conflict");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::write(&source, b"new source").unwrap();
+        fs::write(&target, b"existing target").unwrap();
+        assert!(move_without_replace(&source, &target).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"new source");
+        assert_eq!(fs::read(&target).unwrap(), b"existing target");
+        cleanup_fixture(dir);
     }
 
     #[test]
@@ -512,25 +638,23 @@ mod tests {
         let dir = temp_dir("clear");
         let store = Store::new(dir.clone());
         store.append("antigravity", record(NOW, 1.0), NOW).unwrap();
-        fs::write(dir.join("codex-2026-10.jsonl.backup"), "pending backup").unwrap();
-        fs::write(dir.join("codex-2026-10.jsonl.rewrite"), "pending rewrite").unwrap();
         fs::write(dir.join("unrelated.txt"), "keep").unwrap();
         store.clear().unwrap();
         assert!(store.records("antigravity", NOW).is_empty());
         assert!(store.series().is_empty());
-        assert!(!dir.join("codex-2026-10.jsonl.backup").exists());
-        assert!(!dir.join("codex-2026-10.jsonl.rewrite").exists());
         assert!(dir.join("unrelated.txt").is_file());
         assert!(Store::new(dir.clone()).series().is_empty());
         // Recording starts again from scratch after a clear.
         assert!(store.append("antigravity", record(NOW + 60, 1.0), NOW + 60).unwrap());
-        let _ = fs::remove_dir_all(dir);
+        cleanup_fixture(dir);
     }
 
     #[test]
     fn an_invalid_series_is_refused() {
-        let store = Store::new(temp_dir("invalid"));
+        let dir = temp_dir("invalid");
+        let store = Store::new(dir.clone());
         assert!(store.append("../codex", record(NOW, 1.0), NOW).is_err());
         assert!(store.records("../codex", NOW).is_empty());
+        cleanup_fixture(dir);
     }
 }
