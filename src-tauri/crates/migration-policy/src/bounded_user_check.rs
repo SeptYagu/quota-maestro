@@ -100,14 +100,22 @@ fn run_worker(
     }
 }
 
-/// Run only a separately verified, trusted local worker. The expected binding
-/// is sent through the child's private stdin, never its command line or logs.
-pub fn verify_interactive_bounded(
+/// Run only a separately verified, trusted local worker. This remains private
+/// to the prototype until executable identity and path integrity are proven.
+/// The expected binding is sent through stdin, never command line or logs.
+#[allow(dead_code)]
+pub(crate) fn verify_interactive_bounded(
     worker: &Path,
     user: &UserContext,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
-    if !worker.is_absolute() || !worker.is_file() {
+    if !worker.is_absolute()
+        || !worker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("migration-user-worker.exe"))
+        || !worker.is_file()
+    {
         return Err(WorkerError::InvalidWorker);
     }
     let mut command = Command::new(worker);
@@ -158,6 +166,13 @@ mod tests {
         let user = UserContext::for_test([3; 32]);
         assert_eq!(
             verify_interactive_bounded(Path::new("relative.exe"), &user, Duration::from_secs(1)),
+            Err(WorkerError::InvalidWorker)
+        );
+        let overlay = std::env::current_exe()
+            .unwrap()
+            .with_file_name("codex-usage-overlay.exe");
+        assert_eq!(
+            verify_interactive_bounded(&overlay, &user, Duration::from_secs(1)),
             Err(WorkerError::InvalidWorker)
         );
         assert_eq!(

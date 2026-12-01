@@ -71,4 +71,4 @@
 
 交互式用户核对原型将进程令牌的会话与 Windows 会话账号解析得到的 SID 绑定进行比较，失败或不匹配时拒绝；不会输出账号名、SID 或路径。会话查询与账号解析的接口约束见 [Microsoft 会话查询](https://learn.microsoft.com/en-us/windows/desktop/api/wtsapi32/nf-wtsapi32-wtsquerysessioninformationa)及[账号 SID 解析](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/nf-winbase-lookupaccountnamew)。账号解析可能访问域控制器且当前没有超时隔离；真实交互式多用户和异账号提权测试尚未完成，禁止直接接入启动流程。
 
-[账号查询子进程原型](../src-tauri/crates/migration-policy/src/bounded_user_check.rs)把可能等待域控制器的查询放入自有 worker，并在等待超时后只终止该 worker；用户绑定通过私有标准输入传递，不输出到账户日志。本机测试覆盖超时及错误绑定。它尚未证明 worker 可执行文件和父路径不可替换，也没有进程树作业对象；进程启动、初始握手和父进程再次读取上下文不受该原型的等待超时约束，因此未接入应用。真实交互式用户和不同提权账号测试按环境缺失跳过。
+[账号查询子进程原型](../src-tauri/crates/migration-policy/src/bounded_user_check.rs)把可能等待域控制器的查询放入自有 worker，并在等待超时后只终止该 worker；用户绑定通过私有标准输入传递，不输出到账户日志。本机测试覆盖超时及错误绑定。该调用目前仅限原型内部并拒绝悬浮窗文件名；它尚未证明 worker 可执行文件和父路径不可替换，也没有进程树作业对象；进程启动、初始握手和父进程再次读取上下文不受该原型的等待超时约束，因此未接入应用。真实交互式用户和不同提权账号测试按环境缺失跳过。
