@@ -124,12 +124,6 @@ fn wait_for_process(_pid: u32) -> Result<(), Box<dyn Error>> {
     Err("The portable updater helper is only supported on Windows".into())
 }
 
-fn restore_backup(current: &Path, backup: &Path, cause: &dyn std::fmt::Display) -> io::Result<()> {
-    fs::rename(backup, current).map_err(|error| {
-        io::Error::other(format!("{cause}; could not restore {backup:?}: {error}"))
-    })
-}
-
 fn restore_backup_if_absent(
     current: &Path,
     backup: &Path,
@@ -188,21 +182,15 @@ fn install_update(
     }
 
     if let Some(restart_args) = restart_args {
-        let mut updated_app = match Command::new(current).args(restart_args).spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                restore_backup(current, &backup, &error)?;
-                return Err(error.into());
-            }
-        };
+        // Once the new program is published, a launch or another entry point
+        // may have written data. Keep both executables on ambiguous failure;
+        // an old binary must not be restarted without a migration decision.
+        let mut updated_app = Command::new(current).args(restart_args).spawn()?;
 
         for _ in 0..30 {
             if let Some(status) = updated_app.try_wait()? {
                 if !status.success() {
-                    let error = format!("Updated application exited with {status}");
-                    restore_backup(current, &backup, &error)?;
-                    let _ = Command::new(current).args(restart_args).spawn();
-                    return Err(error.into());
+                    return Err(format!("Updated application exited with {status}").into());
                 }
                 break;
             }
@@ -226,6 +214,19 @@ fn install_update(
 fn main() {
     if let Err(error) = run() {
         eprintln!("Portable update failed: {error}");
+        #[cfg(windows)]
+        unsafe {
+            use windows::{
+                core::w,
+                Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
+            };
+            let _ = MessageBoxW(
+                None,
+                w!("The update could not be completed. In the application folder, keep any .exe.previous backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
+                w!("QuotaMaestro update"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
         std::process::exit(1);
     }
 }
@@ -278,11 +279,11 @@ mod tests {
     }
 
     #[test]
-    fn keeps_both_bridges_and_restores_the_app_after_a_failed_restart() {
+    fn failed_restart_preserves_both_programs_and_bridge_versions() {
         let (fixture, current, staged) = Fixture::new();
         let staging = StagedUpdate::new(&staged, &current).unwrap();
         let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-        fs::copy(cmd, &staged).unwrap();
+        fs::copy(&cmd, &staged).unwrap();
         let helper = fixture.0.join("CodexUsageUpdater.exe");
         fs::write(&helper, b"old updater").unwrap();
         let args = ["/D".into(), "/C".into(), "exit 59".into()];
@@ -294,16 +295,45 @@ mod tests {
             error.to_string().contains("Updated application exited"),
             "{error}"
         );
-        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&current).unwrap(), fs::read(&cmd).unwrap());
         for bridge in BRIDGES {
             assert_eq!(fs::read(fixture.0.join(bridge)).unwrap(), b"old bridge");
         }
         assert_eq!(fs::read(helper).unwrap(), b"old updater");
-        assert!(!current.with_extension("exe.previous").exists());
+        assert_eq!(
+            fs::read(current.with_extension("exe.previous")).unwrap(),
+            b"old executable"
+        );
         assert!(staged.parent().unwrap().exists());
         for bridge in BRIDGES {
             assert_eq!(
                 fs::read(staged.parent().unwrap().join(bridge)).unwrap(),
+                b"new bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_spawn_preserves_both_programs() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"not an executable").unwrap();
+        assert!(install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            Some(&[]),
+            Some(&staging)
+        )
+        .is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"not an executable");
+        assert_eq!(
+            fs::read(current.with_extension("exe.previous")).unwrap(),
+            b"old executable"
+        );
+        for bridge in BRIDGES {
+            assert_eq!(
+                fs::read(staging.directory.join(bridge)).unwrap(),
                 b"new bridge"
             );
         }

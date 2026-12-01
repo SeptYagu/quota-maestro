@@ -31,6 +31,8 @@ You need Windows 10 or 11 with WebView2, plus at least one supported provider in
 
 **Updates.** The tray menu shows when a new version is available; click the status line to install it. In Settings → General you can let the app check automatically and install updates when you exit. Turn on **Include preview releases** to also get preview builds. Each copy only updates to packages of its own architecture. To move an x64 install to the native ARM64 build, install the ARM64 package once; your settings and history are kept.
 
+**If a portable update fails:** Exit all app copies and bridge processes. Keep the executables, any `.exe.previous` backup, and any `.quota-maestro-update-*` staging folder. Copy these and any existing data directories to a separate location; do not merge, overwrite, or delete old or new data. The `.exe.previous` file is an old program, not a data backup. The new version may already have written data, so the old version is not necessarily safe to run. Do not overwrite the program to roll back until data authority and compatibility are established. You can ask for recovery help on the [project issues page](https://github.com/SeptYagu/quota-maestro/issues); remove tokens, account details, and history before sharing diagnostics.
+
 The app interface uses the QuotaMaestro name. The Windows installed-apps list, portable executable, hooks, and `%LOCALAPPDATA%\CodexUsageOverlay` folder keep their original names so existing installs, settings and history carry forward.
 
 ## Using the overlay
