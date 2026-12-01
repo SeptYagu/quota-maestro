@@ -49,6 +49,38 @@ pub fn runtime_dir() -> PathBuf {
     dir
 }
 
+/// A startup conflict check only: it is neither a lock nor proof of directory
+/// identity, transaction history, interactive user, or persistent authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyRootError {
+    NewRootPresent,
+    Indeterminate,
+}
+
+pub fn check_legacy_root(legacy: &Path) -> Result<(), LegacyRootError> {
+    let parent = legacy.parent().filter(|parent| parent.is_absolute())
+        .ok_or(LegacyRootError::Indeterminate)?;
+    if !legacy.is_absolute() || legacy.file_name().is_none() {
+        return Err(LegacyRootError::Indeterminate);
+    }
+    match fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(LegacyRootError::Indeterminate),
+    }
+    match fs::symlink_metadata(parent.join("QuotaMaestro")) {
+        Ok(_) => Err(LegacyRootError::NewRootPresent),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(LegacyRootError::Indeterminate),
+    }
+}
+
+pub fn checked_runtime_dir() -> Result<PathBuf, LegacyRootError> {
+    let legacy = runtime_dir();
+    check_legacy_root(&legacy)?;
+    Ok(legacy)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSnapshot {

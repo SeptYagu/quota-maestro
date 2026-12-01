@@ -6,6 +6,8 @@ use agent_bridge::{read_json, read_stdin, record_block, run_chained, unix_now, B
 use serde_json::{json, Value};
 use std::io::Write;
 
+const ROOT_WARNING: &str = "QuotaMaestro data location is uncertain; open the app for recovery.";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -23,7 +25,13 @@ fn statusline() {
     let raw = read_stdin();
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let now = unix_now();
-    let dir = shared::runtime_dir();
+    let dir = match agent_bridge::checked_runtime_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            eprintln!("{ROOT_WARNING}");
+            return;
+        }
+    };
     let stored = shared::read_snapshot(&dir);
     if let Some(next) = shared::parse_statusline(&input, now) {
         if shared::should_write(stored.as_ref(), &next) {
@@ -46,7 +54,16 @@ fn hook_invocation() {
     let raw = read_stdin();
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let now = unix_now();
-    let dir = shared::runtime_dir();
+    let dir = match agent_bridge::checked_runtime_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            println!("{}", json!({
+                "injectSteps": [{ "errorMessage": { "userMessage": ROOT_WARNING } }],
+                "terminationBehavior": "terminate"
+            }));
+            return;
+        }
+    };
     let config: Option<shared::GuardConfig> = read_json(&dir.join(shared::GUARD_FILE));
     let mut snapshot = shared::read_snapshot(&dir);
     if let Some(snap) = snapshot.as_mut() {

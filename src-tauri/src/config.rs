@@ -714,10 +714,9 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
-    pub fn new() -> Self {
-        // The main program and standalone helpers must resolve the same legacy
-        // root, including the debug-only isolated smoke-test override.
-        let runtime_dir = agent_bridge::runtime_dir();
+    pub fn new(runtime_dir: PathBuf) -> Self {
+        // The caller must perform the startup conflict check before creating
+        // the directory. This alone does not authorize a data-root migration.
         let _ = fs::create_dir_all(&runtime_dir);
         Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
     }
@@ -983,9 +982,10 @@ mod tests {
         assert_eq!(std::env::var_os("CODEX_OVERLAY_TEST_RUNTIME_DIR").map(PathBuf::from), Some(expected.clone()));
         let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
         let resolved = fs::canonicalize(&expected).unwrap();
-        assert_eq!(resolved.parent(), Some(parent.as_path()));
-        assert!(resolved.file_name().unwrap().to_string_lossy().starts_with("quota root 测试-"));
-        let manager = ConfigManager::new();
+        let fixture_parent = resolved.parent().unwrap();
+        assert_eq!(fixture_parent.parent(), Some(parent.as_path()));
+        assert!(fixture_parent.file_name().unwrap().to_string_lossy().starts_with("quota root 测试-"));
+        let manager = ConfigManager::new(agent_bridge::checked_runtime_dir().unwrap());
         assert_eq!(manager.runtime_dir(), expected);
         assert_eq!(agent_bridge::runtime_dir(), expected);
     }
@@ -994,7 +994,9 @@ mod tests {
     #[test]
     fn main_and_bridges_share_the_isolated_runtime_root() {
         use std::process::{Command, Stdio};
-        let fixture = std::env::temp_dir().join(format!("quota root 测试-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("quota root 测试-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let fixture = base.join("CodexUsageOverlay");
         fs::create_dir(&fixture).unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
             .arg("--exact").arg("config::tests::runtime_root_child_fixture")
@@ -1002,8 +1004,9 @@ mod tests {
             .env("CODEX_OVERLAY_TEST_RUNTIME_DIR", &fixture)
             .stderr(Stdio::null()).output().unwrap();
         let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let resolved = fs::canonicalize(&fixture).unwrap();
+        let resolved = fs::canonicalize(&base).unwrap();
         assert_eq!(resolved.parent(), Some(parent.as_path()));
+        fs::remove_dir(fixture).unwrap();
         fs::remove_dir(resolved).unwrap();
         assert!(result.status.success());
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));

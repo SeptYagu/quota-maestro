@@ -2,13 +2,16 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { request } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { apply, deriveProfileId, inject, MAX_BODY_BYTES, name, startBridge, validateRpc } from '../index.js';
 import { publishDiscovery, restrictPath } from '../file-security.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const execFileAsync = promisify(execFile);
 const testBase = path.resolve(here, '..', '.test-tmp');
 let suiteDirectory;
 const statusPath = '/api/codex-subscription/status';
@@ -91,6 +94,42 @@ test('package exposes an ESM-only Host plugin and matching bundle patch', async 
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(manifest.dependencies, undefined);
   assert.match(await fs.readFile(path.join(here, '..', 'cordis.patch.yml'), 'utf8'), /name: 'dsh-codex-usage-overlay-bridge'/);
+});
+
+test('default discovery refuses an existing new root before creating an old root', async () => {
+  const root = await directory();
+  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
+  await fs.mkdir(local, { recursive: true });
+  const target = path.join(local, 'QuotaMaestro');
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target, 'keep'), 'fixture');
+  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
+  const script = `import { startBridge } from ${JSON.stringify(moduleUrl)};
+    let called = false;
+    const connection = { createPeer() { called = true; throw new Error('unexpected'); },
+      createSharedFetchHandler() { throw new Error('unexpected'); } };
+    try { await startBridge({ connection }); process.exitCode = 1; }
+    catch (error) { if (!/data root requires recovery/.test(error.message) || called) process.exitCode = 2; }`;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
+  });
+  await assert.rejects(fs.lstat(path.join(local, 'CodexUsageOverlay')), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(target, 'keep'), 'utf8'), 'fixture');
+});
+
+test('default discovery keeps working when the new root is absent', async () => {
+  const root = await directory();
+  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
+  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
+  const script = `import { startBridge } from ${JSON.stringify(moduleUrl)};
+    const connection = { createPeer() { return { async dispose() {} }; },
+      createSharedFetchHandler() { return { async fetch() { return Response.json({}); } }; } };
+    const bridge = await startBridge({ connection }); await bridge.dispose();`;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
+  });
+  assert.deepEqual(await fs.readdir(path.join(local, 'CodexUsageOverlay', 'dsh-bridges')), []);
+  await assert.rejects(fs.lstat(path.join(local, 'QuotaMaestro')), { code: 'ENOENT' });
 });
 
 test('discovery is private, non-OAuth, unique per instance and owner Peer is interaction-free', async (t) => {

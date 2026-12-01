@@ -19,13 +19,23 @@ fn main() {
         ["statusline"] => statusline(),
         ["hook", "prompt"] => hook(Hook::Prompt),
         ["hook", "tool"] => hook(Hook::Tool),
-        ["renew", "plugin-list", cli] => std::process::exit(renew(cli, &["plugin", "list"])),
-        ["renew", "doctor", cli] => std::process::exit(renew(cli, &["doctor"])),
+        ["renew", "plugin-list", cli] => std::process::exit(checked_renew(cli, &["plugin", "list"])),
+        ["renew", "doctor", cli] => std::process::exit(checked_renew(cli, &["doctor"])),
         _ => {
             eprintln!("usage: claude-usage-bridge statusline | hook prompt | hook tool");
             std::process::exit(1);
         }
     }
+}
+
+const ROOT_WARNING: &str = "QuotaMaestro data location is uncertain; open the app for recovery.";
+
+fn checked_renew(cli: &str, args: &[&str]) -> i32 {
+    if agent_bridge::checked_runtime_dir().is_err() {
+        eprintln!("{ROOT_WARNING}");
+        return 1;
+    }
+    renew(cli, args)
 }
 
 /// Run one bounded login-renewal command inside a kill-on-close Windows job.
@@ -101,7 +111,13 @@ fn statusline() {
     let raw = read_stdin();
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let now = unix_now();
-    let dir = shared::runtime_dir();
+    let dir = match agent_bridge::checked_runtime_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            println!("{ROOT_WARNING}");
+            return;
+        }
+    };
     let stored = shared::read_snapshot(&dir);
     let quota = shared::parse_statusline(&input, now);
     let observe_cache = read_json::<shared::GuardConfig>(&dir.join(shared::GUARD_FILE))
@@ -154,7 +170,20 @@ fn default_line(input: &Value, snapshot: Option<&shared::Snapshot>, now: i64) ->
 fn hook(kind: Hook) {
     let _ = read_stdin();
     let now = unix_now();
-    let dir = shared::runtime_dir();
+    let dir = match agent_bridge::checked_runtime_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            let output = match kind {
+                Hook::Prompt => json!({ "decision": "block", "reason": ROOT_WARNING }),
+                Hook::Tool => json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": ROOT_WARNING
+                }}),
+            };
+            println!("{output}");
+            return;
+        }
+    };
     let config: Option<shared::GuardConfig> = read_json(&dir.join(shared::GUARD_FILE));
     let snapshot = shared::read_snapshot(&dir);
     let GuardDecision::Block(reason) = shared::guard_decision(config.as_ref(), snapshot.as_ref(), now) else {

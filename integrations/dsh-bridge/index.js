@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import path from 'node:path';
+import * as fs from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { prepareDirectory, publishDiscovery, removeOwnedDiscovery, restrictPath } from './file-security.js';
 
@@ -173,8 +174,10 @@ export function deriveProfileId(directory) {
 }
 
 /** Public only for embedding/tests. Production plugin never accepts filesystem or security overrides. */
-export async function startBridge({ connection, discoveryDirectory = defaultDiscoveryDirectory(), profileLabel, profileDirectory,
+export async function startBridge({ connection, discoveryDirectory, profileLabel, profileDirectory,
   signal, requestTimeoutMs = 15_000, securePath = restrictPath } = {}) {
+  const usingDefaultDirectory = discoveryDirectory === undefined;
+  if (usingDefaultDirectory) discoveryDirectory = defaultDiscoveryDirectory();
   if (!connection || typeof connection.createPeer !== 'function' || typeof connection.createSharedFetchHandler !== 'function') {
     throw new Error('DSH connection service is unavailable');
   }
@@ -186,6 +189,7 @@ export async function startBridge({ connection, discoveryDirectory = defaultDisc
   const token = randomBytes(32).toString('hex');
   let root, peer, server, record, recordPath, disposePromise;
   let started = false;
+  let rootConflict = false;
   let active = 0;
   const dispose = () => {
     if (disposePromise) return disposePromise;
@@ -206,6 +210,29 @@ export async function startBridge({ connection, discoveryDirectory = defaultDisc
   signal?.addEventListener('abort', externalAbort, { once: true });
   if (signal?.aborted) externalAbort();
   try {
+    if (usingDefaultDirectory) {
+      // This is only a startup conflict check, not a lock or proof of the
+      // intended account, trusted ancestors, or a completed migration.
+      const localRoot = path.dirname(path.dirname(discoveryDirectory));
+      const newRoot = path.join(localRoot, 'QuotaMaestro');
+      try {
+        if (!(await fs.stat(localRoot)).isDirectory()) throw new Error('Data parent is unavailable');
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          rootConflict = true;
+          throw new Error('The data parent requires recovery');
+        }
+      }
+      try {
+        await fs.lstat(newRoot);
+        throw new Error('A new data root exists');
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          rootConflict = true;
+          throw new Error('The data root requires recovery');
+        }
+      }
+    }
     root = await prepareDirectory(discoveryDirectory, controller.signal, securePath);
     controller.signal.throwIfAborted();
     peer = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
@@ -294,6 +321,7 @@ export async function startBridge({ connection, discoveryDirectory = defaultDisc
     }
   } catch {
     await dispose().catch(() => {});
+    if (rootConflict) throw new Error('Bridge startup paused; the app data root requires recovery');
     throw new Error('Bridge startup failed; secure discovery or DSH connection is unavailable');
   }
 }

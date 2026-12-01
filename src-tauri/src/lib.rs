@@ -36,7 +36,11 @@ use tray::setup_tray;
 /// Called only after the single-instance plugin has initialized. This limits
 /// duplicate main-program startup writes; it is not a legacy writer barrier.
 fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
-    let config_manager = ConfigManager::new();
+    let runtime_dir = match agent_bridge::checked_runtime_dir() {
+        Ok(dir) => dir,
+        Err(error) => abort_root_startup(error),
+    };
+    let config_manager = ConfigManager::new(runtime_dir);
     let initial_settings = match config_manager.load_settings_checked() {
         Ok(settings) => settings,
         Err(error) => abort_settings_startup(&error, config_manager.runtime_dir()),
@@ -447,6 +451,18 @@ fn abort_instance_startup() -> ! {
             w!("QuotaMaestro startup / 启动"),
             MB_OK | MB_ICONERROR,
         );
+    }
+    std::process::exit(1);
+}
+
+fn abort_root_startup(error: agent_bridge::LegacyRootError) -> ! {
+    eprintln!("Could not safely choose the existing data root: {error:?}");
+    #[cfg(windows)]
+    unsafe {
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+        let _ = MessageBoxW(None,
+            w!("QuotaMaestro could not safely choose its data directory. The new directory may already exist or its state could not be checked. The app did not start. Keep both CodexUsageOverlay and QuotaMaestro folders, including backups; do not merge or overwrite them. Close other app copies and seek recovery help.\n\n无法安全确定数据目录：新目录可能已存在，或无法检查其状态。程序未启动。请保留 CodexUsageOverlay 和 QuotaMaestro 两个目录及备份，不要合并或覆盖；关闭其他程序副本并寻求恢复帮助。"),
+            w!("QuotaMaestro data / 数据"), MB_OK | MB_ICONERROR);
     }
     std::process::exit(1);
 }

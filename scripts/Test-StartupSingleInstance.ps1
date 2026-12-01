@@ -30,7 +30,7 @@ public static class QuotaStartupFixtureDialog {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] private static extern int GetWindowTextW(IntPtr window, StringBuilder text, int max);
     [DllImport("user32.dll", ExactSpelling=true)] private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
-    public static bool CloseForProcess(uint processId) {
+    public static bool CloseForProcess(uint processId, string expectedTitle) {
         bool posted = false;
         EnumWindows((window, parameter) => {
             uint owner;
@@ -38,7 +38,7 @@ public static class QuotaStartupFixtureDialog {
             if (owner != processId) return true;
             var title = new StringBuilder(128);
             GetWindowTextW(window, title, title.Capacity);
-            if (title.ToString() != "QuotaMaestro startup / 启动") return true;
+            if (title.ToString() != expectedTitle) return true;
             posted = PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
             return false;
         }, IntPtr.Zero);
@@ -58,7 +58,7 @@ public static class QuotaStartupFixtureDialog {
         while (-not $closed) {
             $orphanProcess.Refresh()
             if ($orphanProcess.HasExited) { throw 'Fixture exited before its startup error dialog appeared.' }
-            $closed = [QuotaStartupFixtureDialog]::CloseForProcess($orphanProcess.Id)
+            $closed = [QuotaStartupFixtureDialog]::CloseForProcess($orphanProcess.Id, 'QuotaMaestro startup / 启动')
             if (-not $closed -and [DateTime]::UtcNow -ge $dialogDeadline) { throw 'Fixture startup error dialog did not appear.' }
             if (-not $closed) { Start-Sleep -Milliseconds 200 }
         }
@@ -70,6 +70,31 @@ public static class QuotaStartupFixtureDialog {
         if ($created) { $orphanMutex.ReleaseMutex() }
         $orphanMutex.Dispose()
     }
+    # An unknown new root must stop the real debug app before it creates the
+    # legacy root or writes any settings. The entire fixture belongs to this run.
+    $conflictRoot = Join-Path $fixture 'conflict-data'
+    $newRoot = Join-Path $fixture 'QuotaMaestro'
+    New-Item -ItemType Directory -Path $newRoot | Out-Null
+    $sentinel = Join-Path $newRoot 'keep.txt'
+    [IO.File]::WriteAllText($sentinel, 'synthetic data')
+    $env:CODEX_OVERLAY_TEST_RUNTIME_DIR = $conflictRoot
+    $conflictProcess = Start-Process -FilePath $app -PassThru -WindowStyle Hidden
+    $dialogDeadline = [DateTime]::UtcNow.AddSeconds(90)
+    $closed = $false
+    while (-not $closed) {
+        $conflictProcess.Refresh()
+        if ($conflictProcess.HasExited) { throw 'Conflict fixture exited before its data error dialog appeared.' }
+        $closed = [QuotaStartupFixtureDialog]::CloseForProcess($conflictProcess.Id, 'QuotaMaestro data / 数据')
+        if (-not $closed -and [DateTime]::UtcNow -ge $dialogDeadline) { throw 'Conflict fixture data dialog did not appear.' }
+        if (-not $closed) { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $conflictProcess.WaitForExit(30000) -or $conflictProcess.ExitCode -ne 1) { throw 'Conflict fixture did not exit with its data error.' }
+    if ((Test-Path -LiteralPath $conflictRoot) -or [IO.File]::ReadAllText($sentinel) -cne 'synthetic data') {
+        throw 'Conflict fixture changed a data root.'
+    }
+    Remove-Item -LiteralPath $sentinel
+    Remove-Item -LiteralPath $newRoot
+    Write-Output 'PASS: an unknown new root stops startup before either fixture root is changed.'
     $env:CODEX_OVERLAY_TEST_RUNTIME_DIR = $firstRoot
     $first = Start-Process -FilePath $app -PassThru -WindowStyle Hidden
     $deadline = [DateTime]::UtcNow.AddSeconds(90)

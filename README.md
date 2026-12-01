@@ -35,6 +35,8 @@
 
 **设置无法读取或保存**：程序会停止启动并显示设置目录。先退出所有程序副本和桥接，检查目录权限，并将整个目录复制到独立位置备份；保留 `settings.json`、`settings.json.tmp` 和 `.settings-*.tmp`。临时文件可能是未完成写入，不能仅按时间或文件名判断它比正式文件更新。若设置由更高版本创建，使用该版本；否则在确认备份完整及与程序版本兼容后再恢复。无法确认时请在[项目问题页面](https://github.com/SeptYagu/quota-maestro/issues)寻求帮助，不要公开设置内容、账号、令牌或历史。
 
+**数据目录需要恢复**：如果新目录 `%LOCALAPPDATA%\QuotaMaestro` 已存在，或无法检查它，程序会在启动前停止；桥接也会暂停，并可能中断原来的状态行或保护钩子。不要假定保护仍然生效。关闭所有已知程序副本和相关宿主后，将 `CodexUsageOverlay` 和 `QuotaMaestro` 目录分别复制到独立位置；保留原件和备份，不要按时间猜测最新版本，也不要合并或覆盖。无法确认如何恢复时可在[项目问题页面](https://github.com/SeptYagu/quota-maestro/issues)寻求帮助，分享前移除令牌、账号和历史内容。此检查无法阻止已经运行的旧版组件继续写入。
+
 **用量历史清理中断**：设置中的用量历史出现清理未完成提示时，相关月份可能暂停记录，历史清理和清空也会暂停。退出全部程序副本后，将 `%LOCALAPPDATA%\CodexUsageOverlay\history` 整个目录复制到独立位置，保留 `.jsonl`、`.jsonl.backup` 和 `.jsonl.rewrite` 文件。它们可能代表不同的写入状态，不要按文件时间自动选择、覆盖或删除；无法确认哪份完整时，可在[项目问题页面](https://github.com/SeptYagu/quota-maestro/issues)寻求恢复帮助，先移除账号和历史内容。恢复前记录的读数可能有缺口。
 
 QuotaMaestro 界面使用新名称。Windows 安装列表、便携可执行文件、钩子名称及 `%LOCALAPPDATA%\CodexUsageOverlay` 数据目录沿用原名称，供旧用户继续使用同一份安装、设置和历史。
