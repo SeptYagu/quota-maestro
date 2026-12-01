@@ -7,6 +7,8 @@
 
 pub mod bounded_user_check;
 #[cfg(windows)]
+pub mod commit_recovery;
+#[cfg(windows)]
 pub mod directory_inventory;
 pub mod gate;
 pub mod journal;

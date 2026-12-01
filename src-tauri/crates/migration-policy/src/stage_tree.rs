@@ -982,6 +982,203 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_publication_recovers_in_authority_then_journal_order() {
+        use crate::commit_recovery::{
+            CommitPrerequisites, CommitRecoveryError, DurableAuthorityRecord,
+            PublishedCommitRecovery,
+        };
+
+        struct LiveBarrier {
+            binding: [u8; 32],
+            held: Cell<bool>,
+        }
+        impl BarrierEvidence for LiveBarrier {
+            fn is_held(&self) -> bool {
+                self.held.get()
+            }
+            fn generation(&self) -> u64 {
+                7
+            }
+            fn old_baseline_unchanged(&self) -> bool {
+                true
+            }
+            fn current_user_matches(&self, binding: [u8; 32]) -> bool {
+                binding == self.binding
+            }
+        }
+        struct Authority<'a> {
+            barrier: &'a LiveBarrier,
+            mode: &'a str,
+            source: PathBuf,
+            calls: usize,
+            expected_tx: [u8; 16],
+        }
+        impl DurableAuthorityRecord for Authority<'_> {
+            type Error = ();
+            fn persist_new_authority_and_flush(
+                &mut self,
+                tx: [u8; 16],
+                user: [u8; 32],
+                _: StageIdentity,
+                _: [u8; 32],
+                _: [u8; 32],
+            ) -> Result<(), ()> {
+                assert_eq!(tx, self.expected_tx);
+                assert_eq!(user, self.barrier.binding);
+                self.calls += 1;
+                if self.mode == "authority_failure" {
+                    return Err(());
+                }
+                if self.mode == "barrier_lost" {
+                    self.barrier.held.set(false);
+                }
+                if self.mode == "source_changed_during_authority" {
+                    fs::write(&self.source, b"new data").unwrap();
+                }
+                Ok(())
+            }
+        }
+        for mode in [
+            "success",
+            "missing_proof",
+            "source_changed",
+            "authority_failure",
+            "barrier_lost",
+            "source_changed_during_authority",
+        ] {
+            let (root, source_path, target_path) = fixture();
+            let root_abs = fs::canonicalize(&root).unwrap();
+            let temp_abs = fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert_eq!(root_abs.parent(), Some(temp_abs.as_path()));
+            assert!(root_abs
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("quota-stage-tree-"));
+            let parent_abs = fs::canonicalize(&target_path).unwrap();
+            assert_eq!(parent_abs.parent(), Some(root_abs.as_path()));
+            let destination = target_path.join("QuotaMaestro");
+            assert_eq!(destination.file_name(), Some(OsStr::new("QuotaMaestro")));
+            fs::write(source_path.join("data"), b"old data").unwrap();
+            let user = crate::user_context::current_user_context().unwrap();
+            let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+            let barrier = LiveBarrier {
+                binding: user.user_binding(),
+                held: Cell::new(true),
+            };
+            let mut source = acquire_leaf_directory(&source_path).unwrap();
+            let parent = acquire_leaf_directory(&target_path).unwrap();
+            let mut log =
+                JournalLog::initialize(parent.create_journal().unwrap(), &user, journal.clone())
+                    .unwrap();
+            let mut stage = stage_tree(
+                &mut source,
+                &parent,
+                &user,
+                &journal,
+                &barrier,
+                limits(),
+                100,
+                100,
+            )
+            .unwrap();
+            let staging_path = target_path.join(stage.directory_name());
+            assert_eq!(
+                fs::canonicalize(&staging_path).unwrap().parent(),
+                Some(parent_abs.as_path())
+            );
+            stage.record_staged(&mut log, &user).unwrap();
+            log.advance(Phase::Prepared).unwrap();
+            stage.publish_prepared(&mut log, &user, true).unwrap();
+            drop(stage);
+            drop(log);
+            let mut log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+            assert_eq!(log.current().unwrap().phase(), Phase::Prepared);
+            let mut destination_lease = acquire_leaf_directory(&destination).unwrap();
+            if mode == "source_changed" {
+                fs::write(source_path.join("data"), b"new data").unwrap();
+            }
+            let mut authority = Authority {
+                barrier: &barrier,
+                mode,
+                source: source_path.join("data"),
+                calls: 0,
+                expected_tx: journal.transaction_id(),
+            };
+            let prerequisites = || CommitPrerequisites {
+                user_and_paths_verified: true,
+                source_and_target_security_verified: true,
+                complete_metadata_verified: true,
+                history_and_authority_preflight_verified: mode != "missing_proof",
+                staging_absence_verified: true,
+                rename_and_storage_durable: true,
+                barrier_generation: 7,
+            };
+            let mut recovery = PublishedCommitRecovery::default();
+            let outcome = recovery.attempt(
+                &mut log,
+                &user,
+                &mut source,
+                &mut destination_lease,
+                &barrier,
+                prerequisites(),
+                &mut authority,
+                limits(),
+                100,
+                100,
+            );
+            match mode {
+                "success" => assert_eq!(outcome, Ok(())),
+                "missing_proof" | "source_changed" => {
+                    assert_eq!(outcome, Err(CommitRecoveryError::Refused))
+                }
+                _ => assert_eq!(outcome, Err(CommitRecoveryError::OutcomeUncertain)),
+            }
+            assert_eq!(
+                authority.calls,
+                if mode == "missing_proof" || mode == "source_changed" {
+                    0
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                log.current().unwrap().phase(),
+                if mode == "success" {
+                    Phase::Committed
+                } else {
+                    Phase::Prepared
+                }
+            );
+            assert_eq!(
+                recovery.attempt(
+                    &mut log,
+                    &user,
+                    &mut source,
+                    &mut destination_lease,
+                    &barrier,
+                    prerequisites(),
+                    &mut authority,
+                    limits(),
+                    100,
+                    100
+                ),
+                Err(CommitRecoveryError::Refused)
+            );
+            drop(destination_lease);
+            drop(log);
+            drop(parent);
+            drop(source);
+            assert_eq!(fs::read(destination.join("data")).unwrap(), b"old data");
+            fs::remove_file(destination.join("data")).unwrap();
+            fs::remove_dir(destination).unwrap();
+            fs::remove_file(target_path.join("quota-maestro-migration.journal")).unwrap();
+            fs::remove_file(source_path.join("data")).unwrap();
+            finish(root, source_path, target_path);
+        }
+    }
+
+    #[test]
     fn publication_uses_prepared_log_and_never_overwrites_or_ignores_changes() {
         for mode in [
             "success",
