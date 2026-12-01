@@ -22,6 +22,14 @@ impl UserContext {
     pub fn local_app_data(&self) -> &std::path::Path {
         &self.local_app_data
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(binding: [u8; 32]) -> Self {
+        Self {
+            user_binding: binding,
+            local_app_data: PathBuf::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

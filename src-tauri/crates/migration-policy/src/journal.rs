@@ -99,6 +99,10 @@ impl Journal {
         self.data.transaction_id
     }
 
+    pub(crate) fn belongs_to(&self, user: &UserContext) -> bool {
+        self.data.user_binding == user.user_binding()
+    }
+
     /// This is only an in-memory transition. A caller must durably persist the
     /// result and hold all required barriers before taking any dependent action.
     pub fn advance(&self, next: Phase) -> Result<Self, JournalError> {

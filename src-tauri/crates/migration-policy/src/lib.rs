@@ -25,9 +25,11 @@ pub enum Record {
     Uncertain,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Evidence {
     pub record: Record,
+    /// Transaction identified while collecting the evidence, if a record exists.
+    pub transaction_id: Option<[u8; 16]>,
     /// The active user identity was obtained from a trusted token.
     pub user_identity_verified: bool,
     /// A present transaction is bound to the same verified user.
@@ -73,6 +75,8 @@ pub fn decide(evidence: Evidence) -> Decision {
         || !evidence.roots_checked
         || evidence.record == Uncertain
         || (evidence.record != Absent && !evidence.record_matches_user)
+        || (evidence.record != Absent && evidence.transaction_id.is_none_or(|id| id == [0; 16]))
+        || (evidence.record == Absent && evidence.transaction_id.is_some())
     {
         return Stop;
     }
@@ -131,6 +135,7 @@ mod tests {
     fn clean() -> Evidence {
         Evidence {
             record: Record::Absent,
+            transaction_id: None,
             user_identity_verified: true,
             record_matches_user: true,
             record_absence_proven: true,
@@ -166,6 +171,13 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record_absence_proven: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                transaction_id: Some([1; 16]),
                 ..base
             }),
             Decision::Stop
@@ -217,6 +229,23 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                transaction_id: None,
+                ..safe
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                record: Record::LegacyAuthoritative,
+                transaction_id: Some([0; 16]),
+                ..safe
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                record: Record::LegacyAuthoritative,
+                transaction_id: Some([1; 16]),
                 ..safe
             }),
             Decision::ContinueLegacy
@@ -224,6 +253,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                transaction_id: Some([1; 16]),
                 new_root_exists: true,
                 ..safe
             }),
@@ -232,6 +262,7 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
+                transaction_id: Some([1; 16]),
                 record_matches_user: false,
                 ..safe
             }),
@@ -252,6 +283,7 @@ mod tests {
             old_root_exists: true,
             new_root_exists: true,
             record: Record::NewMayBeWritten,
+            transaction_id: Some([1; 16]),
             ..clean()
         };
         assert_eq!(decide(base), Decision::ResumeNew);
@@ -297,6 +329,7 @@ mod tests {
     fn interrupted_staging_requires_owned_directory_and_barrier() {
         let base = Evidence {
             record: Record::PreCommit,
+            transaction_id: Some([1; 16]),
             old_root_exists: true,
             staging_exists: true,
             staging_owned: true,
@@ -349,6 +382,7 @@ mod tests {
                         for legacy_writing_safe in [false, true] {
                             let evidence = Evidence {
                                 record: Record::NewMayBeWritten,
+                                transaction_id: Some([1; 16]),
                                 user_identity_verified: true,
                                 record_matches_user: true,
                                 record_absence_proven: true,

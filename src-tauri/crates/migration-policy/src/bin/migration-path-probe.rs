@@ -59,6 +59,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ),
         }
     }
+    let target = root.join("reparse-target");
+    let link = root.join("reparse-link");
+    if fs::canonicalize(target.parent().ok_or("Missing target parent")?)? != absolute_root
+        || fs::canonicalize(link.parent().ok_or("Missing link parent")?)? != absolute_root
+    {
+        return Err("Diagnostic reparse path escaped its own fixture".into());
+    }
+    fs::create_dir(&target)?;
+    match std::os::windows::fs::symlink_dir(&target, &link) {
+        Ok(()) => match migration_policy::leaf_guard::acquire_leaf_directory(&link) {
+            Err(migration_policy::leaf_guard::LeafError::ReparsePoint) => {
+                println!("leaf reparse point: rejected")
+            }
+            Err(error) => return Err(format!("Leaf reparse test returned {error:?}").into()),
+            Ok(_) => return Err("Leaf reparse point was accepted".into()),
+        },
+        Err(error) => println!(
+            "leaf reparse test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
 }
