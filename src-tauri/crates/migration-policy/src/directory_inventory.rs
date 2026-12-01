@@ -6,7 +6,7 @@
 
 use crate::{
     leaf_guard::{LeafDirectoryLease, RelativeDirectoryLease},
-    stage_file::valid_name,
+    stage_file::{handle_times, valid_name, FileTimes},
 };
 use std::{collections::BTreeSet, ffi::OsString, os::windows::ffi::OsStringExt};
 use windows::{
@@ -67,6 +67,7 @@ pub struct TreeEntry {
     size: u64,
     attributes: u32,
     directory_id: Option<DirectoryIdentity>,
+    directory_times: Option<FileTimes>,
 }
 impl TreeEntry {
     pub fn components(&self) -> &[OsString] {
@@ -78,19 +79,27 @@ impl TreeEntry {
     pub fn size(&self) -> u64 {
         self.size
     }
+    pub(crate) fn directory_times(&self) -> Option<FileTimes> {
+        self.directory_times
+    }
 }
 
 #[derive(PartialEq, Eq)]
 pub struct TreeInventory {
     entries: Vec<TreeEntry>,
     root_id: DirectoryIdentity,
+    root_times: FileTimes,
 }
 impl TreeInventory {
     pub fn entries(&self) -> &[TreeEntry] {
         &self.entries
     }
-    /// Equality compares names, types, attributes and sizes. It does not hash
-    /// content, so equal-sized changes and reverted writes can go undetected.
+    pub(crate) fn root_times(&self) -> FileTimes {
+        self.root_times
+    }
+    /// Equality compares names, types, attributes, sizes and directory creation
+    /// and modification times. It does not hash file content; equal-sized or
+    /// reverted writes can go undetected.
     pub fn same_as(&self, other: &Self) -> bool {
         self == other
     }
@@ -115,6 +124,19 @@ impl TreeInventory {
                     left.components == right.components
                         && left.kind == right.kind
                         && (left.kind == EntryKind::Directory || left.size == right.size)
+                })
+    }
+
+    pub(crate) fn same_directory_times(&self, other: &Self) -> bool {
+        self.root_times == other.root_times
+            && self.same_layout(other)
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(left, right)| {
+                    left.kind != EntryKind::Directory
+                        || left.directory_times == right.directory_times
                 })
     }
 }
@@ -387,6 +409,7 @@ impl Collector {
             size: item.size,
             attributes: item.attributes,
             directory_id: None,
+            directory_times: None,
         });
         Ok(())
     }
@@ -418,11 +441,14 @@ fn visit_child(
             if !collector.directories.insert(id) {
                 return Err(InventoryError::Changed);
             }
-            collector
+            let entry = collector
                 .entries
                 .last_mut()
-                .ok_or(InventoryError::Malformed)?
-                .directory_id = Some(id);
+                .ok_or(InventoryError::Malformed)?;
+            entry.directory_id = Some(id);
+            entry.directory_times = Some(
+                handle_times(child.raw_directory_handle()).map_err(|_| InventoryError::Access)?,
+            );
             prefix.push(item.name);
             visit_child(&mut child, prefix, collector)?;
             prefix.pop();
@@ -447,6 +473,8 @@ pub fn inventory_tree(
         return Err(InventoryError::InvalidLimits);
     }
     let root_id = directory_identity(root.raw_directory_handle())?;
+    let root_times =
+        handle_times(root.raw_directory_handle()).map_err(|_| InventoryError::Access)?;
     let mut directories = BTreeSet::new();
     directories.insert(root_id);
     let mut collector = Collector {
@@ -472,11 +500,14 @@ pub fn inventory_tree(
             if !collector.directories.insert(id) {
                 return Err(InventoryError::Changed);
             }
-            collector
+            let entry = collector
                 .entries
                 .last_mut()
-                .ok_or(InventoryError::Malformed)?
-                .directory_id = Some(id);
+                .ok_or(InventoryError::Malformed)?;
+            entry.directory_id = Some(id);
+            entry.directory_times = Some(
+                handle_times(child.raw_directory_handle()).map_err(|_| InventoryError::Access)?,
+            );
             prefix.push(item.name);
             visit_child(&mut child, &mut prefix, &mut collector)?;
             prefix.pop();
@@ -486,6 +517,7 @@ pub fn inventory_tree(
     Ok(TreeInventory {
         entries: collector.entries,
         root_id,
+        root_times,
     })
 }
 
@@ -503,6 +535,8 @@ pub(crate) fn inventory_child_tree(
         return Err(InventoryError::InvalidLimits);
     }
     let root_id = directory_identity(root.raw_directory_handle())?;
+    let root_times =
+        handle_times(root.raw_directory_handle()).map_err(|_| InventoryError::Access)?;
     let mut directories = BTreeSet::new();
     directories.insert(root_id);
     let mut collector = Collector {
@@ -516,6 +550,7 @@ pub(crate) fn inventory_child_tree(
     Ok(TreeInventory {
         entries: collector.entries,
         root_id,
+        root_times,
     })
 }
 
@@ -536,6 +571,40 @@ mod tests {
             depth: 8,
             path_units: 100_000,
         }
+    }
+
+    #[test]
+    fn detects_directory_time_changes_even_when_layout_is_unchanged() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, UNIX_EPOCH};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+
+        let path = root();
+        let nested = path.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let mut lease = acquire_leaf_directory(&path).unwrap();
+        let first = inventory_tree(&mut lease, limits()).unwrap();
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&nested)
+            .unwrap();
+        handle
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+            )
+            .unwrap();
+        drop(handle);
+        let second = inventory_tree(&mut lease, limits()).unwrap();
+        assert!(first.same_layout(&second));
+        assert!(!first.same_as(&second));
+        assert!(!first.same_directory_times(&second));
+        drop(lease);
+        fs::remove_dir(nested).unwrap();
+        fs::remove_dir(path).unwrap();
     }
 
     #[test]

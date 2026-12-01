@@ -77,8 +77,8 @@ mod windows_impl {
                 FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
                 FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-                FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL,
-                SYNCHRONIZE,
+                FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+                OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
             },
             System::IO::IO_STATUS_BLOCK,
         },
@@ -228,7 +228,22 @@ mod windows_impl {
             acl: &crate::private_acl::PrivateAcl,
             user: &crate::user_context::UserContext,
         ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
-            let handle = open_relative_with_acl_access(self.handle.0, name, true, true)?;
+            let handle = open_relative_with_acl_access(self.handle.0, name, true, true, false)?;
+            acl.validate(handle.0, user, true)
+                .map_err(|_| LeafError::UntrustedAcl)?;
+            Ok(RelativeDirectoryLease {
+                handle,
+                _parent: PhantomData,
+            })
+        }
+
+        pub(crate) fn open_private_child_for_metadata<'a>(
+            &'a self,
+            name: &OsStr,
+            acl: &crate::private_acl::PrivateAcl,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            let handle = open_relative_with_acl_access(self.handle.0, name, true, true, true)?;
             acl.validate(handle.0, user, true)
                 .map_err(|_| LeafError::UntrustedAcl)?;
             Ok(RelativeDirectoryLease {
@@ -345,7 +360,7 @@ mod windows_impl {
                     | DELETE
                     | SYNCHRONIZE
                     | if security.is_some() {
-                        READ_CONTROL
+                        READ_CONTROL | FILE_WRITE_ATTRIBUTES
                     } else {
                         Default::default()
                     },
@@ -470,7 +485,7 @@ mod windows_impl {
         name: &OsStr,
         protect_rename: bool,
     ) -> Result<DirectoryHandle, LeafError> {
-        open_relative_with_acl_access(parent, name, protect_rename, false)
+        open_relative_with_acl_access(parent, name, protect_rename, false, false)
     }
 
     fn open_relative_with_acl_access(
@@ -478,6 +493,7 @@ mod windows_impl {
         name: &OsStr,
         protect_rename: bool,
         read_control: bool,
+        write_attributes: bool,
     ) -> Result<DirectoryHandle, LeafError> {
         let mut units: Vec<u16> = name.encode_wide().collect();
         if units.is_empty()
@@ -514,6 +530,10 @@ mod windows_impl {
             FILE_READ_ATTRIBUTES | SYNCHRONIZE
         } | if read_control {
             READ_CONTROL
+        } else {
+            Default::default()
+        } | if write_attributes {
+            FILE_WRITE_ATTRIBUTES
         } else {
             Default::default()
         };

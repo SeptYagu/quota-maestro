@@ -16,7 +16,7 @@ use crate::{
     journal::{Journal, Origin, Phase},
     leaf_guard::{LeafDirectoryLease, LeafError, RelativeDirectoryLease},
     private_acl::PrivateAcl,
-    stage_file::{self, CopyReceipt, StageError},
+    stage_file::{self, CopyReceipt, FileTimes, StageError},
     user_context::UserContext,
 };
 use std::ffi::{OsStr, OsString};
@@ -206,6 +206,30 @@ fn verify_child_entry(
     verify_child_entry(&src, &dst, rest, receipt, maximum, acl, user)
 }
 
+fn apply_directory_times(
+    parent: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    times: FileTimes,
+    acl: &PrivateAcl,
+    user: &UserContext,
+) -> Result<(), TreeStageError> {
+    parent.validate_private(acl, user)?;
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        let child = parent.open_private_child_for_metadata(first, acl, user)?;
+        stage_file::set_handle_times(child.raw_directory_handle(), times)?;
+        if stage_file::handle_times(child.raw_directory_handle())? != times {
+            return Err(TreeStageError::Changed);
+        }
+        child.validate_private(acl, user)?;
+    } else {
+        let child = parent.open_private_child(first, acl, user)?;
+        apply_directory_times(&child, rest, times, acl, user)?;
+    }
+    parent.validate_private(acl, user)?;
+    Ok(())
+}
+
 /// Create a new transaction-named staging directory and copy its inventory.
 /// The caller must establish all documented security and durability invariants.
 /// On failure, any created staging directory and files are left untouched.
@@ -307,6 +331,30 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
         return Err(TreeStageError::Changed);
     }
     if !before.same_layout(&inventory_child_tree(&mut directory, inventory_limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    // Child creation modifies parent timestamps; apply after all children exist,
+    // deepest directories first and the stage root last.
+    for entry in before
+        .entries()
+        .iter()
+        .rev()
+        .filter(|entry| entry.kind() == EntryKind::Directory)
+    {
+        check_barrier(barrier, generation, binding)?;
+        apply_directory_times(
+            &directory,
+            entry.components(),
+            entry.directory_times().ok_or(TreeStageError::Changed)?,
+            &acl,
+            user,
+        )?;
+    }
+    check_barrier(barrier, generation, binding)?;
+    stage_file::set_handle_times(directory.raw_directory_handle(), before.root_times())?;
+    if !before.same_as(&inventory_tree(source, inventory_limits)?)
+        || !before.same_directory_times(&inventory_child_tree(&mut directory, inventory_limits)?)
+    {
         return Err(TreeStageError::Changed);
     }
     check_barrier(barrier, generation, binding)?;
@@ -428,6 +476,73 @@ mod tests {
         assert!(fs::read_dir(&target_path).unwrap().next().is_none());
         drop(target);
         drop(source);
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn stages_root_nested_and_empty_directory_times() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use std::time::{Duration, UNIX_EPOCH};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+
+        let (root, source_path, target_path) = fixture();
+        let nested = source_path.join("nested");
+        let empty = nested.join("empty");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(&empty).unwrap();
+        fs::write(nested.join("data"), b"data").unwrap();
+        for (index, path) in [&source_path, &nested, &empty].into_iter().enumerate() {
+            let file = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(path)
+                .unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_created(UNIX_EPOCH + Duration::from_secs(1_000_000_000 + index as u64))
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_100_000_000 + index as u64)),
+            )
+            .unwrap();
+        }
+        let user = crate::user_context::current_user_context().unwrap();
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let barrier = barrier(&user);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        let stage = stage_tree(
+            &mut source,
+            &target,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            100,
+        )
+        .unwrap();
+        let staged = target_path.join(stage.directory_name());
+        drop(stage);
+        for (old, new) in [
+            (&source_path, &staged),
+            (&nested, &staged.join("nested")),
+            (&empty, &staged.join("nested").join("empty")),
+        ] {
+            let original = fs::metadata(old).unwrap();
+            let copy = fs::metadata(new).unwrap();
+            assert_eq!(original.created().unwrap(), copy.created().unwrap());
+            assert_eq!(original.modified().unwrap(), copy.modified().unwrap());
+        }
+        drop(target);
+        drop(source);
+        fs::remove_file(staged.join("nested").join("data")).unwrap();
+        fs::remove_dir(staged.join("nested").join("empty")).unwrap();
+        fs::remove_dir(staged.join("nested")).unwrap();
+        fs::remove_dir(staged).unwrap();
+        fs::remove_file(nested.join("data")).unwrap();
+        fs::remove_dir(empty).unwrap();
+        fs::remove_dir(nested).unwrap();
         finish(root, source_path, target_path);
     }
 

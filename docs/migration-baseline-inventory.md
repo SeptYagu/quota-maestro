@@ -81,13 +81,15 @@
 
 2026-12-01 [日志复核诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46646751447)：x64 和 ARM64 在持有实际日志句柄时创建硬链接，随后尝试推进事务阶段，两者均拒绝推进；文件符号链接和已有多硬链接的目标也均保留。提交 `7e2a351` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46646736881)通过。该样本不证明检查间不存在并发，也不证明文件位置、ACL 或断电恢复安全。
 
-[单文件暂存原型](../src-tauri/crates/migration-policy/src/stage_file.rs)从持有的目录句柄相对打开源文件并以新建方式打开目标，限制文件大小，复制默认数据流、刷盘后重新读取源与目标核对长度和 SHA-256；失败时保留暂存文件，同一暂存句柄不再重试。现复制并复核普通文件的创建和修改时间，后续复核若发现时间变化则拒绝；本机合成测试覆盖指定时间及事后更改。它拒绝文件重解析点、多硬链接、备用数据流、扩展属性及若干特殊文件属性，无法检查时停止，不会静默跳过；Windows 备用数据流及扩展属性见 [Microsoft 文件流说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)和 [扩展属性信息](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_ea_information)。单文件组件不遍历目录；目录树由下述独立原型处理。目录时间、文件访问时间、权限和其他元数据仍未完整保留；源和目标之间的并发变更、路径 / ACL、持久化及写入者屏障未证明，不能用于实际迁移或据此声称无损。托管夹具结果以工作流日志为准。
+[单文件暂存原型](../src-tauri/crates/migration-policy/src/stage_file.rs)从持有的目录句柄相对打开源文件并以新建方式打开目标，限制文件大小，复制默认数据流、刷盘后重新读取源与目标核对长度和 SHA-256；失败时保留暂存文件，同一暂存句柄不再重试。现复制并复核普通文件的创建和修改时间，后续复核若发现时间变化则拒绝；本机合成测试覆盖指定时间及事后更改。它拒绝文件重解析点、多硬链接、备用数据流、扩展属性及若干特殊文件属性，无法检查时停止，不会静默跳过；Windows 备用数据流及扩展属性见 [Microsoft 文件流说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)和 [扩展属性信息](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_ea_information)。单文件组件不遍历目录；目录树由下述独立原型处理。文件访问时间、权限和其他元数据仍未完整保留；源和目标之间的并发变更、路径 / ACL、持久化及写入者屏障未证明，不能用于实际迁移或据此声称无损。托管夹具结果以工作流日志为准。
 
 2026-12-01 [单文件暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46648743843)：x64 和 ARM64 一次性运行器均复制并核对合成内容，并实际创建备用数据流，确认带该流的源文件被拒绝且数据流保留。提交 `36f56aa` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46648733036)通过；这些样本不能代替完整元数据、真实用户权限或断电恢复验收。
 
 [目录清点原型](../src-tauri/crates/migration-policy/src/directory_inventory.rs)在持有的目录句柄下分页枚举并递归记录相对组件、文件 / 目录类型、大小和属性，保留未知名称和空目录；限制条目、深度和内存规模，遇到重解析点、目录备用数据流、扩展属性、不可读取或不支持的元数据时停止。Windows 的 [目录查询文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile)明确并发修改可能影响枚举结果。清点不读取文件内容、不验证文件身份或 ACL；相同大小的内容改变也可能得到相同清点。它未连接暂存发布流程，不能替代旧写入者屏障、逐文件完整校验和恢复验证。托管运行器结果以工作流日志为准。
 
 [整树暂存原型](../src-tauri/crates/migration-policy/src/stage_tree.rs)把目录清点与单文件复制连接起来：用事务 ID 新建暂存目录，保留未知文件和空目录，限制文件与总大小，并在复制前后检查调用方提供的屏障、目录清点及源 / 暂存文件哈希；失败时保留已有暂存，不覆盖同名目录。它使用 [Windows 文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-file_id_info)拒绝可识别的源目录重叠；文件系统和路径可信性仍须验证。原型尚未证明实际旧写入者屏障、权限与全部元数据保留、目录落盘或中断恢复，也未接入产品，不得用于真实用户数据或发布。托管夹具结果以工作流日志为准。
+
+整树暂存现在在复制完成后自底向上恢复根目录、嵌套目录和空目录的创建及修改时间，并复查源清点和暂存目录时间；源目录时间变化会使清点不一致。本机合成测试覆盖这些目录和修改后的拒绝。目录访问时间、属性、ACL 等仍未完整复制；时间复核也无法发现恢复原值的更改，不能取代旧写入者屏障或证明目录元数据已可靠落盘。[Windows 文档](https://learn.microsoft.com/en-us/windows/win32/fileio/obtaining-a-handle-to-a-directory)允许对目录句柄使用 `SetFileTime`。
 
 暂存原型为每个新建目录和文件在创建时指定当前进程用户的受保护 DACL，并在写入前后检查持有句柄的所有者和 DACL；不匹配即停止，保留已创建对象。合成测试在目标父目录允许 Everyone 读取的情况下核查不继承该授权，并检查事后修改 DACL 会被发现；错误用户绑定在创建之前被拒绝。Windows 的[新对象安全描述符说明](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors-for-new-objects)说明受保护 DACL 不继承父对象的权限条目。这不证明目标目录及祖先可信、预期交互用户身份、同账号进程或有特权进程隔离、权限检查与写入之间无竞争，也不保留源文件的 ACL、SACL 或其他元数据；只有合成测试，仍禁止用于实际数据。
 

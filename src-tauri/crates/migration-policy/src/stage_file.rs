@@ -75,15 +75,18 @@ pub struct CopyReceipt {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileTimes {
+pub(crate) struct FileTimes {
     created: (u32, u32),
     modified: (u32, u32),
 }
 
 fn file_times(file: &File) -> Result<FileTimes, StageError> {
+    handle_times(HANDLE(file.as_raw_handle()))
+}
+
+pub(crate) fn handle_times(handle: HANDLE) -> Result<FileTimes, StageError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .map_err(|_| StageError::Io)?;
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| StageError::Io)?;
     Ok(FileTimes {
         created: (
             info.ftCreationTime.dwLowDateTime,
@@ -97,6 +100,10 @@ fn file_times(file: &File) -> Result<FileTimes, StageError> {
 }
 
 fn set_file_times(file: &File, times: FileTimes) -> Result<(), StageError> {
+    set_handle_times(HANDLE(file.as_raw_handle()), times)
+}
+
+pub(crate) fn set_handle_times(handle: HANDLE, times: FileTimes) -> Result<(), StageError> {
     let created = FILETIME {
         dwLowDateTime: times.created.0,
         dwHighDateTime: times.created.1,
@@ -105,15 +112,8 @@ fn set_file_times(file: &File, times: FileTimes) -> Result<(), StageError> {
         dwLowDateTime: times.modified.0,
         dwHighDateTime: times.modified.1,
     };
-    unsafe {
-        SetFileTime(
-            HANDLE(file.as_raw_handle()),
-            Some(&created),
-            None,
-            Some(&modified),
-        )
-    }
-    .map_err(|_| StageError::Io)
+    unsafe { SetFileTime(handle, Some(&created), None, Some(&modified)) }
+        .map_err(|_| StageError::Io)
 }
 impl CopyReceipt {
     pub fn size(&self) -> u64 {
