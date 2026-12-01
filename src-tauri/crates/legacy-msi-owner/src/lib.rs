@@ -63,13 +63,23 @@ fn ownership_from_matches(matches: usize) -> Result<Ownership, Error> {
 #[cfg(windows)]
 mod windows_impl {
     use super::{legacy_file_name, ownership_from_matches, Error, Ownership};
-    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::Path};
+    use std::{
+        ffi::OsStr,
+        fs::File,
+        os::windows::{ffi::OsStrExt, io::AsRawHandle},
+        path::{Path, PathBuf},
+    };
     use windows::{
         core::{PCWSTR, PWSTR},
-        Win32::System::ApplicationInstallationAndServicing::{
-            MsiCloseHandle, MsiDatabaseOpenViewW, MsiEnumRelatedProductsW, MsiGetComponentPathW,
-            MsiGetProductInfoW, MsiOpenDatabaseW, MsiRecordGetStringW, MsiViewExecute,
-            MsiViewFetch, INSTALLSTATE_LOCAL, MSIDBOPEN_READONLY, MSIHANDLE,
+        Win32::{
+            Foundation::HANDLE,
+            Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
+            Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO},
+            System::ApplicationInstallationAndServicing::{
+                MsiCloseHandle, MsiDatabaseOpenViewW, MsiEnumRelatedProductsW, MsiGetComponentPathW,
+                MsiGetProductInfoW, MsiOpenDatabaseW, MsiRecordGetStringW, MsiViewExecute,
+                MsiViewFetch, INSTALLSTATE_LOCAL, MSIDBOPEN_READONLY, MSIHANDLE,
+            },
         },
     };
 
@@ -94,6 +104,59 @@ mod windows_impl {
 
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain(Some(0)).collect()
+    }
+
+    // Both the path and the live object must match. A hard link with a
+    // different installation path is not itself the registered component.
+    // This is evidence only: paths and registrations can change afterwards.
+    struct FileEvidence {
+        path: PathBuf,
+        _handle: File,
+        volume: u64,
+        id: [u8; 16],
+    }
+
+    impl FileEvidence {
+        fn open(path: &Path) -> Result<Self, Error> {
+            let path = std::fs::canonicalize(path)
+                .map_err(|_| Error::invalid("Could not resolve executable path"))?;
+            let handle = File::open(&path)
+                .map_err(|_| Error::invalid("Could not open executable"))?;
+            if !handle.metadata().map_err(|_| Error::invalid("Could not inspect executable"))?.is_file() {
+                return Err(Error::invalid("Executable is not a file"));
+            }
+            let mut info = FILE_ID_INFO::default();
+            unsafe {
+                GetFileInformationByHandleEx(
+                    HANDLE(handle.as_raw_handle()), FileIdInfo,
+                    (&mut info as *mut FILE_ID_INFO).cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            }.map_err(|_| Error::invalid("Could not verify executable file identity"))?;
+            if info.FileId.Identifier == [0; 16] {
+                return Err(Error::invalid("Executable file identity is unavailable"));
+            }
+            Ok(Self { path, _handle: handle, volume: info.VolumeSerialNumber, id: info.FileId.Identifier })
+        }
+
+        fn same_component(&self, other: &Self) -> Result<bool, Error> {
+            let a: Vec<u16> = self.path.as_os_str().encode_wide().collect();
+            let b: Vec<u16> = other.path.as_os_str().encode_wide().collect();
+            if a.len() > i32::MAX as usize || b.len() > i32::MAX as usize {
+                return Err(Error::invalid("Executable path is too long"));
+            }
+            let comparison = unsafe { CompareStringOrdinal(&a, &b, true) };
+            if comparison == CSTR_LESS_THAN || comparison == CSTR_GREATER_THAN {
+                return Ok(false);
+            }
+            if comparison != CSTR_EQUAL {
+                return Err(Error::invalid("Could not compare executable paths"));
+            }
+            if self.volume != other.volume || self.id != other.id {
+                return Err(Error::invalid("Executable changed during MSI inspection"));
+            }
+            Ok(true)
+        }
     }
 
     fn text(buffer: &[u16], length: u32) -> Result<String, Error> {
@@ -162,7 +225,7 @@ mod windows_impl {
         text(&buffer, length)
     }
 
-    fn matching_components(product: &[u16], target: &Path) -> Result<usize, Error> {
+    fn matching_components(product: &[u16], target: &FileEvidence) -> Result<usize, Error> {
         let cache = local_package(product)?;
         let cache = wide(OsStr::new(&cache));
         let mut raw = MSIHANDLE(0);
@@ -206,13 +269,8 @@ mod windows_impl {
                 return Err(Error::invalid("MSI executable component has no GUID"));
             }
             let path = component_path(product, &component)?;
-            let resolved = std::fs::canonicalize(&path)
-                .map_err(|_| Error::invalid("Could not resolve MSI executable path"))?;
-            if resolved
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&target.as_os_str().to_string_lossy())
-            {
+            let component = FileEvidence::open(Path::new(&path))?;
+            if target.same_component(&component)? {
                 matches += 1;
             }
         }
@@ -225,11 +283,7 @@ mod windows_impl {
     }
 
     pub fn find(executable: &Path) -> Result<Ownership, Error> {
-        let target = std::fs::canonicalize(executable)
-            .map_err(|_| Error::invalid("Could not resolve executable"))?;
-        if !target.is_file() {
-            return Err(Error::invalid("Executable is not a file"));
-        }
+        let target = FileEvidence::open(executable)?;
         let upgrade = wide(OsStr::new(UPGRADE_CODE));
         let mut matches = 0usize;
         for index in 0..MAX_PRODUCTS {
@@ -254,6 +308,46 @@ mod windows_impl {
             matches += matching_components(&product, &target)?;
         }
         Err(Error::invalid("Too many related MSI products"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, time::{SystemTime, UNIX_EPOCH}};
+
+        #[test]
+        fn component_matching_uses_exact_utf16_paths_and_live_file_identity() {
+            let base = std::env::temp_dir().join(format!("msi-owner-evidence-{}-{}", std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&base).unwrap();
+            let first = base.join("first.exe");
+            let second = base.join("second.exe");
+            let hardlink = base.join("hardlink.exe");
+            std::fs::write(&first, b"first").unwrap();
+            std::fs::write(&second, b"second").unwrap();
+            std::fs::hard_link(&first, &hardlink).unwrap();
+            let a = FileEvidence::open(&first).unwrap();
+            let same = FileEvidence::open(&first).unwrap();
+            let different = FileEvidence::open(&second).unwrap();
+            let alias = FileEvidence::open(&hardlink).unwrap();
+            assert!(a.same_component(&same).unwrap());
+            assert!(!a.same_component(&different).unwrap());
+            assert!(!a.same_component(&alias).unwrap());
+            let changed = FileEvidence { path: a.path.clone(), _handle: different._handle.try_clone().unwrap(),
+                volume: different.volume, id: different.id };
+            assert!(a.same_component(&changed).is_err());
+            let invalid_a = OsString::from_wide(&[0xd800]);
+            let invalid_b = OsString::from_wide(&[0xd801]);
+            assert_eq!(invalid_a.to_string_lossy(), invalid_b.to_string_lossy());
+            let malformed_a = FileEvidence { path: invalid_a.into(), _handle: a._handle.try_clone().unwrap(), volume: a.volume, id: a.id };
+            let malformed_b = FileEvidence { path: invalid_b.into(), _handle: a._handle.try_clone().unwrap(), volume: a.volume, id: a.id };
+            assert!(!malformed_a.same_component(&malformed_b).unwrap());
+            drop((a, same, different, alias, changed, malformed_a, malformed_b));
+            std::fs::remove_file(hardlink).unwrap();
+            std::fs::remove_file(second).unwrap();
+            std::fs::remove_file(first).unwrap();
+            std::fs::remove_dir(base).unwrap();
+        }
     }
 }
 
