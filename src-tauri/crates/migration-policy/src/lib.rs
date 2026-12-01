@@ -5,6 +5,7 @@
 //! evidenced barriers, persist transitions in the documented order, and stop
 //! if any evidence changes. It is not connected to production startup.
 
+pub mod bounded_user_check;
 pub mod gate;
 pub mod journal;
 pub mod leaf_guard;
