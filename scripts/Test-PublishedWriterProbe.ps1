@@ -232,6 +232,7 @@ Write-Output "PASS: native $Arch MSI ownership identifies the installed path and
 Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
 & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p migration-policy --bin migration-path-probe
 if ($LASTEXITCODE -ne 0) { throw 'Directory rename diagnostic failed.' }
+& (Join-Path $PSScriptRoot 'Test-MigrationReadonlyParent.ps1')
 if ($Arch -ceq 'x64') {
     & (Join-Path $PSScriptRoot 'Test-PublishedLegacyUpdater.ps1')
 }

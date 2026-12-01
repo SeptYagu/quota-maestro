@@ -118,6 +118,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             error.raw_os_error()
         ),
     }
+    let reference_path = root.join("readonly-reference");
+    let reference_moved = root.join("readonly-reference-moved");
+    if fs::canonicalize(reference_path.parent().ok_or("Missing reference parent")?)?
+        != absolute_root
+        || fs::canonicalize(
+            reference_moved
+                .parent()
+                .ok_or("Missing destination parent")?,
+        )? != absolute_root
+    {
+        return Err("Reference rename escaped its own fixture".into());
+    }
+    fs::create_dir(&reference_path)?;
+    let root_lease = migration_policy::leaf_guard::acquire_leaf_directory(&root)
+        .map_err(|error| format!("Could not open reference fixture parent: {error:?}"))?;
+    let reference = root_lease
+        .open_child_reference(OsStr::new("readonly-reference"))
+        .map_err(|error| format!("Could not open read-only reference: {error:?}"))?;
+    match fs::rename(&reference_path, &reference_moved) {
+        Ok(()) => println!("rename while read-only child reference held: allowed"),
+        Err(error) => println!(
+            "rename while read-only child reference held: blocked (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
+    drop(reference);
+    drop(root_lease);
     let target = root.join("reparse-target");
     let link = root.join("reparse-link");
     if fs::canonicalize(target.parent().ok_or("Missing target parent")?)? != absolute_root

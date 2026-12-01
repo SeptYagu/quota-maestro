@@ -5,7 +5,8 @@
 //! not validate or protect ancestors of the initial handle, prevent writes
 //! inside the directory, validate ACLs, or establish data authority. Relative
 //! child handles retain their parent lease, but this does not establish the
-//! initial root's trust or a writer barrier. This is not connected to production.
+//! initial root's trust or a writer barrier. Read-only ancestor references
+//! intentionally do not prevent rename. This is not connected to production.
 
 use std::path::Path;
 
@@ -41,7 +42,7 @@ mod windows_impl {
                 CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
                 FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
                 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
             },
             System::IO::IO_STATUS_BLOCK,
         },
@@ -52,9 +53,20 @@ mod windows_impl {
     /// Borrows its parent so callers cannot accidentally drop that handle while
     /// this child is in use. Does not prove the original root or ACL is safe.
     pub struct RelativeDirectoryLease<'a> {
-        handle: HANDLE,
+        handle: DirectoryHandle,
         _parent: PhantomData<&'a ()>,
     }
+
+    /// An ancestor reference that permits rename; it is not a path lock.
+    pub struct DirectoryReference<'a> {
+        handle: DirectoryHandle,
+        _parent: PhantomData<&'a ()>,
+    }
+
+    /// A drive-root handle only. Drive mapping and user ownership remain unverified.
+    pub struct VolumeAnchor(DirectoryHandle);
+
+    struct DirectoryHandle(HANDLE);
 
     impl Drop for LeafDirectoryLease {
         fn drop(&mut self) {
@@ -62,9 +74,9 @@ mod windows_impl {
         }
     }
 
-    impl Drop for RelativeDirectoryLease<'_> {
+    impl Drop for DirectoryHandle {
         fn drop(&mut self) {
-            let _ = unsafe { CloseHandle(self.handle) };
+            let _ = unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -73,7 +85,20 @@ mod windows_impl {
             &'a self,
             name: &OsStr,
         ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
-            open_relative(self.0, name)
+            Ok(RelativeDirectoryLease {
+                handle: open_relative(self.0, name, true)?,
+                _parent: PhantomData,
+            })
+        }
+
+        pub fn open_child_reference<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<DirectoryReference<'a>, LeafError> {
+            Ok(DirectoryReference {
+                handle: open_relative(self.0, name, false)?,
+                _parent: PhantomData,
+            })
         }
     }
 
@@ -82,14 +107,110 @@ mod windows_impl {
             &'a self,
             name: &OsStr,
         ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
-            open_relative(self.handle, name)
+            Ok(RelativeDirectoryLease {
+                handle: open_relative(self.handle.0, name, true)?,
+                _parent: PhantomData,
+            })
+        }
+
+        pub fn open_child_reference<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<DirectoryReference<'a>, LeafError> {
+            Ok(DirectoryReference {
+                handle: open_relative(self.handle.0, name, false)?,
+                _parent: PhantomData,
+            })
         }
     }
 
-    fn open_relative<'a>(
+    impl VolumeAnchor {
+        pub fn open_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            Ok(RelativeDirectoryLease {
+                handle: open_relative(self.0 .0, name, true)?,
+                _parent: PhantomData,
+            })
+        }
+
+        pub fn open_child_reference<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<DirectoryReference<'a>, LeafError> {
+            Ok(DirectoryReference {
+                handle: open_relative(self.0 .0, name, false)?,
+                _parent: PhantomData,
+            })
+        }
+    }
+
+    impl DirectoryReference<'_> {
+        pub fn open_child_reference<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<DirectoryReference<'a>, LeafError> {
+            Ok(DirectoryReference {
+                handle: open_relative(self.handle.0, name, false)?,
+                _parent: PhantomData,
+            })
+        }
+
+        pub fn open_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            Ok(RelativeDirectoryLease {
+                handle: open_relative(self.handle.0, name, true)?,
+                _parent: PhantomData,
+            })
+        }
+    }
+
+    fn check_directory(handle: DirectoryHandle) -> Result<DirectoryHandle, LeafError> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle.0, &mut info) }
+            .map_err(|_| LeafError::OpenFailed)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(LeafError::ReparsePoint);
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            return Err(LeafError::NotDirectory);
+        }
+        Ok(handle)
+    }
+
+    pub fn volume_anchor(drive: char) -> Result<VolumeAnchor, LeafError> {
+        if !drive.is_ascii_alphabetic() {
+            return Err(LeafError::UnsupportedPath);
+        }
+        let root = [
+            drive.to_ascii_uppercase() as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0,
+        ];
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(root.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|_| LeafError::OpenFailed)?;
+        Ok(VolumeAnchor(check_directory(DirectoryHandle(handle))?))
+    }
+
+    fn open_relative(
         parent: HANDLE,
         name: &OsStr,
-    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        protect_rename: bool,
+    ) -> Result<DirectoryHandle, LeafError> {
         let mut units: Vec<u16> = name.encode_wide().collect();
         if units.is_empty()
             || units == [b'.' as u16]
@@ -119,15 +240,25 @@ mod windows_impl {
         };
         let mut handle = HANDLE::default();
         let mut status_block = IO_STATUS_BLOCK::default();
+        let access = if protect_rename {
+            FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE
+        } else {
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        };
+        let sharing = if protect_rename {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        };
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
-                FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                access,
                 &attributes,
                 &mut status_block,
                 None,
                 FILE_FLAGS_AND_ATTRIBUTES(0),
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                sharing,
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
                 None,
@@ -140,20 +271,7 @@ mod windows_impl {
             }
             return Err(LeafError::OpenFailed);
         }
-        let lease = RelativeDirectoryLease {
-            handle,
-            _parent: PhantomData,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(lease.handle, &mut info) }
-            .map_err(|_| LeafError::OpenFailed)?;
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(LeafError::ReparsePoint);
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
-            return Err(LeafError::NotDirectory);
-        }
-        Ok(lease)
+        check_directory(DirectoryHandle(handle))
     }
 
     fn safe_component(value: &OsStr) -> bool {
@@ -219,7 +337,14 @@ mod windows_impl {
 }
 
 #[cfg(windows)]
-pub use windows_impl::{LeafDirectoryLease, RelativeDirectoryLease};
+pub use windows_impl::{
+    DirectoryReference, LeafDirectoryLease, RelativeDirectoryLease, VolumeAnchor,
+};
+
+#[cfg(windows)]
+pub fn acquire_volume_anchor(drive: char) -> Result<VolumeAnchor, LeafError> {
+    windows_impl::volume_anchor(drive)
+}
 
 #[cfg(windows)]
 pub fn acquire_leaf_directory(path: &Path) -> Result<LeafDirectoryLease, LeafError> {
@@ -233,6 +358,17 @@ pub struct LeafDirectoryLease;
 pub struct RelativeDirectoryLease<'a>(std::marker::PhantomData<&'a ()>);
 
 #[cfg(not(windows))]
+pub struct DirectoryReference<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(not(windows))]
+pub struct VolumeAnchor;
+
+#[cfg(not(windows))]
+pub fn acquire_volume_anchor(_drive: char) -> Result<VolumeAnchor, LeafError> {
+    Err(LeafError::UnsupportedPath)
+}
+
+#[cfg(not(windows))]
 impl LeafDirectoryLease {
     pub fn open_child<'a>(
         &'a self,
@@ -240,10 +376,55 @@ impl LeafDirectoryLease {
     ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
+    pub fn open_child_reference<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<DirectoryReference<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
 }
 
 #[cfg(not(windows))]
 impl RelativeDirectoryLease<'_> {
+    pub fn open_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+    pub fn open_child_reference<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<DirectoryReference<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+}
+
+#[cfg(not(windows))]
+impl VolumeAnchor {
+    pub fn open_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+
+    pub fn open_child_reference<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<DirectoryReference<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+}
+
+#[cfg(not(windows))]
+impl DirectoryReference<'_> {
+    pub fn open_child_reference<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<DirectoryReference<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
     pub fn open_child<'a>(
         &'a self,
         _name: &std::ffi::OsStr,
@@ -341,6 +522,16 @@ mod tests {
             ));
         }
         assert!(root_lease.open_child(OsStr::new("ordinary-file")).is_err());
+        let parent_reference = root_lease
+            .open_child_reference(OsStr::new("目录 空格"))
+            .unwrap();
+        let child_reference = parent_reference
+            .open_child_reference(OsStr::new("child"))
+            .unwrap();
+        drop(child_reference);
+        let child_from_reference = parent_reference.open_child(OsStr::new("child")).unwrap();
+        drop(child_from_reference);
+        drop(parent_reference);
         let parent_lease = root_lease.open_child(OsStr::new("目录 空格")).unwrap();
         let child_lease = parent_lease.open_child(OsStr::new("child")).unwrap();
         assert!(fs::rename(&child, &moved).is_err());
@@ -353,6 +544,24 @@ mod tests {
         fs::remove_dir(&parent).unwrap();
         fs::remove_file(&regular).unwrap();
         fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn invalid_drive_anchor_is_refused() {
+        assert!(matches!(
+            acquire_volume_anchor('?'),
+            Err(LeafError::UnsupportedPath)
+        ));
+    }
+
+    #[test]
+    #[ignore = "Read-only metadata probe of the shared Windows Users directory"]
+    fn shared_users_directory_accepts_a_readonly_reference() {
+        let drive = std::env::var("SystemDrive").unwrap();
+        let bytes = drive.as_bytes();
+        assert!(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+        let anchor = acquire_volume_anchor(bytes[0] as char).unwrap();
+        let _reference = anchor.open_child_reference(OsStr::new("Users")).unwrap();
     }
 
     #[test]
