@@ -60,6 +60,8 @@
 
 2026-12-01 [扩展目录共享锁实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46613677224)：x64 和 ARM64 上，旧根被独占打开时，预先打开的子文件句柄仍可写入并刷盘，直接创建子文件也成功；同次实验的旧 Claude status line 没有保存合成快照且返回 0，释放目录句柄后写入恢复。因此仅持有旧根目录共享锁不能阻止所有写入，也不能作为 3.4 的完整屏障。
 
+2026-12-01 [旧 Antigravity 与 DSH 扩展实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46668261570)：在 x64 和 ARM64 一次性运行器上，固定哈希的旧 DSH 适配层在旧根目录独占句柄持有期间仍创建并发布合成发现记录；旧 `v1.11.3` Antigravity status line 在持有旧单实例互斥对象时写入合成快照，在目录句柄持有期间未保存变更但返回 0，释放句柄后再次写入成功。旧 Claude 的现象与此前一致。DSH 使用合成 Host，并非真实 DSH 进程；单次未保存不能证明没有部分写入。两架构已确认目录独占句柄不足以作为 DSH 写入屏障，不能据此切换数据根。提交 `cf043e0` 的[双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46668229791)通过。
+
 2026-12-01 [DSH 写入者实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46601693059)：x64 和原生 ARM64 一次性运行器使用固定 SHA-256 的 `0.1.2` 发布适配层，在旧应用互斥对象被持有、旧快照文件被锁时，适配层仍通过自身默认路径在旧根 `dsh-bridges/` 创建合成发现记录。实验使用合成连接，不输出令牌；因此仅协调主程序或锁住单个快照不能阻止该写入者。适配层包以哈希固定，并非通过 Tauri 更新签名验证。
 
 [迁移决策组件](../src-tauri/crates/migration-policy/src/lib.rs)只对已验证证据作保守决策：记录不明、双根冲突、旧根基线变化或屏障缺失时停止；新根可能写入后不会选择旧根回退。它不读取 / 写入文件、不取得锁，也尚未接入任何程序；证据采集、锁持有、持久标记和断电恢复仍未实现，不能把纯逻辑测试当作迁移验收。
