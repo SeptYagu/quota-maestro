@@ -60,14 +60,48 @@ impl<'a> StagedUpdate<'a> {
     }
 }
 
-impl Drop for StagedUpdate<'_> {
-    fn drop(&mut self) {
+impl StagedUpdate<'_> {
+    // Only discard staged artifacts after successful installation. On failure,
+    // leave them in place for diagnosis and recovery.
+    fn cleanup_after_success(&self) {
         let _ = fs::remove_file(self.staged_app);
         for bridge in BRIDGES {
             let _ = fs::remove_file(self.directory.join(bridge));
         }
         let _ = fs::remove_dir(self.directory);
     }
+}
+
+#[cfg(windows)]
+fn move_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
+    };
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    // No MOVEFILE_REPLACE_EXISTING or COPY_ALLOWED: a pre-existing recovery
+    // destination is never replaced and cross-volume moves do not become copies.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn move_without_replace(_current: &Path, _backup: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only"))
 }
 
 #[cfg(windows)]
@@ -93,6 +127,18 @@ fn wait_for_process(_pid: u32) -> Result<(), Box<dyn Error>> {
 fn restore_backup(current: &Path, backup: &Path, cause: &dyn std::fmt::Display) -> io::Result<()> {
     fs::rename(backup, current).map_err(|error| {
         io::Error::other(format!("{cause}; could not restore {backup:?}: {error}"))
+    })
+}
+
+fn restore_backup_if_absent(
+    current: &Path,
+    backup: &Path,
+    cause: &dyn std::fmt::Display,
+) -> io::Result<()> {
+    move_without_replace(backup, current).map_err(|error| {
+        io::Error::other(format!(
+            "{cause}; could not safely restore {backup:?}: {error}"
+        ))
     })
 }
 
@@ -135,9 +181,9 @@ fn install_update(
     staging: Option<&StagedUpdate<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let backup = current.with_extension("exe.previous");
-    fs::rename(current, &backup)?;
-    if let Err(error) = fs::rename(staged, current) {
-        restore_backup(current, &backup, &error)?;
+    move_without_replace(current, &backup)?;
+    if let Err(error) = move_without_replace(staged, current) {
+        restore_backup_if_absent(current, &backup, &error)?;
         return Err(error.into());
     }
 
@@ -171,6 +217,9 @@ fn install_update(
 
     let _ = fs::copy(env::current_exe()?, helper_target);
     let _ = fs::remove_file(backup);
+    if let Some(staging) = staging {
+        staging.cleanup_after_success();
+    }
     Ok(())
 }
 
@@ -219,7 +268,6 @@ mod tests {
         let helper = fixture.0.join("CodexUsageUpdater.exe");
 
         install_update(&current, &staged, &helper, None, Some(&staging)).unwrap();
-        drop(staging);
 
         assert_eq!(fs::read(&current).unwrap(), b"new executable");
         assert_eq!(fs::read(fixture.0.join(BRIDGES[0])).unwrap(), b"new bridge");
@@ -241,7 +289,6 @@ mod tests {
 
         let error =
             install_update(&current, &staged, &helper, Some(&args), Some(&staging)).unwrap_err();
-        drop(staging);
 
         assert!(
             error.to_string().contains("Updated application exited"),
@@ -253,6 +300,74 @@ mod tests {
         }
         assert_eq!(fs::read(helper).unwrap(), b"old updater");
         assert!(!current.with_extension("exe.previous").exists());
-        assert!(!staged.parent().unwrap().exists());
+        assert!(staged.parent().unwrap().exists());
+        for bridge in BRIDGES {
+            assert_eq!(
+                fs::read(staged.parent().unwrap().join(bridge)).unwrap(),
+                b"new bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_backup_is_never_overwritten_and_staging_is_retained() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let backup = current.with_extension("exe.previous");
+        fs::write(&backup, b"recovery backup").unwrap();
+
+        assert!(install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging)
+        )
+        .is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&backup).unwrap(), b"recovery backup");
+        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+        for bridge in BRIDGES {
+            assert_eq!(
+                fs::read(staged.parent().unwrap().join(bridge)).unwrap(),
+                b"new bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_staged_move_restores_the_original_and_keeps_staged_bridges() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        assert!(install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging)
+        )
+        .is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert!(!current.with_extension("exe.previous").exists());
+        for bridge in BRIDGES {
+            assert_eq!(
+                fs::read(staging.directory.join(bridge)).unwrap(),
+                b"new bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_destination_is_not_overwritten_by_publish_or_restore() {
+        let (fixture, current, staged) = Fixture::new();
+        fs::write(&staged, b"staged program").unwrap();
+        let backup = fixture.0.join("backup.exe");
+        fs::write(&backup, b"backup program").unwrap();
+        assert!(move_without_replace(&staged, &current).is_err());
+        assert!(restore_backup_if_absent(&current, &backup, &"conflict").is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"staged program");
+        assert_eq!(fs::read(&backup).unwrap(), b"backup program");
     }
 }

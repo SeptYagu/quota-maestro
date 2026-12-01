@@ -225,6 +225,7 @@ fn install_verified_bytes(
     }
 
     let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    ensure_no_existing_portable_backup(&current_exe)?;
     let directory = current_exe
         .parent()
         .ok_or_else(|| "Could not locate the portable application directory".to_string())?;
@@ -238,6 +239,14 @@ fn install_verified_bytes(
         app.exit(0);
     }
     Ok(())
+}
+
+fn ensure_no_existing_portable_backup(current_exe: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(current_exe.with_extension("exe.previous")) {
+        Ok(_) => Err("A previous portable update backup exists; resolve it before updating".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not check the portable update backup: {error}")),
+    }
 }
 
 fn start_portable_update(
@@ -329,6 +338,20 @@ mod portable_archive_contract_tests {
             crate::claude::install::BRIDGE_EXE,
             crate::antigravity::install::BRIDGE_EXE,
         ]);
+    }
+
+    #[test]
+    fn preexisting_backup_refuses_a_portable_update() {
+        let root = std::env::temp_dir().join(format!("quota-backup-preflight-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&root).unwrap();
+        let app = root.join("app.exe");
+        assert!(super::ensure_no_existing_portable_backup(&app).is_ok());
+        let backup = app.with_extension("exe.previous");
+        std::fs::write(&backup, b"retained backup").unwrap();
+        assert!(super::ensure_no_existing_portable_backup(&app).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"retained backup");
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }
 

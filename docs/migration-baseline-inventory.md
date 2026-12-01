@@ -88,6 +88,8 @@
 
 2026-12-01 [便携暂存兼容实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46616176462)：源码 `3cf5270` 的提取组件在 x64 和 ARM64 托管运行器分别暂存验签后的 `v1.11.3` 便携 ZIP，旧主程序及助手条目非空；合成单元测试另覆盖新主程序名、双名一致或冲突、缺失条目及尺寸限制。实验未启动暂存程序或执行应用内更新，不证明实际程序改名、跳版或数据连续性。
 
+便携助手的固定 `.exe.previous` 备份此前使用会替换目标的重命名；[Rust 文档](https://doc.rust-lang.org/std/fs/fn.rename.html)明确该操作可替换已有目标。当前源码改为使用不覆盖目标的 Windows 移动，并在失败时保留暂存桥接；主程序启动助手前也检查已有备份。已有备份时更新被拒绝，用户需先核对并处理该备份。**仍未完成**：无重启更新会在未证实启动健康时删除本次备份；已启动的新程序失败后现有自动二进制回退也未与 `write_possible` 协调，不能用于证明迁移后的数据恢复安全。
+
 2026-12-01 [MSI 升级标识诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46611590496)：源码 `994bf32` 在 x64 和 ARM64 托管运行器分别生成未签名调试 MSI，只读检查其 `UpgradeCode` 与配置及旧样本一致；SHA-256 分别为 `f504621b9a05669accb0b01fb347b0005acdb644db01bd9e5e9f5fc3d53c2e4e`、`126a44a6e2b66bd1ab160ed889fa8d9961a1f67db3460e5f94bd440f37f55cc7`。这只验证生成产物的属性，不证明正式包、安装升级、回滚、修复或卸载行为。
 
 路径层的后续候选是以已验证目录句柄逐个打开相对名称，并对每个打开的对象检查重解析点；[Microsoft 的 NtCreateFile 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile)描述了相对于目录句柄的名称和打开重解析点的选项，但这些描述本身不能证明卷根初始化、祖先稳定、并发替换或断电行为。所需的调用组合和目标文件系统必须单独验证；在此之前保持失败关闭。
