@@ -76,6 +76,8 @@
 
 [整树暂存原型](../src-tauri/crates/migration-policy/src/stage_tree.rs)把目录清点与单文件复制连接起来：用事务 ID 新建暂存目录，保留未知文件和空目录，限制文件与总大小，并在复制前后检查调用方提供的屏障、目录清点及源 / 暂存文件哈希；失败时保留已有暂存，不覆盖同名目录。它使用 [Windows 文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-file_id_info)拒绝可识别的源目录重叠；文件系统和路径可信性仍须验证。原型没有证明目录私有 ACL、实际旧写入者屏障、权限与全部元数据保留、目录落盘或中断恢复，也未接入产品，不得用于真实用户数据或发布。托管夹具结果以工作流日志为准。
 
+2026-12-01 [整树暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46653076424)：x64 与 ARM64 一次性运行器均暂存合成未知文件和空目录，在模拟屏障失效后停止并保留源文件；新建目录时遇到指向不存在目标的符号链接均拒绝且未创建目标。提交 `6ea53dc` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46653057210)通过。测试屏障是合成夹具，不能证明真实旧版写入被阻止，也不覆盖 ACL、全部元数据或断电恢复。
+
 2026-12-01 [目录清点诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46650657997)：x64 和 ARM64 一次性运行器均记录了合成未知文件及空目录，并实际创建目录备用数据流和目录符号链接，确认清点拒绝这两类对象且保留数据流。提交 `5c9b5d7` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46650647279)通过；结果不能证明真实用户目录完整性、ACL 或并发安全。
 
 事务原型现区分 `fresh` 与 `legacy` 来源：全新安装只有在持续证明旧根不存在且屏障有效时才能恢复或进入写入门；旧根后来出现时停止。新日志模式为版本 2，无法确认来源的版本 1 记录被拒绝，不能猜测其数据权威。此原型不执行持久化，来源证据、持续屏障和实际启动接入仍未实现。
