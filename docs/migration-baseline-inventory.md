@@ -5,6 +5,7 @@
 ## 已核对的入口与样本
 
 - GitHub Release API 显示旧仓库最新正式版为 `v1.11.2`，新仓库为 `v1.11.3`；两者各列出 x64 / ARM64 的 NSIS、MSI、portable 包及签名、DSH 包、`latest.json` 和校验文件。旧仓库最近 30 项含 `v1.11.2`，新仓库当前只有 `v1.11.3`。这是资产清单检查，不是下载、验签或安装证据。
+- 公开 `v1.0.0` Release 只有安装包、便携包和校验文件，tag 对应 Tauri 配置没有 updater；`v1.0.1` 有旧仓库更新入口及签名资产。`v1.0.1` 的 [旧助手源码](https://github.com/SeptYagu/codex-usage-overlay/blob/v1.0.1/src-tauri/src/bin/portable_updater.rs)使用旧参数，客户端从 ZIP 只提取旧名主程序并启动已有助手。故 `v1.0.0` 需手动升级，`v1.0.1` 的跳版需以真实样本验证；配置存在不等于升级已通过。
 - 旧样本 `v1.11.1` 的已验签资产、MSI UpgradeCode、两跳下载验签和便携助手回放见[既有验收记录](migration-acceptance.md)。其中各架构、包型的真实安装及设置和历史连续性仍未完成；文中 2026-11-30 草稿状态是历史记录，不代表目前的公开状态。
 - 已发布 `v1.11.3` 的预览发现地址和资产前缀硬编码在 [update_channel.rs](../src-tauri/src/update_channel.rs)，正式地址在 [tauri.conf.json](../src-tauri/tauri.conf.json)；不能通过修改当前源码改变已安装客户端。
 - 本机检查环境是 Windows 10 x64，具备 PowerShell、Node、GitHub CLI 和 Rust 工具链；尚未取得隔离快照环境或原生 ARM64 机器的验收证据。真实用户目录、凭据和活动桥接未被读取或修改。
@@ -36,3 +37,5 @@
 [手动工作流](../.github/workflows/migration-writer-probe.yml)与[探针](../scripts/Test-PublishedWriterProbe.ps1)仅接受全新 GitHub 托管 Windows 运行器：先检查运行器用户目录没有旧根、新根或 Claude 配置；下载 `v1.11.3`，固定旧公钥指纹并验签全部六个更新包，再持有旧应用单实例互斥对象，向签名旧 Claude helper 输入合成用量，只读检查签名 MSI 的目录表，并在一次性运行器的自定义目录安装 MSI。探针不主动启动或终止悬浮窗进程，不访问本机个人数据。本地执行须拒绝。该实验针对一个版本和一个写入者，x64 / ARM64 分别记录，不能代替完整屏障、安装或多用户验收；实际结果以工作流日志为准。
 
 2026-12-01 [隔离运行结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46598487728)：x64 和原生 ARM64 均通过。两个运行器分别用冻结公钥验签全部六个 `v1.11.3` 包，持有 `com.codex.usage.overlay-sim` 时，签名的 Claude status line helper 仍将合成观测写入旧根。x64 ZIP SHA-256 为 `0c9bce8a5ab17baf5f7962fc75e70dcd8a19c853e329cd467508e527771b7738`，ARM64 为 `b1daba0b5cbff3633ac76ece8b974e8ed4b8a5c1517dfc89510bc22146af1a1b`。这证实旧应用单实例互斥对象不足以阻止该 helper，不能推断其他屏障或其他版本已经安全。
+
+2026-12-01 [自定义 MSI 基线结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46599510868)：x64 和 ARM64 的签名 `v1.11.3` MSI 均成功安装到一次性运行器的自定义目录，该目录既无 `uninstall.exe`，也不匹配旧默认路径。结合已发布源码，可确认这类路径满足旧识别逻辑的 portable 分支条件；尚未运行应用内更新，不能声称跳版、安装记录修复或数据迁移通过。

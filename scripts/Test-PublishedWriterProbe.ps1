@@ -89,6 +89,41 @@ if ($oldPath.Contains('\appdata\local\programs\codex-usage-overlay') -or
     $oldPath.Contains('\program files (x86)\codex-usage-overlay')) {
     throw 'The chosen test directory accidentally matches an old default installation path.'
 }
+# Resolve the installed executable through the MSI database and Installer API;
+# this is evidence for a possible exact ownership check, not updater testing.
+$productCode = $null
+$propertyView = $database.OpenView('SELECT * FROM `Property`')
+$propertyView.Execute()
+try {
+    while ($row = $propertyView.Fetch()) {
+        if ($row.StringData(1) -ceq 'ProductCode') { $productCode = $row.StringData(2); break }
+    }
+} finally { $propertyView.Close() }
+if (-not $productCode) { throw 'MSI ProductCode is missing.' }
+$fileComponent = $null
+$fileView = $database.OpenView('SELECT * FROM `File`')
+$fileView.Execute()
+try {
+    while ($row = $fileView.Fetch()) {
+        $fileName = ($row.StringData(3) -split '\|')[-1]
+        if ($fileName -ieq 'codex-usage-overlay.exe') { $fileComponent = $row.StringData(2); break }
+    }
+} finally { $fileView.Close() }
+if (-not $fileComponent) { throw 'MSI executable component is missing.' }
+$componentGuid = $null
+$componentView = $database.OpenView('SELECT * FROM `Component`')
+$componentView.Execute()
+try {
+    while ($row = $componentView.Fetch()) {
+        if ($row.StringData(1) -ceq $fileComponent) { $componentGuid = $row.StringData(2); break }
+    }
+} finally { $componentView.Close() }
+if (-not $componentGuid) { throw 'MSI executable component GUID is missing.' }
+$componentPath = $installer.ComponentPath($productCode, $componentGuid)
+if ([IO.Path]::GetFullPath($componentPath) -ine [IO.Path]::GetFullPath($installedExe)) {
+    throw 'Windows Installer did not resolve the executable to the custom installation path.'
+}
+Write-Output "PASS: Windows Installer resolved the signed $Arch MSI executable component to its actual custom path"
 Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
 
 # The disposable hosted runner owns all created data; do not touch local user profiles.
