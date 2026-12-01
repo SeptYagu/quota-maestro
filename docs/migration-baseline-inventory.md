@@ -39,3 +39,5 @@
 2026-12-01 [隔离运行结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46598487728)：x64 和原生 ARM64 均通过。两个运行器分别用冻结公钥验签全部六个 `v1.11.3` 包，持有 `com.codex.usage.overlay-sim` 时，签名的 Claude status line helper 仍将合成观测写入旧根。x64 ZIP SHA-256 为 `0c9bce8a5ab17baf5f7962fc75e70dcd8a19c853e329cd467508e527771b7738`，ARM64 为 `b1daba0b5cbff3633ac76ece8b974e8ed4b8a5c1517dfc89510bc22146af1a1b`。这证实旧应用单实例互斥对象不足以阻止该 helper，不能推断其他屏障或其他版本已经安全。
 
 2026-12-01 [自定义 MSI 基线结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46599510868)：x64 和 ARM64 的签名 `v1.11.3` MSI 均成功安装到一次性运行器的自定义目录，该目录既无 `uninstall.exe`，也不匹配旧默认路径。结合已发布源码，可确认这类路径满足旧识别逻辑的 portable 分支条件；尚未运行应用内更新，不能声称跳版、安装记录修复或数据迁移通过。
+
+[只读 MSI 归属原型](../scripts/Find-LegacyMsiOwner.ps1)通过旧 UpgradeCode 列举当前可见的相关产品，读取已注册的 MSI 缓存并将程序组件路径与给定文件精确比对。未匹配返回 `Unknown`，无法读取或有多个归属时报错；它不会把未知文件当作便携版，也不修改安装记录。该原型尚未接入应用，跨用户、跨架构、损坏缓存、修复和卸载行为仍需验证。

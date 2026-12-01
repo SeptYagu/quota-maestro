@@ -124,6 +124,18 @@ if ([IO.Path]::GetFullPath($componentPath) -ine [IO.Path]::GetFullPath($installe
     throw 'Windows Installer did not resolve the executable to the custom installation path.'
 }
 Write-Output "PASS: Windows Installer resolved the signed $Arch MSI executable component to its actual custom path"
+# Run the independent ownership prototype against the installed product; it
+# reads the cached registered MSI rather than this downloaded sample database.
+. (Join-Path $PSScriptRoot 'Find-LegacyMsiOwner.ps1')
+$owner = Find-LegacyMsiOwner -Executable $installedExe
+if ($owner.State -cne 'Msi' -or $owner.ProductCode -ine $productCode) {
+    throw 'The read-only owner prototype did not identify the installed MSI.'
+}
+$portableCopy = Join-Path $sampleRoot 'portable-copy.exe'
+Copy-Item -LiteralPath $installedExe -Destination $portableCopy
+$unknown = Find-LegacyMsiOwner -Executable $portableCopy
+if ($unknown.State -cne 'Unknown') { throw 'The ownership prototype misidentified an unrelated copy.' }
+Write-Output "PASS: read-only $Arch MSI ownership prototype identifies the installed path and leaves a separate copy unknown"
 Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
 
 # The disposable hosted runner owns all created data; do not touch local user profiles.
