@@ -814,34 +814,70 @@ impl ConfigManager {
         self.provider_path("burn-rate-state.json")
     }
 
-    pub fn load_settings(&self) -> OverlaySettings {
-        let path = self.settings_path();
-        if path.is_file() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Ok(settings) = OverlaySettings::from_json_migrated(&value) {
-                        return settings;
-                    }
-                }
+    /// A missing settings file is a fresh install; an existing but unreadable
+    /// or invalid file must not be confused with one.
+    pub fn load_settings_checked(&self) -> Result<OverlaySettings, String> {
+        // A failed or interrupted save may contain newer data even when the
+        // main file is absent or valid. Never guess which version is current.
+        let entries = fs::read_dir(&self.runtime_dir)
+            .map_err(|_| "Could not inspect the settings directory")?;
+        for entry in entries {
+            let entry = entry.map_err(|_| "Could not inspect the settings directory")?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let pending = name == "settings.json.tmp" || name.strip_prefix(".settings-")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            if pending {
+                return Err("An interrupted settings save requires recovery".into());
             }
         }
-        let mut settings = OverlaySettings::default();
-        settings.migrate();
-        settings
+        let path = self.settings_path();
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let content = fs::read(&path).map_err(|_| "Could not read the existing settings file")?;
+                let value: serde_json::Value = serde_json::from_slice(&content)
+                    .map_err(|_| "The existing settings file is not valid JSON")?;
+                let object = value.as_object().ok_or("The settings file is not a JSON object")?;
+                if let Some(version) = object.get("schemaVersion") {
+                    let version = version.as_u64().ok_or("The settings schema version is invalid")?;
+                    if version > u64::from(CURRENT_SCHEMA_VERSION) {
+                        return Err("Settings were created by a newer application".into());
+                    }
+                }
+                OverlaySettings::from_json_migrated(&value)
+                    .map_err(|_| "The existing settings cannot be safely loaded".into())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut settings = OverlaySettings::default();
+                settings.migrate();
+                Ok(settings)
+            }
+            Err(_) => Err("Could not inspect the existing settings file".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn load_settings(&self) -> OverlaySettings {
+        self.load_settings_checked().expect("test settings must be valid")
     }
 
     pub fn save_settings_checked(&self, settings: &OverlaySettings) -> Result<(), String> {
         let path = self.settings_path();
-        let disk_version = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|v| v.get("schemaVersion").and_then(|v| v.as_u64()));
-        if settings.schema_version > CURRENT_SCHEMA_VERSION
-            || disk_version.is_some_and(|v| v > u64::from(CURRENT_SCHEMA_VERSION))
-        {
+        if settings.schema_version > CURRENT_SCHEMA_VERSION {
             return Err("Settings were created by a newer application; refusing to overwrite them".into());
         }
-        let tmp = path.with_extension("json.tmp");
+        // Recheck before every save. This does not coordinate concurrent writers.
+        self.load_settings_checked()?;
         let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        // Never overwrite a previous interrupted save: it may be recoverable data.
+        let tmp = self.runtime_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
         fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
@@ -1388,10 +1424,57 @@ mod independent_preferences_tests {
         fs::create_dir_all(&dir).unwrap();
         let manager = ConfigManager::with_runtime_dir(dir.clone());
         fs::write(manager.settings_path(), r#"{"schemaVersion":99}"#).unwrap();
-        let loaded = manager.load_settings();
-        assert_eq!(loaded.schema_version, 99);
-        assert!(manager.save_settings_checked(&loaded).is_err());
+        assert!(manager.load_settings_checked().is_err());
+        assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+        assert_eq!(fs::read_to_string(manager.settings_path()).unwrap(), r#"{"schemaVersion":99}"#);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_existing_settings_are_never_replaced_by_defaults() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let initial = manager.load_settings_checked().unwrap();
+        let interrupted = manager.settings_path().with_extension("json.tmp");
+        fs::write(&interrupted, b"prior interrupted save").unwrap();
+        assert!(manager.save_settings_checked(&initial).is_err());
+        assert_eq!(fs::read(&interrupted).unwrap(), b"prior interrupted save");
+        fs::remove_file(interrupted).unwrap();
+        manager.save_settings_checked(&initial).unwrap();
+        assert!(manager.load_settings_checked().is_ok());
+        let pending = dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&pending, b"pending settings").unwrap();
+        assert!(manager.load_settings_checked().is_err());
+        assert!(manager.save_settings_checked(&initial).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"pending settings");
+        fs::remove_file(pending).unwrap();
+
+        for invalid in [
+            b"{broken".as_slice(),
+            b"null".as_slice(),
+            b"[]".as_slice(),
+            b"{\"schemaVersion\":\"5\"}".as_slice(),
+            b"{\"schemaVersion\":99}".as_slice(),
+            b"{\"schemaVersion\":5,\"scalePercent\":{}}".as_slice(),
+        ] {
+            fs::write(manager.settings_path(), invalid).unwrap();
+            assert!(manager.load_settings_checked().is_err());
+            assert!(manager.save_settings_checked(&initial).is_err());
+            assert_eq!(fs::read(manager.settings_path()).unwrap(), invalid);
+            assert!(!manager.settings_path().with_extension("json.tmp").exists());
+        }
+        fs::write(manager.settings_path(), r#"{"schemaVersion":2,"scalePercent":150}"#).unwrap();
+        let old = manager.load_settings_checked().unwrap();
+        assert_eq!(old.scale_percent, 150);
+        manager.save_settings_checked(&old).unwrap();
+        assert_eq!(manager.load_settings_checked().unwrap().scale_percent, 150);
+        fs::remove_file(manager.settings_path()).unwrap();
+        fs::create_dir(manager.settings_path()).unwrap();
+        assert!(manager.load_settings_checked().is_err());
+        assert!(manager.save_settings_checked(&initial).is_err());
+        fs::remove_dir(manager.settings_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }
 

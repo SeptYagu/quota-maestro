@@ -35,10 +35,15 @@ use tray::setup_tray;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config_manager = ConfigManager::new();
-    let initial_settings = config_manager.load_settings();
+    let initial_settings = match config_manager.load_settings_checked() {
+        Ok(settings) => settings,
+        Err(error) => abort_settings_startup(&error, config_manager.runtime_dir()),
+    };
     // Before any provider-specific state is loaded below.
     config_manager.set_source(&initial_settings);
-    if let Err(error) = config_manager.save_settings_checked(&initial_settings) { eprintln!("Could not save migrated settings: {error}"); }
+    if let Err(error) = config_manager.save_settings_checked(&initial_settings) {
+        abort_settings_startup(&error, config_manager.runtime_dir());
+    }
     if let Err(error) = claude::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
         eprintln!("Could not write the Claude guard preferences: {error}");
     }
@@ -407,6 +412,26 @@ pub fn run() {
                 }
             }
         });
+}
+
+fn abort_settings_startup(error: &str, directory: &std::path::Path) -> ! {
+    eprintln!("Could not safely load or save settings: {error}");
+    #[cfg(windows)]
+    unsafe {
+        use windows::{
+            core::{w, PCWSTR},
+            Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
+        };
+        let message = format!("The app could not safely read or save its settings, so it did not start. Keep settings.json, settings.json.tmp, .settings-*.tmp and backups in this folder. Check file access or use the app version that created the settings before restoring a verified backup.\n\n无法安全读取或保存设置，程序未启动。请保留此目录中的 settings.json、settings.json.tmp、.settings-*.tmp 和备份；检查文件权限或使用创建设置的程序版本，确认备份可靠后再恢复。\n\n{}", directory.display());
+        let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            w!("QuotaMaestro settings / 设置"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    std::process::exit(1);
 }
 
 /// Converts a raw window reading into a persistable logical record.
