@@ -7,7 +7,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 $helper = (Resolve-Path -LiteralPath $HelperPath).Path
 $root = Join-Path $env:RUNNER_TEMP ('quota-retention-probe-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
-foreach ($mode in @('--no-restart', '--no-restart-staged')) {
+foreach ($mode in @('--no-restart', '--no-restart-staged', '--no-restart-staged-bound')) {
     $case = Join-Path $root $mode.TrimStart('-')
     New-Item -ItemType Directory -Path $case | Out-Null
     $staging = Join-Path $case ('.quota-maestro-update-' + [Guid]::NewGuid().ToString('N'))
@@ -20,11 +20,13 @@ foreach ($mode in @('--no-restart', '--no-restart-staged')) {
     $sharedNext = Join-Path $case 'CodexUsageUpdater.next.exe'
     [IO.File]::WriteAllText($sharedNext, 'unrelated existing file')
     [IO.File]::WriteAllText($current, 'old synthetic executable')
+    $baseHash = (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvariant()
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination $staged
     $expectedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
     $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 10') -WindowStyle Hidden -PassThru
     $arguments = @($sleeper.Id.ToString(), ('"' + $current + '"'), ('"' + $staged + '"'), ('"' + $helperTarget + '"'), $mode)
+    if ($mode -ceq '--no-restart-staged-bound') { $arguments += $baseHash }
     $updater = Start-Process -FilePath $stagedHelper -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (-not $updater.WaitForExit(90000)) {
         # This is the exact helper process created above, never the overlay.

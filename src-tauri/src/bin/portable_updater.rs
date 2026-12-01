@@ -179,15 +179,19 @@ fn acquire_update_lock(_current: &Path) -> io::Result<fs::File> {
 
 #[cfg(windows)]
 fn wait_for_process(pid: u32) -> Result<(), Box<dyn Error>> {
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
     };
 
     let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid)? };
+    let status = unsafe { WaitForSingleObject(process, INFINITE) };
+    let wait_error = (status != WAIT_OBJECT_0).then(io::Error::last_os_error);
     unsafe {
-        WaitForSingleObject(process, INFINITE);
         let _ = CloseHandle(process);
+    }
+    if let Some(error) = wait_error {
+        return Err(format!("Could not confirm the old process exited: {error}").into());
     }
     Ok(())
 }
@@ -221,25 +225,41 @@ fn run() -> Result<(), Box<dyn Error>> {
     let current = PathBuf::from(args.next().ok_or_else(missing)?);
     let staged = PathBuf::from(args.next().ok_or_else(missing)?);
     let helper_target = PathBuf::from(args.next().ok_or_else(missing)?);
-    let (restart, staging) = match args.next().ok_or_else(missing)?.to_string_lossy().as_ref() {
-        // Published clients pass these modes when running the new package's helper.
-        "--restart" => (true, None),
-        "--no-restart" => (false, None),
-        "--restart-staged" => (true, Some(StagedUpdate::new(&staged, &current)?)),
-        "--no-restart-staged" => (false, Some(StagedUpdate::new(&staged, &current)?)),
-        _ => return Err("invalid updater restart mode".into()),
+    let (restart, staging, bound) =
+        match args.next().ok_or_else(missing)?.to_string_lossy().as_ref() {
+            // Published clients pass these modes when running the new package's helper.
+            "--restart" => (true, None, false),
+            "--no-restart" => (false, None, false),
+            "--restart-staged" => (true, Some(StagedUpdate::new(&staged, &current)?), false),
+            "--no-restart-staged" => (false, Some(StagedUpdate::new(&staged, &current)?), false),
+            "--restart-staged-bound" => (true, Some(StagedUpdate::new(&staged, &current)?), true),
+            "--no-restart-staged-bound" => {
+                (false, Some(StagedUpdate::new(&staged, &current)?), true)
+            }
+            _ => return Err("invalid updater restart mode".into()),
+        };
+    let expected_base = if bound {
+        let value = args.next().ok_or_else(missing)?;
+        let text = value.to_str().ok_or("invalid executable digest")?;
+        Some(portable_update_archive::decode_digest(text)?)
+    } else {
+        None
     };
     let restart_args: Vec<_> = args.collect();
     wait_for_process(pid)?;
-    install_update(
+    install_update_checked(
         &current,
         &staged,
         &helper_target,
         restart.then_some(&restart_args),
         staging.as_ref(),
+        expected_base,
     )
 }
 
+// Published callers cannot provide base evidence. Kept only for regression
+// tests of their existing argument contract.
+#[cfg(test)]
 fn install_update(
     current: &Path,
     staged: &Path,
@@ -247,7 +267,26 @@ fn install_update(
     restart_args: Option<&[std::ffi::OsString]>,
     staging: Option<&StagedUpdate<'_>>,
 ) -> Result<(), Box<dyn Error>> {
+    install_update_checked(current, staged, helper_target, restart_args, staging, None)
+}
+
+fn install_update_checked(
+    current: &Path,
+    staged: &Path,
+    helper_target: &Path,
+    restart_args: Option<&[std::ffi::OsString]>,
+    staging: Option<&StagedUpdate<'_>>,
+    expected_base: Option<[u8; 32]>,
+) -> Result<(), Box<dyn Error>> {
     let _update_lock = acquire_update_lock(current)?;
+    if let Some(expected) = expected_base {
+        if portable_update_archive::executable_digest(current)? != expected {
+            return Err(
+                "The program changed after this update was prepared; update was not installed"
+                    .into(),
+            );
+        }
+    }
     // A successful spawn, a short-lived process, or an update on exit is not
     // proof of application health. Keep a distinct old executable for every
     // attempt until a future, verified recovery/retention policy can retire it.
@@ -576,6 +615,49 @@ mod tests {
         assert_eq!(fs::read(lock).unwrap(), b"unrecognized user data");
         assert_eq!(fs::read(&current).unwrap(), b"old executable");
         assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+    }
+
+    #[test]
+    fn changed_base_is_not_replaced_by_an_older_staged_update() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"staged update").unwrap();
+        let base = portable_update_archive::executable_digest(&current).unwrap();
+        fs::write(&current, b"another update already installed").unwrap();
+        assert!(install_update_checked(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging),
+            Some(base)
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(&current).unwrap(),
+            b"another update already installed"
+        );
+        assert_eq!(fs::read(&staged).unwrap(), b"staged update");
+        assert!(retained_backups(&current).is_empty());
+    }
+
+    #[test]
+    fn matching_base_allows_the_staged_update() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"staged update").unwrap();
+        let base = portable_update_archive::executable_digest(&current).unwrap();
+        install_update_checked(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging),
+            Some(base),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"staged update");
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
     }
 
     #[test]

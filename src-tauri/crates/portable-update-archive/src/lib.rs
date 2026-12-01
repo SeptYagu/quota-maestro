@@ -3,6 +3,7 @@
 //! Signature verification belongs to the caller. This stages under the legacy
 //! names expected by the published helper; it does not rename the installed app.
 
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read},
@@ -15,6 +16,64 @@ const NEW_APP: &str = "QuotaMaestro.exe";
 const MAX_APP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
 pub const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];
+
+/// A content comparison for cooperating updaters, not a filesystem barrier.
+pub fn executable_digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "application is not a file",
+        ));
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(digest.finalize().into())
+}
+
+pub fn encode_digest(digest: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        write!(&mut output, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    output
+}
+
+pub fn decode_digest(value: &str) -> io::Result<[u8; 32]> {
+    fn digit(value: u8) -> Option<u8> {
+        match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid executable digest",
+        ));
+    }
+    let mut decoded = [0; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let high = digit(pair[0]).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid executable digest")
+        })?;
+        let low = digit(pair[1]).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid executable digest")
+        })?;
+        decoded[index] = (high << 4) | low;
+    }
+    Ok(decoded)
+}
 
 /// Extract verified bytes into an already-created, caller-owned staging directory.
 /// On error the caller must discard the staging directory, never launch a helper.
@@ -128,6 +187,20 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn executable_fingerprint_round_trips_and_rejects_invalid_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("program.exe");
+        fs::write(&file, b"first executable").unwrap();
+        let digest = executable_digest(&file).unwrap();
+        assert_eq!(decode_digest(&encode_digest(digest)).unwrap(), digest);
+        fs::write(&file, b"another executable").unwrap();
+        assert_ne!(executable_digest(&file).unwrap(), digest);
+        assert!(decode_digest("aabb").is_err());
+        assert!(decode_digest(&"g".repeat(64)).is_err());
+        assert!(executable_digest(dir.path()).is_err());
     }
 
     #[test]

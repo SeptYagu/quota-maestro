@@ -226,12 +226,14 @@ fn install_verified_bytes(
 
     let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
     ensure_no_existing_portable_backup(&current_exe)?;
+    let expected_base = portable_update_archive::executable_digest(&current_exe)
+        .map_err(|error| format!("Could not fingerprint the current program: {error}"))?;
     let directory = current_exe
         .parent()
         .ok_or_else(|| "Could not locate the portable application directory".to_string())?;
     let staging = directory.join(format!(".quota-maestro-update-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&staging).map_err(|error| error.to_string())?;
-    if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting) {
+    if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting, expected_base) {
         // Keep the uniquely named staging directory for diagnosis. It may
         // contain a partial archive; never launch it after a staging failure.
         return Err(format!("{error}; update staging was retained for recovery"));
@@ -256,6 +258,7 @@ fn start_portable_update(
     directory: &std::path::Path,
     staging: &std::path::Path,
     exiting: bool,
+    expected_base: [u8; 32],
 ) -> Result<(), String> {
     portable_update_archive::stage(bytes, staging)?;
     // The helper stays inside this update's unique staging directory. A fixed
@@ -268,7 +271,8 @@ fn start_portable_update(
         .arg(current_exe)
         .arg(staging.join(PORTABLE_APP))
         .arg(directory.join(PORTABLE_HELPER))
-        .arg(if exiting { "--no-restart-staged" } else { "--restart-staged" })
+        .arg(if exiting { "--no-restart-staged-bound" } else { "--restart-staged-bound" })
+        .arg(portable_update_archive::encode_digest(expected_base))
         .args(std::env::args_os().skip(1))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
