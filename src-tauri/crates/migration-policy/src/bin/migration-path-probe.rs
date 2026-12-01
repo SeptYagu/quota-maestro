@@ -240,8 +240,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let file = parent
         .create_journal()
         .map_err(|error| format!("Could not create journal fixture: {error:?}"))?;
+    let user = migration_policy::user_context::current_user_context()
+        .map_err(|error| format!("Could not get fixture process context: {error:?}"))?;
+    let first = migration_policy::journal::Journal::new_for_user(
+        &user,
+        migration_policy::journal::Origin::Fresh,
+    )
+    .map_err(|error| format!("Could not create fixture record: {error:?}"))?;
+    let mut log = migration_policy::journal_log::JournalLog::initialize(file, &user, first)
+        .map_err(|error| format!("Could not initialize fixture journal: {error:?}"))?;
     match fs::hard_link(&journal, &alias) {
-        Ok(()) => println!("hard link while journal handle held: allowed"),
+        Ok(()) => {
+            println!("hard link while journal handle held: allowed");
+            if !matches!(
+                log.advance(migration_policy::journal::Phase::Staged),
+                Err(migration_policy::journal_log::LogError::Changed)
+            ) {
+                return Err("Journal did not stop after its link count changed".into());
+            }
+            println!("journal transition after hard link: rejected");
+        }
         Err(error) => println!(
             "hard link while journal handle held: blocked (OS code {:?})",
             error.raw_os_error()
@@ -254,7 +272,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             error.raw_os_error()
         ),
     }
-    drop(file);
+    drop(log);
     drop(parent);
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
