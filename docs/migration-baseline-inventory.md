@@ -66,3 +66,7 @@
 2026-12-01 [目录重命名诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46604917058)：x64 和 ARM64 托管运行器中，仅请求读取属性并禁止删除共享的句柄未阻止测试目录重命名；同时请求 `DELETE` 权限并禁止删除共享时，重命名返回共享冲突。基于此新增的 [单目录句柄原型](../src-tauri/crates/migration-policy/src/leaf_guard.rs)只处理所打开的末级目录，不证明父路径稳定、目录内容不变、ACL 安全或旧写入者受到阻止，未接入应用。
 
 写入门原型现在核对证据、日志和标记的事务 ID 与用户绑定，并要求调用方重新验证当前身份、屏障代次和旧根基线；测试覆盖错误用户、错误事务及标记写入期间身份或屏障变化。它仍只是抽象契约，没有真实写入权限或可证明持久的后端。
+
+2026-12-01 [末级重解析点实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46606303044)：两种架构的一次性运行器均创建了目录符号链接，单目录句柄原型拒绝该末级重解析点；不证明祖先路径或其他文件系统安全。
+
+交互式用户核对原型将进程令牌的会话与 Windows 会话账号解析得到的 SID 绑定进行比较，失败或不匹配时拒绝；不会输出账号名、SID 或路径。会话查询与账号解析的接口约束见 [Microsoft 会话查询](https://learn.microsoft.com/en-us/windows/desktop/api/wtsapi32/nf-wtsapi32-wtsquerysessioninformationa)及[账号 SID 解析](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/nf-winbase-lookupaccountnamew)。账号解析可能访问域控制器且当前没有超时隔离；真实交互式多用户和异账号提权测试尚未完成，禁止直接接入启动流程。

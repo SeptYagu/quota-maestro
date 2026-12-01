@@ -38,6 +38,8 @@ pub enum ContextError {
     TokenUnavailable,
     InvalidSid,
     KnownFolderUnavailable,
+    InteractiveUserUnavailable,
+    InteractiveUserMismatch,
 }
 
 #[cfg(windows)]
@@ -46,15 +48,20 @@ mod windows_impl {
     use sha2::{Digest, Sha256};
     use std::{mem, path::PathBuf, slice};
     use windows::{
-        core::HRESULT,
+        core::{HRESULT, PCWSTR, PWSTR},
         Win32::{
-            Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE},
+            Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_TOKEN, HANDLE},
             Security::{
-                GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_IMPERSONATE,
-                TOKEN_QUERY, TOKEN_USER,
+                GetLengthSid, GetTokenInformation, IsValidSid, LookupAccountNameW, SidTypeUser,
+                TokenSessionId, TokenUser, PSID, SID_NAME_USE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+                TOKEN_USER,
             },
             System::{
                 Com::CoTaskMemFree,
+                RemoteDesktop::{
+                    WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+                    WTS_INFO_CLASS,
+                },
                 Threading::{
                     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
                 },
@@ -140,10 +147,129 @@ mod windows_impl {
             return Err(ContextError::InvalidSid);
         }
         let sid_bytes = unsafe { slice::from_raw_parts(sid.0.cast::<u8>(), length) };
+        Ok(hash_sid(sid_bytes))
+    }
+
+    fn hash_sid(sid_bytes: &[u8]) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"quota-maestro-user-binding-v1\0");
         hash.update(sid_bytes);
-        Ok(hash.finalize().into())
+        hash.finalize().into()
+    }
+
+    struct SessionBuffer(PWSTR);
+
+    impl Drop for SessionBuffer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WTSFreeMemory(self.0 .0.cast()) };
+            }
+        }
+    }
+
+    fn session_string(session: u32, kind: WTS_INFO_CLASS) -> Result<String, ContextError> {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        let result =
+            unsafe { WTSQuerySessionInformationW(None, session, kind, &mut buffer, &mut bytes) };
+        let allocation = SessionBuffer(buffer);
+        result.map_err(|_| ContextError::InteractiveUserUnavailable)?;
+        if allocation.0.is_null() || bytes < 2 || bytes > 4096 || bytes % 2 != 0 {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        let units = unsafe { slice::from_raw_parts(allocation.0 .0, (bytes / 2) as usize) };
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .ok_or(ContextError::InteractiveUserUnavailable)?;
+        String::from_utf16(&units[..end]).map_err(|_| ContextError::InteractiveUserUnavailable)
+    }
+
+    fn session_account_binding(name: &str, domain: &str) -> Result<[u8; 32], ContextError> {
+        if name.is_empty() || name.contains('\\') || domain.contains('\\') {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        let account = if domain.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{domain}\\{name}")
+        };
+        let account: Vec<u16> = account.encode_utf16().chain(Some(0)).collect();
+        let mut sid_size = 0u32;
+        let mut domain_size = 0u32;
+        let mut kind = SID_NAME_USE(0);
+        let first = unsafe {
+            LookupAccountNameW(
+                PCWSTR::null(),
+                PCWSTR(account.as_ptr()),
+                None,
+                &mut sid_size,
+                None,
+                &mut domain_size,
+                &mut kind,
+            )
+        };
+        if !matches!(first, Err(ref error) if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0))
+            || sid_size < 8
+            || sid_size > 256
+            || domain_size > 4096
+        {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        let mut sid = vec![0u64; (sid_size as usize).div_ceil(mem::size_of::<u64>())];
+        let mut referenced_domain = vec![0u16; (domain_size as usize).max(1)];
+        let sid_ptr = PSID(sid.as_mut_ptr().cast());
+        unsafe {
+            LookupAccountNameW(
+                PCWSTR::null(),
+                PCWSTR(account.as_ptr()),
+                Some(sid_ptr),
+                &mut sid_size,
+                Some(PWSTR(referenced_domain.as_mut_ptr())),
+                &mut domain_size,
+                &mut kind,
+            )
+        }
+        .map_err(|_| ContextError::InteractiveUserUnavailable)?;
+        if kind != SidTypeUser || !unsafe { IsValidSid(sid_ptr) }.as_bool() {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        let length = unsafe { GetLengthSid(sid_ptr) } as usize;
+        if length == 0 || length > sid.len() * mem::size_of::<u64>() {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        Ok(hash_sid(unsafe {
+            slice::from_raw_parts(sid.as_ptr().cast::<u8>(), length)
+        }))
+    }
+
+    pub fn verify_interactive(context: &UserContext) -> Result<(), ContextError> {
+        let token = process_token()?;
+        if user_binding(token.0)? != context.user_binding {
+            return Err(ContextError::InteractiveUserMismatch);
+        }
+        let mut session = 0u32;
+        let mut returned = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenSessionId,
+                Some((&mut session as *mut u32).cast()),
+                mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        }
+        .map_err(|_| ContextError::InteractiveUserUnavailable)?;
+        if session == 0 || returned != mem::size_of::<u32>() as u32 {
+            return Err(ContextError::InteractiveUserUnavailable);
+        }
+        let name = session_string(session, WTSUserName)?;
+        let domain = session_string(session, WTSDomainName)?;
+        let session_binding = session_account_binding(&name, &domain)?;
+        if session_binding != context.user_binding {
+            return Err(ContextError::InteractiveUserMismatch);
+        }
+        Ok(())
     }
 
     fn local_app_data(token: HANDLE) -> Result<PathBuf, ContextError> {
@@ -178,6 +304,19 @@ mod windows_impl {
 #[cfg(windows)]
 pub fn current_user_context() -> Result<UserContext, ContextError> {
     windows_impl::current()
+}
+
+/// Read-only interactive-session check. Account resolution can involve a
+/// domain controller and is not time-bounded here; production callers must
+/// isolate it behind a bounded worker before enabling any migration writes.
+#[cfg(windows)]
+pub fn verify_interactive_user(context: &UserContext) -> Result<(), ContextError> {
+    windows_impl::verify_interactive(context)
+}
+
+#[cfg(not(windows))]
+pub fn verify_interactive_user(_context: &UserContext) -> Result<(), ContextError> {
+    Err(ContextError::InteractiveUserUnavailable)
 }
 
 #[cfg(not(windows))]
@@ -252,5 +391,21 @@ mod tests {
             Some(binding_hex(context.user_binding())),
             std::env::var("QM_CONTEXT_EXPECTED_USER").ok()
         );
+    }
+
+    #[test]
+    fn another_binding_is_rejected_without_querying_a_session() {
+        let context = UserContext::for_test([0; 32]);
+        assert_eq!(
+            verify_interactive_user(&context),
+            Err(ContextError::InteractiveUserMismatch)
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires a real interactive Windows session; reads no user data files"]
+    fn interactive_session_matches_current_process_user() {
+        let context = current_user_context().expect("Current user context unavailable");
+        verify_interactive_user(&context).expect("Interactive user could not be verified");
     }
 }
