@@ -5,6 +5,8 @@
 //! barriers, validate file handles and storage, and stop if evidence changes.
 //! It is not connected to production startup.
 
+#[cfg(windows)]
+pub mod authority_store;
 pub mod bounded_user_check;
 #[cfg(windows)]
 pub mod commit_recovery;

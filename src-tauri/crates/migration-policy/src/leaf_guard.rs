@@ -18,6 +18,38 @@ pub struct RelativeJournalFile<'a> {
     _parent: PhantomData<&'a ()>,
 }
 
+/// A separate fixed-name, private authority record. The parent and its
+/// ancestors still require independent trust and durability checks.
+#[cfg(windows)]
+pub struct RelativeAuthorityFile<'a> {
+    file: File,
+    created: bool,
+    acl: crate::private_acl::PrivateAcl,
+    _parent: PhantomData<&'a ()>,
+}
+
+#[cfg(windows)]
+impl RelativeAuthorityFile<'_> {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+    pub(crate) fn was_created(&self) -> bool {
+        self.created
+    }
+    pub(crate) fn validate(
+        &self,
+        user: &crate::user_context::UserContext,
+    ) -> Result<(), LeafError> {
+        use std::os::windows::io::AsRawHandle;
+        let handle = windows::Win32::Foundation::HANDLE(self.file.as_raw_handle());
+        windows_impl::check_journal_handle(handle)?;
+        crate::stage_file::inspect(&self.file).map_err(|_| LeafError::NotRegularFile)?;
+        self.acl
+            .validate(handle, user, false)
+            .map_err(|_| LeafError::UntrustedAcl)
+    }
+}
+
 impl RelativeJournalFile<'_> {
     pub(crate) fn file_mut(&mut self) -> &mut File {
         &mut self.file
@@ -53,7 +85,7 @@ pub enum LeafError {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{LeafError, RelativeJournalFile};
+    use super::{LeafError, RelativeAuthorityFile, RelativeJournalFile};
     use std::{
         ffi::OsStr,
         marker::PhantomData,
@@ -128,6 +160,18 @@ mod windows_impl {
         pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
             open_journal(self.0, false)
         }
+        pub fn create_authority(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeAuthorityFile<'_>, LeafError> {
+            open_authority(self.0, true, user)
+        }
+        pub fn open_authority(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeAuthorityFile<'_>, LeafError> {
+            open_authority(self.0, false, user)
+        }
 
         pub fn create_child<'a>(
             &'a self,
@@ -186,6 +230,18 @@ mod windows_impl {
 
         pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
             open_journal(self.handle.0, false)
+        }
+        pub fn create_authority(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeAuthorityFile<'_>, LeafError> {
+            open_authority(self.handle.0, true, user)
+        }
+        pub fn open_authority(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeAuthorityFile<'_>, LeafError> {
+            open_authority(self.handle.0, false, user)
         }
 
         pub fn create_child<'a>(
@@ -382,6 +438,73 @@ mod windows_impl {
             return Err(LeafError::OpenFailed);
         }
         check_directory(DirectoryHandle(handle))
+    }
+
+    fn open_authority<'a>(
+        parent: HANDLE,
+        created: bool,
+        user: &crate::user_context::UserContext,
+    ) -> Result<RelativeAuthorityFile<'a>, LeafError> {
+        let acl = crate::private_acl::PrivateAcl::new(user).map_err(|_| LeafError::UntrustedAcl)?;
+        let mut units: Vec<u16> = "quota-maestro-authority.record".encode_utf16().collect();
+        let bytes = u16::try_from(units.len() * 2).map_err(|_| LeafError::UnsupportedPath)?;
+        let name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: PWSTR(units.as_mut_ptr()),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent,
+            ObjectName: &name,
+            SecurityDescriptor: if created {
+                acl.descriptor().cast()
+            } else {
+                std::ptr::null_mut()
+            },
+            ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_READ_DATA
+                    | FILE_WRITE_DATA
+                    | FILE_READ_ATTRIBUTES
+                    | DELETE
+                    | SYNCHRONIZE
+                    | READ_CONTROL,
+                &attributes,
+                &mut status_block,
+                None,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_SHARE_MODE(0),
+                if created { FILE_CREATE } else { FILE_OPEN },
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+                0,
+            )
+        };
+        if status.0 != 0 {
+            if !handle.is_invalid() {
+                let _ = unsafe { CloseHandle(handle) };
+            }
+            return Err(LeafError::OpenFailed);
+        }
+        let owned = DirectoryHandle(handle);
+        check_journal_handle(owned.0)?;
+        acl.validate(owned.0, user, false)
+            .map_err(|_| LeafError::UntrustedAcl)?;
+        let raw = owned.0 .0;
+        std::mem::forget(owned);
+        let file = unsafe { std::fs::File::from_raw_handle(raw.cast()) };
+        Ok(RelativeAuthorityFile {
+            file,
+            created,
+            acl,
+            _parent: PhantomData,
+        })
     }
 
     fn open_journal<'a>(

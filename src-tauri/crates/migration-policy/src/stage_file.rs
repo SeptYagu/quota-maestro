@@ -384,7 +384,7 @@ impl SourceFile<'_> {
     }
 }
 
-fn inspect(file: &File) -> Result<u64, StageError> {
+pub(crate) fn inspect(file: &File) -> Result<u64, StageError> {
     let handle = HANDLE(file.as_raw_handle());
     if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
         return Err(StageError::UnsupportedMetadata);

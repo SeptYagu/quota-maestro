@@ -1179,6 +1179,113 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_publication_records_private_authority_before_committed() {
+        use crate::{
+            authority_store::AuthorityStore,
+            commit_recovery::{CommitPrerequisites, PublishedCommitRecovery},
+        };
+        let (root, source_path, target_path) = fixture();
+        let root_abs = fs::canonicalize(&root).unwrap();
+        let temp_abs = fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_eq!(root_abs.parent(), Some(temp_abs.as_path()));
+        assert!(root_abs
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("quota-stage-tree-"));
+        let parent_abs = fs::canonicalize(&target_path).unwrap();
+        assert_eq!(parent_abs.parent(), Some(root_abs.as_path()));
+        let destination = target_path.join("QuotaMaestro");
+        assert_eq!(destination.file_name(), Some(OsStr::new("QuotaMaestro")));
+        fs::write(source_path.join("data"), b"old data").unwrap();
+        let user = crate::user_context::current_user_context().unwrap();
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let barrier = barrier(&user);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let parent = acquire_leaf_directory(&target_path).unwrap();
+        let mut log =
+            JournalLog::initialize(parent.create_journal().unwrap(), &user, journal.clone())
+                .unwrap();
+        let mut authority =
+            AuthorityStore::create(parent.create_authority(&user).unwrap(), &user).unwrap();
+        let mut stage = stage_tree(
+            &mut source,
+            &parent,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            100,
+        )
+        .unwrap();
+        let staging_path = target_path.join(stage.directory_name());
+        assert_eq!(
+            fs::canonicalize(&staging_path).unwrap().parent(),
+            Some(parent_abs.as_path())
+        );
+        stage.record_staged(&mut log, &user).unwrap();
+        log.advance(Phase::Prepared).unwrap();
+        stage.publish_prepared(&mut log, &user, true).unwrap();
+        drop(stage);
+        drop(log);
+        let mut log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+        let mut target = acquire_leaf_directory(&destination).unwrap();
+        let prerequisites = CommitPrerequisites {
+            user_and_paths_verified: true,
+            source_and_target_security_verified: true,
+            complete_metadata_verified: true,
+            history_and_authority_preflight_verified: true,
+            staging_absence_verified: true,
+            rename_and_storage_durable: true,
+            barrier_generation: 1,
+        };
+        PublishedCommitRecovery::default()
+            .attempt(
+                &mut log,
+                &user,
+                &mut source,
+                &mut target,
+                &barrier,
+                prerequisites,
+                &mut authority,
+                limits(),
+                100,
+                100,
+            )
+            .unwrap();
+        let current = log.current().unwrap();
+        assert_eq!(current.phase(), Phase::Committed);
+        let identity = current.stage_identity().unwrap();
+        let content = current.stage_content_digest().unwrap();
+        let metadata = current.stage_metadata_digest().unwrap();
+        assert!(authority
+            .matches(journal.transaction_id(), identity, content, metadata)
+            .unwrap());
+        drop(authority);
+        drop(log);
+        let mut authority =
+            AuthorityStore::open(parent.open_authority(&user).unwrap(), &user).unwrap();
+        assert!(authority
+            .matches(journal.transaction_id(), identity, content, metadata)
+            .unwrap());
+        let log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+        assert_eq!(log.current().unwrap().phase(), Phase::Committed);
+        drop(log);
+        drop(authority);
+        drop(target);
+        drop(parent);
+        drop(source);
+        assert_eq!(fs::read(destination.join("data")).unwrap(), b"old data");
+        fs::remove_file(destination.join("data")).unwrap();
+        fs::remove_dir(destination).unwrap();
+        fs::remove_file(target_path.join("quota-maestro-migration.journal")).unwrap();
+        fs::remove_file(target_path.join("quota-maestro-authority.record")).unwrap();
+        fs::remove_file(source_path.join("data")).unwrap();
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
     fn publication_uses_prepared_log_and_never_overwrites_or_ignores_changes() {
         for mode in [
             "success",
