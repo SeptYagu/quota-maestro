@@ -18,8 +18,11 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  # All tags in this repository share one group. This does not coordinate
+  # other repositories, manual GitHub operations, or older workflow versions.
+  group: quota-maestro-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   draft-preflight:
