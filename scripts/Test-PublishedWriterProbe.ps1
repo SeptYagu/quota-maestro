@@ -105,17 +105,36 @@ public static class MigrationDirectoryProbe {
         IntPtr security, uint disposition, uint flags, IntPtr template);
 }
 '@
+    # An earlier child-file handle can survive acquisition of a directory
+    # handle. Keep it open to test whether a writer already in flight can write.
+    $retainedPath = Join-Path $oldRoot 'synthetic-retained-handle.txt'
+    $childShare = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $retained = [IO.File]::Open($retainedPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, $childShare)
     $directoryHandle = [MigrationDirectoryProbe]::CreateFileW(
         $oldRoot, 0x81, 0, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
     if ($directoryHandle.IsInvalid) {
         $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         $directoryHandle.Dispose()
+        $retained.Dispose()
         throw "Could not open the synthetic old root with exclusive sharing (Windows error $errorCode)."
     }
     try {
+        try {
+            $retained.WriteByte(1)
+            $retained.Flush($true)
+            Write-Output "OBSERVED: $Arch pre-opened child file remained writable while the old-root directory was exclusively opened"
+        } catch {
+            Write-Output "OBSERVED: $Arch pre-opened child file write failed while the old-root directory was exclusively opened"
+        }
+        try {
+            [IO.File]::WriteAllText((Join-Path $oldRoot 'synthetic-direct-child.txt'), 'fixture')
+            Write-Output "OBSERVED: $Arch direct child-file creation succeeded while the old-root directory was exclusively opened"
+        } catch {
+            Write-Output "OBSERVED: $Arch direct child-file creation failed while the old-root directory was exclusively opened"
+        }
         '{"rate_limits":{"five_hour":{"used_percentage":41}}}' | & $helper statusline | Out-Null
         $helperExit = $LASTEXITCODE
-    } finally { $directoryHandle.Dispose() }
+    } finally { $directoryHandle.Dispose(); $retained.Dispose() }
     $observed = (Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json).fiveHour.usedPercent
     if ($observed -eq 41) {
         Write-Output "OBSERVED: signed v1.11.3 $Arch helper wrote under an exclusively opened old-root directory; exit $helperExit"
