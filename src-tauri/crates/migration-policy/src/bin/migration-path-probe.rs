@@ -24,6 +24,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(&base).join(format!("qm-path-semantics-{}", std::process::id()));
     fs::create_dir(&root)?;
     let absolute_root = fs::canonicalize(&root)?;
+    let volume_root = root.ancestors().last().ok_or("Missing volume root")?;
+    let volume_wide: Vec<u16> = volume_root
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    match unsafe {
+        CreateFileW(
+            PCWSTR(volume_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0 | DELETE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(handle) => {
+            let _ = unsafe { CloseHandle(handle) };
+            println!("volume-root DELETE handle: available");
+        }
+        Err(error) => println!(
+            "volume-root DELETE handle: unavailable ({:?})",
+            error.code()
+        ),
+    }
     for (name, access) in [
         ("attributes-only", FILE_READ_ATTRIBUTES.0),
         ("attributes-and-delete", FILE_READ_ATTRIBUTES.0 | DELETE.0),
