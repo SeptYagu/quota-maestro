@@ -128,6 +128,15 @@ fn decode(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
                                         .ok()
                                         .as_ref()
                                         == Some(&record)
+                                        || record.stage_metadata_digest().is_some_and(|metadata| {
+                                            prior
+                                                .advance_staged_with_metadata(
+                                                    identity, digest, metadata,
+                                                )
+                                                .ok()
+                                                .as_ref()
+                                                == Some(&record)
+                                        })
                                 })
                         })) => {}
             _ => return Err(LogError::Invalid),
@@ -137,6 +146,11 @@ fn decode(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
         offset = end;
     }
     previous.ok_or(LogError::Invalid)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_for_test(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
+    decode(bytes, user)
 }
 
 impl<'a> JournalLog<'a> {
@@ -272,7 +286,24 @@ impl<'a> JournalLog<'a> {
 
     /// Only used after the staging directory's identity was read from its
     /// retained handle; a flush does not establish directory durability.
-    pub(crate) fn advance_staged_with_evidence(
+    pub(crate) fn advance_staged_with_metadata(
+        &mut self,
+        identity: StageIdentity,
+        digest: [u8; 32],
+        metadata: [u8; 32],
+    ) -> Result<&Journal, LogError> {
+        if self.poisoned {
+            return Err(LogError::Poisoned);
+        }
+        let next = self
+            .current
+            .advance_staged_with_metadata(identity, digest, metadata)
+            .map_err(|_| LogError::InvalidTransition)?;
+        self.append_transition(next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_staged_content_only(
         &mut self,
         identity: StageIdentity,
         digest: [u8; 32],

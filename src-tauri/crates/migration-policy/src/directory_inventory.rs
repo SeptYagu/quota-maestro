@@ -82,6 +82,9 @@ impl TreeEntry {
     pub(crate) fn directory_times(&self) -> Option<FileTimes> {
         self.directory_times
     }
+    pub(crate) fn attributes(&self) -> u32 {
+        self.attributes
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -89,6 +92,7 @@ pub struct TreeInventory {
     entries: Vec<TreeEntry>,
     root_id: DirectoryIdentity,
     root_times: FileTimes,
+    root_attributes: u32,
 }
 impl TreeInventory {
     pub fn entries(&self) -> &[TreeEntry] {
@@ -96,6 +100,9 @@ impl TreeInventory {
     }
     pub(crate) fn root_times(&self) -> FileTimes {
         self.root_times
+    }
+    pub(crate) fn root_attributes(&self) -> u32 {
+        self.root_attributes
     }
     pub(crate) fn root_identity(&self) -> crate::journal::StageIdentity {
         self.root_id.as_stage_identity()
@@ -177,6 +184,15 @@ pub(crate) fn directory_identity(handle: HANDLE) -> Result<DirectoryIdentity, In
         volume: info.VolumeSerialNumber,
         id: info.FileId.Identifier,
     })
+}
+
+fn directory_attributes(handle: HANDLE) -> Result<u32, InventoryError> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| InventoryError::Access)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 || forbidden(info.dwFileAttributes) {
+        return Err(InventoryError::Unsupported);
+    }
+    Ok(info.dwFileAttributes)
 }
 
 struct Item {
@@ -487,6 +503,7 @@ pub fn inventory_tree(
     let root_id = directory_identity(root.raw_directory_handle())?;
     let root_times =
         handle_times(root.raw_directory_handle()).map_err(|_| InventoryError::Access)?;
+    let root_attributes = directory_attributes(root.raw_directory_handle())?;
     let mut directories = BTreeSet::new();
     directories.insert(root_id);
     let mut collector = Collector {
@@ -530,6 +547,7 @@ pub fn inventory_tree(
         entries: collector.entries,
         root_id,
         root_times,
+        root_attributes,
     })
 }
 
@@ -549,6 +567,7 @@ pub(crate) fn inventory_child_tree(
     let root_id = directory_identity(root.raw_directory_handle())?;
     let root_times =
         handle_times(root.raw_directory_handle()).map_err(|_| InventoryError::Access)?;
+    let root_attributes = directory_attributes(root.raw_directory_handle())?;
     let mut directories = BTreeSet::new();
     directories.insert(root_id);
     let mut collector = Collector {
@@ -563,6 +582,7 @@ pub(crate) fn inventory_child_tree(
         entries: collector.entries,
         root_id,
         root_times,
+        root_attributes,
     })
 }
 

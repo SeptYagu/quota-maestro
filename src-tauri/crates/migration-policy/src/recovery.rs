@@ -127,11 +127,53 @@ pub fn prepared_target_content_matches(
         max_file_bytes,
         max_total_bytes,
     ) {
-        Ok(actual) if actual == digest => {
+        Ok((actual, _)) if actual == digest => {
             prepared_target_identity_matches(log, user, target)
                 && log
                     .validated_current()
                     .is_ok_and(|journal| journal.stage_content_digest() == Some(digest))
+        }
+        _ => false,
+    }
+}
+
+/// Compare identity, content and selected metadata from one bounded scan.
+/// This still does not validate ACLs, access times, unsupported metadata,
+/// trusted ancestry, storage durability, anti-replay or a writer barrier.
+#[cfg(windows)]
+pub fn prepared_target_snapshot_matches(
+    log: &mut JournalLog<'_>,
+    user: &UserContext,
+    target: &mut crate::leaf_guard::LeafDirectoryLease,
+    limits: crate::directory_inventory::Limits,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> bool {
+    if !prepared_target_identity_matches(log, user, target) {
+        return false;
+    }
+    let (content, metadata) = match log.validated_current() {
+        Ok(journal) => match (
+            journal.stage_content_digest(),
+            journal.stage_metadata_digest(),
+        ) {
+            (Some(content), Some(metadata)) => (content, metadata),
+            _ => return false,
+        },
+        Err(_) => return false,
+    };
+    match crate::stage_tree::fingerprint_existing_tree(
+        target,
+        limits,
+        max_file_bytes,
+        max_total_bytes,
+    ) {
+        Ok(actual) if actual == (content, metadata) => {
+            prepared_target_identity_matches(log, user, target)
+                && log.validated_current().is_ok_and(|journal| {
+                    journal.stage_content_digest() == Some(content)
+                        && journal.stage_metadata_digest() == Some(metadata)
+                })
         }
         _ => false,
     }

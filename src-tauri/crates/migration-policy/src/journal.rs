@@ -9,9 +9,10 @@ use crate::user_context::UserContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Version 1 lacked an origin and is rejected. Versions 2 and 3 remain
-// readable but lack the newer content fingerprint required for publication.
-const SCHEMA_VERSION: u32 = 4;
+// Version 1 lacked an origin and is rejected. Versions 2 through 4 remain
+// readable but lack the newer metadata fingerprint required for publication.
+const SCHEMA_VERSION: u32 = 5;
+const CONTENT_SCHEMA_VERSION: u32 = 4;
 const IDENTITY_SCHEMA_VERSION: u32 = 3;
 const LEGACY_SCHEMA_VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 4096;
@@ -63,6 +64,8 @@ struct JournalData {
     stage_identity: Option<StageIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_content_digest: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage_metadata_digest: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -120,6 +123,7 @@ impl Journal {
                 phase: Phase::Discovered,
                 stage_identity: None,
                 stage_content_digest: None,
+                stage_metadata_digest: None,
             },
         })
     }
@@ -148,13 +152,17 @@ impl Journal {
         self.data.stage_content_digest
     }
 
+    pub fn stage_metadata_digest(&self) -> Option<[u8; 32]> {
+        self.data.stage_metadata_digest
+    }
+
     pub(crate) fn advance_staged_with_identity(
         &self,
         identity: StageIdentity,
     ) -> Result<Self, JournalError> {
         if !matches!(
             self.data.schema_version,
-            SCHEMA_VERSION | IDENTITY_SCHEMA_VERSION
+            SCHEMA_VERSION | CONTENT_SCHEMA_VERSION | IDENTITY_SCHEMA_VERSION
         ) || identity.id == [0; 16]
         {
             return Err(JournalError::Invalid);
@@ -170,11 +178,30 @@ impl Journal {
         identity: StageIdentity,
         digest: [u8; 32],
     ) -> Result<Self, JournalError> {
-        if self.data.schema_version != SCHEMA_VERSION || digest == [0; 32] {
+        if !matches!(
+            self.data.schema_version,
+            SCHEMA_VERSION | CONTENT_SCHEMA_VERSION
+        ) || digest == [0; 32]
+        {
             return Err(JournalError::Invalid);
         }
         let mut next = self.advance_staged_with_identity(identity)?;
         next.data.stage_content_digest = Some(digest);
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub(crate) fn advance_staged_with_metadata(
+        &self,
+        identity: StageIdentity,
+        content: [u8; 32],
+        metadata: [u8; 32],
+    ) -> Result<Self, JournalError> {
+        if self.data.schema_version != SCHEMA_VERSION || metadata == [0; 32] {
+            return Err(JournalError::Invalid);
+        }
+        let mut next = self.advance_staged_with_evidence(identity, content)?;
+        next.data.stage_metadata_digest = Some(metadata);
         next.validate()?;
         Ok(next)
     }
@@ -276,15 +303,23 @@ impl Journal {
         };
         if !matches!(
             self.data.schema_version,
-            SCHEMA_VERSION | IDENTITY_SCHEMA_VERSION | LEGACY_SCHEMA_VERSION
+            SCHEMA_VERSION
+                | CONTENT_SCHEMA_VERSION
+                | IDENTITY_SCHEMA_VERSION
+                | LEGACY_SCHEMA_VERSION
         ) || self.data.transaction_id == [0; 16]
             || self.data.user_binding == [0; 32]
             || (self.data.schema_version == LEGACY_SCHEMA_VERSION
                 && self.data.stage_identity.is_some())
-            || (self.data.schema_version != SCHEMA_VERSION
+            || (self.data.schema_version < CONTENT_SCHEMA_VERSION
                 && self.data.stage_content_digest.is_some())
+            || (self.data.schema_version != SCHEMA_VERSION
+                && self.data.stage_metadata_digest.is_some())
             || (self.data.stage_content_digest.is_some() && self.data.stage_identity.is_none())
             || self.data.stage_content_digest == Some([0; 32])
+            || (self.data.stage_metadata_digest.is_some()
+                && self.data.stage_content_digest.is_none())
+            || self.data.stage_metadata_digest == Some([0; 32])
             || self
                 .data
                 .stage_identity
@@ -358,6 +393,66 @@ mod tests {
             prepared
         );
         assert_eq!(prepared.stage_content_digest(), None);
+    }
+
+    #[test]
+    fn version_four_content_is_readable_but_not_a_metadata_fingerprint() {
+        let mut old = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
+        old.data.schema_version = CONTENT_SCHEMA_VERSION;
+        let identity = StageIdentity {
+            volume: 17,
+            id: [3; 16],
+        };
+        assert!(old
+            .advance_staged_with_metadata(identity, [4; 32], [5; 32])
+            .is_err());
+        let prepared = old
+            .advance_staged_with_evidence(identity, [4; 32])
+            .unwrap()
+            .advance(Phase::Prepared)
+            .unwrap();
+        assert_eq!(
+            Journal::decode_bound(&prepared.encode().unwrap(), [2; 32]).unwrap(),
+            prepared
+        );
+        assert_eq!(prepared.stage_metadata_digest(), None);
+    }
+
+    #[test]
+    fn older_full_journal_sequences_remain_readable() {
+        let user = UserContext::for_test([8; 32]);
+        let identity = StageIdentity {
+            volume: 17,
+            id: [3; 16],
+        };
+        for version in [
+            LEGACY_SCHEMA_VERSION,
+            IDENTITY_SCHEMA_VERSION,
+            CONTENT_SCHEMA_VERSION,
+        ] {
+            let mut first = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+            first.data.schema_version = version;
+            let staged = match version {
+                LEGACY_SCHEMA_VERSION => first.advance(Phase::Staged).unwrap(),
+                IDENTITY_SCHEMA_VERSION => first.advance_staged_with_identity(identity).unwrap(),
+                CONTENT_SCHEMA_VERSION => first
+                    .advance_staged_with_evidence(identity, [4; 32])
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            let prepared = staged.advance(Phase::Prepared).unwrap();
+            let mut bytes = b"QMJRNL01".to_vec();
+            for record in [first, staged, prepared.clone()] {
+                let encoded = record.encode().unwrap();
+                bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&encoded);
+            }
+            assert_eq!(
+                crate::journal_log::decode_for_test(&bytes, &user).unwrap(),
+                prepared
+            );
+            assert_eq!(prepared.stage_metadata_digest(), None);
+        }
     }
 
     #[test]

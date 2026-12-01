@@ -120,6 +120,16 @@ pub(crate) struct FileTimes {
     created: (u32, u32),
     modified: (u32, u32),
 }
+impl FileTimes {
+    pub(crate) fn words(self) -> [u32; 4] {
+        [
+            self.created.0,
+            self.created.1,
+            self.modified.0,
+            self.modified.1,
+        ]
+    }
+}
 
 fn file_times(file: &File) -> Result<FileTimes, StageError> {
     handle_times(HANDLE(file.as_raw_handle()))
@@ -162,6 +172,9 @@ impl CopyReceipt {
     }
     pub fn sha256(&self) -> [u8; 32] {
         self.hash
+    }
+    pub(crate) fn metadata(&self) -> (u32, FileTimes) {
+        (self.attributes, self.times)
     }
 }
 

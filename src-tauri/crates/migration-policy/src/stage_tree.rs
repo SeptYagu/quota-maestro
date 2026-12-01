@@ -161,7 +161,9 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
         }
         let digest = fingerprint_inventory(&self.staged, &self.receipts)
             .map_err(|_| PublishError::Refused)?;
-        log.advance_staged_with_evidence(current.root_identity(), digest)
+        let metadata = fingerprint_metadata(&self.staged, &self.receipts)
+            .map_err(|_| PublishError::Refused)?;
+        log.advance_staged_with_metadata(current.root_identity(), digest, metadata)
             .map_err(|_| PublishError::OutcomeUncertain)?;
         if !self.barrier_still_valid() || self._directory.validate_private(&acl, user).is_err() {
             return Err(PublishError::OutcomeUncertain);
@@ -194,6 +196,8 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
         self.attempted_publish = true;
         let expected_digest = fingerprint_inventory(&self.staged, &self.receipts)
             .map_err(|_| PublishError::Refused)?;
+        let expected_metadata = fingerprint_metadata(&self.staged, &self.receipts)
+            .map_err(|_| PublishError::Refused)?;
         if !history_verified
             || user.user_binding() != self.user_binding
             || !prepared_matches(
@@ -202,6 +206,7 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
                 self.transaction_id,
                 self.staged.root_identity(),
                 expected_digest,
+                expected_metadata,
             )
         {
             return Err(PublishError::Refused);
@@ -262,6 +267,7 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
                 self.transaction_id,
                 self.staged.root_identity(),
                 expected_digest,
+                expected_metadata,
             )
         {
             return Err(PublishError::Refused);
@@ -285,10 +291,12 @@ fn prepared_matches(
     transaction: [u8; 16],
     identity: StageIdentity,
     digest: [u8; 32],
+    metadata: [u8; 32],
 ) -> bool {
     matches!(log.validated_current(), Ok(journal) if journal.phase() == Phase::Prepared
         && journal.origin() == Origin::Legacy && journal.belongs_to(user) && journal.transaction_id() == transaction
-        && journal.stage_identity() == Some(identity) && journal.stage_content_digest() == Some(digest))
+        && journal.stage_identity() == Some(identity) && journal.stage_content_digest() == Some(digest)
+        && journal.stage_metadata_digest() == Some(metadata))
 }
 
 fn rename_to_new_root(source: windows::Win32::Foundation::HANDLE) -> Result<(), ()> {
@@ -468,14 +476,7 @@ fn fingerprint_inventory(
     hash.update((inventory.entries().len() as u64).to_le_bytes());
     let mut files = receipts.iter();
     for entry in inventory.entries() {
-        hash.update((entry.components().len() as u64).to_le_bytes());
-        for part in entry.components() {
-            let units: Vec<u16> = part.encode_wide().collect();
-            hash.update((units.len() as u64).to_le_bytes());
-            for unit in units {
-                hash.update(unit.to_le_bytes());
-            }
-        }
+        hash_path(&mut hash, entry.components());
         match entry.kind() {
             EntryKind::Directory => hash.update([0]),
             EntryKind::File => {
@@ -487,6 +488,65 @@ fn fingerprint_inventory(
                 hash.update(receipt.size().to_le_bytes());
                 hash.update(receipt.sha256());
             }
+        }
+    }
+    if files.next().is_some() {
+        return Err(TreeStageError::Changed);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn hash_path(hash: &mut Sha256, parts: &[OsString]) {
+    hash.update((parts.len() as u64).to_le_bytes());
+    for part in parts {
+        let units: Vec<u16> = part.encode_wide().collect();
+        hash.update((units.len() as u64).to_le_bytes());
+        for unit in units {
+            hash.update(unit.to_le_bytes());
+        }
+    }
+}
+
+// Selected attributes and creation/write times only. It does not include ACL,
+// access time, streams, extended attributes, or other filesystem metadata.
+fn fingerprint_metadata(
+    inventory: &TreeInventory,
+    receipts: &[(Vec<OsString>, CopyReceipt)],
+) -> Result<[u8; 32], TreeStageError> {
+    let mut hash = Sha256::new();
+    hash.update(b"QuotaMaestro-tree-metadata-v1\0");
+    hash.update(inventory.root_attributes().to_le_bytes());
+    for word in inventory.root_times().words() {
+        hash.update(word.to_le_bytes());
+    }
+    hash.update((inventory.entries().len() as u64).to_le_bytes());
+    let mut files = receipts.iter();
+    for entry in inventory.entries() {
+        hash_path(&mut hash, entry.components());
+        let (attributes, times) = match entry.kind() {
+            EntryKind::Directory => {
+                hash.update([0]);
+                (
+                    entry.attributes(),
+                    entry.directory_times().ok_or(TreeStageError::Changed)?,
+                )
+            }
+            EntryKind::File => {
+                hash.update([1]);
+                let (path, receipt) = files.next().ok_or(TreeStageError::Changed)?;
+                if path != entry.components() || receipt.size() != entry.size() {
+                    return Err(TreeStageError::Changed);
+                }
+                let metadata = receipt.metadata();
+                if metadata.0 != entry.attributes() {
+                    return Err(TreeStageError::Changed);
+                }
+                metadata
+            }
+        };
+        hash.update(attributes.to_le_bytes());
+        for word in times.words() {
+            hash.update(word.to_le_bytes());
         }
     }
     if files.next().is_some() {
@@ -516,7 +576,7 @@ pub(crate) fn fingerprint_existing_tree(
     limits: Limits,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<[u8; 32], TreeStageError> {
+) -> Result<([u8; 32], [u8; 32]), TreeStageError> {
     let before = inventory_tree(root, limits)?;
     let mut total = 0u64;
     let mut receipts = Vec::new();
@@ -547,7 +607,10 @@ pub(crate) fn fingerprint_existing_tree(
     if !before.same_as(&inventory_tree(root, limits)?) {
         return Err(TreeStageError::Changed);
     }
-    fingerprint_inventory(&before, &receipts)
+    Ok((
+        fingerprint_inventory(&before, &receipts)?,
+        fingerprint_metadata(&before, &receipts)?,
+    ))
 }
 
 fn apply_directory_times(
@@ -865,6 +928,7 @@ mod tests {
             "unverified_history",
             "wrong_phase",
             "no_stage_identity",
+            "no_metadata_digest",
         ] {
             let (root, source_path, target_path) = fixture();
             let root_abs = fs::canonicalize(&root).unwrap();
@@ -921,6 +985,10 @@ mod tests {
             );
             if mode == "no_stage_identity" {
                 log.advance(Phase::Staged).unwrap();
+            } else if mode == "no_metadata_digest" {
+                let digest = fingerprint_inventory(&stage.staged, &stage.receipts).unwrap();
+                log.advance_staged_content_only(stage.staged.root_identity(), digest)
+                    .unwrap();
             } else {
                 stage.record_staged(&mut log, &user).unwrap();
             }
@@ -989,8 +1057,95 @@ mod tests {
                     ),
                     mode == "success"
                 );
+                assert_eq!(
+                    crate::recovery::prepared_target_snapshot_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ),
+                    mode == "success"
+                );
                 drop(published);
                 if mode == "success" {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use std::time::{Duration, UNIX_EPOCH};
+                    use windows::Win32::Storage::FileSystem::{
+                        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+                    };
+                    let directory = final_path.join("目录");
+                    let original_time = fs::metadata(&directory).unwrap().modified().unwrap();
+                    let open_directory = || {
+                        fs::OpenOptions::new()
+                            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                            .open(&directory)
+                            .unwrap()
+                    };
+                    open_directory()
+                        .set_times(
+                            std::fs::FileTimes::new()
+                                .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+                        )
+                        .unwrap();
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    assert!(!crate::recovery::prepared_target_snapshot_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    open_directory()
+                        .set_times(std::fs::FileTimes::new().set_modified(original_time))
+                        .unwrap();
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(crate::recovery::prepared_target_snapshot_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    let data_path = final_path.join("data");
+                    let mut permissions = fs::metadata(&data_path).unwrap().permissions();
+                    permissions.set_readonly(true);
+                    fs::set_permissions(&data_path, permissions).unwrap();
+                    let mut published = acquire_leaf_directory(&final_path).unwrap();
+                    assert!(crate::recovery::prepared_target_content_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    assert!(!crate::recovery::prepared_target_snapshot_matches(
+                        &mut recovered,
+                        &user,
+                        &mut published,
+                        limits(),
+                        100,
+                        100
+                    ));
+                    drop(published);
+                    let mut permissions = fs::metadata(&data_path).unwrap().permissions();
+                    permissions.set_readonly(false);
+                    fs::set_permissions(&data_path, permissions).unwrap();
                     let mut published = acquire_leaf_directory(&final_path).unwrap();
                     assert!(!crate::recovery::prepared_target_content_matches(
                         &mut recovered,
@@ -1040,6 +1195,26 @@ mod tests {
                     &mut recovered,
                     &user,
                     &unpublished
+                ));
+                drop(unpublished);
+            }
+            if mode == "no_metadata_digest" {
+                let mut unpublished = acquire_leaf_directory(&staged_path).unwrap();
+                assert!(crate::recovery::prepared_target_content_matches(
+                    &mut recovered,
+                    &user,
+                    &mut unpublished,
+                    limits(),
+                    100,
+                    100
+                ));
+                assert!(!crate::recovery::prepared_target_snapshot_matches(
+                    &mut recovered,
+                    &user,
+                    &mut unpublished,
+                    limits(),
+                    100,
+                    100
                 ));
                 drop(unpublished);
             }
