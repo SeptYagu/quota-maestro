@@ -21,6 +21,7 @@ const CLI_RELATIVE: &str =
 const INSTALL_BUDGET: Duration = Duration::from_secs(175);
 const MAX_MANIFEST: u64 = 1024 * 1024;
 const MAX_DISCOVERY: usize = 64 * 1024;
+pub(super) const ROOT_MISMATCH: &str = "DSH setup is paused because the app data directory does not match this process's LOCALAPPDATA; restart the app with the normal user environment";
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 const FILES: [(&str, &str); 5] = [
     (
@@ -128,16 +129,17 @@ pub async fn desktop_available() -> Result<bool, String> {
 /// the official Desktop CLI. Disabled and custom packages are left alone.
 /// Cancellation kills only our child,
 /// never the running Desktop or a process tree; DSH owns its package-manager lock.
-pub async fn install_bridge() -> Result<SetupOutcome, String> {
+pub async fn install_bridge(runtime_dir: &Path) -> Result<SetupOutcome, String> {
     #[cfg(not(windows))]
     {
+        let _ = runtime_dir;
         Err("Automatic DSH Desktop setup is supported on Windows only".into())
     }
     #[cfg(windows)]
     {
         timeout(INSTALL_BUDGET, async {
             let _guard = INSTALL_LOCK.lock().await;
-            install_inner().await
+            install_inner(runtime_dir).await
         })
         .await
         .map_err(|_| "DSH bridge setup timed out; DSH was not stopped. Its package manager may still be finishing; wait before retrying and do not remove its locks".to_owned())?
@@ -145,10 +147,10 @@ pub async fn install_bridge() -> Result<SetupOutcome, String> {
 }
 
 #[cfg(windows)]
-async fn install_inner() -> Result<SetupOutcome, String> {
+async fn install_inner(runtime_dir: &Path) -> Result<SetupOutcome, String> {
     validate_embedded_package()?;
+    let (home, root, package) = managed_paths(runtime_dir)?;
     let layout = discover_layout().await?;
-    let (home, root, package) = managed_paths()?;
     let manifest = home.join("profiles").join("desktop").join("package.json");
     match read_profile_state(&manifest)? {
         BridgeState::Selected if !selected_managed_bridge_outdated(&manifest, &root, &package)? => {
@@ -203,7 +205,7 @@ async fn install_inner() -> Result<SetupOutcome, String> {
     }
 }
 
-fn managed_paths() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn managed_paths(runtime_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     // Desktop's resolveDesktopPaths defaults to resolveDshHome()/profiles/desktop.
     // Never inherit an agent's profile-local DSH_HOME or DSH_PROFILES_HOME into
     // this separate Desktop CLI. We deliberately support the OS-default Desktop
@@ -216,38 +218,49 @@ fn managed_paths() -> Result<(PathBuf, PathBuf, PathBuf), String> {
         std::env::var_os("DSH_HOME").as_deref(),
         std::env::var_os("DSH_PROFILES_HOME").as_deref(),
     )?;
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| local_absolute(p))
-        .ok_or("Local application data is unavailable for DSH bridge setup")?;
-    let root = local.join("CodexUsageOverlay").join("dsh-setup");
+    let root = checked_setup_root(runtime_dir, std::env::var_os("LOCALAPPDATA").as_deref())?;
     let package = root.join(format!("bridge-{}", package_fingerprint()));
     Ok((home, root, package))
 }
 
-pub fn managed_bridge_upgrade_needed() -> Result<bool, String> {
+pub fn managed_bridge_upgrade_needed(runtime_dir: &Path) -> Result<bool, String> {
     #[cfg(not(windows))]
-    { Ok(false) }
+    { let _ = runtime_dir; Ok(false) }
     #[cfg(windows)]
     {
-        let (home, root, package) = managed_paths()?;
+        let (home, root, package) = managed_paths(runtime_dir)?;
         let manifest = home.join("profiles").join("desktop").join("package.json");
         selected_managed_bridge_outdated(&manifest, &root, &package)
     }
 }
 
+fn checked_setup_root(runtime_dir: &Path, local: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    let local = local.map(PathBuf::from).filter(|path| local_absolute(path))
+        .ok_or("Local application data is unavailable for DSH bridge setup")?;
+    let expected = local.join("CodexUsageOverlay");
+    if !local_absolute(runtime_dir) || !same_path(runtime_dir, &expected) {
+        return Err(ROOT_MISMATCH.into());
+    }
+    Ok(runtime_dir.join("dsh-setup"))
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
-        left.as_os_str()
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&right
-                .as_os_str()
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .replace('/', "\\"))
+        use std::os::windows::ffi::OsStrExt;
+        fn normalized(path: &Path) -> Vec<u16> {
+            let mut units: Vec<u16> = path.as_os_str().encode_wide().map(|value| match value {
+                47 => 92,
+                65..=90 => value + 32,
+                _ => value,
+            }).collect();
+            while units.last() == Some(&92) { units.pop(); }
+            units
+        }
+        // Preserve every UTF-16 unit. Lossy conversion can turn different
+        // Windows paths into the same replacement-character string. Rejecting
+        // some equivalent non-ASCII case variants is a safe false negative.
+        normalized(left) == normalized(right)
     }
     #[cfg(not(windows))]
     {
@@ -763,6 +776,29 @@ async fn secure_directory(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn setup_requires_the_same_legacy_root_as_the_main_program() {
+        let local = std::env::temp_dir();
+        let expected = local.join("CodexUsageOverlay");
+        assert_eq!(checked_setup_root(&expected, Some(local.as_os_str())).unwrap(), expected.join("dsh-setup"));
+        let error = checked_setup_root(&local.join("QuotaMaestro"), Some(local.as_os_str())).unwrap_err();
+        assert_eq!(error, ROOT_MISMATCH);
+        assert!(!error.contains(&local.to_string_lossy().to_string()));
+        assert!(checked_setup_root(&expected, None).is_err());
+        assert!(checked_setup_root(Path::new("relative"), Some(local.as_os_str())).is_err());
+        assert!(checked_setup_root(&expected, Some(std::ffi::OsStr::new("relative"))).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_comparison_does_not_alias_invalid_utf16() {
+        use std::os::windows::ffi::OsStringExt;
+        let left = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd800]);
+        let right = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd801]);
+        assert!(!same_path(Path::new(&left), Path::new(&right)));
+        assert!(same_path(Path::new("C:\\TEST\\DATA\\"), Path::new("c:/test/data")));
+    }
 
     #[test]
     fn embedded_package_is_prebuilt_and_fingerprint_is_stable() {

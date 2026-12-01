@@ -32,7 +32,9 @@ pub enum ShellMode {
     CmdUnlessBashSyntax,
 }
 
-/// The overlay's runtime directory, matching `ConfigManager::new`.
+/// Shared legacy runtime directory used by the main program and helpers.
+/// This preserves the existing fallback and is not migration authorization or
+/// proof that the path belongs to the intended user.
 pub fn runtime_dir() -> PathBuf {
     let dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))

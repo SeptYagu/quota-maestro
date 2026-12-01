@@ -715,13 +715,9 @@ pub struct ConfigManager {
 
 impl ConfigManager {
     pub fn new() -> Self {
-        let runtime_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("CodexUsageOverlay");
-        // Isolated native smoke sessions never touch the installed app's files.
-        #[cfg(debug_assertions)]
-        let runtime_dir = std::env::var_os("CODEX_OVERLAY_TEST_RUNTIME_DIR")
-            .filter(|value| !value.is_empty()).map(PathBuf::from).unwrap_or(runtime_dir);
+        // The main program and standalone helpers must resolve the same legacy
+        // root, including the debug-only isolated smoke-test override.
+        let runtime_dir = agent_bridge::runtime_dir();
         let _ = fs::create_dir_all(&runtime_dir);
         Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
     }
@@ -978,6 +974,40 @@ impl ConfigManager {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn runtime_root_child_fixture() {
+        let Some(expected) = std::env::var_os("QUOTA_MAESTRO_RUNTIME_ROOT_TEST") else { return };
+        let expected = PathBuf::from(expected);
+        assert_eq!(std::env::var_os("CODEX_OVERLAY_TEST_RUNTIME_DIR").map(PathBuf::from), Some(expected.clone()));
+        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = fs::canonicalize(&expected).unwrap();
+        assert_eq!(resolved.parent(), Some(parent.as_path()));
+        assert!(resolved.file_name().unwrap().to_string_lossy().starts_with("quota root 测试-"));
+        let manager = ConfigManager::new();
+        assert_eq!(manager.runtime_dir(), expected);
+        assert_eq!(agent_bridge::runtime_dir(), expected);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn main_and_bridges_share_the_isolated_runtime_root() {
+        use std::process::{Command, Stdio};
+        let fixture = std::env::temp_dir().join(format!("quota root 测试-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&fixture).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg("config::tests::runtime_root_child_fixture")
+            .env("QUOTA_MAESTRO_RUNTIME_ROOT_TEST", &fixture)
+            .env("CODEX_OVERLAY_TEST_RUNTIME_DIR", &fixture)
+            .stderr(Stdio::null()).output().unwrap();
+        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = fs::canonicalize(&fixture).unwrap();
+        assert_eq!(resolved.parent(), Some(parent.as_path()));
+        fs::remove_dir(resolved).unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
 
     fn legacy_settings() -> serde_json::Value {
         json!({"scalePercent":220,"backgroundTransparencyPercent":50,

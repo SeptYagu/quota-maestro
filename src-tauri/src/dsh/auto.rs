@@ -378,7 +378,7 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
     };
     // A live old companion can still answer quota requests. Upgrade only a
     // bridge previously staged by this overlay, using the existing setup gate.
-    if allow_setup && super::setup::managed_bridge_upgrade_needed().unwrap_or(false) {
+    if allow_setup && super::setup::managed_bridge_upgrade_needed(state.config_manager.runtime_dir()).unwrap_or(false) {
         setup(sink, state, false).await;
         return;
     }
@@ -634,7 +634,7 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
     publish_status(sink, state);
     let result = tokio::select! { biased;
         _ = state.dsh_auto.cancelled(epoch) => return,
-        result = super::setup::install_bridge() => result,
+        result = super::setup::install_bridge(state.config_manager.runtime_dir()) => result,
     };
     {
         let mut control = state
@@ -653,11 +653,13 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
                     Some("Waiting for the installed DSH companion to become healthy".into());
                 control.reload_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
             }
-            Err(_) => {
+            Err(error) => {
                 control.phase = "error".into();
-                control.message = Some(
-                    "Automatic DSH companion setup did not complete; retry to try again".into(),
-                );
+                control.message = Some(if error == super::setup::ROOT_MISMATCH {
+                    error
+                } else {
+                    "Automatic DSH companion setup did not complete; retry to try again".into()
+                });
             }
         }
         control.revision += 1;
