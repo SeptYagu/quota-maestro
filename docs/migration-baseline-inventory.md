@@ -9,7 +9,7 @@
 - 公开 `v1.0.0` Release 只有安装包、便携包和校验文件，tag 对应 Tauri 配置没有 updater；`v1.0.1` 有旧仓库更新入口及签名资产。`v1.0.1` 的 [旧助手源码](https://github.com/SeptYagu/codex-usage-overlay/blob/v1.0.1/src-tauri/src/bin/portable_updater.rs)使用旧参数，客户端从 ZIP 只提取旧名主程序并启动已有助手。故 `v1.0.0` 需手动升级，`v1.0.1` 的跳版需以真实样本验证；配置存在不等于升级已通过。
 - 旧样本 `v1.11.1` 的已验签资产、MSI UpgradeCode、两跳下载验签和便携助手回放见[既有验收记录](migration-acceptance.md)。其中各架构、包型的真实安装及设置和历史连续性仍未完成；文中 2026-11-30 草稿状态是历史记录，不代表目前的公开状态。
 - 已发布 `v1.11.3` 的预览发现地址和资产前缀硬编码在 [update_channel.rs](../src-tauri/src/update_channel.rs)，正式地址在 [tauri.conf.json](../src-tauri/tauri.conf.json)；不能通过修改当前源码改变已安装客户端。
-- 本机检查环境是 Windows 10 x64，具备 PowerShell、Node、GitHub CLI 和 Rust 工具链；尚未取得隔离快照环境或原生 ARM64 机器的验收证据。真实用户目录、凭据和活动桥接未被读取或修改。
+- 本机检查环境是 Windows 10 x64，具备 PowerShell、Node、GitHub CLI 和 Rust 工具链。用户确认目前没有可用于验收的隔离环境，按其要求跳过依赖可恢复快照的安装、升级和重启验收；这些项目保持未验证，不能视为通过或解除发布门禁。GitHub 托管运行器的有限实验单独记录。真实用户目录、凭据和活动桥接未被读取或修改。
 
 ## 主要写入者和数据范围
 
@@ -23,7 +23,7 @@
 | Antigravity 独立 status line / invocation helper | `antigravity-rate-limits.json`、`antigravity-guard-state.json`；读取保护与链式命令配置 | [antigravity_bridge.rs](../src-tauri/src/bin/antigravity_bridge.rs)、[常量](../src-tauri/crates/agent-bridge/src/antigravity.rs)；其调用和错误语义需真实宿主验证。 |
 | 主程序连接 / 断开 / 自动修复 | Claude / Antigravity 保护配置、链式配置、Antigravity shim，以及用户的外部设置和钩子文件 | [Claude installer](../src-tauri/src/claude/install.rs)、[Antigravity installer](../src-tauri/src/antigravity/install.rs)；多个文件独立修改，现有原子替换不能证明与第三方写入协调。 |
 | DSH 适配层独立进程及主程序 | `dsh-bridges/` 内发现记录、`dsh-setup/` 内本地适配层及 DSH profile 配置 | [适配层路径](../integrations/dsh-bridge/index.js)、[安全写入](../integrations/dsh-bridge/file-security.js)、[setup](../src-tauri/src/dsh/setup.rs)；JS 适配层自行解析旧根，迁移门须覆盖它，记录可能包含敏感连接信息。 |
-| 通知和其他运行态 | 通知状态及尚未清点的组件文件 | [notify.rs](../src-tauri/src/notify.rs)；须继续逐项盘点。未知文件保留，不按名称删除。 |
+| 通知和每周窗口状态 | `claude-sign-in-notices.json`、`weekly-window-<provider>.json`；后者包含身份和窗口证据 | [notify.rs](../src-tauri/src/notify.rs)、[weekly_window.rs](../src-tauri/src/weekly_window.rs)；不得记录身份内容。须继续逐项盘点，未知文件保留，不按名称删除。 |
 
 ## 当前可行性结论与未完成工作
 
@@ -79,3 +79,7 @@
 [最早旧助手实验](../scripts/Test-PublishedLegacyUpdater.ps1)仅在一次性 x64 托管运行器执行：先使用冻结公钥验证 `v1.0.1` 便携包及签名版本，再以合成可执行文件和原三参数协议运行旧助手。该夹具不会启动悬浮窗，仅能证明旧助手的文件替换及参数行为，不能替代真实应用升级和数据连续性验收。
 
 2026-12-01 [卷根句柄诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46608453392)：两种架构的托管运行器均能以 `DELETE` 访问打开其测试卷根。运行器的权限和文件系统不代表标准用户机器；该结果不证明用户目录全路径可稳定持有，也不能替代重解析点和断电验收。
+
+2026-12-01 [最早旧助手实验结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46609002589)：x64 一次性运行器验签 `v1.0.1` 便携 ZIP 及其签名版本，再以旧助手的三参数调用完成合成程序替换和重启；ZIP SHA-256 为 `a96c3b32dcbbeb162597f4f59706115b50e4266628de0f65719e442aecf74abb`。这不证明应用内发现、真实目标程序启动或数据连续性。
+
+路径层的后续候选是以已验证目录句柄逐个打开相对名称，并对每个打开的对象检查重解析点；[Microsoft 的 NtCreateFile 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile)描述了相对于目录句柄的名称和打开重解析点的选项，但这些描述本身不能证明卷根初始化、祖先稳定、并发替换或断电行为。所需的调用组合和目标文件系统必须单独验证；在此之前保持失败关闭。
