@@ -97,6 +97,9 @@ impl TreeInventory {
     pub(crate) fn root_times(&self) -> FileTimes {
         self.root_times
     }
+    pub(crate) fn root_identity(&self) -> crate::journal::StageIdentity {
+        self.root_id.as_stage_identity()
+    }
     /// Equality compares names, types, attributes, sizes and directory creation
     /// and modification times. It does not hash file content; equal-sized or
     /// reverted writes can go undetected.
@@ -145,6 +148,15 @@ impl TreeInventory {
 pub(crate) struct DirectoryIdentity {
     volume: u64,
     id: [u8; 16],
+}
+
+impl DirectoryIdentity {
+    pub(crate) fn as_stage_identity(self) -> crate::journal::StageIdentity {
+        crate::journal::StageIdentity {
+            volume: self.volume,
+            id: self.id,
+        }
+    }
 }
 
 pub(crate) fn directory_identity(handle: HANDLE) -> Result<DirectoryIdentity, InventoryError> {

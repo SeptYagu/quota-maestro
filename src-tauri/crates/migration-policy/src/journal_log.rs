@@ -8,7 +8,7 @@
 
 use crate::{
     gate::DurableWriteMarker,
-    journal::{Journal, Phase},
+    journal::{Journal, Phase, StageIdentity},
     leaf_guard::RelativeJournalFile,
     user_context::UserContext,
 };
@@ -116,7 +116,13 @@ fn decode(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
                 .map_err(|_| LogError::Invalid)?;
         match &previous {
             None if record.phase() == Phase::Discovered && record.sequence() == 1 => {}
-            Some(prior) if prior.advance(record.phase()).ok().as_ref() == Some(&record) => {}
+            Some(prior)
+                if prior.advance(record.phase()).ok().as_ref() == Some(&record)
+                    || (record.phase() == Phase::Staged
+                        && record.stage_identity().is_some_and(|identity| {
+                            prior.advance_staged_with_identity(identity).ok().as_ref()
+                                == Some(&record)
+                        })) => {}
             _ => return Err(LogError::Invalid),
         }
         previous = Some(record);
@@ -254,6 +260,26 @@ impl<'a> JournalLog<'a> {
             .current
             .advance(phase)
             .map_err(|_| LogError::InvalidTransition)?;
+        self.append_transition(next)
+    }
+
+    /// Only used after the staging directory's identity was read from its
+    /// retained handle; a flush does not establish directory durability.
+    pub(crate) fn advance_staged_with_identity(
+        &mut self,
+        identity: StageIdentity,
+    ) -> Result<&Journal, LogError> {
+        if self.poisoned {
+            return Err(LogError::Poisoned);
+        }
+        let next = self
+            .current
+            .advance_staged_with_identity(identity)
+            .map_err(|_| LogError::InvalidTransition)?;
+        self.append_transition(next)
+    }
+
+    fn append_transition(&mut self, next: Journal) -> Result<&Journal, LogError> {
         let bytes = frame(&next)?;
         self.check_unchanged()?;
         let file = self.file.file_mut();

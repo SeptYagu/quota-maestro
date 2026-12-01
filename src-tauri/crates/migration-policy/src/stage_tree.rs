@@ -13,7 +13,7 @@ use crate::{
         Limits, TreeInventory,
     },
     gate::BarrierEvidence,
-    journal::{Journal, Origin, Phase},
+    journal::{Journal, Origin, Phase, StageIdentity},
     journal_log::JournalLog,
     leaf_guard::{LeafDirectoryLease, LeafError, RelativeDirectoryLease},
     private_acl::PrivateAcl,
@@ -34,7 +34,7 @@ use windows::{
 pub enum PublishError {
     /// No rename was attempted. The staging tree must still be preserved.
     Refused,
-    /// A rename was attempted or may have happened; inspect both names using
+    /// A journal write or rename was attempted; inspect durable state using
     /// independently verified recovery evidence. Never retry blindly.
     OutcomeUncertain,
 }
@@ -96,6 +96,49 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
     pub fn byte_count(&self) -> u64 {
         self.bytes
     }
+
+    /// Append the retained stage root's file-system identity to the journal.
+    /// This is still only experimental evidence: content manifests, trusted
+    /// storage, anti-replay, directory durability and the real barrier remain
+    /// prerequisites for a production transaction.
+    pub fn record_staged(
+        &mut self,
+        log: &mut JournalLog<'_>,
+        user: &UserContext,
+    ) -> Result<(), PublishError> {
+        if self.attempted_publish
+            || user.user_binding() != self.user_binding
+            || !self.barrier_still_valid()
+        {
+            return Err(PublishError::Refused);
+        }
+        let current = log.validated_current().map_err(|_| PublishError::Refused)?;
+        if !current.belongs_to(user)
+            || current.origin() != Origin::Legacy
+            || current.transaction_id() != self.transaction_id
+            || !matches!(
+                current.phase(),
+                Phase::Discovered | Phase::LegacyAuthoritative
+            )
+        {
+            return Err(PublishError::Refused);
+        }
+        let acl = PrivateAcl::new(user).map_err(|_| PublishError::Refused)?;
+        self._directory
+            .validate_private(&acl, user)
+            .map_err(|_| PublishError::Refused)?;
+        let current = inventory_child_tree(&mut self._directory, self.limits)
+            .map_err(|_| PublishError::Refused)?;
+        if !self.staged.same_as(&current) || !self.barrier_still_valid() {
+            return Err(PublishError::Refused);
+        }
+        log.advance_staged_with_identity(current.root_identity())
+            .map_err(|_| PublishError::OutcomeUncertain)?;
+        if !self.barrier_still_valid() || self._directory.validate_private(&acl, user).is_err() {
+            return Err(PublishError::OutcomeUncertain);
+        }
+        Ok(())
+    }
     /// This only rechecks the caller-provided barrier, not directory integrity.
     pub fn barrier_still_valid(&self) -> bool {
         self.barrier.is_held()
@@ -122,7 +165,7 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
         self.attempted_publish = true;
         if !history_verified
             || user.user_binding() != self.user_binding
-            || !prepared_matches(log, user, self.transaction_id)
+            || !prepared_matches(log, user, self.transaction_id, self.staged.root_identity())
         {
             return Err(PublishError::Refused);
         }
@@ -176,7 +219,7 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
                 &inventory_child_tree(&mut self._directory, self.limits)
                     .map_err(|_| PublishError::Refused)?,
             )
-            || !prepared_matches(log, user, self.transaction_id)
+            || !prepared_matches(log, user, self.transaction_id, self.staged.root_identity())
         {
             return Err(PublishError::Refused);
         }
@@ -193,9 +236,15 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
     }
 }
 
-fn prepared_matches(log: &mut JournalLog<'_>, user: &UserContext, transaction: [u8; 16]) -> bool {
+fn prepared_matches(
+    log: &mut JournalLog<'_>,
+    user: &UserContext,
+    transaction: [u8; 16],
+    identity: StageIdentity,
+) -> bool {
     matches!(log.validated_current(), Ok(journal) if journal.phase() == Phase::Prepared
-        && journal.origin() == Origin::Legacy && journal.belongs_to(user) && journal.transaction_id() == transaction)
+        && journal.origin() == Origin::Legacy && journal.belongs_to(user) && journal.transaction_id() == transaction
+        && journal.stage_identity() == Some(identity))
 }
 
 fn rename_to_new_root(source: windows::Win32::Foundation::HANDLE) -> Result<(), ()> {
@@ -678,6 +727,7 @@ mod tests {
             "stage_changed",
             "unverified_history",
             "wrong_phase",
+            "no_stage_identity",
         ] {
             let (root, source_path, target_path) = fixture();
             let root_abs = fs::canonicalize(&root).unwrap();
@@ -721,7 +771,11 @@ mod tests {
                 fs::canonicalize(&staged_path).unwrap().parent(),
                 Some(parent_abs.as_path())
             );
-            log.advance(Phase::Staged).unwrap();
+            if mode == "no_stage_identity" {
+                log.advance(Phase::Staged).unwrap();
+            } else {
+                stage.record_staged(&mut log, &user).unwrap();
+            }
             if mode != "wrong_phase" {
                 log.advance(Phase::Prepared).unwrap();
             }
@@ -757,6 +811,29 @@ mod tests {
             );
             drop(stage);
             drop(log);
+            let mut recovered = JournalLog::recover(target.open_journal().unwrap(), &user).unwrap();
+            if mode == "success" || mode == "collision" {
+                let published = acquire_leaf_directory(&final_path).unwrap();
+                assert_eq!(
+                    crate::recovery::prepared_target_identity_matches(
+                        &mut recovered,
+                        &user,
+                        &published
+                    ),
+                    mode == "success"
+                );
+                drop(published);
+            }
+            if mode == "no_stage_identity" {
+                let unpublished = acquire_leaf_directory(&staged_path).unwrap();
+                assert!(!crate::recovery::prepared_target_identity_matches(
+                    &mut recovered,
+                    &user,
+                    &unpublished
+                ));
+                drop(unpublished);
+            }
+            drop(recovered);
             drop(target);
             drop(source);
             if mode == "success" {

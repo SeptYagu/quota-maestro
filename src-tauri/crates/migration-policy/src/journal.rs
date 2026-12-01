@@ -9,9 +9,10 @@ use crate::user_context::UserContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Version 1 did not bind the transaction to a fresh or legacy origin.
-// It is intentionally rejected rather than guessed during recovery.
-const SCHEMA_VERSION: u32 = 2;
+// Version 1 lacked an origin and is rejected. Version 2 remains readable;
+// its journals lack a staged identity and cannot authorize publication.
+const SCHEMA_VERSION: u32 = 3;
+const LEGACY_SCHEMA_VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,15 @@ pub enum Origin {
     Legacy,
 }
 
+/// File-system identity of the staged root, not proof of its contents,
+/// ownership, persistence, or resistance to file-ID reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageIdentity {
+    pub(crate) volume: u64,
+    pub(crate) id: [u8; 16],
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Journal {
     data: JournalData,
@@ -48,6 +58,8 @@ struct JournalData {
     origin: Origin,
     sequence: u64,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage_identity: Option<StageIdentity>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -103,6 +115,7 @@ impl Journal {
                 origin,
                 sequence: 1,
                 phase: Phase::Discovered,
+                stage_identity: None,
             },
         })
     }
@@ -121,6 +134,23 @@ impl Journal {
 
     pub fn transaction_id(&self) -> [u8; 16] {
         self.data.transaction_id
+    }
+
+    pub fn stage_identity(&self) -> Option<StageIdentity> {
+        self.data.stage_identity
+    }
+
+    pub(crate) fn advance_staged_with_identity(
+        &self,
+        identity: StageIdentity,
+    ) -> Result<Self, JournalError> {
+        if self.data.schema_version != SCHEMA_VERSION || identity.id == [0; 16] {
+            return Err(JournalError::Invalid);
+        }
+        let mut next = self.advance(Phase::Staged)?;
+        next.data.stage_identity = Some(identity);
+        next.validate()?;
+        Ok(next)
     }
 
     pub(crate) fn belongs_to(&self, user: &UserContext) -> bool {
@@ -218,9 +248,22 @@ impl Journal {
                 Phase::Verified => self.data.sequence == 6,
             },
         };
-        if self.data.schema_version != SCHEMA_VERSION
-            || self.data.transaction_id == [0; 16]
+        if !matches!(
+            self.data.schema_version,
+            SCHEMA_VERSION | LEGACY_SCHEMA_VERSION
+        ) || self.data.transaction_id == [0; 16]
             || self.data.user_binding == [0; 32]
+            || (self.data.schema_version == LEGACY_SCHEMA_VERSION
+                && self.data.stage_identity.is_some())
+            || self
+                .data
+                .stage_identity
+                .is_some_and(|identity| identity.id == [0; 16])
+            || (self.data.stage_identity.is_some()
+                && matches!(
+                    self.data.phase,
+                    Phase::Discovered | Phase::LegacyAuthoritative
+                ))
             || !reachable
         {
             return Err(JournalError::Invalid);
@@ -249,6 +292,48 @@ mod tests {
         let debug = format!("{record:?}");
         assert!(!debug.contains("user_binding"));
         assert!(!debug.contains("transaction_id"));
+    }
+
+    #[test]
+    fn version_two_remains_readable_but_cannot_gain_stage_identity() {
+        let mut old = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
+        old.data.schema_version = LEGACY_SCHEMA_VERSION;
+        let bytes = old.encode().unwrap();
+        assert_eq!(Journal::decode_bound(&bytes, [2; 32]).unwrap(), old);
+        let identity = StageIdentity {
+            volume: 17,
+            id: [3; 16],
+        };
+        assert_eq!(
+            old.advance_staged_with_identity(identity),
+            Err(JournalError::Invalid)
+        );
+        old.data.stage_identity = Some(identity);
+        assert_eq!(old.encode(), Err(JournalError::Invalid));
+    }
+
+    #[test]
+    fn staged_identity_is_bound_to_ordered_transaction_phases() {
+        let first = Journal::new_bound([1; 16], [2; 32], Origin::Legacy).unwrap();
+        let identity = StageIdentity {
+            volume: 17,
+            id: [3; 16],
+        };
+        assert_eq!(
+            first.advance_staged_with_identity(StageIdentity {
+                volume: 17,
+                id: [0; 16]
+            }),
+            Err(JournalError::Invalid)
+        );
+        let staged = first.advance_staged_with_identity(identity).unwrap();
+        let prepared = staged.advance(Phase::Prepared).unwrap();
+        assert_eq!(prepared.stage_identity(), Some(identity));
+        assert_eq!(
+            Journal::decode_bound(&prepared.encode().unwrap(), [2; 32]).unwrap(),
+            prepared
+        );
+        assert!(prepared.advance_staged_with_identity(identity).is_err());
     }
 
     #[test]

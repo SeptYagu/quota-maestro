@@ -76,3 +76,24 @@ pub fn decide_recovered(
         legacy_writing_safe: observation.legacy_writing_safe,
     })
 }
+
+/// Compare a held directory's file ID with the stage identity recorded in the
+/// prepared journal. This is one clue only: file IDs can be reused, and this
+/// does not validate the directory's path, contents, ACL, anti-replay,
+/// durability, current user or writer barrier. It does not authorize recovery.
+#[cfg(windows)]
+pub fn prepared_target_identity_matches(
+    log: &mut JournalLog<'_>,
+    user: &UserContext,
+    target: &crate::leaf_guard::LeafDirectoryLease,
+) -> bool {
+    let journal = match log.validated_current() {
+        Ok(journal) if journal.belongs_to(user) && journal.phase() == Phase::Prepared => journal,
+        _ => return false,
+    };
+    let Some(expected) = journal.stage_identity() else {
+        return false;
+    };
+    crate::directory_inventory::directory_identity(target.raw_directory_handle())
+        .is_ok_and(|actual| actual.as_stage_identity() == expected)
+}
