@@ -59,6 +59,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ),
         }
     }
+    // A protected leaf does not automatically prove its parent path stable.
+    let parent = root.join("ancestor");
+    let moved_parent = root.join("ancestor-renamed");
+    if fs::canonicalize(parent.parent().ok_or("Missing ancestor parent")?)? != absolute_root
+        || fs::canonicalize(moved_parent.parent().ok_or("Missing destination parent")?)?
+            != absolute_root
+    {
+        return Err("Ancestor diagnostic escaped its own fixture".into());
+    }
+    fs::create_dir(&parent)?;
+    let leaf = parent.join("leaf");
+    fs::create_dir(&leaf)?;
+    let leaf_wide: Vec<u16> = leaf.as_os_str().encode_wide().chain(Some(0)).collect();
+    let leaf_handle = unsafe {
+        CreateFileW(
+            PCWSTR(leaf_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0 | DELETE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }?;
+    let ancestor_result = fs::rename(&parent, &moved_parent);
+    let _ = unsafe { CloseHandle(leaf_handle) };
+    match ancestor_result {
+        Ok(()) => println!("ancestor rename while leaf locked: allowed"),
+        Err(error) => println!(
+            "ancestor rename while leaf locked: blocked (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
     let target = root.join("reparse-target");
     let link = root.join("reparse-link");
     if fs::canonicalize(target.parent().ok_or("Missing target parent")?)? != absolute_root
