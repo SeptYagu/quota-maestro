@@ -891,6 +891,10 @@ mod tests {
                 b"opaque fixture contents",
             )
             .unwrap();
+            let private_source = source_path.join("目录").join("私密");
+            let mut permissions = fs::metadata(&private_source).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&private_source, permissions).unwrap();
             let user = crate::user_context::current_user_context().unwrap();
             let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
             let barrier = barrier(&user);
@@ -1046,6 +1050,11 @@ mod tests {
                 assert!(!staged_path.exists());
                 assert_eq!(fs::read(final_path.join("data")).unwrap(), b"old data");
                 fs::remove_file(final_path.join("data")).unwrap();
+                let private_file = final_path.join("目录").join("私密");
+                let mut permissions = fs::metadata(&private_file).unwrap().permissions();
+                assert!(permissions.readonly());
+                permissions.set_readonly(false);
+                fs::set_permissions(&private_file, permissions).unwrap();
                 fs::remove_file(final_path.join("目录").join("私密")).unwrap();
                 fs::remove_dir(final_path.join("目录").join("空")).unwrap();
                 fs::remove_dir(final_path.join("目录")).unwrap();
@@ -1060,6 +1069,11 @@ mod tests {
                     }
                 );
                 fs::remove_file(staged_path.join("data")).unwrap();
+                let private_file = staged_path.join("目录").join("私密");
+                let mut permissions = fs::metadata(&private_file).unwrap().permissions();
+                assert!(permissions.readonly());
+                permissions.set_readonly(false);
+                fs::set_permissions(&private_file, permissions).unwrap();
                 fs::remove_file(staged_path.join("目录").join("私密")).unwrap();
                 fs::remove_dir(staged_path.join("目录").join("空")).unwrap();
                 fs::remove_dir(staged_path.join("目录")).unwrap();
@@ -1075,6 +1089,9 @@ mod tests {
             }
             fs::remove_file(target_path.join("quota-maestro-migration.journal")).unwrap();
             fs::remove_file(source_path.join("data")).unwrap();
+            let mut permissions = fs::metadata(&private_source).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&private_source, permissions).unwrap();
             fs::remove_file(source_path.join("目录").join("私密")).unwrap();
             fs::remove_dir(source_path.join("目录").join("空")).unwrap();
             fs::remove_dir(source_path.join("目录")).unwrap();

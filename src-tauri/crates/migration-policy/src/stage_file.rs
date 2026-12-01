@@ -32,13 +32,17 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING},
         Storage::FileSystem::{
-            FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-            SetFileTime, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_COMPRESSED,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_OFFLINE,
-            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAGS_AND_ATTRIBUTES,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_TYPE_DISK,
-            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+            FileBasicInfo, FileStreamInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle, SetFileTime,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE,
+            FILE_SHARE_READ, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, READ_CONTROL,
+            SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -72,6 +76,43 @@ pub struct CopyReceipt {
     size: u64,
     hash: [u8; 32],
     times: FileTimes,
+    attributes: u32,
+}
+
+fn file_attributes(file: &File) -> Result<u32, StageError> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| StageError::Io)?;
+    let attributes = info.dwFileAttributes;
+    let allowed = FILE_ATTRIBUTE_ARCHIVE.0
+        | FILE_ATTRIBUTE_HIDDEN.0
+        | FILE_ATTRIBUTE_NORMAL.0
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+        | FILE_ATTRIBUTE_READONLY.0
+        | FILE_ATTRIBUTE_SYSTEM.0;
+    if attributes == 0
+        || attributes & !allowed != 0
+        || (attributes & FILE_ATTRIBUTE_NORMAL.0 != 0 && attributes != FILE_ATTRIBUTE_NORMAL.0)
+    {
+        return Err(StageError::UnsupportedMetadata);
+    }
+    Ok(attributes)
+}
+
+fn set_file_attributes(file: &File, attributes: u32) -> Result<(), StageError> {
+    let info = FILE_BASIC_INFO {
+        FileAttributes: attributes,
+        ..Default::default()
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&info as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(|_| StageError::Io)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,14 +456,24 @@ pub(crate) fn fingerprint_existing(
 ) -> Result<CopyReceipt, StageError> {
     let size = inspect(&source.file)?;
     let times = file_times(&source.file)?;
+    let attributes = file_attributes(&source.file)?;
     if size > maximum {
         return Err(StageError::TooLarge);
     }
     let (read_size, hash) = hash_file(&mut source.file, maximum)?;
-    if read_size != size || inspect(&source.file)? != size || file_times(&source.file)? != times {
+    if read_size != size
+        || inspect(&source.file)? != size
+        || file_times(&source.file)? != times
+        || file_attributes(&source.file)? != attributes
+    {
         return Err(StageError::Changed);
     }
-    Ok(CopyReceipt { size, hash, times })
+    Ok(CopyReceipt {
+        size,
+        hash,
+        times,
+        attributes,
+    })
 }
 
 /// Copies only the default stream into a new file, flushes it and re-reads
@@ -440,6 +491,7 @@ pub fn copy_verified(
     stage.attempted = true;
     let original_size = inspect(&source.file)?;
     let original_times = file_times(&source.file)?;
+    let original_attributes = file_attributes(&source.file)?;
     if original_size > maximum {
         return Err(StageError::TooLarge);
     }
@@ -482,18 +534,25 @@ pub fn copy_verified(
         || inspect(&source.file)? != size
         || inspect(&stage.file)? != size
         || file_times(&source.file)? != original_times
+        || file_attributes(&source.file)? != original_attributes
     {
         return Err(StageError::Changed);
     }
     set_file_times(&stage.file, original_times)?;
+    set_file_attributes(&stage.file, original_attributes)?;
     stage.file.sync_all().map_err(|_| StageError::Io)?;
-    if file_times(&source.file)? != original_times || file_times(&stage.file)? != original_times {
+    if file_times(&source.file)? != original_times
+        || file_times(&stage.file)? != original_times
+        || file_attributes(&source.file)? != original_attributes
+        || file_attributes(&stage.file)? != original_attributes
+    {
         return Err(StageError::Changed);
     }
     Ok(CopyReceipt {
         size,
         hash: expected,
         times: original_times,
+        attributes: original_attributes,
     })
 }
 
@@ -514,6 +573,8 @@ pub(crate) fn verify_against_receipt(
         || inspect(&staged.file)? != receipt.size
         || file_times(&source.file)? != receipt.times
         || file_times(&staged.file)? != receipt.times
+        || file_attributes(&source.file)? != receipt.attributes
+        || file_attributes(&staged.file)? != receipt.attributes
     {
         return Err(StageError::Changed);
     }
@@ -645,6 +706,105 @@ mod tests {
         drop(source);
         drop(stage_parent);
         drop(source_parent);
+        fixture.cleanup(&["sample"], &["sample"]);
+    }
+
+    #[test]
+    fn preserves_supported_file_attributes_and_detects_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        fn set(path: &std::path::Path, attributes: u32) {
+            let file = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                .open(path)
+                .unwrap();
+            set_file_attributes(&file, attributes).unwrap();
+        }
+        for attributes in [
+            FILE_ATTRIBUTE_NORMAL.0,
+            FILE_ATTRIBUTE_ARCHIVE.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_READONLY.0,
+            FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0,
+        ] {
+            let fixture = Fixture::new();
+            let source_path = fixture.source.join("sample");
+            let staged_path = fixture.stage.join("sample");
+            fs::write(&source_path, b"data").unwrap();
+            set(&source_path, attributes);
+            let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+            let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+            let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+            let mut stage = create_stage(&stage_parent, OsStr::new("sample")).unwrap();
+            let receipt = copy_verified(&mut source, &mut stage, 100).unwrap();
+            drop(stage);
+            drop(source);
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&source_path).unwrap().file_attributes(),
+                attributes
+            );
+            assert_eq!(
+                fs::metadata(&staged_path).unwrap().file_attributes(),
+                attributes
+            );
+            let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+            let mut staged = open_source(&stage_parent, OsStr::new("sample")).unwrap();
+            verify_against_receipt(&mut source, &mut staged, &receipt, 100).unwrap();
+            drop(staged);
+            drop(source);
+            let changed = if attributes == FILE_ATTRIBUTE_NORMAL.0 {
+                FILE_ATTRIBUTE_HIDDEN.0
+            } else {
+                FILE_ATTRIBUTE_READONLY.0
+            };
+            set(&staged_path, changed);
+            let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+            let mut staged = open_source(&stage_parent, OsStr::new("sample")).unwrap();
+            assert_eq!(
+                verify_against_receipt(&mut source, &mut staged, &receipt, 100),
+                Err(StageError::Changed)
+            );
+            drop(staged);
+            drop(source);
+            set(&source_path, FILE_ATTRIBUTE_NORMAL.0);
+            set(&staged_path, FILE_ATTRIBUTE_NORMAL.0);
+            drop(stage_parent);
+            drop(source_parent);
+            fixture.cleanup(&["sample"], &["sample"]);
+        }
+    }
+
+    #[test]
+    fn unsupported_temporary_attribute_preserves_the_source_and_stage() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+        let fixture = Fixture::new();
+        let source_path = fixture.source.join("sample");
+        fs::write(&source_path, b"preserve me").unwrap();
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .open(&source_path)
+            .unwrap();
+        set_file_attributes(&handle, FILE_ATTRIBUTE_TEMPORARY.0).unwrap();
+        drop(handle);
+        let source_parent = acquire_leaf_directory(&fixture.source).unwrap();
+        let stage_parent = acquire_leaf_directory(&fixture.stage).unwrap();
+        let mut source = open_source(&source_parent, OsStr::new("sample")).unwrap();
+        let mut stage = create_stage(&stage_parent, OsStr::new("sample")).unwrap();
+        assert!(matches!(
+            copy_verified(&mut source, &mut stage, 100),
+            Err(StageError::UnsupportedMetadata)
+        ));
+        drop(stage);
+        drop(source);
+        assert_eq!(fs::read(&source_path).unwrap(), b"preserve me");
+        assert_eq!(fs::read(fixture.stage.join("sample")).unwrap(), b"");
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .open(&source_path)
+            .unwrap();
+        set_file_attributes(&handle, FILE_ATTRIBUTE_NORMAL.0).unwrap();
+        drop(handle);
+        drop(source_parent);
+        drop(stage_parent);
         fixture.cleanup(&["sample"], &["sample"]);
     }
 

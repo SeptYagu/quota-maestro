@@ -86,6 +86,8 @@
 
 [单文件暂存原型](../src-tauri/crates/migration-policy/src/stage_file.rs)从持有的目录句柄相对打开源文件并以新建方式打开目标，限制文件大小，复制默认数据流、刷盘后重新读取源与目标核对长度和 SHA-256；失败时保留暂存文件，同一暂存句柄不再重试。现复制并复核普通文件的创建和修改时间，后续复核若发现时间变化则拒绝；本机合成测试覆盖指定时间及事后更改。它拒绝文件重解析点、多硬链接、备用数据流、扩展属性及若干特殊文件属性，无法检查时停止，不会静默跳过；Windows 备用数据流及扩展属性见 [Microsoft 文件流说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)和 [扩展属性信息](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_ea_information)。单文件组件不遍历目录；目录树由下述独立原型处理。文件访问时间、权限和其他元数据仍未完整保留；源和目标之间的并发变更、路径 / ACL、持久化及写入者屏障未证明，不能用于实际迁移或据此声称无损。托管夹具结果以工作流日志为准。
 
+单文件原型还保存并复核普通文件的只读、隐藏、系统、归档和不索引属性；遇到未支持的属性（包括临时文件属性）停止并保留源与暂存。合成测试覆盖普通属性、只读组合和事后属性变化；[Windows 属性说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants)区分各属性的系统语义。日志中的跨重启内容摘要仍不覆盖这些属性；目录属性、访问时间、ACL 和其他元数据也尚未完整保留，不能据此声称元数据无损。
+
 2026-12-01 [单文件暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46648743843)：x64 和 ARM64 一次性运行器均复制并核对合成内容，并实际创建备用数据流，确认带该流的源文件被拒绝且数据流保留。提交 `36f56aa` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46648733036)通过；这些样本不能代替完整元数据、真实用户权限或断电恢复验收。
 
 [目录清点原型](../src-tauri/crates/migration-policy/src/directory_inventory.rs)在持有的目录句柄下分页枚举并递归记录相对组件、文件 / 目录类型、大小和属性，保留未知名称和空目录；限制条目、深度和内存规模，遇到重解析点、目录备用数据流、扩展属性、不可读取或不支持的元数据时停止。Windows 的 [目录查询文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile)明确并发修改可能影响枚举结果。清点不读取文件内容、不验证文件身份或 ACL；相同大小的内容改变也可能得到相同清点。它未连接暂存发布流程，不能替代旧写入者屏障、逐文件完整校验和恢复验证。托管运行器结果以工作流日志为准。
