@@ -174,7 +174,10 @@ fn install_update(
     restart_args: Option<&[std::ffi::OsString]>,
     staging: Option<&StagedUpdate<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    let backup = current.with_extension("exe.previous");
+    // A successful spawn, a short-lived process, or an update on exit is not
+    // proof of application health. Keep a distinct old executable for every
+    // attempt until a future, verified recovery/retention policy can retire it.
+    let backup = current.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
     move_without_replace(current, &backup)?;
     if let Err(error) = move_without_replace(staged, current) {
         restore_backup_if_absent(current, &backup, &error)?;
@@ -204,7 +207,6 @@ fn install_update(
     }
 
     let _ = fs::copy(env::current_exe()?, helper_target);
-    let _ = fs::remove_file(backup);
     if let Some(staging) = staging {
         staging.cleanup_after_success();
     }
@@ -222,7 +224,7 @@ fn main() {
             };
             let _ = MessageBoxW(
                 None,
-                w!("The update could not be completed. In the application folder, keep any .exe.previous backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
+                w!("The update could not be completed. In the application folder, keep any .exe.previous or .exe.previous-* backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
                 w!("QuotaMaestro update"),
                 MB_OK | MB_ICONERROR,
             );
@@ -260,6 +262,29 @@ mod tests {
         }
     }
 
+    fn retained_backups(current: &Path) -> Vec<PathBuf> {
+        let prefix = format!(
+            "{}.previous-",
+            current.file_name().unwrap().to_string_lossy()
+        );
+        fs::read_dir(current.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .collect()
+    }
+
+    fn only_backup(current: &Path) -> PathBuf {
+        let backups = retained_backups(current);
+        assert_eq!(backups.len(), 1);
+        backups.into_iter().next().unwrap()
+    }
+
     #[test]
     fn commits_available_bridges_after_replacing_the_app_without_restart() {
         let (fixture, current, staged) = Fixture::new();
@@ -274,7 +299,7 @@ mod tests {
         assert_eq!(fs::read(fixture.0.join(BRIDGES[0])).unwrap(), b"new bridge");
         assert_eq!(fs::read(fixture.0.join(BRIDGES[1])).unwrap(), b"old bridge");
         assert!(helper.is_file());
-        assert!(!current.with_extension("exe.previous").exists());
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
         assert!(!staged.parent().unwrap().exists());
     }
 
@@ -300,10 +325,7 @@ mod tests {
             assert_eq!(fs::read(fixture.0.join(bridge)).unwrap(), b"old bridge");
         }
         assert_eq!(fs::read(helper).unwrap(), b"old updater");
-        assert_eq!(
-            fs::read(current.with_extension("exe.previous")).unwrap(),
-            b"old executable"
-        );
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
         assert!(staged.parent().unwrap().exists());
         for bridge in BRIDGES {
             assert_eq!(
@@ -327,10 +349,7 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&current).unwrap(), b"not an executable");
-        assert_eq!(
-            fs::read(current.with_extension("exe.previous")).unwrap(),
-            b"old executable"
-        );
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
         for bridge in BRIDGES {
             assert_eq!(
                 fs::read(staging.directory.join(bridge)).unwrap(),
@@ -340,30 +359,24 @@ mod tests {
     }
 
     #[test]
-    fn existing_backup_is_never_overwritten_and_staging_is_retained() {
+    fn existing_legacy_backup_is_never_overwritten() {
         let (fixture, current, staged) = Fixture::new();
         let staging = StagedUpdate::new(&staged, &current).unwrap();
         fs::write(&staged, b"new executable").unwrap();
         let backup = current.with_extension("exe.previous");
         fs::write(&backup, b"recovery backup").unwrap();
 
-        assert!(install_update(
+        install_update(
             &current,
             &staged,
             &fixture.0.join("helper.exe"),
             None,
-            Some(&staging)
+            Some(&staging),
         )
-        .is_err());
-        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        .unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"new executable");
         assert_eq!(fs::read(&backup).unwrap(), b"recovery backup");
-        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
-        for bridge in BRIDGES {
-            assert_eq!(
-                fs::read(staged.parent().unwrap().join(bridge)).unwrap(),
-                b"new bridge"
-            );
-        }
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
     }
 
     #[test]
@@ -379,7 +392,7 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&current).unwrap(), b"old executable");
-        assert!(!current.with_extension("exe.previous").exists());
+        assert!(retained_backups(&current).is_empty());
         for bridge in BRIDGES {
             assert_eq!(
                 fs::read(staging.directory.join(bridge)).unwrap(),
@@ -399,5 +412,51 @@ mod tests {
         assert_eq!(fs::read(&current).unwrap(), b"old executable");
         assert_eq!(fs::read(&staged).unwrap(), b"staged program");
         assert_eq!(fs::read(&backup).unwrap(), b"backup program");
+    }
+
+    #[test]
+    fn consecutive_updates_keep_distinct_backups_without_blocking() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"first update").unwrap();
+        install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            None,
+            Some(&staging),
+        )
+        .unwrap();
+        let second = fixture.0.join("second-update.exe");
+        fs::write(&second, b"second update").unwrap();
+        install_update(&current, &second, &fixture.0.join("helper.exe"), None, None).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"second update");
+        let mut contents: Vec<Vec<u8>> = retained_backups(&current)
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![b"first update".to_vec(), b"old executable".to_vec()]
+        );
+    }
+
+    #[test]
+    fn early_successful_exit_does_not_delete_the_backup() {
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        fs::copy(cmd, &staged).unwrap();
+        let args = ["/D".into(), "/C".into(), "exit 0".into()];
+        install_update(
+            &current,
+            &staged,
+            &fixture.0.join("helper.exe"),
+            Some(&args),
+            Some(&staging),
+        )
+        .unwrap();
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
     }
 }

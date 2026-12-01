@@ -346,11 +346,15 @@ mod portable_archive_contract_tests {
         std::fs::create_dir(&root).unwrap();
         let app = root.join("app.exe");
         assert!(super::ensure_no_existing_portable_backup(&app).is_ok());
+        let retained = app.with_extension("exe.previous-12345678901234567890123456789012");
+        std::fs::write(&retained, b"retained earlier backup").unwrap();
+        assert!(super::ensure_no_existing_portable_backup(&app).is_ok());
         let backup = app.with_extension("exe.previous");
         std::fs::write(&backup, b"retained backup").unwrap();
         assert!(super::ensure_no_existing_portable_backup(&app).is_err());
         assert_eq!(std::fs::read(&backup).unwrap(), b"retained backup");
         std::fs::remove_file(backup).unwrap();
+        std::fs::remove_file(retained).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 }
