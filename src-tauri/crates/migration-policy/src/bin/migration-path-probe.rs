@@ -1,0 +1,78 @@
+//! Diagnostic only: observe directory rename semantics on disposable runners.
+//! It is not a path guard and makes no production safety assertion.
+
+#[cfg(windows)]
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{env, fs, os::windows::ffi::OsStrExt, path::Path};
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::CloseHandle,
+            Storage::FileSystem::{
+                CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            },
+        },
+    };
+
+    if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+    {
+        return Err("This diagnostic requires a disposable GitHub-hosted runner".into());
+    }
+    let base = env::var_os("RUNNER_TEMP").ok_or("Missing runner temp path")?;
+    let root = Path::new(&base).join(format!("qm-path-semantics-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let absolute_root = fs::canonicalize(&root)?;
+    for (name, access) in [
+        ("attributes-only", FILE_READ_ATTRIBUTES.0),
+        ("attributes-and-delete", FILE_READ_ATTRIBUTES.0 | DELETE.0),
+    ] {
+        let source = root.join(name);
+        let destination = root.join(format!("{name}-renamed"));
+        if fs::canonicalize(source.parent().ok_or("Missing source parent")?)? != absolute_root
+            || fs::canonicalize(destination.parent().ok_or("Missing destination parent")?)?
+                != absolute_root
+        {
+            return Err("Diagnostic path escaped its own fixture".into());
+        }
+        fs::create_dir(&source)?;
+        let wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }?;
+        let result = fs::rename(&source, &destination);
+        let _ = unsafe { CloseHandle(handle) };
+        match result {
+            Ok(()) => println!("directory rename {name}: allowed"),
+            Err(error) => println!(
+                "directory rename {name}: blocked (OS code {:?})",
+                error.raw_os_error()
+            ),
+        }
+    }
+    // The runner is disposable; no cleanup or user process is touched.
+    Ok(())
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("Path semantics diagnostic failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Path semantics diagnostic requires Windows");
+    std::process::exit(1);
+}
