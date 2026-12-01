@@ -79,6 +79,17 @@ try {
             throw 'Historical hook did not write a separate file while the snapshot was locked.'
         }
         Write-Output "PASS: signed v1.11.3 $Arch hook wrote a separate old-root file while the snapshot file was locked"
+        $dshArchive = Join-Path $sampleRoot 'dsh-codex-usage-overlay-bridge-0.1.2.tgz'
+        $dshHash = (Get-FileHash -LiteralPath $dshArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($dshHash -cne 'db2a83dcdade693b5e9a30efb0fbb3a4087d14987ba1a3d2ed2292143a601514') {
+            throw 'Historical DSH companion does not match the frozen release hash.'
+        }
+        $dshExtract = Join-Path $sampleRoot 'dsh-extracted'
+        New-Item -ItemType Directory -Path $dshExtract | Out-Null
+        & tar -xzf $dshArchive -C $dshExtract
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract the historical DSH companion.' }
+        & node (Join-Path $PSScriptRoot 'Test-PublishedDshWriter.mjs') (Join-Path $dshExtract 'package')
+        if ($LASTEXITCODE -ne 0) { throw 'Historical DSH companion probe failed.' }
     } finally { $lockedFile.Dispose() }
 } finally {
     $mutex.ReleaseMutex()

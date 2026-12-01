@@ -45,3 +45,5 @@
 [原生 MSI 归属组件](../src-tauri/crates/legacy-msi-owner/src/lib.rs)是相同的只读验证原型，暂未接入更新器；没有匹配时返回 `Unknown`。禁止把 `Unknown` 当作 portable。真实已安装 MSI、独立副本、损坏缓存、多个产品及用户上下文仍须按矩阵分别验证。
 
 2026-12-01 [原生归属组件实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46600833242)：在 x64 与 ARM64 一次性运行器中，真实签名 `v1.11.3` MSI 安装到自定义路径后，原生组件均识别 MSI 归属，并对复制到另一位置的可执行文件返回 `Unknown`。这不证明跨用户、损坏缓存、多产品、旧客户端首次跳版或后续修复 / 卸载行为。
+
+2026-12-01 [文件锁实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46601266240)：两种架构的已验签 `v1.11.3` Claude 钩子，在旧快照文件被持有读共享锁时仍能写入旧目录的另一状态文件。不能把单文件锁作为整个旧目录的写入屏障。独立 DSH 适配层另以冻结 SHA-256 核对发布包，并在一次性运行器中验证；DSH 包的哈希核对不等同于更新包的签名验签。
