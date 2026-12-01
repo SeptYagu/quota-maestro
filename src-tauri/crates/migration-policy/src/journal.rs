@@ -68,11 +68,8 @@ pub enum JournalError {
 impl Journal {
     /// Bind to the verified process context; the caller must still confirm
     /// that this account is the intended interactive user.
-    pub fn new_for_user(
-        transaction_id: [u8; 16],
-        user: &UserContext,
-    ) -> Result<Self, JournalError> {
-        Self::new_bound(transaction_id, user.user_binding())
+    pub fn new_for_user(user: &UserContext) -> Result<Self, JournalError> {
+        Self::new_bound(*uuid::Uuid::new_v4().as_bytes(), user.user_binding())
     }
 
     fn new_bound(transaction_id: [u8; 16], user_binding: [u8; 32]) -> Result<Self, JournalError> {
@@ -96,6 +93,10 @@ impl Journal {
 
     pub fn sequence(&self) -> u64 {
         self.data.sequence
+    }
+
+    pub fn transaction_id(&self) -> [u8; 16] {
+        self.data.transaction_id
     }
 
     /// This is only an in-memory transition. A caller must durably persist the

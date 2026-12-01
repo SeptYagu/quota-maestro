@@ -7,6 +7,7 @@
 
 pub mod gate;
 pub mod journal;
+pub mod leaf_guard;
 pub mod user_context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
