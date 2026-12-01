@@ -40,11 +40,29 @@ pub enum ContextError {
     KnownFolderUnavailable,
     InteractiveUserUnavailable,
     InteractiveUserMismatch,
+    ProcessUserMismatch,
+}
+
+/// Aligned, private SID buffer. It deliberately has no Debug implementation.
+#[cfg(windows)]
+pub(crate) struct UserSid {
+    words: Vec<u32>,
+    length: usize,
+}
+
+#[cfg(windows)]
+impl UserSid {
+    pub(crate) fn as_psid(&self) -> windows::Win32::Security::PSID {
+        windows::Win32::Security::PSID(self.words.as_ptr().cast_mut().cast())
+    }
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), self.length) }
+    }
 }
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{ContextError, UserContext};
+    use super::{ContextError, UserContext, UserSid};
     use sha2::{Digest, Sha256};
     use std::{mem, path::PathBuf, slice};
     use windows::{
@@ -100,7 +118,7 @@ mod windows_impl {
         Ok(Token(handle))
     }
 
-    fn user_binding(token: HANDLE) -> Result<[u8; 32], ContextError> {
+    fn user_sid(token: HANDLE) -> Result<UserSid, ContextError> {
         let mut bytes = 0u32;
         let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut bytes) };
         if bytes < mem::size_of::<TOKEN_USER>() as u32 || bytes > 65_536 {
@@ -147,7 +165,28 @@ mod windows_impl {
             return Err(ContextError::InvalidSid);
         }
         let sid_bytes = unsafe { slice::from_raw_parts(sid.0.cast::<u8>(), length) };
-        Ok(hash_sid(sid_bytes))
+        let mut words = vec![0u32; length.div_ceil(mem::size_of::<u32>())];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sid_bytes.as_ptr(),
+                words.as_mut_ptr().cast::<u8>(),
+                length,
+            )
+        };
+        Ok(UserSid { words, length })
+    }
+
+    fn user_binding(token: HANDLE) -> Result<[u8; 32], ContextError> {
+        Ok(hash_sid(user_sid(token)?.bytes()))
+    }
+
+    pub(super) fn verified_sid(context: &UserContext) -> Result<UserSid, ContextError> {
+        let token = process_token()?;
+        let sid = user_sid(token.0)?;
+        if hash_sid(sid.bytes()) != context.user_binding {
+            return Err(ContextError::ProcessUserMismatch);
+        }
+        Ok(sid)
     }
 
     fn hash_sid(sid_bytes: &[u8]) -> [u8; 32] {
@@ -304,6 +343,11 @@ mod windows_impl {
 #[cfg(windows)]
 pub fn current_user_context() -> Result<UserContext, ContextError> {
     windows_impl::current()
+}
+
+#[cfg(windows)]
+pub(crate) fn verified_current_user_sid(context: &UserContext) -> Result<UserSid, ContextError> {
+    windows_impl::verified_sid(context)
 }
 
 /// Read-only interactive-session check. Account resolution can involve a

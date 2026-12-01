@@ -1,10 +1,11 @@
 //! Experimental transaction-owned tree staging, not a production migration.
 //!
 //! This combines inventory and content copying but does not establish trusted
-//! roots, private ACLs, a real writer barrier, metadata preservation, durable
+//! roots, a real writer barrier, metadata preservation, durable
 //! directory creation, anti-replay, publication, or crash recovery. Callers
 //! must not use it to switch authority or copy actual user data until those
-//! requirements are independently implemented and verified.
+//! requirements are independently implemented and verified. Restricted per-user
+//! DACL checks are experimental and cannot exclude races or privileged access.
 
 use crate::{
     directory_inventory::{
@@ -14,6 +15,7 @@ use crate::{
     gate::BarrierEvidence,
     journal::{Journal, Origin, Phase},
     leaf_guard::{LeafDirectoryLease, LeafError, RelativeDirectoryLease},
+    private_acl::PrivateAcl,
     stage_file::{self, CopyReceipt, StageError},
     user_context::UserContext,
 };
@@ -98,26 +100,30 @@ fn stage_root_entry(
     parts: &[OsString],
     kind: EntryKind,
     maximum: u64,
+    acl: &PrivateAcl,
+    user: &UserContext,
 ) -> Result<Option<CopyReceipt>, TreeStageError> {
+    stage.validate_private(acl, user)?;
     let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
     if rest.is_empty() {
         return match kind {
             EntryKind::Directory => {
-                drop(stage.create_child(first)?);
+                drop(stage.create_private_child(first, acl, user)?);
                 Ok(None)
             }
             EntryKind::File => {
                 let mut src = stage_file::open_source(source, first)?;
-                let mut dst = stage_file::create_stage_in_child(stage, first)?;
-                Ok(Some(stage_file::copy_verified(
-                    &mut src, &mut dst, maximum,
-                )?))
+                let mut dst = stage_file::create_private_stage_in_child(stage, first, acl, user)?;
+                let receipt = stage_file::copy_verified(&mut src, &mut dst, maximum)?;
+                dst.validate_private(acl, user)?;
+                stage.validate_private(acl, user)?;
+                Ok(Some(receipt))
             }
         };
     }
     let src = source.open_child(first)?;
-    let dst = stage.open_child(first)?;
-    stage_child_entry(&src, &dst, rest, kind, maximum)
+    let dst = stage.open_private_child(first, acl, user)?;
+    stage_child_entry(&src, &dst, rest, kind, maximum, acl, user)
 }
 
 fn stage_child_entry(
@@ -126,26 +132,30 @@ fn stage_child_entry(
     parts: &[OsString],
     kind: EntryKind,
     maximum: u64,
+    acl: &PrivateAcl,
+    user: &UserContext,
 ) -> Result<Option<CopyReceipt>, TreeStageError> {
+    stage.validate_private(acl, user)?;
     let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
     if rest.is_empty() {
         return match kind {
             EntryKind::Directory => {
-                drop(stage.create_child(first)?);
+                drop(stage.create_private_child(first, acl, user)?);
                 Ok(None)
             }
             EntryKind::File => {
                 let mut src = stage_file::open_source_in_child(source, first)?;
-                let mut dst = stage_file::create_stage_in_child(stage, first)?;
-                Ok(Some(stage_file::copy_verified(
-                    &mut src, &mut dst, maximum,
-                )?))
+                let mut dst = stage_file::create_private_stage_in_child(stage, first, acl, user)?;
+                let receipt = stage_file::copy_verified(&mut src, &mut dst, maximum)?;
+                dst.validate_private(acl, user)?;
+                stage.validate_private(acl, user)?;
+                Ok(Some(receipt))
             }
         };
     }
     let src = source.open_child(first)?;
-    let dst = stage.open_child(first)?;
-    stage_child_entry(&src, &dst, rest, kind, maximum)
+    let dst = stage.open_private_child(first, acl, user)?;
+    stage_child_entry(&src, &dst, rest, kind, maximum, acl, user)
 }
 
 fn verify_root_entry(
@@ -154,17 +164,22 @@ fn verify_root_entry(
     parts: &[OsString],
     receipt: &CopyReceipt,
     maximum: u64,
+    acl: &PrivateAcl,
+    user: &UserContext,
 ) -> Result<(), TreeStageError> {
+    stage.validate_private(acl, user)?;
     let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
     if rest.is_empty() {
         let mut src = stage_file::open_source(source, first)?;
-        let mut dst = stage_file::open_source_in_child(stage, first)?;
-        return stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)
-            .map_err(Into::into);
+        let mut dst = stage_file::open_private_stage_for_verify(stage, first, acl, user)?;
+        stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)?;
+        dst.validate_private(acl, user)?;
+        stage.validate_private(acl, user)?;
+        return Ok(());
     }
     let src = source.open_child(first)?;
-    let dst = stage.open_child(first)?;
-    verify_child_entry(&src, &dst, rest, receipt, maximum)
+    let dst = stage.open_private_child(first, acl, user)?;
+    verify_child_entry(&src, &dst, rest, receipt, maximum, acl, user)
 }
 
 fn verify_child_entry(
@@ -173,17 +188,22 @@ fn verify_child_entry(
     parts: &[OsString],
     receipt: &CopyReceipt,
     maximum: u64,
+    acl: &PrivateAcl,
+    user: &UserContext,
 ) -> Result<(), TreeStageError> {
+    stage.validate_private(acl, user)?;
     let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
     if rest.is_empty() {
         let mut src = stage_file::open_source_in_child(source, first)?;
-        let mut dst = stage_file::open_source_in_child(stage, first)?;
-        return stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)
-            .map_err(Into::into);
+        let mut dst = stage_file::open_private_stage_for_verify(stage, first, acl, user)?;
+        stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)?;
+        dst.validate_private(acl, user)?;
+        stage.validate_private(acl, user)?;
+        return Ok(());
     }
     let src = source.open_child(first)?;
-    let dst = stage.open_child(first)?;
-    verify_child_entry(&src, &dst, rest, receipt, maximum)
+    let dst = stage.open_private_child(first, acl, user)?;
+    verify_child_entry(&src, &dst, rest, receipt, maximum, acl, user)
 }
 
 /// Create a new transaction-named staging directory and copy its inventory.
@@ -208,6 +228,7 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
     {
         return Err(TreeStageError::Refused);
     }
+    let acl = PrivateAcl::new(user).map_err(|_| TreeStageError::Refused)?;
     let generation = barrier.generation();
     let binding = user.user_binding();
     check_barrier(barrier, generation, binding)?;
@@ -236,7 +257,7 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
         ".quota-maestro-stage-{}",
         uuid::Uuid::from_bytes(journal.transaction_id())
     ));
-    let mut directory = stage_parent.create_child(&name)?;
+    let mut directory = stage_parent.create_private_child(&name, &acl, user)?;
     if !inventory_child_tree(&mut directory, inventory_limits)?
         .entries()
         .is_empty()
@@ -252,6 +273,8 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
             entry.components(),
             entry.kind(),
             max_file_bytes,
+            &acl,
+            user,
         )?;
         if let Some(receipt) = receipt {
             if receipt.size() != entry.size() {
@@ -269,7 +292,15 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
     }
     for (path, receipt) in &receipts {
         check_barrier(barrier, generation, binding)?;
-        verify_root_entry(source, &directory, path, receipt, max_file_bytes)?;
+        verify_root_entry(
+            source,
+            &directory,
+            path,
+            receipt,
+            max_file_bytes,
+            &acl,
+            user,
+        )?;
         check_barrier(barrier, generation, binding)?;
     }
     if !before.same_as(&inventory_tree(source, inventory_limits)?) {
@@ -279,6 +310,7 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
         return Err(TreeStageError::Changed);
     }
     check_barrier(barrier, generation, binding)?;
+    directory.validate_private(&acl, user)?;
     Ok(StagedTree {
         _directory: directory,
         name,
@@ -359,6 +391,46 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
 
+    fn grant_fixture_everyone_read(path: &std::path::Path) {
+        // Only a freshly created, UUID-named test fixture is passed here.
+        let status = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)(RX)")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn mismatched_user_is_rejected_before_creating_stage() {
+        let (root, source_path, target_path) = fixture();
+        let user = UserContext::for_test([47; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let barrier = barrier(&user);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        assert!(matches!(
+            stage_tree(
+                &mut source,
+                &target,
+                &user,
+                &journal,
+                &barrier,
+                limits(),
+                100,
+                100
+            ),
+            Err(TreeStageError::Refused)
+        ));
+        assert!(fs::read_dir(&target_path).unwrap().next().is_none());
+        drop(target);
+        drop(source);
+        finish(root, source_path, target_path);
+    }
+
     #[test]
     fn stages_unknown_files_and_empty_directories_without_overwriting() {
         let (root, source_path, target_path) = fixture();
@@ -366,7 +438,8 @@ mod tests {
         fs::create_dir(source_path.join("历史 空格").join("empty")).unwrap();
         fs::write(source_path.join("unknown.bin"), b"first").unwrap();
         fs::write(source_path.join("历史 空格").join("opaque"), b"second").unwrap();
-        let user = UserContext::for_test([31; 32]);
+        grant_fixture_everyone_read(&target_path);
+        let user = crate::user_context::current_user_context().unwrap();
         let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
         let barrier = barrier(&user);
         let mut source = acquire_leaf_directory(&source_path).unwrap();
@@ -385,7 +458,26 @@ mod tests {
         assert_eq!(stage.file_count(), 2);
         assert_eq!(stage.byte_count(), 11);
         assert!(stage.barrier_still_valid());
+        let acl = PrivateAcl::new(&user).unwrap();
+        stage._directory.validate_private(&acl, &user).unwrap();
+        let child = stage
+            ._directory
+            .open_private_child(OsStr::new("历史 空格"), &acl, &user)
+            .unwrap();
+        child.validate_private(&acl, &user).unwrap();
+        let empty = child
+            .open_private_child(OsStr::new("empty"), &acl, &user)
+            .unwrap();
+        empty.validate_private(&acl, &user).unwrap();
+        drop(empty);
+        drop(
+            stage_file::open_private_stage_for_verify(&child, OsStr::new("opaque"), &acl, &user)
+                .unwrap(),
+        );
+        drop(child);
         let staged = target_path.join(stage.directory_name());
+        grant_fixture_everyone_read(&staged);
+        assert!(stage._directory.validate_private(&acl, &user).is_err());
         drop(stage);
         assert_eq!(fs::read(staged.join("unknown.bin")).unwrap(), b"first");
         assert_eq!(
@@ -423,7 +515,7 @@ mod tests {
     fn barrier_loss_keeps_partial_stage_and_never_changes_source() {
         let (root, source_path, target_path) = fixture();
         fs::write(source_path.join("sample"), b"original").unwrap();
-        let user = UserContext::for_test([32; 32]);
+        let user = crate::user_context::current_user_context().unwrap();
         let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
         let mut barrier = barrier(&user);
         barrier.stop_after = Some(4);
@@ -458,7 +550,7 @@ mod tests {
         let (root, source_path, target_path) = fixture();
         let original = source_path.join("sample");
         fs::write(&original, b"original").unwrap();
-        let user = UserContext::for_test([33; 32]);
+        let user = crate::user_context::current_user_context().unwrap();
         let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
         let mut barrier = barrier(&user);
         barrier.mutate = Some(original.clone());
@@ -493,7 +585,7 @@ mod tests {
         let (root, source_path, target_path) = fixture();
         let nested = source_path.join("nested");
         fs::create_dir(&nested).unwrap();
-        let user = UserContext::for_test([34; 32]);
+        let user = crate::user_context::current_user_context().unwrap();
         let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
         let barrier = barrier(&user);
         let mut source = acquire_leaf_directory(&source_path).unwrap();
@@ -542,7 +634,7 @@ mod tests {
         fs::write(&file, b"original").unwrap();
         let stream = PathBuf::from(format!("{}:extra", file.display()));
         if fs::write(&stream, b"private stream").is_ok() {
-            let user = UserContext::for_test([35; 32]);
+            let user = crate::user_context::current_user_context().unwrap();
             let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
             let barrier = barrier(&user);
             let mut source = acquire_leaf_directory(&source_path).unwrap();

@@ -13,6 +13,8 @@ pub mod journal;
 pub mod journal_log;
 pub mod leaf_guard;
 #[cfg(windows)]
+mod private_acl;
+#[cfg(windows)]
 pub mod stage_file;
 #[cfg(windows)]
 pub mod stage_tree;

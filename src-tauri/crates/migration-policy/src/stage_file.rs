@@ -38,7 +38,7 @@ use windows::{
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAGS_AND_ATTRIBUTES,
             FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_TYPE_DISK,
-            FILE_WRITE_DATA, SYNCHRONIZE,
+            FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -54,6 +54,7 @@ pub enum StageError {
     TooLarge,
     Changed,
     Io,
+    UntrustedAcl,
 }
 
 pub struct SourceFile<'a> {
@@ -117,7 +118,13 @@ pub(crate) fn valid_name(name: &OsStr) -> Result<Vec<u16>, StageError> {
     Ok(units)
 }
 
-fn open_relative(parent: HANDLE, name: &OsStr, create: bool) -> Result<File, StageError> {
+fn open_relative(
+    parent: HANDLE,
+    name: &OsStr,
+    create: bool,
+    security: Option<*mut std::ffi::c_void>,
+    read_control: bool,
+) -> Result<File, StageError> {
     let mut units = valid_name(name)?;
     let bytes = u16::try_from(units.len() * 2).map_err(|_| StageError::InvalidName)?;
     let name = UNICODE_STRING {
@@ -129,6 +136,7 @@ fn open_relative(parent: HANDLE, name: &OsStr, create: bool) -> Result<File, Sta
         Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent,
         ObjectName: &name,
+        SecurityDescriptor: security.map_or(std::ptr::null(), |value| value.cast()),
         ..Default::default()
     };
     let mut handle = HANDLE::default();
@@ -137,6 +145,11 @@ fn open_relative(parent: HANDLE, name: &OsStr, create: bool) -> Result<File, Sta
         | FILE_READ_ATTRIBUTES
         | DELETE
         | SYNCHRONIZE
+        | if read_control {
+            READ_CONTROL
+        } else {
+            Default::default()
+        }
         | if create {
             FILE_WRITE_DATA
         } else {
@@ -178,7 +191,7 @@ pub fn open_source<'a>(
     name: &OsStr,
 ) -> Result<SourceFile<'a>, StageError> {
     Ok(SourceFile {
-        file: open_relative(parent.raw_directory_handle(), name, false)?,
+        file: open_relative(parent.raw_directory_handle(), name, false, None, false)?,
         _parent: PhantomData,
     })
 }
@@ -187,7 +200,7 @@ pub fn open_source_in_child<'a>(
     name: &OsStr,
 ) -> Result<SourceFile<'a>, StageError> {
     Ok(SourceFile {
-        file: open_relative(parent.raw_directory_handle(), name, false)?,
+        file: open_relative(parent.raw_directory_handle(), name, false, None, false)?,
         _parent: PhantomData,
     })
 }
@@ -196,7 +209,7 @@ pub fn create_stage<'a>(
     name: &OsStr,
 ) -> Result<StagedFile<'a>, StageError> {
     Ok(StagedFile {
-        file: open_relative(parent.raw_directory_handle(), name, true)?,
+        file: open_relative(parent.raw_directory_handle(), name, true, None, false)?,
         attempted: false,
         _parent: PhantomData,
     })
@@ -206,10 +219,68 @@ pub fn create_stage_in_child<'a>(
     name: &OsStr,
 ) -> Result<StagedFile<'a>, StageError> {
     Ok(StagedFile {
-        file: open_relative(parent.raw_directory_handle(), name, true)?,
+        file: open_relative(parent.raw_directory_handle(), name, true, None, false)?,
         attempted: false,
         _parent: PhantomData,
     })
+}
+
+pub(crate) fn create_private_stage_in_child<'a>(
+    parent: &'a RelativeDirectoryLease<'_>,
+    name: &OsStr,
+    acl: &crate::private_acl::PrivateAcl,
+    user: &crate::user_context::UserContext,
+) -> Result<StagedFile<'a>, StageError> {
+    let file = open_relative(
+        parent.raw_directory_handle(),
+        name,
+        true,
+        Some(acl.descriptor()),
+        true,
+    )?;
+    acl.validate(HANDLE(file.as_raw_handle()), user, false)
+        .map_err(|_| StageError::UntrustedAcl)?;
+    Ok(StagedFile {
+        file,
+        attempted: false,
+        _parent: PhantomData,
+    })
+}
+
+pub(crate) fn open_private_stage_for_verify<'a>(
+    parent: &'a RelativeDirectoryLease<'_>,
+    name: &OsStr,
+    acl: &crate::private_acl::PrivateAcl,
+    user: &crate::user_context::UserContext,
+) -> Result<SourceFile<'a>, StageError> {
+    let file = open_relative(parent.raw_directory_handle(), name, false, None, true)?;
+    acl.validate(HANDLE(file.as_raw_handle()), user, false)
+        .map_err(|_| StageError::UntrustedAcl)?;
+    Ok(SourceFile {
+        file,
+        _parent: PhantomData,
+    })
+}
+
+impl StagedFile<'_> {
+    pub(crate) fn validate_private(
+        &self,
+        acl: &crate::private_acl::PrivateAcl,
+        user: &crate::user_context::UserContext,
+    ) -> Result<(), StageError> {
+        acl.validate(HANDLE(self.file.as_raw_handle()), user, false)
+            .map_err(|_| StageError::UntrustedAcl)
+    }
+}
+impl SourceFile<'_> {
+    pub(crate) fn validate_private(
+        &self,
+        acl: &crate::private_acl::PrivateAcl,
+        user: &crate::user_context::UserContext,
+    ) -> Result<(), StageError> {
+        acl.validate(HANDLE(self.file.as_raw_handle()), user, false)
+            .map_err(|_| StageError::UntrustedAcl)
+    }
 }
 
 fn inspect(file: &File) -> Result<u64, StageError> {

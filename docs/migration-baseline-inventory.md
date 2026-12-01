@@ -74,7 +74,9 @@
 
 [目录清点原型](../src-tauri/crates/migration-policy/src/directory_inventory.rs)在持有的目录句柄下分页枚举并递归记录相对组件、文件 / 目录类型、大小和属性，保留未知名称和空目录；限制条目、深度和内存规模，遇到重解析点、目录备用数据流、扩展属性、不可读取或不支持的元数据时停止。Windows 的 [目录查询文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile)明确并发修改可能影响枚举结果。清点不读取文件内容、不验证文件身份或 ACL；相同大小的内容改变也可能得到相同清点。它未连接暂存发布流程，不能替代旧写入者屏障、逐文件完整校验和恢复验证。托管运行器结果以工作流日志为准。
 
-[整树暂存原型](../src-tauri/crates/migration-policy/src/stage_tree.rs)把目录清点与单文件复制连接起来：用事务 ID 新建暂存目录，保留未知文件和空目录，限制文件与总大小，并在复制前后检查调用方提供的屏障、目录清点及源 / 暂存文件哈希；失败时保留已有暂存，不覆盖同名目录。它使用 [Windows 文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-file_id_info)拒绝可识别的源目录重叠；文件系统和路径可信性仍须验证。原型没有证明目录私有 ACL、实际旧写入者屏障、权限与全部元数据保留、目录落盘或中断恢复，也未接入产品，不得用于真实用户数据或发布。托管夹具结果以工作流日志为准。
+[整树暂存原型](../src-tauri/crates/migration-policy/src/stage_tree.rs)把目录清点与单文件复制连接起来：用事务 ID 新建暂存目录，保留未知文件和空目录，限制文件与总大小，并在复制前后检查调用方提供的屏障、目录清点及源 / 暂存文件哈希；失败时保留已有暂存，不覆盖同名目录。它使用 [Windows 文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-file_id_info)拒绝可识别的源目录重叠；文件系统和路径可信性仍须验证。原型尚未证明实际旧写入者屏障、权限与全部元数据保留、目录落盘或中断恢复，也未接入产品，不得用于真实用户数据或发布。托管夹具结果以工作流日志为准。
+
+暂存原型为每个新建目录和文件在创建时指定当前进程用户的受保护 DACL，并在写入前后检查持有句柄的所有者和 DACL；不匹配即停止，保留已创建对象。合成测试在目标父目录允许 Everyone 读取的情况下核查不继承该授权，并检查事后修改 DACL 会被发现；错误用户绑定在创建之前被拒绝。Windows 的[新对象安全描述符说明](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors-for-new-objects)说明受保护 DACL 不继承父对象的权限条目。这不证明目标目录及祖先可信、预期交互用户身份、同账号进程或有特权进程隔离、权限检查与写入之间无竞争，也不保留源文件的 ACL、SACL 或其他元数据；只有合成测试，仍禁止用于实际数据。
 
 2026-12-01 [整树暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46653076424)：x64 与 ARM64 一次性运行器均暂存合成未知文件和空目录，在模拟屏障失效后停止并保留源文件；新建目录时遇到指向不存在目标的符号链接均拒绝且未创建目标。提交 `6ea53dc` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46653057210)通过。测试屏障是合成夹具，不能证明真实旧版写入被阻止，也不覆盖 ACL、全部元数据或断电恢复。
 
