@@ -143,7 +143,7 @@ export async function prepareDirectory(target, signal, secure = restrictPath) {
 
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 
-export async function publishDiscovery(root, record, signal, secure = restrictPath) {
+export async function publishDiscovery(root, record, signal, secure = restrictPath, linkFile = fs.link) {
   await assertSafeDirectory(root);
   const finalPath = path.join(root, `${record.instanceId}.json`);
   const temporary = path.join(root, `.${record.instanceId}.${randomBytes(8).toString('hex')}.tmp`);
@@ -152,7 +152,7 @@ export async function publishDiscovery(root, record, signal, secure = restrictPa
   let published = false;
   try {
     handle = await fs.open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-    identity = await handle.stat();
+    identity = await handle.stat({ bigint: true });
     await secure(temporary, 'file', signal);
     signal?.throwIfAborted();
     await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
@@ -160,43 +160,50 @@ export async function publishDiscovery(root, record, signal, secure = restrictPa
     await handle.close();
     handle = undefined;
     await assertSafeDirectory(root);
-    const current = await fs.lstat(temporary);
+    const current = await fs.lstat(temporary, { bigint: true });
     if (current.isSymbolicLink() || !current.isFile() || !sameFile(current, identity)) throw securityError();
-    try { await fs.lstat(finalPath); throw securityError(); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
     signal?.throwIfAborted();
-    await fs.rename(temporary, finalPath);
+    // A hard link creates the final name only if it is absent. A separate
+    // existence check followed by rename can overwrite a competing record.
+    // Both names share the already restricted file until our temporary link is
+    // removed; filesystems without hard-link support fail closed.
+    await linkFile(temporary, finalPath);
     published = true;
+    await fs.unlink(temporary);
+    const finalStat = await fs.lstat(finalPath, { bigint: true });
+    if (finalStat.isSymbolicLink() || !finalStat.isFile() || !sameFile(finalStat, identity)) throw securityError();
     signal?.throwIfAborted();
     return finalPath;
   } catch {
-    if (published) await removeOwnedDiscovery(root, record);
+    if (published) await removeOwnedDiscovery(root, record, identity);
     throw securityError();
   } finally {
     await handle?.close().catch(() => {});
     try {
       await assertSafeDirectory(root);
-      const stat = await fs.lstat(temporary);
+      const stat = await fs.lstat(temporary, { bigint: true });
       if (!stat.isSymbolicLink() && stat.isFile() && identity && sameFile(stat, identity)) await fs.unlink(temporary);
     } catch { /* Do not follow/erase a replacement path. */ }
   }
 }
 
-export async function removeOwnedDiscovery(root, record) {
-  // Never remove the directory, another instance, a replaced record, or a symlink.
+export async function removeOwnedDiscovery(root, record, expectedIdentity) {
+  // Do not intentionally remove another instance, a detected replacement, or a
+  // symlink. These checks and unlink are not atomic against concurrent changes.
   try {
     await assertSafeDirectory(root);
     const target = path.join(root, `${record.instanceId}.json`);
-    const stat = await fs.lstat(target);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16_384) return;
+    const stat = await fs.lstat(target, { bigint: true });
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16_384n) return;
+    if (expectedIdentity && !sameFile(stat, expectedIdentity)) return;
     const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     let value;
     let identity;
-    try { identity = await handle.stat(); value = JSON.parse(await handle.readFile('utf8')); }
+    try { identity = await handle.stat({ bigint: true }); value = JSON.parse(await handle.readFile('utf8')); }
     finally { await handle.close(); }
     if (!sameFile(stat, identity) || value.instanceId !== record.instanceId ||
         value.origin !== record.origin || value.token !== record.token) return;
-    const current = await fs.lstat(target);
+    const current = await fs.lstat(target, { bigint: true });
     if (!current.isSymbolicLink() && current.isFile() && sameFile(current, identity)) await fs.unlink(target);
-  } catch { /* Missing, replaced, insecure or unreadable records are never removed. */ }
+  } catch { /* Leave missing, detected replacement or unreadable records alone. */ }
 }

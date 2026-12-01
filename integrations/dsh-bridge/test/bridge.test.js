@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { request } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { apply, deriveProfileId, inject, MAX_BODY_BYTES, name, startBridge, validateRpc } from '../index.js';
-import { restrictPath } from '../file-security.js';
+import { publishDiscovery, restrictPath } from '../file-security.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testBase = path.resolve(here, '..', '.test-tmp');
@@ -78,7 +78,9 @@ after(async () => {
   // Delete only the exact fixture subtree minted by this process.
   assert.equal(path.dirname(path.resolve(suiteDirectory)), testBase);
   assert.match(path.basename(suiteDirectory), /^suite-/);
-  await fs.rm(suiteDirectory, { recursive: true, force: true });
+  const resolved = await fs.realpath(suiteDirectory);
+  assert.equal(path.dirname(resolved), await fs.realpath(testBase));
+  await fs.rm(resolved, { recursive: true, force: true });
 });
 
 test('package exposes an ESM-only Host plugin and matching bundle patch', async () => {
@@ -324,6 +326,56 @@ test('cleanup never deletes a replacement discovery record', async (t) => {
   await fs.writeFile(bridge.recordPath, JSON.stringify(replacement));
   await bridge.dispose();
   assert.deepEqual(JSON.parse(await fs.readFile(bridge.recordPath, 'utf8')), replacement);
+});
+
+test('discovery publication never replaces a record created at the last moment', async () => {
+  const root = await directory();
+  const record = { schemaVersion: 1, instanceId: randomUUID(), origin: 'http://127.0.0.1:12345', token: 'test-token' };
+  const finalPath = path.join(root, `${record.instanceId}.json`);
+  const competingContent = 'competing-record';
+  let attempts = 0;
+  const race = async (temporary, destination) => {
+    assert.equal(destination, finalPath);
+    await fs.writeFile(destination, competingContent, { flag: 'wx' });
+    attempts += 1;
+    await fs.link(temporary, destination);
+  };
+  await assert.rejects(publishDiscovery(root, record, undefined, restrictPath, race), /security check failed/);
+  assert.equal(attempts, 1);
+  assert.equal(await fs.readFile(finalPath, 'utf8'), competingContent);
+  assert.deepEqual(await fs.readdir(root), [path.basename(finalPath)]);
+});
+
+test('failed publication preserves a different file with matching record contents', async () => {
+  const root = await directory();
+  const record = { schemaVersion: 1, instanceId: randomUUID(), origin: 'http://127.0.0.1:12345', token: 'test-token' };
+  const finalPath = path.join(root, `${record.instanceId}.json`);
+  const replaced = async (_temporary, destination) => {
+    await fs.writeFile(destination, JSON.stringify(record), { flag: 'wx' });
+  };
+  await assert.rejects(publishDiscovery(root, record, undefined, restrictPath, replaced), /security check failed/);
+  assert.deepEqual(JSON.parse(await fs.readFile(finalPath, 'utf8')), record);
+  assert.deepEqual(await fs.readdir(root), [path.basename(finalPath)]);
+});
+
+test('publication refuses unsupported hard links and preserves an empty fixture', async () => {
+  const root = await directory();
+  const record = { schemaVersion: 1, instanceId: randomUUID(), origin: 'http://127.0.0.1:12345', token: 'test-token' };
+  const unsupported = async () => { throw Object.assign(new Error('unsupported fixture'), { code: 'ENOTSUP' }); };
+  await assert.rejects(publishDiscovery(root, record, undefined, restrictPath, unsupported), /security check failed/);
+  assert.deepEqual(await fs.readdir(root), []);
+});
+
+test('cancellation after publication removes only the owned record', async () => {
+  const root = await directory();
+  const record = { schemaVersion: 1, instanceId: randomUUID(), origin: 'http://127.0.0.1:12345', token: 'test-token' };
+  const controller = new AbortController();
+  const publishThenCancel = async (temporary, destination) => {
+    await fs.link(temporary, destination);
+    controller.abort();
+  };
+  await assert.rejects(publishDiscovery(root, record, controller.signal, restrictPath, publishThenCancel), /security check failed/);
+  assert.deepEqual(await fs.readdir(root), []);
 });
 
 test('symlink/junction directory roots are rejected without following or publishing', async () => {
