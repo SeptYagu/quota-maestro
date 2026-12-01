@@ -55,6 +55,14 @@ impl Storage<'_> {
             Self::Unchecked(file) => file,
         }
     }
+
+    fn validate(&self) -> Result<(), LogError> {
+        match self {
+            Self::Relative(file) => file.validate().map_err(|_| LogError::Changed),
+            #[cfg(test)]
+            Self::Unchecked(_) => Ok(()),
+        }
+    }
 }
 
 fn read_bounded(file: &mut File) -> Result<Vec<u8>, LogError> {
@@ -141,6 +149,7 @@ impl<'a> JournalLog<'a> {
         if !first.belongs_to(user) || first.phase() != Phase::Discovered || first.sequence() != 1 {
             return Err(LogError::Invalid);
         }
+        file.validate()?;
         if !read_bounded(file.file_mut())?.is_empty() {
             return Err(LogError::Invalid);
         }
@@ -150,6 +159,7 @@ impl<'a> JournalLog<'a> {
         inner.seek(SeekFrom::Start(0)).map_err(|_| LogError::Io)?;
         inner.write_all(&bytes).map_err(|_| LogError::Io)?;
         inner.sync_all().map_err(|_| LogError::Io)?;
+        file.validate()?;
         Ok(Self {
             file,
             user,
@@ -169,8 +179,10 @@ impl<'a> JournalLog<'a> {
     }
 
     fn recover_storage(mut file: Storage<'a>, user: &'a UserContext) -> Result<Self, LogError> {
+        file.validate()?;
         let expected = read_bounded(file.file_mut())?;
         let current = decode(&expected, user)?;
+        file.validate()?;
         Ok(Self {
             file,
             user,
@@ -194,6 +206,8 @@ impl<'a> JournalLog<'a> {
         Self::recover_storage(Storage::Unchecked(file), user)
     }
 
+    /// Returns the last successfully written or recovered record in memory.
+    /// It does not revalidate the file, an external barrier, or replay evidence.
     pub fn current(&self) -> Result<&Journal, LogError> {
         if self.poisoned {
             Err(LogError::Poisoned)
@@ -206,8 +220,12 @@ impl<'a> JournalLog<'a> {
         if self.poisoned {
             return Err(LogError::Poisoned);
         }
+        if self.file.validate().is_err() {
+            self.poisoned = true;
+            return Err(LogError::Changed);
+        }
         match read_bounded(self.file.file_mut()) {
-            Ok(bytes) if bytes == self.expected => Ok(()),
+            Ok(bytes) if bytes == self.expected && self.file.validate().is_ok() => Ok(()),
             Ok(_) => {
                 self.poisoned = true;
                 Err(LogError::Changed)
@@ -239,6 +257,10 @@ impl<'a> JournalLog<'a> {
         if result.is_err() {
             self.poisoned = true;
             return Err(LogError::Io);
+        }
+        if self.file.validate().is_err() {
+            self.poisoned = true;
+            return Err(LogError::Changed);
         }
         self.expected.extend_from_slice(&bytes);
         self.current = next;
@@ -272,6 +294,10 @@ impl DurableWriteMarker for JournalLog<'_> {
                 if self.file.file_mut().sync_all().is_err() {
                     self.poisoned = true;
                     return Err(LogError::Io);
+                }
+                if self.file.validate().is_err() {
+                    self.poisoned = true;
+                    return Err(LogError::Changed);
                 }
                 Ok(())
             }
@@ -350,6 +376,36 @@ mod tests {
         let recovered = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
         assert_eq!(recovered.current().unwrap().phase(), Phase::Staged);
         drop(recovered);
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn added_hardlink_poisoning_prevents_further_transitions_when_supported() {
+        use crate::leaf_guard::acquire_leaf_directory;
+        let root =
+            std::env::temp_dir().join(format!("quota-journal-link-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("quota-maestro-migration.journal");
+        let alias = root.join("alias");
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let user = UserContext::for_test([12; 32]);
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let mut log =
+            JournalLog::initialize(parent.create_journal().unwrap(), &user, first).unwrap();
+        if fs::hard_link(&path, &alias).is_ok() {
+            assert_eq!(log.advance(Phase::Staged), Err(LogError::Changed));
+            assert_eq!(log.current(), Err(LogError::Poisoned));
+            drop(log);
+            fs::remove_file(&alias).unwrap();
+            let recovered = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+            assert_eq!(recovered.current().unwrap().phase(), Phase::Discovered);
+            drop(recovered);
+        } else {
+            drop(log);
+        }
         drop(parent);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();

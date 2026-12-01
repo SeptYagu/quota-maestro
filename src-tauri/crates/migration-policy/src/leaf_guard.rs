@@ -25,6 +25,19 @@ impl RelativeJournalFile<'_> {
     pub(crate) fn was_created(&self) -> bool {
         self.created
     }
+
+    #[cfg(windows)]
+    pub(crate) fn validate(&self) -> Result<(), LeafError> {
+        use std::os::windows::io::AsRawHandle;
+        windows_impl::check_journal_handle(windows::Win32::Foundation::HANDLE(
+            self.file.as_raw_handle(),
+        ))
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn validate(&self) -> Result<(), LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,11 +272,23 @@ mod windows_impl {
             return Err(LeafError::OpenFailed);
         }
         let owned = DirectoryHandle(handle);
-        if unsafe { GetFileType(owned.0) } != FILE_TYPE_DISK {
+        check_journal_handle(owned.0)?;
+        let raw = owned.0 .0;
+        std::mem::forget(owned);
+        let file = unsafe { std::fs::File::from_raw_handle(raw.cast()) };
+        Ok(RelativeJournalFile {
+            file,
+            created,
+            _parent: PhantomData,
+        })
+    }
+
+    pub(super) fn check_journal_handle(handle: HANDLE) -> Result<(), LeafError> {
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
             return Err(LeafError::NotRegularFile);
         }
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(owned.0, &mut info) }
+        unsafe { GetFileInformationByHandle(handle, &mut info) }
             .map_err(|_| LeafError::OpenFailed)?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(LeafError::ReparsePoint);
@@ -274,14 +299,7 @@ mod windows_impl {
         if info.nNumberOfLinks != 1 {
             return Err(LeafError::MultipleLinks);
         }
-        let raw = owned.0 .0;
-        std::mem::forget(owned);
-        let file = unsafe { std::fs::File::from_raw_handle(raw.cast()) };
-        Ok(RelativeJournalFile {
-            file,
-            created,
-            _parent: PhantomData,
-        })
+        Ok(())
     }
 
     pub fn volume_anchor(drive: char) -> Result<VolumeAnchor, LeafError> {
