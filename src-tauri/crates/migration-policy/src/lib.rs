@@ -10,6 +10,8 @@ pub enum Record {
     /// Absence is usable only when a complete search proves no prior record.
     Absent,
     LegacyAuthoritative,
+    /// A validated staged or prepared transaction has not published a new root.
+    PreCommit,
     /// A complete, durable transaction proves that writes were never opened.
     NewCommittedBeforeWrite,
     /// The durable write-possible marker exists, or writing has occurred.
@@ -21,10 +23,17 @@ pub enum Record {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Evidence {
     pub record: Record,
+    /// The active user identity was obtained from a trusted token.
+    pub user_identity_verified: bool,
+    /// A present transaction is bound to the same verified user.
+    pub record_matches_user: bool,
     pub record_absence_proven: bool,
     pub roots_checked: bool,
     pub old_root_exists: bool,
     pub new_root_exists: bool,
+    pub staging_exists: bool,
+    /// A pre-commit staging directory belongs to this transaction and user.
+    pub staging_owned: bool,
     /// The old-root baseline remains intact after a switch, when applicable.
     pub old_root_unchanged_since_switch: bool,
     /// An actually held, validated barrier covers all relevant old writers.
@@ -41,6 +50,8 @@ pub enum Decision {
     ContinueLegacy,
     InitializeFresh,
     StageFromLegacy,
+    /// Resume or discard only the verified, transaction-owned staging area.
+    RecoverPreCommit,
     /// Recover a committed transaction before opening the new-root write gate.
     RecoverBeforeWrite,
     ResumeNew,
@@ -51,24 +62,43 @@ pub fn decide(evidence: Evidence) -> Decision {
     use Decision::*;
     use Record::*;
 
-    if !evidence.roots_checked || evidence.record == Uncertain {
+    if !evidence.user_identity_verified
+        || !evidence.roots_checked
+        || evidence.record == Uncertain
+        || (evidence.record != Absent && !evidence.record_matches_user)
+    {
         return Stop;
     }
 
     match evidence.record {
         Absent if !evidence.record_absence_proven => Stop,
+        Absent if evidence.staging_exists => Stop,
         Absent if evidence.new_root_exists => Stop,
         Absent if evidence.old_root_exists && evidence.migration_barrier_held => StageFromLegacy,
         Absent if evidence.old_root_exists && evidence.legacy_writing_safe => PrepareLegacyFallback,
         Absent if !evidence.old_root_exists && evidence.migration_barrier_held => InitializeFresh,
         Absent => Stop,
-        LegacyAuthoritative if !evidence.old_root_exists || evidence.new_root_exists => Stop,
+        LegacyAuthoritative
+            if !evidence.old_root_exists || evidence.new_root_exists || evidence.staging_exists =>
+        {
+            Stop
+        }
         LegacyAuthoritative if evidence.migration_barrier_held => StageFromLegacy,
         LegacyAuthoritative if evidence.legacy_writing_safe => ContinueLegacy,
         LegacyAuthoritative => Stop,
+        PreCommit
+            if evidence.old_root_exists
+                && !evidence.new_root_exists
+                && evidence.staging_exists
+                && evidence.staging_owned
+                && evidence.migration_barrier_held =>
+        {
+            RecoverPreCommit
+        }
         NewCommittedBeforeWrite
             if evidence.old_root_exists
                 && evidence.new_root_exists
+                && !evidence.staging_exists
                 && evidence.old_root_unchanged_since_switch
                 && evidence.migration_barrier_held =>
         {
@@ -77,12 +107,13 @@ pub fn decide(evidence: Evidence) -> Decision {
         NewMayBeWritten
             if evidence.old_root_exists
                 && evidence.new_root_exists
+                && !evidence.staging_exists
                 && evidence.old_root_unchanged_since_switch
                 && evidence.migration_barrier_held =>
         {
             ResumeNew
         }
-        NewCommittedBeforeWrite | NewMayBeWritten | Uncertain => Stop,
+        PreCommit | NewCommittedBeforeWrite | NewMayBeWritten | Uncertain => Stop,
     }
 }
 
@@ -93,10 +124,14 @@ mod tests {
     fn clean() -> Evidence {
         Evidence {
             record: Record::Absent,
+            user_identity_verified: true,
+            record_matches_user: true,
             record_absence_proven: true,
             roots_checked: true,
             old_root_exists: false,
             new_root_exists: false,
+            staging_exists: false,
+            staging_owned: false,
             old_root_unchanged_since_switch: true,
             migration_barrier_held: true,
             legacy_writing_safe: false,
@@ -115,6 +150,13 @@ mod tests {
         );
         assert_eq!(
             decide(Evidence {
+                user_identity_verified: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
                 record_absence_proven: false,
                 ..base
             }),
@@ -123,6 +165,13 @@ mod tests {
         assert_eq!(
             decide(Evidence {
                 new_root_exists: true,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                staging_exists: true,
                 ..base
             }),
             Decision::Stop
@@ -168,6 +217,14 @@ mod tests {
             decide(Evidence {
                 record: Record::LegacyAuthoritative,
                 new_root_exists: true,
+                ..safe
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                record: Record::LegacyAuthoritative,
+                record_matches_user: false,
                 ..safe
             }),
             Decision::Stop
@@ -229,6 +286,53 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_staging_requires_owned_directory_and_barrier() {
+        let base = Evidence {
+            record: Record::PreCommit,
+            old_root_exists: true,
+            staging_exists: true,
+            staging_owned: true,
+            ..clean()
+        };
+        assert_eq!(decide(base), Decision::RecoverPreCommit);
+        assert_eq!(
+            decide(Evidence {
+                staging_owned: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                staging_exists: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                new_root_exists: true,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                migration_barrier_held: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+        assert_eq!(
+            decide(Evidence {
+                record_matches_user: false,
+                ..base
+            }),
+            Decision::Stop
+        );
+    }
+
+    #[test]
     fn every_combination_after_possible_new_writes_preserves_new_authority() {
         for roots_checked in [false, true] {
             for old_root_exists in [false, true] {
@@ -237,10 +341,14 @@ mod tests {
                         for legacy_writing_safe in [false, true] {
                             let evidence = Evidence {
                                 record: Record::NewMayBeWritten,
+                                user_identity_verified: true,
+                                record_matches_user: true,
                                 record_absence_proven: true,
                                 roots_checked,
                                 old_root_exists,
                                 new_root_exists,
+                                staging_exists: false,
+                                staging_owned: false,
                                 old_root_unchanged_since_switch: true,
                                 migration_barrier_held,
                                 legacy_writing_safe,
