@@ -18,6 +18,7 @@ mod presentation;
 mod display;
 mod polling;
 mod monitor;
+mod startup_instance;
 mod tray;
 mod update_channel;
 mod webview_recovery;
@@ -154,6 +155,9 @@ pub fn run() {
         // Do not move data access above the single-instance plugin.
         .plugin(tauri::plugin::Builder::<tauri::Wry>::new("prepare-user-state")
             .setup(|app, _api| {
+                if startup_instance::verify_local_instance_window(&app.config().identifier).is_err() {
+                    abort_instance_startup();
+                }
                 let (state, settings) = prepare_user_state();
                 app.manage(state);
                 app.manage(StartupSettings(settings));
@@ -430,6 +434,21 @@ pub fn run() {
                 }
             }
         });
+}
+
+fn abort_instance_startup() -> ! {
+    eprintln!("Single-instance startup could not be verified; settings were not loaded.");
+    #[cfg(windows)]
+    unsafe {
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+        let _ = MessageBoxW(
+            None,
+            w!("The app could not verify that it is the only main instance. Close other copies and try again. If the problem continues, restart Windows or seek help before changing your data.\n\n无法确认本程序是唯一的主程序实例。请关闭其他副本后重试；如果问题仍然存在，请重启 Windows 或寻求帮助后再修改数据。"),
+            w!("QuotaMaestro startup / 启动"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    std::process::exit(1);
 }
 
 fn abort_settings_startup(error: &str, directory: &std::path::Path) -> ! {
