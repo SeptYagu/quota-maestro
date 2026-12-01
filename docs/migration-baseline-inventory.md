@@ -74,6 +74,8 @@
 
 [目录清点原型](../src-tauri/crates/migration-policy/src/directory_inventory.rs)在持有的目录句柄下分页枚举并递归记录相对组件、文件 / 目录类型、大小和属性，保留未知名称和空目录；限制条目、深度和内存规模，遇到重解析点、目录备用数据流、扩展属性、不可读取或不支持的元数据时停止。Windows 的 [目录查询文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile)明确并发修改可能影响枚举结果。清点不读取文件内容、不验证文件身份或 ACL；相同大小的内容改变也可能得到相同清点。它未连接暂存发布流程，不能替代旧写入者屏障、逐文件完整校验和恢复验证。托管运行器结果以工作流日志为准。
 
+2026-12-01 [目录清点诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46650657997)：x64 和 ARM64 一次性运行器均记录了合成未知文件及空目录，并实际创建目录备用数据流和目录符号链接，确认清点拒绝这两类对象且保留数据流。提交 `5c9b5d7` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46650647279)通过；结果不能证明真实用户目录完整性、ACL 或并发安全。
+
 事务原型现区分 `fresh` 与 `legacy` 来源：全新安装只有在持续证明旧根不存在且屏障有效时才能恢复或进入写入门；旧根后来出现时停止。新日志模式为版本 2，无法确认来源的版本 1 记录被拒绝，不能猜测其数据权威。此原型不执行持久化，来源证据、持续屏障和实际启动接入仍未实现。
 
 [用户上下文原型](../src-tauri/crates/migration-policy/src/user_context.rs)只读取 Windows 进程令牌 SID 和该令牌对应的已知文件夹，身份仅以域隔离的哈希提供，不记录 SID 或路径。本机子进程测试改变 `LOCALAPPDATA` 后结果保持一致。当前会拒绝线程模拟；进程令牌只能识别运行该进程的账号，不能单独证明它是预期的交互式用户，也不验证目录 ACL、重解析点或其他用户会话。该原型未接入应用。
