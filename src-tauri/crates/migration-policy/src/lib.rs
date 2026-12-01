@@ -1,13 +1,14 @@
 //! Pure, conservative decisions for a future per-user migration gate.
 //!
-//! This crate performs no file operations, acquires no locks, and does not
-//! itself authorize a write. Callers must establish and continuously hold the
-//! evidenced barriers, persist transitions in the documented order, and stop
-//! if any evidence changes. It is not connected to production startup.
+//! This crate does not acquire a complete writer barrier or authorize data
+//! migration. Callers must establish and continuously hold the evidenced
+//! barriers, validate file handles and storage, and stop if evidence changes.
+//! It is not connected to production startup.
 
 pub mod bounded_user_check;
 pub mod gate;
 pub mod journal;
+pub mod journal_log;
 pub mod leaf_guard;
 pub mod user_context;
 

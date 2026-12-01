@@ -1,0 +1,479 @@
+//! Append-only, user-bound transaction journal on a caller-supplied file.
+//!
+//! This is not a production migration gate. The caller must establish file
+//! identity, exclusive access, directory and user trust, storage durability,
+//! anti-rollback evidence and the old-writer barrier. A successful file flush
+//! alone does not establish durable directory creation or survive every power
+//! failure. A complete older prefix can be replayed without detection.
+
+use crate::{
+    gate::DurableWriteMarker,
+    journal::{Journal, Phase},
+    user_context::UserContext,
+};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+};
+
+const MAGIC: &[u8; 8] = b"QMJRNL01";
+const MAX_RECORD: usize = 4096;
+const MAX_RECORDS: usize = 7;
+const MAX_LOG: usize = MAGIC.len() + MAX_RECORDS * (4 + MAX_RECORD);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogError {
+    Io,
+    Invalid,
+    Changed,
+    Poisoned,
+    InvalidTransition,
+}
+
+/// The supplied file must be a trusted, exclusively held, seekable regular
+/// file opened for reading and writing. Those properties cannot be inferred
+/// from this type and must remain true for the entire transaction.
+pub struct JournalLog<'a> {
+    file: File,
+    user: &'a UserContext,
+    current: Journal,
+    expected: Vec<u8>,
+    poisoned: bool,
+}
+
+fn read_bounded(file: &mut File) -> Result<Vec<u8>, LogError> {
+    let metadata = file.metadata().map_err(|_| LogError::Io)?;
+    if !metadata.is_file() || metadata.len() > MAX_LOG as u64 {
+        return Err(LogError::Invalid);
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| LogError::Io)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_LOG + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| LogError::Io)?;
+    if bytes.len() > MAX_LOG {
+        return Err(LogError::Invalid);
+    }
+    Ok(bytes)
+}
+
+fn frame(journal: &Journal) -> Result<Vec<u8>, LogError> {
+    let bytes = journal.encode().map_err(|_| LogError::Invalid)?;
+    if bytes.is_empty() || bytes.len() > MAX_RECORD {
+        return Err(LogError::Invalid);
+    }
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&bytes);
+    Ok(frame)
+}
+
+fn decode(bytes: &[u8], user: &UserContext) -> Result<Journal, LogError> {
+    if !bytes.starts_with(MAGIC) || bytes.len() > MAX_LOG {
+        return Err(LogError::Invalid);
+    }
+    let mut offset = MAGIC.len();
+    let mut count = 0;
+    let mut previous: Option<Journal> = None;
+    while offset < bytes.len() {
+        let length_end = offset.checked_add(4).ok_or(LogError::Invalid)?;
+        let length_bytes: [u8; 4] = bytes
+            .get(offset..length_end)
+            .ok_or(LogError::Invalid)?
+            .try_into()
+            .map_err(|_| LogError::Invalid)?;
+        let length = u32::from_le_bytes(length_bytes) as usize;
+        if length == 0 || length > MAX_RECORD || count == MAX_RECORDS {
+            return Err(LogError::Invalid);
+        }
+        let end = length_end.checked_add(length).ok_or(LogError::Invalid)?;
+        let record =
+            Journal::decode_for_user(bytes.get(length_end..end).ok_or(LogError::Invalid)?, user)
+                .map_err(|_| LogError::Invalid)?;
+        match &previous {
+            None if record.phase() == Phase::Discovered && record.sequence() == 1 => {}
+            Some(prior) if prior.advance(record.phase()).ok().as_ref() == Some(&record) => {}
+            _ => return Err(LogError::Invalid),
+        }
+        previous = Some(record);
+        count += 1;
+        offset = end;
+    }
+    previous.ok_or(LogError::Invalid)
+}
+
+impl<'a> JournalLog<'a> {
+    /// Initialize only an empty file already created exclusively by the caller.
+    /// A failed operation leaves the file untouched or partially written; its
+    /// state is uncertain and it must not be silently reinitialized.
+    pub fn initialize(
+        mut file: File,
+        user: &'a UserContext,
+        first: Journal,
+    ) -> Result<Self, LogError> {
+        if !first.belongs_to(user) || first.phase() != Phase::Discovered || first.sequence() != 1 {
+            return Err(LogError::Invalid);
+        }
+        if !read_bounded(&mut file)?.is_empty() {
+            return Err(LogError::Invalid);
+        }
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&frame(&first)?);
+        file.seek(SeekFrom::Start(0)).map_err(|_| LogError::Io)?;
+        file.write_all(&bytes).map_err(|_| LogError::Io)?;
+        file.sync_all().map_err(|_| LogError::Io)?;
+        Ok(Self {
+            file,
+            user,
+            current: first,
+            expected: bytes,
+            poisoned: false,
+        })
+    }
+
+    /// Recover only a complete, ordered journal; empty, partial, unsupported,
+    /// corrupt and wrong-user records are all uncertain and rejected.
+    pub fn recover(mut file: File, user: &'a UserContext) -> Result<Self, LogError> {
+        let expected = read_bounded(&mut file)?;
+        let current = decode(&expected, user)?;
+        Ok(Self {
+            file,
+            user,
+            current,
+            expected,
+            poisoned: false,
+        })
+    }
+
+    pub fn current(&self) -> Result<&Journal, LogError> {
+        if self.poisoned {
+            Err(LogError::Poisoned)
+        } else {
+            Ok(&self.current)
+        }
+    }
+
+    fn check_unchanged(&mut self) -> Result<(), LogError> {
+        if self.poisoned {
+            return Err(LogError::Poisoned);
+        }
+        match read_bounded(&mut self.file) {
+            Ok(bytes) if bytes == self.expected => Ok(()),
+            Ok(_) => {
+                self.poisoned = true;
+                Err(LogError::Changed)
+            }
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Append and flush one legal transition. Any I/O error poisons this
+    /// handle because a partial or complete record may already be on disk.
+    pub fn advance(&mut self, phase: Phase) -> Result<&Journal, LogError> {
+        if self.poisoned {
+            return Err(LogError::Poisoned);
+        }
+        let next = self
+            .current
+            .advance(phase)
+            .map_err(|_| LogError::InvalidTransition)?;
+        let bytes = frame(&next)?;
+        self.check_unchanged()?;
+        let result = self
+            .file
+            .seek(SeekFrom::End(0))
+            .and_then(|_| self.file.write_all(&bytes))
+            .and_then(|_| self.file.sync_all());
+        if result.is_err() {
+            self.poisoned = true;
+            return Err(LogError::Io);
+        }
+        self.expected.extend_from_slice(&bytes);
+        self.current = next;
+        Ok(&self.current)
+    }
+}
+
+impl DurableWriteMarker for JournalLog<'_> {
+    type Error = LogError;
+
+    fn persist_may_write_and_flush(
+        &mut self,
+        transaction_id: [u8; 16],
+        user_binding: [u8; 32],
+    ) -> Result<(), LogError> {
+        if self.poisoned {
+            return Err(LogError::Poisoned);
+        }
+        if transaction_id != self.current.transaction_id()
+            || user_binding != self.user.user_binding()
+        {
+            return Err(LogError::Invalid);
+        }
+        match self.current.phase() {
+            Phase::Committed => {
+                self.advance(Phase::WritePossible)?;
+                Ok(())
+            }
+            Phase::WritePossible | Phase::Verified => {
+                self.check_unchanged()?;
+                if self.file.sync_all().is_err() {
+                    self.poisoned = true;
+                    return Err(LogError::Io);
+                }
+                Ok(())
+            }
+            _ => Err(LogError::InvalidTransition),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gate::{prepare_write_gate, BarrierEvidence, GateError},
+        journal::Origin,
+        Evidence, Record,
+    };
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> (Self, File) {
+            let path =
+                std::env::temp_dir().join(format!("quota-journal-{}.bin", uuid::Uuid::new_v4()));
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            (Self(path), file)
+        }
+        fn open(&self) -> File {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0)
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    struct TestBarrier([u8; 32]);
+
+    impl BarrierEvidence for TestBarrier {
+        fn is_held(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn old_baseline_unchanged(&self) -> bool {
+            true
+        }
+        fn current_user_matches(&self, binding: [u8; 32]) -> bool {
+            binding == self.0
+        }
+    }
+
+    fn committed_evidence(journal: &Journal) -> Evidence {
+        Evidence {
+            record: Record::NewCommittedBeforeWrite,
+            origin: Some(Origin::Fresh),
+            transaction_id: Some(journal.transaction_id()),
+            user_identity_verified: true,
+            record_matches_user: true,
+            record_absence_proven: false,
+            roots_checked: true,
+            old_root_exists: false,
+            new_root_exists: true,
+            staging_exists: false,
+            staging_owned: false,
+            old_root_unchanged_since_switch: true,
+            migration_barrier_held: true,
+            migration_barrier_generation: 1,
+            legacy_writing_safe: false,
+        }
+    }
+
+    #[test]
+    fn write_gate_uses_flushed_file_marker_and_rejects_a_failed_marker_write() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([6; 32]);
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let mut log = JournalLog::initialize(file, &user, first).unwrap();
+        for phase in [Phase::Staged, Phase::Prepared, Phase::Committed] {
+            log.advance(phase).unwrap();
+        }
+        let committed = log.current().unwrap().clone();
+        let evidence = committed_evidence(&committed);
+        let barrier = TestBarrier(user.user_binding());
+        let gate =
+            prepare_write_gate(evidence, true, &committed, &user, &mut log, &barrier).unwrap();
+        assert!(gate.valid_for(log.current().unwrap(), &user));
+        drop(log);
+        let recovered = JournalLog::recover(fixture.open(), &user).unwrap();
+        assert_eq!(recovered.current().unwrap().phase(), Phase::WritePossible);
+        drop(recovered);
+
+        let (other_fixture, file) = Fixture::new();
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let mut log = JournalLog::initialize(file, &user, first).unwrap();
+        for phase in [Phase::Staged, Phase::Prepared, Phase::Committed] {
+            log.advance(phase).unwrap();
+        }
+        let committed = log.current().unwrap().clone();
+        let evidence = committed_evidence(&committed);
+        drop(log);
+        let mut readonly =
+            JournalLog::recover(File::open(&other_fixture.0).unwrap(), &user).unwrap();
+        assert!(matches!(
+            prepare_write_gate(evidence, true, &committed, &user, &mut readonly, &barrier),
+            Err(GateError::MarkerUncertain(LogError::Io))
+        ));
+        assert_eq!(readonly.current(), Err(LogError::Poisoned));
+    }
+
+    #[test]
+    fn flushed_marker_is_recovered_and_idempotent_for_the_same_transaction() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([7; 32]);
+        let first = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let transaction = first.transaction_id();
+        let mut log = JournalLog::initialize(file, &user, first).unwrap();
+        for phase in [
+            Phase::LegacyAuthoritative,
+            Phase::Staged,
+            Phase::Prepared,
+            Phase::Committed,
+        ] {
+            log.advance(phase).unwrap();
+        }
+        assert_eq!(
+            log.persist_may_write_and_flush([4; 16], user.user_binding()),
+            Err(LogError::Invalid)
+        );
+        assert_eq!(
+            log.persist_may_write_and_flush(transaction, [8; 32]),
+            Err(LogError::Invalid)
+        );
+        log.persist_may_write_and_flush(transaction, user.user_binding())
+            .unwrap();
+        let after_marker = fs::read(&fixture.0).unwrap();
+        log.persist_may_write_and_flush(transaction, user.user_binding())
+            .unwrap();
+        assert_eq!(fs::read(&fixture.0).unwrap(), after_marker);
+        assert_eq!(log.current().unwrap().phase(), Phase::WritePossible);
+        drop(log);
+        let mut recovered = JournalLog::recover(fixture.open(), &user).unwrap();
+        assert_eq!(recovered.current().unwrap().phase(), Phase::WritePossible);
+        recovered.advance(Phase::Verified).unwrap();
+        drop(recovered);
+        let recovered = JournalLog::recover(fixture.open(), &user).unwrap();
+        assert_eq!(recovered.current().unwrap().phase(), Phase::Verified);
+    }
+
+    #[test]
+    fn truncated_tail_and_corruption_are_refused_but_valid_prefix_can_be_replayed() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([1; 32]);
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let mut log = JournalLog::initialize(file, &user, first).unwrap();
+        for phase in [Phase::Staged, Phase::Prepared, Phase::Committed] {
+            log.advance(phase).unwrap();
+        }
+        let prefix = fs::read(&fixture.0).unwrap();
+        log.advance(Phase::WritePossible).unwrap();
+        let complete = fs::read(&fixture.0).unwrap();
+        drop(log);
+        for tail in [
+            1,
+            2,
+            3,
+            4,
+            5,
+            (complete.len() - prefix.len()) / 2,
+            complete.len() - prefix.len() - 1,
+        ] {
+            fs::write(&fixture.0, &complete[..prefix.len() + tail]).unwrap();
+            assert!(
+                JournalLog::recover(fixture.open(), &user).is_err(),
+                "partial tail {tail}"
+            );
+        }
+        let mut corrupted = complete.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        fs::write(&fixture.0, corrupted).unwrap();
+        assert!(JournalLog::recover(fixture.open(), &user).is_err());
+        fs::write(&fixture.0, &prefix).unwrap();
+        let replay = JournalLog::recover(fixture.open(), &user).unwrap();
+        assert_eq!(replay.current().unwrap().phase(), Phase::Committed);
+        // A complete earlier prefix is not proof that writes never occurred.
+    }
+
+    #[test]
+    fn wrong_user_reordered_records_and_changed_file_are_refused() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([2; 32]);
+        let other = UserContext::for_test([3; 32]);
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let mut log = JournalLog::initialize(file, &user, first.clone()).unwrap();
+        assert!(JournalLog::recover(fixture.open(), &other).is_err());
+        let changed = first
+            .advance(Phase::Staged)
+            .unwrap()
+            .advance(Phase::Prepared)
+            .unwrap();
+        let mut bytes = fs::read(&fixture.0).unwrap();
+        bytes.extend_from_slice(&frame(&changed).unwrap());
+        fs::write(&fixture.0, &bytes).unwrap();
+        assert!(JournalLog::recover(fixture.open(), &user).is_err());
+        assert_eq!(log.advance(Phase::Staged), Err(LogError::Changed));
+        assert_eq!(log.current(), Err(LogError::Poisoned));
+        drop(log);
+        let alien = Journal::new_for_user(&user, Origin::Fresh)
+            .unwrap()
+            .advance(Phase::Staged)
+            .unwrap();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&frame(&first).unwrap());
+        bytes.extend_from_slice(&frame(&alien).unwrap());
+        fs::write(&fixture.0, bytes).unwrap();
+        assert!(JournalLog::recover(fixture.open(), &user).is_err());
+    }
+
+    #[test]
+    fn failed_write_poisoning_never_claims_the_transition() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([9; 32]);
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        drop(JournalLog::initialize(file, &user, first).unwrap());
+        let before = fs::read(&fixture.0).unwrap();
+        let mut readonly = JournalLog::recover(File::open(&fixture.0).unwrap(), &user).unwrap();
+        assert_eq!(readonly.advance(Phase::Staged), Err(LogError::Io));
+        assert_eq!(readonly.current(), Err(LogError::Poisoned));
+        assert_eq!(fs::read(&fixture.0).unwrap(), before);
+    }
+
+    #[test]
+    fn existing_empty_or_unrelated_files_are_never_reinitialized_by_recovery() {
+        let (fixture, file) = Fixture::new();
+        let user = UserContext::for_test([5; 32]);
+        assert!(JournalLog::recover(file, &user).is_err());
+        fs::write(&fixture.0, b"unrelated user data").unwrap();
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        assert!(JournalLog::initialize(fixture.open(), &user, first).is_err());
+        assert_eq!(fs::read(&fixture.0).unwrap(), b"unrelated user data");
+    }
+}
