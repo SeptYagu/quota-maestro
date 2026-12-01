@@ -66,6 +66,20 @@ try {
     $parsed = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
     if ($parsed.fiveHour.usedPercent -ne 23) { throw 'Historical helper did not write the synthetic observation.' }
     Write-Output "PASS: signed v1.11.3 $Arch helper wrote synthetic data while app mutex was held; ZIP SHA-256 $archiveHash"
+    # A lock on one old data file cannot protect every file in the old root.
+    $guard = Join-Path $oldRoot 'claude-guard.json'
+    '{"enabled":true,"fiveHourThresholdPercent":90,"weeklyThresholdPercent":0,"locale":"en"}' |
+        Set-Content -LiteralPath $guard -Encoding utf8NoBOM
+    $lockedFile = [IO.File]::Open($snapshot, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        '{}' | & $helper hook prompt | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Historical hook failed.' }
+        $guardState = Join-Path $oldRoot 'claude-guard-state.json'
+        if (-not (Test-Path -LiteralPath $guardState -PathType Leaf)) {
+            throw 'Historical hook did not write a separate file while the snapshot was locked.'
+        }
+        Write-Output "PASS: signed v1.11.3 $Arch hook wrote a separate old-root file while the snapshot file was locked"
+    } finally { $lockedFile.Dispose() }
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()

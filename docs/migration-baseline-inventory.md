@@ -43,3 +43,5 @@
 [只读 MSI 归属原型](../scripts/Find-LegacyMsiOwner.ps1)通过旧 UpgradeCode 列举当前可见的相关产品，读取已注册的 MSI 缓存并将程序组件路径与给定文件精确比对。未匹配返回 `Unknown`，无法读取或有多个归属时报错；它不会把未知文件当作便携版，也不修改安装记录。该原型尚未接入应用，跨用户、跨架构、损坏缓存、修复和卸载行为仍需验证。
 
 [原生 MSI 归属组件](../src-tauri/crates/legacy-msi-owner/src/lib.rs)是相同的只读验证原型，暂未接入更新器；没有匹配时返回 `Unknown`。禁止把 `Unknown` 当作 portable。真实已安装 MSI、独立副本、损坏缓存、多个产品及用户上下文仍须按矩阵分别验证。
+
+2026-12-01 [原生归属组件实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46600833242)：在 x64 与 ARM64 一次性运行器中，真实签名 `v1.11.3` MSI 安装到自定义路径后，原生组件均识别 MSI 归属，并对复制到另一位置的可执行文件返回 `Unknown`。这不证明跨用户、损坏缓存、多产品、旧客户端首次跳版或后续修复 / 卸载行为。
