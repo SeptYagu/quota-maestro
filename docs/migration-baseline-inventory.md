@@ -70,6 +70,8 @@
 
 [单文件暂存原型](../src-tauri/crates/migration-policy/src/stage_file.rs)从持有的目录句柄相对打开源文件并以新建方式打开目标，限制文件大小，复制默认数据流、刷盘后重新读取源与目标核对长度和 SHA-256；失败时保留暂存文件，同一暂存句柄不再重试。它拒绝文件重解析点、多硬链接、备用数据流、扩展属性及若干特殊文件属性，无法检查时停止，不会静默跳过；Windows 备用数据流及扩展属性见 [Microsoft 文件流说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)和 [扩展属性信息](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_ea_information)。此组件尚不遍历完整目录、不保留权限、时间及全部元数据，也未处理目录上的备用数据流；源和目标之间的并发变更、路径 / ACL、持久化及写入者屏障未证明，不能用于实际迁移或据此声称无损。托管夹具结果以工作流日志为准。
 
+2026-12-01 [单文件暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46648743843)：x64 和 ARM64 一次性运行器均复制并核对合成内容，并实际创建备用数据流，确认带该流的源文件被拒绝且数据流保留。提交 `36f56aa` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46648733036)通过；这些样本不能代替完整元数据、真实用户权限或断电恢复验收。
+
 事务原型现区分 `fresh` 与 `legacy` 来源：全新安装只有在持续证明旧根不存在且屏障有效时才能恢复或进入写入门；旧根后来出现时停止。新日志模式为版本 2，无法确认来源的版本 1 记录被拒绝，不能猜测其数据权威。此原型不执行持久化，来源证据、持续屏障和实际启动接入仍未实现。
 
 [用户上下文原型](../src-tauri/crates/migration-policy/src/user_context.rs)只读取 Windows 进程令牌 SID 和该令牌对应的已知文件夹，身份仅以域隔离的哈希提供，不记录 SID 或路径。本机子进程测试改变 `LOCALAPPDATA` 后结果保持一致。当前会拒绝线程模拟；进程令牌只能识别运行该进程的账号，不能单独证明它是预期的交互式用户，也不验证目录 ACL、重解析点或其他用户会话。该原型未接入应用。
