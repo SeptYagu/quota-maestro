@@ -1,4 +1,4 @@
-//! Experimental fixed-name, user-bound new-authority record.
+//! Experimental fixed-name, user-bound authority record.
 //!
 //! A private, exclusively held file and a file flush are not proof of trusted
 //! ancestry, directory durability, anti-replay, a writer barrier, or a safe
@@ -13,8 +13,23 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 8] = b"QMAUTH01";
+const LEGACY_MAGIC: &[u8; 8] = b"QMLEGA01";
 const BODY: usize = 8 + 16 + 32 + 8 + 16 + 32 + 32;
 const LENGTH: usize = BODY + 32;
+const LEGACY_BODY: usize = 8 + 16 + 32 + 8 + 16 + 1 + 1 + 64;
+const LEGACY_LENGTH: usize = LEGACY_BODY + 32;
+const MAX_LENGTH: usize = if LENGTH > LEGACY_LENGTH {
+    LENGTH
+} else {
+    LEGACY_LENGTH
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LegacyReason {
+    WriterBarrierUnavailable = 1,
+    LegacyCompatibilityRequired = 2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorityError {
@@ -59,7 +74,60 @@ fn encoded(
     Ok(bytes)
 }
 
+fn encoded_legacy(
+    transaction: [u8; 16],
+    user: [u8; 32],
+    root: StageIdentity,
+    version: &str,
+    reason: LegacyReason,
+) -> Result<Vec<u8>, AuthorityError> {
+    if transaction == [0; 16]
+        || user == [0; 32]
+        || root.id == [0; 16]
+        || version.is_empty()
+        || version.len() > 64
+        || semver::Version::parse(version).is_err()
+    {
+        return Err(AuthorityError::Invalid);
+    }
+    let mut bytes = Vec::with_capacity(LEGACY_LENGTH);
+    bytes.extend_from_slice(LEGACY_MAGIC);
+    bytes.extend_from_slice(&transaction);
+    bytes.extend_from_slice(&user);
+    bytes.extend_from_slice(&root.volume.to_le_bytes());
+    bytes.extend_from_slice(&root.id);
+    bytes.push(reason as u8);
+    bytes.push(version.len() as u8);
+    bytes.extend_from_slice(version.as_bytes());
+    bytes.resize(LEGACY_BODY, 0);
+    bytes.extend_from_slice(&Sha256::digest(&bytes));
+    Ok(bytes)
+}
+
 fn validate_record(bytes: &[u8], user: [u8; 32]) -> Result<(), AuthorityError> {
+    if bytes.len() == LEGACY_LENGTH && &bytes[..8] == LEGACY_MAGIC {
+        let version_length = bytes[81] as usize;
+        let version_end = 82 + version_length;
+        let valid_reason = matches!(bytes[80], 1 | 2);
+        if bytes[8..24] == [0; 16]
+            || bytes[24..56] != user
+            || bytes[64..80] == [0; 16]
+            || !valid_reason
+            || version_length == 0
+            || version_length > 64
+            || bytes[version_end..LEGACY_BODY]
+                .iter()
+                .any(|&byte| byte != 0)
+            || std::str::from_utf8(&bytes[82..version_end])
+                .ok()
+                .and_then(|s| semver::Version::parse(s).ok())
+                .is_none()
+            || Sha256::digest(&bytes[..LEGACY_BODY]).as_slice() != &bytes[LEGACY_BODY..]
+        {
+            return Err(AuthorityError::Invalid);
+        }
+        return Ok(());
+    }
     if bytes.len() != LENGTH
         || &bytes[..8] != MAGIC
         || bytes[8..24] == [0; 16]
@@ -75,22 +143,25 @@ fn validate_record(bytes: &[u8], user: [u8; 32]) -> Result<(), AuthorityError> {
 }
 
 fn read_bounded(file: &mut std::fs::File) -> Result<Vec<u8>, AuthorityError> {
-    if file.metadata().map_err(|_| AuthorityError::Io)?.len() > LENGTH as u64 {
+    if file.metadata().map_err(|_| AuthorityError::Io)?.len() > MAX_LENGTH as u64 {
         return Err(AuthorityError::Invalid);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|_| AuthorityError::Io)?;
     let mut bytes = Vec::new();
-    file.take((LENGTH + 1) as u64)
+    file.take((MAX_LENGTH + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| AuthorityError::Io)?;
-    if bytes.len() > LENGTH {
+    if bytes.len() > MAX_LENGTH {
         return Err(AuthorityError::Invalid);
     }
     Ok(bytes)
 }
 
 impl<'a, 'u> AuthorityStore<'a, 'u> {
+    pub(crate) fn belongs_to(&self, user: &UserContext) -> bool {
+        self.user.user_binding() == user.user_binding()
+    }
     /// Use only a newly created file. An empty file left by an earlier failed
     /// attempt is uncertain and must be opened for recovery, not re-created.
     pub fn create(
@@ -173,22 +244,36 @@ impl<'a, 'u> AuthorityStore<'a, 'u> {
         self.check_unchanged()?;
         Ok(self.expected == expected)
     }
-}
 
-impl DurableAuthorityRecord for AuthorityStore<'_, '_> {
-    type Error = AuthorityError;
-    fn persist_new_authority_and_flush(
+    /// Match an exact applicable version and reason. This is not a write gate
+    /// or evidence that concurrent legacy processes are safe.
+    pub fn matches_legacy(
         &mut self,
         transaction: [u8; 16],
-        user: [u8; 32],
-        target: StageIdentity,
-        content: [u8; 32],
-        metadata: [u8; 32],
+        root: StageIdentity,
+        version: &str,
+        reason: LegacyReason,
+    ) -> Result<bool, AuthorityError> {
+        let expected =
+            encoded_legacy(transaction, self.user.user_binding(), root, version, reason)?;
+        self.check_unchanged()?;
+        Ok(self.expected == expected)
+    }
+
+    /// Write an immutable legacy-authority record. Existing new-authority or
+    /// different legacy records are conflicts and are never overwritten.
+    pub fn persist_legacy_authority_and_flush(
+        &mut self,
+        transaction: [u8; 16],
+        root: StageIdentity,
+        version: &str,
+        reason: LegacyReason,
     ) -> Result<(), AuthorityError> {
-        if user != self.user.user_binding() {
-            return Err(AuthorityError::Invalid);
-        }
-        let bytes = encoded(transaction, user, target, content, metadata)?;
+        let bytes = encoded_legacy(transaction, self.user.user_binding(), root, version, reason)?;
+        self.persist_encoded(bytes)
+    }
+
+    fn persist_encoded(&mut self, bytes: Vec<u8>) -> Result<(), AuthorityError> {
         self.check_unchanged()?;
         if !self.expected.is_empty() && self.expected != bytes {
             return Err(AuthorityError::Conflict);
@@ -211,6 +296,24 @@ impl DurableAuthorityRecord for AuthorityStore<'_, '_> {
         }
         self.expected = bytes;
         self.check_unchanged()
+    }
+}
+
+impl DurableAuthorityRecord for AuthorityStore<'_, '_> {
+    type Error = AuthorityError;
+    fn persist_new_authority_and_flush(
+        &mut self,
+        transaction: [u8; 16],
+        user: [u8; 32],
+        target: StageIdentity,
+        content: [u8; 32],
+        metadata: [u8; 32],
+    ) -> Result<(), AuthorityError> {
+        if user != self.user.user_binding() {
+            return Err(AuthorityError::Invalid);
+        }
+        let bytes = encoded(transaction, user, target, content, metadata)?;
+        self.persist_encoded(bytes)
     }
 }
 
@@ -317,6 +420,104 @@ mod tests {
         assert!(fs::read(&path).unwrap().is_empty());
         drop(parent);
         fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_authority_is_versioned_and_cannot_overwrite_new_authority() {
+        let root = fixture();
+        let user = current_user_context().unwrap();
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let mut store =
+            AuthorityStore::create(parent.create_authority(&user).unwrap(), &user).unwrap();
+        let reason = LegacyReason::WriterBarrierUnavailable;
+        assert_eq!(
+            store.persist_legacy_authority_and_flush([1; 16], identity(), "not-a-version", reason),
+            Err(AuthorityError::Invalid)
+        );
+        store
+            .persist_legacy_authority_and_flush([1; 16], identity(), "1.11.3-preview.1", reason)
+            .unwrap();
+        store
+            .persist_legacy_authority_and_flush([1; 16], identity(), "1.11.3-preview.1", reason)
+            .unwrap();
+        assert!(store
+            .matches_legacy([1; 16], identity(), "1.11.3-preview.1", reason)
+            .unwrap());
+        assert!(!store
+            .matches_legacy([1; 16], identity(), "1.11.3", reason)
+            .unwrap());
+        assert_eq!(
+            store.persist_legacy_authority_and_flush([1; 16], identity(), "1.11.3", reason),
+            Err(AuthorityError::Conflict)
+        );
+        assert_eq!(
+            store.persist_legacy_authority_and_flush(
+                [1; 16],
+                identity(),
+                "1.11.3-preview.1",
+                LegacyReason::LegacyCompatibilityRequired
+            ),
+            Err(AuthorityError::Conflict)
+        );
+        assert_eq!(
+            store.persist_new_authority_and_flush(
+                [1; 16],
+                user.user_binding(),
+                identity(),
+                [4; 32],
+                [5; 32]
+            ),
+            Err(AuthorityError::Conflict)
+        );
+        drop(store);
+        let path = root.join("quota-maestro-authority.record");
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original.len(), LEGACY_LENGTH);
+        let mut store = AuthorityStore::open(parent.open_authority(&user).unwrap(), &user).unwrap();
+        assert!(store
+            .matches_legacy([1; 16], identity(), "1.11.3-preview.1", reason)
+            .unwrap());
+        drop(store);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let mut damaged = original.clone();
+        damaged[80] = 99;
+        let checksum = Sha256::digest(&damaged[..LEGACY_BODY]);
+        damaged[LEGACY_BODY..].copy_from_slice(&checksum);
+        fs::write(&path, &damaged).unwrap();
+        assert!(AuthorityStore::open(parent.open_authority(&user).unwrap(), &user).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        let mut oversized_version = original.clone();
+        oversized_version[81] = 65;
+        let checksum = Sha256::digest(&oversized_version[..LEGACY_BODY]);
+        oversized_version[LEGACY_BODY..].copy_from_slice(&checksum);
+        fs::write(&path, &oversized_version).unwrap();
+        assert!(AuthorityStore::open(parent.open_authority(&user).unwrap(), &user).is_err());
+        assert_eq!(fs::read(&path).unwrap(), oversized_version);
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+
+        let root = fixture();
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let mut store =
+            AuthorityStore::create(parent.create_authority(&user).unwrap(), &user).unwrap();
+        store
+            .persist_new_authority_and_flush(
+                [1; 16],
+                user.user_binding(),
+                identity(),
+                [4; 32],
+                [5; 32],
+            )
+            .unwrap();
+        assert_eq!(
+            store.persist_legacy_authority_and_flush([1; 16], identity(), "1.11.3", reason),
+            Err(AuthorityError::Conflict)
+        );
+        drop(store);
+        drop(parent);
+        fs::remove_file(root.join("quota-maestro-authority.record")).unwrap();
         fs::remove_dir(root).unwrap();
     }
 

@@ -17,6 +17,8 @@ pub mod journal;
 pub mod journal_log;
 pub mod leaf_guard;
 #[cfg(windows)]
+pub mod legacy_fallback;
+#[cfg(windows)]
 mod private_acl;
 pub mod recovery;
 #[cfg(windows)]

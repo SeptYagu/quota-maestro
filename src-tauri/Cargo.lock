@@ -2340,6 +2340,7 @@ dependencies = [
 name = "migration-policy"
 version = "0.1.0"
 dependencies = [
+ "semver",
  "serde",
  "serde_json",
  "sha2",

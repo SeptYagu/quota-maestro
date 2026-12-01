@@ -36,8 +36,8 @@ pub enum Origin {
     Legacy,
 }
 
-/// File-system identity of the staged root, not proof of its contents,
-/// ownership, persistence, or resistance to file-ID reuse.
+/// File-system directory identity, not proof of its contents, ownership,
+/// persistence, or resistance to file-ID reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageIdentity {
