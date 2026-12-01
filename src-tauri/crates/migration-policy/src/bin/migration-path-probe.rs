@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{env, fs, os::windows::ffi::OsStrExt, path::Path};
+    use std::{env, ffi::OsStr, fs, os::windows::ffi::OsStrExt, path::Path};
     use windows::{
         core::PCWSTR,
         Win32::{
@@ -127,13 +127,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::create_dir(&target)?;
     match std::os::windows::fs::symlink_dir(&target, &link) {
-        Ok(()) => match migration_policy::leaf_guard::acquire_leaf_directory(&link) {
-            Err(migration_policy::leaf_guard::LeafError::ReparsePoint) => {
-                println!("leaf reparse point: rejected")
+        Ok(()) => {
+            match migration_policy::leaf_guard::acquire_leaf_directory(&link) {
+                Err(migration_policy::leaf_guard::LeafError::ReparsePoint) => {
+                    println!("leaf reparse point: rejected")
+                }
+                Err(error) => return Err(format!("Leaf reparse test returned {error:?}").into()),
+                Ok(_) => return Err("Leaf reparse point was accepted".into()),
             }
-            Err(error) => return Err(format!("Leaf reparse test returned {error:?}").into()),
-            Ok(_) => return Err("Leaf reparse point was accepted".into()),
-        },
+            let root_lease = migration_policy::leaf_guard::acquire_leaf_directory(&root)
+                .map_err(|error| format!("Could not acquire diagnostic parent: {error:?}"))?;
+            let target_lease = root_lease
+                .open_child(OsStr::new("reparse-target"))
+                .map_err(|error| {
+                    format!("Could not open diagnostic child relative to parent: {error:?}")
+                })?;
+            drop(target_lease);
+            match root_lease.open_child(OsStr::new("reparse-link")) {
+                Err(_) => println!("relative reparse point: rejected"),
+                Ok(_) => return Err("Relative reparse point was accepted".into()),
+            }
+            println!("relative ordinary directory: opened from held parent");
+        }
         Err(error) => println!(
             "leaf reparse test unavailable (OS code {:?})",
             error.raw_os_error()

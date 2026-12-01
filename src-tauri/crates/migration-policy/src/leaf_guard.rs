@@ -2,9 +2,10 @@
 //!
 //! It requests delete access and denies delete sharing on one directory object;
 //! effectiveness depends on the actual filesystem and must be verified. It does
-//! not validate or protect parent components, prevent writes inside the
-//! directory, validate ACLs, or establish data authority. It is not connected
-//! to production migration or recovery.
+//! not validate or protect ancestors of the initial handle, prevent writes
+//! inside the directory, validate ACLs, or establish data authority. Relative
+//! child handles retain their parent lease, but this does not establish the
+//! initial root's trust or a writer barrier. This is not connected to production.
 
 use std::path::Path;
 
@@ -21,28 +22,138 @@ mod windows_impl {
     use super::LeafError;
     use std::{
         ffi::OsStr,
+        marker::PhantomData,
         os::windows::ffi::OsStrExt,
         path::{Component, Path, Prefix},
     };
     use windows::{
-        core::PCWSTR,
+        core::{PCWSTR, PWSTR},
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT,
+            },
+        },
         Win32::{
-            Foundation::{CloseHandle, HANDLE},
+            Foundation::{CloseHandle, HANDLE, UNICODE_STRING},
             Storage::FileSystem::{
                 CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-                FILE_SHARE_WRITE, OPEN_EXISTING,
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
             },
+            System::IO::IO_STATUS_BLOCK,
         },
     };
 
     pub struct LeafDirectoryLease(HANDLE);
 
+    /// Borrows its parent so callers cannot accidentally drop that handle while
+    /// this child is in use. Does not prove the original root or ACL is safe.
+    pub struct RelativeDirectoryLease<'a> {
+        handle: HANDLE,
+        _parent: PhantomData<&'a ()>,
+    }
+
     impl Drop for LeafDirectoryLease {
         fn drop(&mut self) {
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    impl Drop for RelativeDirectoryLease<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    impl LeafDirectoryLease {
+        pub fn open_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            open_relative(self.0, name)
+        }
+    }
+
+    impl RelativeDirectoryLease<'_> {
+        pub fn open_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            open_relative(self.handle, name)
+        }
+    }
+
+    fn open_relative<'a>(
+        parent: HANDLE,
+        name: &OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        let mut units: Vec<u16> = name.encode_wide().collect();
+        if units.is_empty()
+            || units == [b'.' as u16]
+            || units == [b'.' as u16, b'.' as u16]
+            || units.iter().any(|&unit| {
+                unit < 0x20 || matches!(unit, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124)
+            })
+            || matches!(units.last(), Some(unit) if *unit == b'.' as u16 || *unit == b' ' as u16)
+        {
+            return Err(LeafError::UnsupportedPath);
+        }
+        let byte_len = units
+            .len()
+            .checked_mul(2)
+            .and_then(|len| u16::try_from(len).ok())
+            .ok_or(LeafError::UnsupportedPath)?;
+        let unicode = UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: PWSTR(units.as_mut_ptr()),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent,
+            ObjectName: &unicode,
+            ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                None,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+                0,
+            )
+        };
+        if status.0 != 0 {
+            if !handle.is_invalid() {
+                let _ = unsafe { CloseHandle(handle) };
+            }
+            return Err(LeafError::OpenFailed);
+        }
+        let lease = RelativeDirectoryLease {
+            handle,
+            _parent: PhantomData,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(lease.handle, &mut info) }
+            .map_err(|_| LeafError::OpenFailed)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(LeafError::ReparsePoint);
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            return Err(LeafError::NotDirectory);
+        }
+        Ok(lease)
     }
 
     fn safe_component(value: &OsStr) -> bool {
@@ -108,7 +219,7 @@ mod windows_impl {
 }
 
 #[cfg(windows)]
-pub use windows_impl::LeafDirectoryLease;
+pub use windows_impl::{LeafDirectoryLease, RelativeDirectoryLease};
 
 #[cfg(windows)]
 pub fn acquire_leaf_directory(path: &Path) -> Result<LeafDirectoryLease, LeafError> {
@@ -119,6 +230,29 @@ pub fn acquire_leaf_directory(path: &Path) -> Result<LeafDirectoryLease, LeafErr
 pub struct LeafDirectoryLease;
 
 #[cfg(not(windows))]
+pub struct RelativeDirectoryLease<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(not(windows))]
+impl LeafDirectoryLease {
+    pub fn open_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+}
+
+#[cfg(not(windows))]
+impl RelativeDirectoryLease<'_> {
+    pub fn open_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
+}
+
+#[cfg(not(windows))]
 pub fn acquire_leaf_directory(_path: &Path) -> Result<LeafDirectoryLease, LeafError> {
     Err(LeafError::UnsupportedPath)
 }
@@ -127,6 +261,7 @@ pub fn acquire_leaf_directory(_path: &Path) -> Result<LeafDirectoryLease, LeafEr
 mod tests {
     use super::*;
     use std::{
+        ffi::OsStr,
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -175,5 +310,68 @@ mod tests {
             acquire_leaf_directory(&path),
             Err(LeafError::UnsupportedPath)
         ));
+    }
+
+    #[test]
+    fn relative_children_are_opened_one_component_at_a_time() {
+        let root =
+            std::env::temp_dir().join(format!("qm-relative-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&root).unwrap();
+        let parent = root.join("目录 空格");
+        let child = parent.join("child");
+        let moved = parent.join("moved");
+        let regular = root.join("ordinary-file");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::write(&regular, b"fixture").unwrap();
+        let root_lease = acquire_leaf_directory(&root).unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            "parent\\child",
+            "parent/child",
+            "C:child",
+            "child.",
+            "child ",
+        ] {
+            assert!(matches!(
+                root_lease.open_child(OsStr::new(name)),
+                Err(LeafError::UnsupportedPath)
+            ));
+        }
+        assert!(root_lease.open_child(OsStr::new("ordinary-file")).is_err());
+        let parent_lease = root_lease.open_child(OsStr::new("目录 空格")).unwrap();
+        let child_lease = parent_lease.open_child(OsStr::new("child")).unwrap();
+        assert!(fs::rename(&child, &moved).is_err());
+        assert!(fs::rename(&parent, root.join("parent-moved")).is_err());
+        drop(child_lease);
+        drop(parent_lease);
+        drop(root_lease);
+        fs::rename(&child, &moved).unwrap();
+        fs::remove_dir(&moved).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        fs::remove_file(&regular).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn relative_reparse_child_is_not_followed_when_symlinks_are_available() {
+        let root = std::env::temp_dir().join(format!(
+            "qm-relative-link-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        let link = root.join("link");
+        fs::create_dir(&target).unwrap();
+        if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+            let root_lease = acquire_leaf_directory(&root).unwrap();
+            assert!(root_lease.open_child(OsStr::new("link")).is_err());
+            drop(root_lease);
+            fs::remove_dir(&link).unwrap();
+        }
+        fs::remove_dir(&target).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 }
