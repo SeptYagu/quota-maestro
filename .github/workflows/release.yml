@@ -186,4 +186,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/Upload-ReleaseDraft.ps1 -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG `
-            -AssetDirectory "$env:RUNNER_TEMP\codex-usage-release"
+            -AssetDirectory "$env:RUNNER_TEMP\codex-usage-release" -ExpectedCommit '${{ needs.draft-preflight.outputs.commit }}'

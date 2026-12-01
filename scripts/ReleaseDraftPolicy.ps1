@@ -57,6 +57,31 @@ function Assert-ReleaseProvenance {
     if ($valid.Count -eq 0) { throw 'No successful main-branch CI run matches the source commit.' }
 }
 
+function Assert-RemoteReleaseTag {
+    param([string]$Repository, [string]$Tag, [string]$ExpectedCommit)
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$' -or
+        $ExpectedCommit -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'Invalid repository, tag, or expected source commit.'
+    }
+    $json = & gh api --method GET "repos/$Repository/git/ref/tags/$Tag"
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to read the remote release tag.' }
+    $object = ($json | ConvertFrom-Json).object
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($depth = 0; $depth -lt 8; $depth++) {
+        if (-not $object -or $object.sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid remote tag object.' }
+        if ($object.type -ceq 'commit') {
+            if ($object.sha -cne $ExpectedCommit) { throw 'Remote release tag no longer points to the verified source commit.' }
+            return
+        }
+        if ($object.type -cne 'tag' -or -not $seen.Add([string]$object.sha)) { throw 'Invalid annotated tag chain.' }
+        $json = & gh api --method GET "repos/$Repository/git/tags/$($object.sha)"
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve an annotated release tag.' }
+        $object = ($json | ConvertFrom-Json).object
+    }
+    throw 'Annotated tag chain exceeds the supported depth.'
+}
+
 function Get-ReleaseSourceCommit {
     param([string]$Repository, [string]$Tag)
     if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$') {
@@ -66,6 +91,7 @@ function Get-ReleaseSourceCommit {
     if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Could not resolve release tag to a commit.' }
     $head = (& git rev-parse 'HEAD^{commit}').Trim().ToLowerInvariant()
     if ($LASTEXITCODE -ne 0 -or $head -cne $commit) { throw 'Checked-out source differs from the release tag.' }
+    Assert-RemoteReleaseTag -Repository $Repository -Tag $Tag -ExpectedCommit $commit
     $version = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
     $json = & gh api --method GET "repos/$Repository/actions/workflows/ci.yml/runs" -f "head_sha=$commit" -f 'per_page=100'
     if ($LASTEXITCODE -ne 0) { throw 'Unable to check source CI provenance.' }

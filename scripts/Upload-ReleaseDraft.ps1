@@ -1,22 +1,26 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Tag,
-    [Parameter(Mandatory)][string]$AssetDirectory
+    [Parameter(Mandatory)][string]$AssetDirectory,
+    [Parameter(Mandatory)][string]$ExpectedCommit
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReleaseDraftPolicy.ps1')
 $files = @(Get-ChildItem -LiteralPath $AssetDirectory -File)
+Assert-RemoteReleaseTag -Repository $Repository -Tag $Tag -ExpectedCommit $ExpectedCommit
 $release = Get-GitHubReleaseDraft -Repository $Repository -Tag $Tag
 $pending = @(Get-DraftAssetsToUpload -Release $release -Tag $Tag -Files $files)
 foreach ($file in $pending) {
     # Fail closed if the draft has changed or a concurrent uploader added a
     # conflicting asset. GitHub rejects duplicate names without --clobber.
+    Assert-RemoteReleaseTag -Repository $Repository -Tag $Tag -ExpectedCommit $ExpectedCommit
     $release = Get-GitHubReleaseDraft -Repository $Repository -Tag $Tag
     $remaining = @(Get-DraftAssetsToUpload -Release $release -Tag $Tag -Files $files)
     if ($remaining.Name -cnotcontains $file.Name) { continue }
     & gh release upload $Tag $file.FullName --repo $Repository
     if ($LASTEXITCODE -ne 0) { throw "Could not upload $($file.Name); draft was not published." }
 }
+Assert-RemoteReleaseTag -Repository $Repository -Tag $Tag -ExpectedCommit $ExpectedCommit
 $release = Get-GitHubReleaseDraft -Repository $Repository -Tag $Tag
 if (@(Get-DraftAssetsToUpload -Release $release -Tag $Tag -Files $files).Count -ne 0) {
     throw 'The draft asset set is incomplete.'

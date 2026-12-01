@@ -47,6 +47,9 @@ try {
     $global:releaseUploadCalls = 0
     $global:fixtureCommit = 'a' * 40
     $global:fixtureHead = $global:fixtureCommit
+    $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
+    $global:tagObjects = @{}
+    $global:switchAfterUpload = 0
     function git {
         if ($args[0] -cne 'rev-parse') { throw 'Unexpected git command.' }
         $global:LASTEXITCODE = 0
@@ -55,6 +58,15 @@ try {
     }
     function gh {
         if ($args[0] -ceq 'api') {
+            $endpoint = [string]$args[3]
+            if ($endpoint -cmatch '/git/ref/tags/') {
+                $global:LASTEXITCODE = 0
+                return (@{ object = $global:remoteObject } | ConvertTo-Json -Depth 5 -Compress)
+            }
+            if ($endpoint -cmatch '/git/tags/([0-9a-f]{40})$') {
+                $global:LASTEXITCODE = 0
+                return ($global:tagObjects[$Matches[1]] | ConvertTo-Json -Depth 5 -Compress)
+            }
             if ($args -cnotcontains "head_sha=$global:fixtureCommit") { throw 'CI query did not bind the commit.' }
             $global:LASTEXITCODE = 0
             return (@{ workflow_runs = @(@{ head_sha = $global:fixtureCommit; head_branch = 'main'; event = 'push'; status = 'completed'; conclusion = 'success' }) } | ConvertTo-Json -Depth 5 -Compress)
@@ -70,6 +82,9 @@ try {
             $hash = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
             $global:releaseFixture.assets += [pscustomobject]@{ name = [IO.Path]::GetFileName($path); digest = $hash }
             $global:releaseUploadCalls++
+            if ($global:switchAfterUpload -eq $global:releaseUploadCalls) {
+                $global:remoteObject = @{ type = 'commit'; sha = ('b' * 40) }
+            }
             $global:LASTEXITCODE = 0
             return
         }
@@ -81,17 +96,41 @@ try {
     $global:fixtureHead = 'b' * 40
     Must-Fail { Get-ReleaseSourceCommit -Repository 'test/repo' -Tag "v$version" } 'a checkout different from the tag'
     $global:fixtureHead = $global:fixtureCommit
-    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot | Out-Null
+    Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit
+    $global:remoteObject = @{ type = 'commit'; sha = ('b' * 40) }
+    Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a moved remote tag'
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a moved tag before upload'
+    if ($global:releaseUploadCalls -ne 0) { throw 'An asset was uploaded for a moved tag.' }
+    $annotated = 'c' * 40
+    $global:remoteObject = @{ type = 'tag'; sha = $annotated }
+    $global:tagObjects[$annotated] = @{ object = @{ type = 'commit'; sha = $global:fixtureCommit } }
+    Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit
+    $global:tagObjects[$annotated] = @{ object = @{ type = 'tag'; sha = $annotated } }
+    Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a cyclic annotated tag'
+    $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
+    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit | Out-Null
     if ($global:releaseUploadCalls -ne 2) { throw 'Expected two asset uploads.' }
-    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot | Out-Null
+    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit | Out-Null
     if ($global:releaseUploadCalls -ne 2) { throw 'Identical rerun re-uploaded assets.' }
     $global:releaseFixture.assets[0].digest = 'sha256:' + ('0' * 64)
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot } 'a conflicting upload'
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a conflicting upload'
     if ($global:releaseUploadCalls -ne 2) { throw 'Conflicting upload was attempted.' }
     $global:releaseFixture.isDraft = $false
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot } 'a published upload'
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a published upload'
     if ($global:releaseUploadCalls -ne 2) { throw 'Published release upload was attempted.' }
-    Write-Output 'PASS: draft, tag, CI provenance, digest and upload policy'
+    $global:releaseFixture.isDraft = $true
+    $global:releaseFixture.assets = @()
+    $global:releaseUploadCalls = 0
+    $global:switchAfterUpload = 1
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved during upload'
+    if ($global:releaseUploadCalls -ne 1 -or -not $global:releaseFixture.isDraft) { throw 'Moved tag did not stop the partial draft upload.' }
+    $global:releaseFixture.assets = @()
+    $global:releaseUploadCalls = 0
+    $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
+    $global:switchAfterUpload = 2
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved after the last upload'
+    if ($global:releaseUploadCalls -ne 2 -or -not $global:releaseFixture.isDraft) { throw 'Final tag change was not detected.' }
+    Write-Output 'PASS: draft, remote tag, CI provenance, digest and upload policy'
 } finally {
     $absolute = [IO.Path]::GetFullPath($testRoot)
     $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
