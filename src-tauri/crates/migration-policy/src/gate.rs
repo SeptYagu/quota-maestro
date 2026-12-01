@@ -49,8 +49,11 @@ pub struct GateEvidence<'a, B: BarrierEvidence> {
 }
 
 impl<B: BarrierEvidence> GateEvidence<'_, B> {
+    /// The caller must obtain `journal` from verified durable recovery state;
+    /// this check alone does not establish durability or prevent replay.
     pub fn valid_for(&self, journal: &Journal, user: &UserContext) -> bool {
         self.transaction_id == journal.transaction_id()
+            && matches!(journal.phase(), Phase::WritePossible | Phase::Verified)
             && self.user_binding == user.user_binding()
             && journal.belongs_to(user)
             && self.barrier.current_user_matches(self.user_binding)
@@ -242,14 +245,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(marker.calls, 1);
-        assert!(gate.valid_for(&journal, &user));
-        let different_journal = journal_for(&user);
+        // A committed-only or otherwise stale record cannot validate the gate.
+        assert!(!gate.valid_for(&journal, &user));
+        let write_possible = journal.advance(Phase::WritePossible).unwrap();
+        assert!(gate.valid_for(&write_possible, &user));
+        let different_journal = journal_for(&user).advance(Phase::WritePossible).unwrap();
         assert!(!gate.valid_for(&different_journal, &user));
         identity_valid.set(false);
-        assert!(!gate.valid_for(&journal, &user));
+        assert!(!gate.valid_for(&write_possible, &user));
         identity_valid.set(true);
         generation.set(2); // Loss followed by reacquisition is still invalid.
-        assert!(!gate.valid_for(&journal, &user));
+        assert!(!gate.valid_for(&write_possible, &user));
     }
 
     #[test]

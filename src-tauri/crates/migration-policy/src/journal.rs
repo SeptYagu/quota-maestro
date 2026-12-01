@@ -158,12 +158,12 @@ impl Journal {
         let journal = Self {
             data: envelope.journal,
         };
-        journal.validate()?;
         let payload = serde_json::to_vec(&journal.data).map_err(|_| JournalError::Corrupt)?;
         let checksum: [u8; 32] = Sha256::digest(&payload).into();
         if checksum != envelope.checksum {
             return Err(JournalError::Corrupt);
         }
+        journal.validate()?;
         if journal.data.user_binding != expected_user {
             return Err(JournalError::WrongUser);
         }
@@ -171,10 +171,21 @@ impl Journal {
     }
 
     fn validate(&self) -> Result<(), JournalError> {
+        // Each successful transition increments the sequence once. The optional
+        // legacy-authoritative step accounts for the two valid paths.
+        let reachable = match self.data.phase {
+            Phase::Discovered => self.data.sequence == 1,
+            Phase::LegacyAuthoritative => self.data.sequence == 2,
+            Phase::Staged => matches!(self.data.sequence, 2 | 3),
+            Phase::Prepared => matches!(self.data.sequence, 3 | 4),
+            Phase::Committed => matches!(self.data.sequence, 4 | 5),
+            Phase::WritePossible => matches!(self.data.sequence, 5 | 6),
+            Phase::Verified => matches!(self.data.sequence, 6 | 7),
+        };
         if self.data.schema_version != SCHEMA_VERSION
             || self.data.transaction_id == [0; 16]
             || self.data.user_binding == [0; 32]
-            || self.data.sequence == 0
+            || !reachable
         {
             return Err(JournalError::Invalid);
         }
@@ -257,5 +268,60 @@ mod tests {
             Journal::decode_bound(&old.encode().unwrap(), [2; 32]).unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn inconsistent_phase_and_sequence_are_rejected_even_with_valid_checksum() {
+        let base = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        for (phase, sequence) in [
+            (Phase::Discovered, 2),
+            (Phase::LegacyAuthoritative, 1),
+            (Phase::Staged, 4),
+            (Phase::Prepared, 2),
+            (Phase::Committed, 3),
+            (Phase::WritePossible, 4),
+            (Phase::Verified, 5),
+        ] {
+            let data = JournalData {
+                phase,
+                sequence,
+                ..base.data.clone()
+            };
+            let payload = serde_json::to_vec(&data).unwrap();
+            let checksum = Sha256::digest(&payload).into();
+            let encoded = serde_json::to_vec(&Envelope {
+                journal: data,
+                checksum,
+            })
+            .unwrap();
+            assert_eq!(
+                Journal::decode_bound(&encoded, [2; 32]),
+                Err(JournalError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn both_reachable_phase_sequences_round_trip() {
+        let first = Journal::new_bound([1; 16], [2; 32]).unwrap();
+        for initial in [
+            first.clone(),
+            first.advance(Phase::LegacyAuthoritative).unwrap(),
+        ] {
+            let mut journal = initial;
+            for phase in [
+                Phase::Staged,
+                Phase::Prepared,
+                Phase::Committed,
+                Phase::WritePossible,
+                Phase::Verified,
+            ] {
+                journal = journal.advance(phase).unwrap();
+                assert_eq!(
+                    Journal::decode_bound(&journal.encode().unwrap(), [2; 32]).unwrap(),
+                    journal
+                );
+            }
+        }
     }
 }
