@@ -132,6 +132,68 @@ test('default discovery keeps working when the new root is absent', async () => 
   await assert.rejects(fs.lstat(path.join(local, 'QuotaMaestro')), { code: 'ENOENT' });
 });
 
+test('default bridge latches a runtime conflict and preserves its discovery record', async () => {
+  const root = await directory();
+  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
+  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
+  const script = `import assert from 'node:assert/strict';
+    import * as fs from 'node:fs/promises';
+    import path from 'node:path';
+    import { startBridge } from ${JSON.stringify(moduleUrl)};
+    let calls = 0, hold = false, release;
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const connection = { createPeer() { return { async dispose() {} }; },
+      createSharedFetchHandler() { return { async fetch(req) { calls++;
+        const body = await req.json();
+        if (hold) { entered(); await new Promise(resolve => { release = resolve; }); }
+        return Response.json({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: {} } });
+      } }; } };
+    const bridge = await startBridge({ connection });
+    const record = JSON.parse(await fs.readFile(bridge.recordPath, 'utf8'));
+    const call = () => fetch(record.origin + '/api/codex-subscription/status', { method: 'POST',
+      headers: { authorization: 'Bearer ' + record.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method: 'codex-subscription/status', payload: {} }) });
+    assert.equal((await call()).status, 200); assert.equal(calls, 1);
+    hold = true; const pending = call(); await started;
+    const target = path.join(${JSON.stringify(local)}, 'QuotaMaestro');
+    await fs.mkdir(target); await fs.writeFile(path.join(target, 'keep'), 'fixture');
+    const response = await call(); assert.equal(response.status, 503);
+    assert.match((await response.json()).result.error.message, /requires recovery/); assert.equal(calls, 2);
+    release(); assert.equal((await pending).status, 503);
+    await fs.unlink(path.join(target, 'keep')); await fs.rmdir(target);
+    assert.equal((await call()).status, 503); assert.equal(calls, 2);
+    await bridge.dispose();
+    assert.equal((await fs.stat(bridge.recordPath)).isFile(), true);`;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
+  });
+});
+
+test('default startup preserves a discovery record if conflict appears during publication', async () => {
+  const root = await directory();
+  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
+  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
+  const securityUrl = pathToFileURL(path.resolve(here, '..', 'file-security.js')).href;
+  const script = `import assert from 'node:assert/strict';
+    import * as fs from 'node:fs/promises';
+    import path from 'node:path';
+    import { startBridge } from ${JSON.stringify(moduleUrl)};
+    import { restrictPath } from ${JSON.stringify(securityUrl)};
+    const connection = { createPeer() { return { async dispose() {} }; },
+      createSharedFetchHandler() { return { async fetch() { return Response.json({}); } }; } };
+    const securePath = async (target, kind, signal) => {
+      await restrictPath(target, kind, signal);
+      if (kind === 'file') await fs.mkdir(path.join(${JSON.stringify(local)}, 'QuotaMaestro'));
+    };
+    await assert.rejects(startBridge({ connection, securePath }), /data root requires recovery/);
+    const records = await fs.readdir(path.join(${JSON.stringify(local)}, 'CodexUsageOverlay', 'dsh-bridges'));
+    assert.equal(records.filter(name => name.endsWith('.json')).length, 1);`;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
+  });
+});
+
 test('discovery is private, non-OAuth, unique per instance and owner Peer is interaction-free', async (t) => {
   const root = await directory();
   const a = await fixture(t, { discoveryDirectory: root, profileLabel: 'Desktop' });

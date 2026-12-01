@@ -191,6 +191,30 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
   let started = false;
   let rootConflict = false;
   let active = 0;
+  // This process-local check does not coordinate with older writers or close
+  // the race between a check and a subsequent filesystem or upstream action.
+  const checkRoot = async (allowMissingParent = false) => {
+    if (!usingDefaultDirectory) return;
+    if (rootConflict) throw new Error('The data root requires recovery');
+    const localRoot = path.dirname(path.dirname(discoveryDirectory));
+    try {
+      try {
+        if (!(await fs.stat(localRoot)).isDirectory()) throw new Error('Data parent is unavailable');
+      } catch (error) {
+        if (!allowMissingParent || error.code !== 'ENOENT') throw error;
+      }
+      try {
+        await fs.lstat(path.join(localRoot, 'QuotaMaestro'));
+        throw new Error('A new data root exists');
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    } catch {
+      rootConflict = true;
+      throw new Error('The data root requires recovery');
+    }
+    if (rootConflict) throw new Error('The data root requires recovery');
+  };
   const dispose = () => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
@@ -199,7 +223,12 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
       await closeServer(server);
       let peerError = false;
       try { await peer?.dispose(); } catch { peerError = true; }
-      if (root && record) await removeOwnedDiscovery(root, record);
+      // Preserve the discovery record as evidence if a conflict is observed;
+      // an interrupted cleanup must not silently mutate the disputed root.
+      if (root && record) {
+        try { await checkRoot(); } catch { /* Preserve the record. */ }
+        if (!rootConflict) await removeOwnedDiscovery(root, record);
+      }
       if (peerError) throw new Error('Bridge cleanup failed');
     })();
     // Teardown also runs via an event; never leak an unhandled rejection.
@@ -210,30 +239,9 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
   signal?.addEventListener('abort', externalAbort, { once: true });
   if (signal?.aborted) externalAbort();
   try {
-    if (usingDefaultDirectory) {
-      // This is only a startup conflict check, not a lock or proof of the
-      // intended account, trusted ancestors, or a completed migration.
-      const localRoot = path.dirname(path.dirname(discoveryDirectory));
-      const newRoot = path.join(localRoot, 'QuotaMaestro');
-      try {
-        if (!(await fs.stat(localRoot)).isDirectory()) throw new Error('Data parent is unavailable');
-      } catch (error) {
-        if (error.code !== 'ENOENT') {
-          rootConflict = true;
-          throw new Error('The data parent requires recovery');
-        }
-      }
-      try {
-        await fs.lstat(newRoot);
-        throw new Error('A new data root exists');
-      } catch (error) {
-        if (error.code !== 'ENOENT') {
-          rootConflict = true;
-          throw new Error('The data root requires recovery');
-        }
-      }
-    }
+    await checkRoot(true);
     root = await prepareDirectory(discoveryDirectory, controller.signal, securePath);
+    await checkRoot();
     controller.signal.throwIfAborted();
     peer = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
     if (!peer || typeof peer.dispose !== 'function') throw new Error('DSH owner Peer is unavailable');
@@ -255,7 +263,9 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
     const origin = `http://127.0.0.1:${address.port}`;
     record = { schemaVersion: 1, instanceId, origin, token, ...(profileLabel === undefined ? {} : { profileLabel }),
       ...(profileId === undefined ? {} : { profileId }) };
+    await checkRoot();
     recordPath = await publishDiscovery(root, record, controller.signal, securePath);
+    await checkRoot();
     controller.signal.throwIfAborted();
     started = true;
     return Object.freeze({ instanceId, origin, recordPath, dispose });
@@ -292,6 +302,9 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
         const valid = validateRpc(request.url, envelope);
         if (!valid) throw failure(400, 'invalid-request', 'Invalid bridge RPC');
         externalRpcId = valid.externalRpcId;
+        if (usingDefaultDirectory) {
+          try { await checkRoot(); } catch { throw failure(503, 'unavailable', 'App data location requires recovery'); }
+        }
         const internalRpcId = randomUUID();
         const upstream = new Request(`http://dsh.internal${request.url}`, { method: 'POST',
           headers: { 'content-type': 'application/json' }, signal: local.signal,
@@ -300,6 +313,9 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
         try {
           result = await boundedJson(await abortable(shared.fetch(upstream, peer), local.signal), local.signal);
         } catch { throw failure(local.signal.aborted ? 504 : 502, 'upstream', 'DSH request failed'); }
+        if (usingDefaultDirectory) {
+          try { await checkRoot(); } catch { throw failure(503, 'unavailable', 'App data location requires recovery'); }
+        }
         if (!keysAre(result, ['type', 'rpcId', 'result']) || result.type !== 'server-response' || result.rpcId !== internalRpcId ||
             !recordObject(result.result) || typeof result.result.ok !== 'boolean') throw failure(502, 'upstream', 'Invalid DSH response');
         if (!result.result.ok) send(response, 200, errorEnvelope(externalRpcId, 'upstream', 'DSH request failed'));
