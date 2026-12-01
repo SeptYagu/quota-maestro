@@ -6,6 +6,38 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::{AppState, AvailableUpdate, PreparedUpdate, UpdateProgress};
 
+// A version alone does not identify a downloaded package: different channels
+// or installation kinds may publish that version with different assets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpdateIdentity<'a> {
+    version: &'a str,
+    current_version: &'a str,
+    target: &'a str,
+    url: &'a str,
+    signature: &'a str,
+}
+
+fn update_identity(update: &tauri_plugin_updater::Update) -> UpdateIdentity<'_> {
+    UpdateIdentity {
+        version: &update.version,
+        current_version: &update.current_version,
+        target: &update.target,
+        url: update.download_url.as_str(),
+        signature: &update.signature,
+    }
+}
+
+fn ensure_target_matches(checked: &str, current: &str) -> Result<(), String> {
+    if checked != current {
+        return Err("Installation type changed since the update check; check again before updating".into());
+    }
+    Ok(())
+}
+
+fn ensure_current_target(update: &tauri_plugin_updater::Update) -> Result<(), String> {
+    ensure_target_matches(&update.target, crate::config::updater_target())
+}
+
 #[tauri::command]
 pub async fn check_for_updates(
     app: AppHandle,
@@ -41,7 +73,11 @@ pub fn get_update_installing(state: State<'_, Arc<AppState>>) -> bool {
 
 #[tauri::command]
 pub fn get_update_ready(state: State<'_, Arc<AppState>>) -> bool {
-    state.prepared_update.lock().is_ok_and(|prepared| prepared.is_some())
+    let Ok(pending) = state.pending_update.try_lock() else { return false; };
+    state.prepared_update.lock().is_ok_and(|prepared| {
+        prepared.as_ref().zip(pending.as_ref())
+            .is_some_and(|(package, checked)| update_identity(&package.update) == update_identity(checked))
+    })
 }
 
 pub(crate) async fn check_and_store_update(
@@ -64,16 +100,18 @@ pub(crate) async fn check_and_store_update(
         current_version: update.current_version.clone(),
         notes: update.body.clone(),
     });
-    *state.pending_update.lock().await = update;
-    *state.available_update.lock().await = info.clone();
-    *state.update_error.lock().await = None;
+    let mut pending = state.pending_update.lock().await;
     if let Ok(mut prepared) = state.prepared_update.lock() {
-        if prepared.as_ref().map(|package| package.update.version.as_str())
-            != info.as_ref().map(|available| available.version.as_str())
+        if prepared.as_ref().zip(update.as_ref())
+            .is_none_or(|(package, next)| update_identity(&package.update) != update_identity(next))
         {
             *prepared = None;
         }
     }
+    *pending = update;
+    drop(pending);
+    *state.available_update.lock().await = info.clone();
+    *state.update_error.lock().await = None;
     Ok(info)
 }
 
@@ -115,11 +153,16 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
     let auto_install = state.settings.lock().await.auto_install_updates;
     // Automatic installation downloads now and installs on quit; the
     // notification then says so instead of the download staying silent.
-    let ready = auto_install
-        && prepare_update(app, state).await.is_ok()
-        && state.prepared_update.lock().is_ok_and(|prepared| {
-            prepared.as_ref().is_some_and(|package| package.update.version == update.version)
-        });
+    let ready = if auto_install && prepare_update(app, state).await.is_ok() {
+        let pending = state.pending_update.lock().await;
+        state.prepared_update.lock().is_ok_and(|prepared| {
+            prepared.as_ref().zip(pending.as_ref()).is_some_and(|(package, checked)| {
+                checked.version == update.version && update_identity(&package.update) == update_identity(checked)
+            })
+        })
+    } else {
+        false
+    };
     let should_notify = claim_update_notice(&mut *state.last_auto_notified_version.lock().await, &update.version, ready);
     if should_notify {
         if !auto_install {
@@ -162,6 +205,10 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
     state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     let prepared = state.prepared_update.lock().map_err(|error| error.to_string())?.take();
     if let Some(package) = prepared {
+        let pending = state.pending_update.lock().await;
+        if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&package.update)) {
+            return Err("The prepared update no longer matches the checked update; check again".into());
+        }
         let result = install_verified_bytes(app, state, &package.update, &package.bytes, false);
         if result.is_err() {
             *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
@@ -175,6 +222,7 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
         .as_ref()
         .cloned()
         .ok_or_else(|| "No checked update is available".to_string())?;
+    ensure_current_target(&update)?;
 
     let progress_app = app.clone();
     let mut downloaded = 0_u64;
@@ -192,6 +240,10 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
         .await
         .map_err(|error| error.to_string())?;
 
+    let pending = state.pending_update.lock().await;
+    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&update)) {
+        return Err("The checked update changed during download; check again".into());
+    }
     install_verified_bytes(app, state, &update, &bytes, false)
 }
 
@@ -203,6 +255,7 @@ fn install_verified_bytes(
     exiting: bool,
 ) -> Result<(), String> {
     state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
+    ensure_current_target(update)?;
     if crate::config::is_installed_environment() {
         let update = update.clone().restart_after_install(!exiting);
         return update.install(bytes).map_err(|error| error.to_string());
@@ -281,8 +334,9 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
     }
     let update = state.pending_update.lock().await.as_ref().cloned()
         .ok_or_else(|| "No checked update is available".to_string())?;
+    ensure_current_target(&update)?;
     if state.prepared_update.lock().map_err(|error| error.to_string())?
-        .as_ref().is_some_and(|package| package.update.version == update.version)
+        .as_ref().is_some_and(|package| update_identity(&package.update) == update_identity(&update))
     {
         return Ok(());
     }
@@ -298,12 +352,16 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
         }
     };
     state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
-    if !state.settings.lock().await.auto_install_updates
-        || state.pending_update.lock().await.as_ref().is_none_or(|pending| pending.version != update.version)
-    {
+    if !state.settings.lock().await.auto_install_updates {
         return Ok(());
     }
+    let pending = state.pending_update.lock().await;
+    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&update)) {
+        return Ok(());
+    }
+    ensure_current_target(&update)?;
     *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(PreparedUpdate { update, bytes });
+    drop(pending);
     *state.update_error.lock().await = None;
     if let Some(info) = state.available_update.lock().await.clone() {
         let _ = app.emit("update_ready", info);
@@ -320,6 +378,19 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
             eprintln!("Could not install prepared update on exit: {error}");
             return;
         }
+        let pending = match state.pending_update.try_lock() {
+            Ok(pending) => pending,
+            Err(_) => {
+                eprintln!("Could not verify the checked update on exit; installation skipped");
+                return;
+            }
+        };
+        if prepared.as_ref().zip(pending.as_ref())
+            .is_none_or(|(package, checked)| update_identity(&package.update) != update_identity(checked))
+        {
+            eprintln!("The prepared update no longer matches the checked update; installation skipped");
+            return;
+        }
         if let Some(package) = prepared.take() {
             if let Err(error) = install_verified_bytes(app, state, &package.update, &package.bytes, true) {
                 eprintln!("Could not install prepared update on exit: {error}");
@@ -330,6 +401,25 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
 
 #[cfg(test)]
 mod portable_archive_contract_tests {
+    #[test]
+    fn update_cache_requires_the_same_target_url_and_signature() {
+        let original = super::UpdateIdentity {
+            version: "2.0.0", current_version: "1.0.0", target: "windows-x86_64-msi",
+            url: "https://example.invalid/one.msi", signature: "signature-one",
+        };
+        let different = [
+            super::UpdateIdentity { version: "2.0.1", ..original },
+            super::UpdateIdentity { current_version: "1.0.1", ..original },
+            super::UpdateIdentity { target: "windows-x86_64-portable", ..original },
+            super::UpdateIdentity { url: "https://example.invalid/two.msi", ..original },
+            super::UpdateIdentity { signature: "signature-two", ..original },
+        ];
+        assert!(different.iter().all(|candidate| *candidate != original));
+        assert!(super::ensure_target_matches("windows-x86_64-msi", "windows-x86_64-msi").is_ok());
+        assert!(super::ensure_target_matches("windows-x86_64-msi", "windows-x86_64-portable").is_err());
+        assert!(super::ensure_target_matches("windows-aarch64-msi", "windows-x86_64-msi").is_err());
+    }
+
     #[test]
     fn conflict_stops_portable_staging_and_stays_latched() {
         let root = std::env::temp_dir().join(format!("quota-update-conflict-{}", uuid::Uuid::new_v4().simple()));
