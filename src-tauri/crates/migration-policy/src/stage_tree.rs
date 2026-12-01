@@ -14,12 +14,30 @@ use crate::{
     },
     gate::BarrierEvidence,
     journal::{Journal, Origin, Phase},
+    journal_log::JournalLog,
     leaf_guard::{LeafDirectoryLease, LeafError, RelativeDirectoryLease},
     private_acl::PrivateAcl,
     stage_file::{self, CopyReceipt, FileTimes, StageError},
     user_context::UserContext,
 };
 use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use windows::{
+    Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+        FILE_RENAME_INFORMATION_0,
+    },
+    Win32::System::IO::IO_STATUS_BLOCK,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishError {
+    /// No rename was attempted. The staging tree must still be preserved.
+    Refused,
+    /// A rename was attempted or may have happened; inspect both names using
+    /// independently verified recovery evidence. Never retry blindly.
+    OutcomeUncertain,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeStageError {
@@ -53,6 +71,14 @@ impl From<InventoryError> for TreeStageError {
 /// of durable storage, exclusive source access, ACL safety or publishability.
 pub struct StagedTree<'a, B: BarrierEvidence> {
     _directory: RelativeDirectoryLease<'a>,
+    source: &'a mut LeafDirectoryLease,
+    original: TreeInventory,
+    staged: TreeInventory,
+    receipts: Vec<(Vec<OsString>, CopyReceipt)>,
+    limits: Limits,
+    max_file_bytes: u64,
+    transaction_id: [u8; 16],
+    attempted_publish: bool,
     name: OsString,
     barrier: &'a B,
     generation: u64,
@@ -76,6 +102,138 @@ impl<B: BarrierEvidence> StagedTree<'_, B> {
             && self.barrier.generation() == self.generation
             && self.barrier.current_user_matches(self.user_binding)
             && self.barrier.old_baseline_unchanged()
+    }
+
+    /// Experimental same-parent publication. `history_verified` must be
+    /// supported by independent anti-replay/durability evidence, not just the
+    /// journal checksum. Success only reports the OS rename and subsequent
+    /// checks; it is not a durable commit, authority switch or write permit.
+    /// The caller must establish trusted ancestry, user, ACL, storage, complete
+    /// metadata and a real old-writer barrier before any actual migration.
+    pub fn publish_prepared(
+        &mut self,
+        log: &mut JournalLog<'_>,
+        user: &UserContext,
+        history_verified: bool,
+    ) -> Result<(), PublishError> {
+        if self.attempted_publish {
+            return Err(PublishError::Refused);
+        }
+        self.attempted_publish = true;
+        if !history_verified
+            || user.user_binding() != self.user_binding
+            || !prepared_matches(log, user, self.transaction_id)
+        {
+            return Err(PublishError::Refused);
+        }
+        let acl = PrivateAcl::new(user).map_err(|_| PublishError::Refused)?;
+        let barrier = self.barrier;
+        let generation = self.generation;
+        let binding = self.user_binding;
+        let recheck =
+            || check_barrier(barrier, generation, binding).map_err(|_| PublishError::Refused);
+        recheck()?;
+        if !self
+            .original
+            .same_as(&inventory_tree(self.source, self.limits).map_err(|_| PublishError::Refused)?)
+            || !self.staged.same_as(
+                &inventory_child_tree(&mut self._directory, self.limits)
+                    .map_err(|_| PublishError::Refused)?,
+            )
+        {
+            return Err(PublishError::Refused);
+        }
+        self._directory
+            .validate_private(&acl, user)
+            .map_err(|_| PublishError::Refused)?;
+        for entry in self
+            .original
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() == EntryKind::Directory)
+        {
+            recheck()?;
+            validate_staged_directory(&self._directory, entry.components(), &acl, user)
+                .map_err(|_| PublishError::Refused)?;
+        }
+        for (path, receipt) in &self.receipts {
+            recheck()?;
+            verify_root_entry(
+                self.source,
+                &self._directory,
+                path,
+                receipt,
+                self.max_file_bytes,
+                &acl,
+                user,
+            )
+            .map_err(|_| PublishError::Refused)?;
+        }
+        if !self
+            .original
+            .same_as(&inventory_tree(self.source, self.limits).map_err(|_| PublishError::Refused)?)
+            || !self.staged.same_as(
+                &inventory_child_tree(&mut self._directory, self.limits)
+                    .map_err(|_| PublishError::Refused)?,
+            )
+            || !prepared_matches(log, user, self.transaction_id)
+        {
+            return Err(PublishError::Refused);
+        }
+        recheck()?;
+        self._directory
+            .validate_private(&acl, user)
+            .map_err(|_| PublishError::Refused)?;
+        rename_to_new_root(self._directory.raw_directory_handle())
+            .map_err(|_| PublishError::OutcomeUncertain)?;
+        if !self.barrier_still_valid() || self._directory.validate_private(&acl, user).is_err() {
+            return Err(PublishError::OutcomeUncertain);
+        }
+        Ok(())
+    }
+}
+
+fn prepared_matches(log: &mut JournalLog<'_>, user: &UserContext, transaction: [u8; 16]) -> bool {
+    matches!(log.validated_current(), Ok(journal) if journal.phase() == Phase::Prepared
+        && journal.origin() == Origin::Legacy && journal.belongs_to(user) && journal.transaction_id() == transaction)
+}
+
+fn rename_to_new_root(source: windows::Win32::Foundation::HANDLE) -> Result<(), ()> {
+    let name: Vec<u16> = OsStr::new("QuotaMaestro").encode_wide().collect();
+    let bytes = name.len().checked_mul(2).ok_or(())?;
+    let total = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName)
+        .checked_add(bytes)
+        .ok_or(())?
+        .max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
+    let mut buffer = vec![0u64; total.div_ceil(std::mem::size_of::<u64>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    unsafe {
+        (*info).Anonymous = FILE_RENAME_INFORMATION_0 {
+            ReplaceIfExists: false,
+        };
+        // A simple name with a null RootDirectory is resolved by NT relative
+        // to the source's current parent. The stage was created under the
+        // retained parent lease, and no delete sharing was granted on it.
+        (*info).RootDirectory = windows::Win32::Foundation::HANDLE::default();
+        (*info).FileNameLength = u32::try_from(bytes).map_err(|_| ())?;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+        let mut status = IO_STATUS_BLOCK::default();
+        let result = NtSetInformationFile(
+            source,
+            &mut status,
+            info.cast(),
+            u32::try_from(total).map_err(|_| ())?,
+            FileRenameInformation,
+        );
+        if result.0 == 0 {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
 }
 
@@ -230,11 +388,28 @@ fn apply_directory_times(
     Ok(())
 }
 
+fn validate_staged_directory(
+    parent: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    acl: &PrivateAcl,
+    user: &UserContext,
+) -> Result<(), TreeStageError> {
+    parent.validate_private(acl, user)?;
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    let child = parent.open_private_child(first, acl, user)?;
+    if !rest.is_empty() {
+        validate_staged_directory(&child, rest, acl, user)?;
+    }
+    child.validate_private(acl, user)?;
+    parent.validate_private(acl, user)?;
+    Ok(())
+}
+
 /// Create a new transaction-named staging directory and copy its inventory.
 /// The caller must establish all documented security and durability invariants.
 /// On failure, any created staging directory and files are left untouched.
 pub fn stage_tree<'a, B: BarrierEvidence>(
-    source: &mut LeafDirectoryLease,
+    source: &'a mut LeafDirectoryLease,
     stage_parent: &'a LeafDirectoryLease,
     user: &UserContext,
     journal: &Journal,
@@ -359,13 +534,28 @@ pub fn stage_tree<'a, B: BarrierEvidence>(
     }
     check_barrier(barrier, generation, binding)?;
     directory.validate_private(&acl, user)?;
+    let staged = inventory_child_tree(&mut directory, inventory_limits)?;
+    if !before.same_directory_times(&staged) {
+        return Err(TreeStageError::Changed);
+    }
+    check_barrier(barrier, generation, binding)?;
+    directory.validate_private(&acl, user)?;
+    let files = receipts.len();
     Ok(StagedTree {
         _directory: directory,
+        source,
+        original: before,
+        staged,
+        receipts,
+        limits: inventory_limits,
+        max_file_bytes,
+        transaction_id: journal.transaction_id(),
+        attempted_publish: false,
         name,
         barrier,
         generation,
         user_binding: binding,
-        files: receipts.len(),
+        files,
         bytes: total,
     })
 }
@@ -477,6 +667,127 @@ mod tests {
         drop(target);
         drop(source);
         finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn publication_uses_prepared_log_and_never_overwrites_or_ignores_changes() {
+        for mode in [
+            "success",
+            "collision",
+            "source_changed",
+            "stage_changed",
+            "unverified_history",
+            "wrong_phase",
+        ] {
+            let (root, source_path, target_path) = fixture();
+            let root_abs = fs::canonicalize(&root).unwrap();
+            let temp_abs = fs::canonicalize(std::env::temp_dir()).unwrap();
+            assert_eq!(root_abs.parent(), Some(temp_abs.as_path()));
+            assert!(root_abs
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("quota-stage-tree-"));
+            let parent_abs = fs::canonicalize(&target_path).unwrap();
+            assert_eq!(parent_abs.parent(), Some(root_abs.as_path()));
+            assert_eq!(
+                fs::canonicalize(&source_path).unwrap().parent(),
+                Some(root_abs.as_path())
+            );
+            let final_path = target_path.join("QuotaMaestro");
+            assert_eq!(final_path.file_name(), Some(OsStr::new("QuotaMaestro")));
+            fs::write(source_path.join("data"), b"old data").unwrap();
+            let user = crate::user_context::current_user_context().unwrap();
+            let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+            let barrier = barrier(&user);
+            let mut source = acquire_leaf_directory(&source_path).unwrap();
+            let target = acquire_leaf_directory(&target_path).unwrap();
+            let mut log =
+                JournalLog::initialize(target.create_journal().unwrap(), &user, journal.clone())
+                    .unwrap();
+            let mut stage = stage_tree(
+                &mut source,
+                &target,
+                &user,
+                &journal,
+                &barrier,
+                limits(),
+                100,
+                100,
+            )
+            .unwrap();
+            let staged_path = target_path.join(stage.directory_name());
+            assert_eq!(
+                fs::canonicalize(&staged_path).unwrap().parent(),
+                Some(parent_abs.as_path())
+            );
+            log.advance(Phase::Staged).unwrap();
+            if mode != "wrong_phase" {
+                log.advance(Phase::Prepared).unwrap();
+            }
+            if mode == "collision" {
+                fs::create_dir(&final_path).unwrap();
+                assert_eq!(
+                    fs::canonicalize(&final_path).unwrap().parent(),
+                    Some(parent_abs.as_path())
+                );
+                fs::write(final_path.join("sentinel"), b"do not replace").unwrap();
+            } else if mode == "source_changed" {
+                fs::write(source_path.join("data"), b"new data").unwrap();
+            } else if mode == "stage_changed" {
+                fs::write(staged_path.join("data"), b"bad data").unwrap();
+            }
+            let outcome = stage.publish_prepared(&mut log, &user, mode != "unverified_history");
+            match mode {
+                "success" => assert_eq!(outcome, Ok(())),
+                "collision" => assert_eq!(outcome, Err(PublishError::OutcomeUncertain)),
+                _ => assert_eq!(outcome, Err(PublishError::Refused)),
+            }
+            assert_eq!(
+                stage.publish_prepared(&mut log, &user, true),
+                Err(PublishError::Refused)
+            );
+            assert_eq!(
+                log.current().unwrap().phase(),
+                if mode == "wrong_phase" {
+                    Phase::Staged
+                } else {
+                    Phase::Prepared
+                }
+            );
+            drop(stage);
+            drop(log);
+            drop(target);
+            drop(source);
+            if mode == "success" {
+                assert!(!staged_path.exists());
+                assert_eq!(fs::read(final_path.join("data")).unwrap(), b"old data");
+                fs::remove_file(final_path.join("data")).unwrap();
+                fs::remove_dir(&final_path).unwrap();
+            } else {
+                assert_eq!(
+                    fs::read(staged_path.join("data")).unwrap(),
+                    if mode == "stage_changed" {
+                        b"bad data"
+                    } else {
+                        b"old data"
+                    }
+                );
+                fs::remove_file(staged_path.join("data")).unwrap();
+                fs::remove_dir(&staged_path).unwrap();
+                if mode == "collision" {
+                    assert_eq!(
+                        fs::read(final_path.join("sentinel")).unwrap(),
+                        b"do not replace"
+                    );
+                    fs::remove_file(final_path.join("sentinel")).unwrap();
+                    fs::remove_dir(&final_path).unwrap();
+                }
+            }
+            fs::remove_file(target_path.join("quota-maestro-migration.journal")).unwrap();
+            fs::remove_file(source_path.join("data")).unwrap();
+            finish(root, source_path, target_path);
+        }
     }
 
     #[test]
