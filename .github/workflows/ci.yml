@@ -56,7 +56,9 @@ jobs:
 
       - name: Packaging Regression Tests
         shell: pwsh
-        run: ./scripts/Test-TauriRelease.ps1
+        run: |
+          ./scripts/Test-MsiUpgradeIdentity.ps1
+          ./scripts/Test-TauriRelease.ps1
 
       - name: Release draft policy tests
         shell: pwsh

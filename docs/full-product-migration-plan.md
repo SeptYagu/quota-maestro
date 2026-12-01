@@ -15,7 +15,7 @@
 | 对象 | 现状及风险 | 设计处理 |
 | --- | --- | --- |
 | 产品与应用身份 | [Tauri 配置](../src-tauri/tauri.conf.json)为 `productName=codex-usage-overlay`、`identifier=com.codex.usage.overlay` | 用户可见产品名改为 QuotaMaestro；MSI 升级标识先固定旧值。应用 identifier 是否变更单独验证，不能把它与显示名捆绑 |
-| MSI | 旧样本 UpgradeCode 为 `{11409595-8169-536D-B99D-59B7831A5755}`，见[样本记录](migration-acceptance.md) | 显式固定该值并验证各架构的真实 MSI；ProductCode、升级规则、安装范围和路径须按包实测 |
+| MSI | 旧样本 UpgradeCode 为 `{11409595-8169-536D-B99D-59B7831A5755}`，见[样本记录](migration-acceptance.md)；Tauri 配置已显式固定相同值，发布构建会检查生成 MSI 的属性 | 验证各架构的真实 MSI；ProductCode、升级规则、安装范围和路径须按包实测 |
 | 程序和产物 | [Cargo](../src-tauri/Cargo.toml)与[打包脚本](../scripts/Build-TauriRelease.ps1)使用旧主程序和发布资产名 | 新安装包、便携包及主程序使用 QuotaMaestro 名；兼容入口随需要保留 |
 | 数据 | [ConfigManager](../src-tauri/src/config.rs)使用 `%LOCALAPPDATA%\CodexUsageOverlay`；[agent-bridge](../src-tauri/crates/agent-bridge/src/lib.rs)和 [DSH 设置](../src-tauri/src/dsh/setup.rs)也有独立路径 | 迁至 `%LOCALAPPDATA%\QuotaMaestro`，所有读写者采用同一明确的数据根；迁移前盘点数据和敏感内容 |
 | 便携更新 | 已发布 [v1.11.3 更新器](../src-tauri/src/commands/updater.rs)只提取固定名称 `CodexUsageOverlay.exe`、`CodexUsageUpdater.exe` 和已知可选桥接；[助手](../src-tauri/src/bin/portable_updater.rs)按旧参数与当前路径替换 | 必须兼容已发布客户端实际读取和调用的条目、参数及重启语义；不能指望额外 ZIP 文件自动被旧更新器提取 |

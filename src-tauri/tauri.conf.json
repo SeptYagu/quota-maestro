@@ -61,7 +61,8 @@
     ],
     "windows": {
       "wix": {
-        "version": "1.11.3"
+        "version": "1.11.3",
+        "upgradeCode": "11409595-8169-536d-b99d-59b7831a5755"
       },
       "nsis": {
         "installerIcon": "icons/icon.ico"

@@ -1,0 +1,57 @@
+name: Migration MSI identity probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Inspect unsigned MSI (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Put LLVM on PATH (arm64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path -LiteralPath (Join-Path $llvm 'clang.exe'))) { throw 'clang is required.' }
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $llvm
+          }
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Build and inspect without installing
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Hosted runner required.' }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --bin claude-usage-bridge --bin antigravity-usage-bridge
+          if ($LASTEXITCODE -ne 0) { throw 'Bridge build failed.' }
+          $override = Join-Path $env:RUNNER_TEMP 'quota-msi-probe.json'
+          Set-Content -LiteralPath $override -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8
+          npm run tauri -- build --debug --ci --no-sign --bundles msi --config $override
+          if ($LASTEXITCODE -ne 0) { throw 'Unsigned diagnostic MSI build failed.' }
+          $msi = @(Get-ChildItem -LiteralPath 'src-tauri/target/debug/bundle/msi' -Filter '*.msi' -File)
+          if ($msi.Count -ne 1) { throw 'Expected exactly one diagnostic MSI.' }
+          ./scripts/Test-MsiUpgradeIdentity.ps1 -MsiPath $msi[0].FullName
+          Write-Output ("Diagnostic MSI SHA-256: {0}" -f (Get-FileHash -LiteralPath $msi[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant())
