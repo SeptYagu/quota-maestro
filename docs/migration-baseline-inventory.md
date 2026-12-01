@@ -78,6 +78,8 @@
 
 暂存原型为每个新建目录和文件在创建时指定当前进程用户的受保护 DACL，并在写入前后检查持有句柄的所有者和 DACL；不匹配即停止，保留已创建对象。合成测试在目标父目录允许 Everyone 读取的情况下核查不继承该授权，并检查事后修改 DACL 会被发现；错误用户绑定在创建之前被拒绝。Windows 的[新对象安全描述符说明](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptors-for-new-objects)说明受保护 DACL 不继承父对象的权限条目。这不证明目标目录及祖先可信、预期交互用户身份、同账号进程或有特权进程隔离、权限检查与写入之间无竞争，也不保留源文件的 ACL、SACL 或其他元数据；只有合成测试，仍禁止用于实际数据。
 
+2026-12-01 提交 `947256b` 的[双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46656925419)通过，包括上述合成测试。本机迁移策略单元测试 58 项通过、2 项按条件跳过，另有 1 项集成测试通过。托管运行器不是可恢复快照的用户安装环境，不能替代安装、升级、断电和恢复验收。
+
 2026-12-01 [整树暂存诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46653076424)：x64 与 ARM64 一次性运行器均暂存合成未知文件和空目录，在模拟屏障失效后停止并保留源文件；新建目录时遇到指向不存在目标的符号链接均拒绝且未创建目标。提交 `6ea53dc` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46653057210)通过。测试屏障是合成夹具，不能证明真实旧版写入被阻止，也不覆盖 ACL、全部元数据或断电恢复。
 
 2026-12-01 [目录清点诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46650657997)：x64 和 ARM64 一次性运行器均记录了合成未知文件及空目录，并实际创建目录备用数据流和目录符号链接，确认清点拒绝这两类对象且保留数据流。提交 `5c9b5d7` 的 [双架构 CI](https://github.com/SeptYagu/quota-maestro/actions/runs/46650647279)通过；结果不能证明真实用户目录完整性、ACL 或并发安全。
