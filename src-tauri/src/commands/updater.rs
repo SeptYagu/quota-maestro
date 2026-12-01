@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use portable_update_archive::{PORTABLE_APP, PORTABLE_HELPER};
 use tauri::{AppHandle, Emitter, State};
 
 use super::{AppState, AvailableUpdate, PreparedUpdate, UpdateProgress};
@@ -239,10 +240,6 @@ fn install_verified_bytes(
     Ok(())
 }
 
-const PORTABLE_APP: &str = "CodexUsageOverlay.exe";
-const PORTABLE_HELPER: &str = "CodexUsageUpdater.exe";
-const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
-
 fn start_portable_update(
     bytes: &[u8],
     current_exe: &std::path::Path,
@@ -250,7 +247,7 @@ fn start_portable_update(
     staging: &std::path::Path,
     exiting: bool,
 ) -> Result<(), String> {
-    stage_portable_archive(bytes, staging)?;
+    portable_update_archive::stage(bytes, staging)?;
     let staged_helper = directory.join("CodexUsageUpdater.next.exe");
     std::fs::rename(staging.join(PORTABLE_HELPER), &staged_helper)
         .map_err(|error| error.to_string())?;
@@ -275,45 +272,6 @@ fn start_portable_update(
         let _ = std::fs::remove_file(&staged_helper);
         error.to_string()
     })?;
-    Ok(())
-}
-
-fn stage_portable_archive(bytes: &[u8], staging: &std::path::Path) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|error| format!("Invalid portable update archive: {error}"))?;
-    for (name, limit) in [(PORTABLE_APP, 256 * 1024 * 1024), (PORTABLE_HELPER, MAX_HELPER_BYTES)] {
-        let entry = archive.by_name(name)
-            .map_err(|error| format!("Portable update is missing {name}: {error}"))?;
-        stage_portable_entry(entry, &staging.join(name), limit)
-            .map_err(|error| format!("Could not stage {name}: {error}"))?;
-    }
-
-    // Older archives may omit a bridge. Leave the installed copy in place when
-    // an optional entry is absent or cannot be extracted completely.
-    for name in [crate::claude::install::BRIDGE_EXE, crate::antigravity::install::BRIDGE_EXE] {
-        if let Ok(entry) = archive.by_name(name) {
-            let path = staging.join(name);
-            if stage_portable_entry(entry, &path, MAX_HELPER_BYTES).is_err() {
-                match std::fs::remove_file(&path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(format!("Could not discard incomplete {name}: {error}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn stage_portable_entry<R: std::io::Read>(
-    mut entry: zip::read::ZipFile<'_, R>, path: &std::path::Path, limit: u64,
-) -> std::io::Result<()> {
-    if entry.size() > limit {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "archive entry is too large"));
-    }
-    let mut file = std::fs::File::create_new(path)?;
-    std::io::copy(&mut entry, &mut file)?;
     Ok(())
 }
 
@@ -360,6 +318,17 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
                 eprintln!("Could not install prepared update on exit: {error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod portable_archive_contract_tests {
+    #[test]
+    fn staged_bridge_names_match_application_installers() {
+        assert_eq!(portable_update_archive::BRIDGES, [
+            crate::claude::install::BRIDGE_EXE,
+            crate::antigravity::install::BRIDGE_EXE,
+        ]);
     }
 }
 

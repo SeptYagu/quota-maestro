@@ -49,6 +49,9 @@ try {
 
 $archive = Join-Path $sampleRoot "CodexUsageOverlay-v1.11.3-Windows-$Arch.zip"
 $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+# The release verifier above authenticated this exact archive before staging.
+& cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p portable-update-archive --bin published-archive-probe -- $archive
+if ($LASTEXITCODE -ne 0) { throw 'Historical portable archive staging failed.' }
 $binaryRoot = Join-Path $sampleRoot 'extracted'
 Expand-Archive -LiteralPath $archive -DestinationPath $binaryRoot
 $helper = Join-Path $binaryRoot 'claude-usage-bridge.exe'

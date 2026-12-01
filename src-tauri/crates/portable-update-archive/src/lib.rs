@@ -1,0 +1,211 @@
+//! Extraction contract for updater-verified portable packages.
+//!
+//! Signature verification belongs to the caller. This stages under the legacy
+//! names expected by the published helper; it does not rename the installed app.
+
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+
+pub const PORTABLE_APP: &str = "CodexUsageOverlay.exe";
+pub const PORTABLE_HELPER: &str = "CodexUsageUpdater.exe";
+const NEW_APP: &str = "QuotaMaestro.exe";
+const MAX_APP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
+pub const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];
+
+/// Extract verified bytes into an already-created, caller-owned staging directory.
+/// On error the caller must discard the staging directory, never launch a helper.
+pub fn stage(bytes: &[u8], staging: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))
+        .map_err(|error| format!("Invalid portable update archive: {error}"))?;
+    let has_old = archive.file_names().any(|name| name == PORTABLE_APP);
+    let has_new = archive.file_names().any(|name| name == NEW_APP);
+    let selected = if has_old {
+        PORTABLE_APP
+    } else if has_new {
+        NEW_APP
+    } else {
+        return Err("Portable update is missing the application".into());
+    };
+    let app_path = staging.join(PORTABLE_APP);
+    let entry = archive
+        .by_name(selected)
+        .map_err(|error| format!("Could not open {selected}: {error}"))?;
+    stage_entry(entry, &app_path, MAX_APP_BYTES)
+        .map_err(|error| format!("Could not stage {selected}: {error}"))?;
+    if has_old && has_new {
+        let entry = archive
+            .by_name(NEW_APP)
+            .map_err(|error| format!("Could not open {NEW_APP}: {error}"))?;
+        if !matches_staged(entry, &app_path, MAX_APP_BYTES)
+            .map_err(|error| format!("Could not compare application entries: {error}"))?
+        {
+            return Err("Portable update contains conflicting application entries".into());
+        }
+    }
+    let entry = archive
+        .by_name(PORTABLE_HELPER)
+        .map_err(|error| format!("Portable update is missing {PORTABLE_HELPER}: {error}"))?;
+    stage_entry(entry, &staging.join(PORTABLE_HELPER), MAX_HELPER_BYTES)
+        .map_err(|error| format!("Could not stage {PORTABLE_HELPER}: {error}"))?;
+    for name in BRIDGES {
+        if let Ok(entry) = archive.by_name(name) {
+            let path = staging.join(name);
+            if stage_entry(entry, &path, MAX_HELPER_BYTES).is_err() {
+                match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(format!("Could not discard incomplete {name}: {error}"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_entry<R: Read>(
+    entry: zip::read::ZipFile<'_, R>,
+    path: &Path,
+    limit: u64,
+) -> io::Result<()> {
+    let expected = entry.size();
+    if expected > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive entry is too large",
+        ));
+    }
+    let mut file = fs::File::create_new(path)?;
+    let written = io::copy(&mut entry.take(limit + 1), &mut file)?;
+    if written != expected || written > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive entry length mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn matches_staged<R: Read>(
+    mut entry: zip::read::ZipFile<'_, R>,
+    path: &Path,
+    limit: u64,
+) -> io::Result<bool> {
+    let mut staged = fs::File::open(path)?;
+    if entry.size() > limit || entry.size() != staged.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = [0u8; 8192];
+    let mut right = [0u8; 8192];
+    loop {
+        let count = staged.read(&mut left)?;
+        if count == 0 {
+            return Ok(entry.read(&mut right[..1])? == 0);
+        }
+        entry.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    fn package(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn both_application_names_stage_at_the_legacy_helper_path() {
+        for name in [PORTABLE_APP, NEW_APP] {
+            let dir = tempfile::tempdir().unwrap();
+            stage(
+                &package(&[(name, b"application"), (PORTABLE_HELPER, b"helper")]),
+                dir.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(dir.path().join(PORTABLE_APP)).unwrap(),
+                b"application"
+            );
+            assert_eq!(
+                fs::read(dir.path().join(PORTABLE_HELPER)).unwrap(),
+                b"helper"
+            );
+        }
+    }
+
+    #[test]
+    fn both_names_must_have_identical_contents() {
+        for (new, accepted) in [(b"same".as_slice(), true), (b"diff".as_slice(), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let result = stage(
+                &package(&[
+                    (PORTABLE_APP, b"same"),
+                    (NEW_APP, new),
+                    (PORTABLE_HELPER, b"helper"),
+                ]),
+                dir.path(),
+            );
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn required_entries_and_optional_bridge_contract_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stage(&package(&[(NEW_APP, b"app")]), dir.path()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stage(&package(&[(PORTABLE_HELPER, b"helper")]), dir.path()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        stage(
+            &package(&[
+                (NEW_APP, b"app"),
+                (PORTABLE_HELPER, b"helper"),
+                (BRIDGES[0], b"bridge"),
+            ]),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.path().join(BRIDGES[0])).unwrap(), b"bridge");
+        assert!(!dir.path().join(BRIDGES[1]).exists());
+    }
+
+    #[test]
+    fn invalid_archives_oversized_entries_and_existing_staged_files_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stage(b"not a zip", dir.path()).is_err());
+
+        let bytes = package(&[(PORTABLE_APP, b"long")]);
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let entry = archive.by_name(PORTABLE_APP).unwrap();
+        assert!(stage_entry(entry, &dir.path().join(PORTABLE_APP), 3).is_err());
+        assert!(!dir.path().join(PORTABLE_APP).exists());
+
+        fs::write(dir.path().join(PORTABLE_APP), b"existing").unwrap();
+        assert!(stage(
+            &package(&[(PORTABLE_APP, b"new"), (PORTABLE_HELPER, b"helper")]),
+            dir.path()
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(dir.path().join(PORTABLE_APP)).unwrap(),
+            b"existing"
+        );
+    }
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/agent-bridge", "crates/release-verifier", "crates/legacy-msi-owner", "crates/migration-policy"]
+members = [".", "crates/agent-bridge", "crates/release-verifier", "crates/legacy-msi-owner", "crates/migration-policy", "crates/portable-update-archive"]
 
 [profile.dev]
 # The test profile inherits these settings. Avoid retaining per-target object caches.
@@ -26,6 +26,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 agent-bridge = { path = "crates/agent-bridge" }
+portable-update-archive = { path = "crates/portable-update-archive" }
 # In-place recovery uses the versioned native tray window API.
 tauri = { version = "=2.12.0", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
@@ -51,7 +52,6 @@ windows = { version = "0.62", features = [
     "Data_Xml_Dom"
 ] }
 sys-locale = "0.3.2"
-zip = { version = "4", default-features = false, features = ["deflate"] }
 tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
 # The prerelease channel lists releases with the HTTP and TLS stack the

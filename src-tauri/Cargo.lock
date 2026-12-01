@@ -552,6 +552,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "iana-time-zone",
+ "portable-update-archive",
  "reqwest",
  "rodio",
  "rustls",
@@ -573,7 +574,6 @@ dependencies = [
  "uuid",
  "webview2-com",
  "windows",
- "zip",
 ]
 
 [[package]]
@@ -3048,6 +3048,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "portable-update-archive"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

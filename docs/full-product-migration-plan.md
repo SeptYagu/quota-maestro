@@ -18,7 +18,7 @@
 | MSI | 旧样本 UpgradeCode 为 `{11409595-8169-536D-B99D-59B7831A5755}`，见[样本记录](migration-acceptance.md)；Tauri 配置已显式固定相同值，发布构建会检查生成 MSI 的属性 | 验证各架构的真实 MSI；ProductCode、升级规则、安装范围和路径须按包实测 |
 | 程序和产物 | [Cargo](../src-tauri/Cargo.toml)与[打包脚本](../scripts/Build-TauriRelease.ps1)使用旧主程序和发布资产名 | 新安装包、便携包及主程序使用 QuotaMaestro 名；兼容入口随需要保留 |
 | 数据 | [ConfigManager](../src-tauri/src/config.rs)使用 `%LOCALAPPDATA%\CodexUsageOverlay`；[agent-bridge](../src-tauri/crates/agent-bridge/src/lib.rs)和 [DSH 设置](../src-tauri/src/dsh/setup.rs)也有独立路径 | 迁至 `%LOCALAPPDATA%\QuotaMaestro`，所有读写者采用同一明确的数据根；迁移前盘点数据和敏感内容 |
-| 便携更新 | 已发布 [v1.11.3 更新器](../src-tauri/src/commands/updater.rs)只提取固定名称 `CodexUsageOverlay.exe`、`CodexUsageUpdater.exe` 和已知可选桥接；[助手](../src-tauri/src/bin/portable_updater.rs)按旧参数与当前路径替换 | 必须兼容已发布客户端实际读取和调用的条目、参数及重启语义；不能指望额外 ZIP 文件自动被旧更新器提取 |
+| 便携更新 | 已发布 v1.11.3 更新器只提取固定名称 `CodexUsageOverlay.exe`、`CodexUsageUpdater.exe` 和已知可选桥接；当前[更新器](../src-tauri/src/commands/updater.rs)已可接受旧主程序名或 `QuotaMaestro.exe` 并按旧名暂存，双名内容冲突时拒绝；[助手](../src-tauri/src/bin/portable_updater.rs)按旧参数与当前路径替换 | 必须兼容已发布客户端实际读取和调用的条目、参数及重启语义；不能指望额外 ZIP 文件自动被旧更新器提取，实际改名及升级验收仍未完成 |
 | 包类型判断 | [config.rs](../src-tauri/src/config.rs)通过 `uninstall.exe` 和旧目录判断安装版，进而选 NSIS / MSI / portable 平台键 | 设计可靠的新旧类型识别与失败处理；验证自定义 MSI 目录，避免误选更新包 |
 | 连接和启动 | Claude / Antigravity 命令可能指向旧路径；DSH 包名和启动项有独立身份 | 只迁移可证明属于本应用的条目，保留其他软件的配置；逐项验证 |
 
