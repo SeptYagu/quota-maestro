@@ -5,6 +5,8 @@
 //! evidenced barriers, persist transitions in the documented order, and stop
 //! if any evidence changes. It is not connected to production startup.
 
+pub mod gate;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Record {
     /// Absence is usable only when a complete search proves no prior record.
@@ -38,6 +40,8 @@ pub struct Evidence {
     pub old_root_unchanged_since_switch: bool,
     /// An actually held, validated barrier covers all relevant old writers.
     pub migration_barrier_held: bool,
+    /// Generation observed while collecting root and ownership evidence.
+    pub migration_barrier_generation: u64,
     /// The old-root fallback is proven safe against applicable concurrent writers.
     pub legacy_writing_safe: bool,
 }
@@ -134,6 +138,7 @@ mod tests {
             staging_owned: false,
             old_root_unchanged_since_switch: true,
             migration_barrier_held: true,
+            migration_barrier_generation: 1,
             legacy_writing_safe: false,
         }
     }
@@ -351,6 +356,7 @@ mod tests {
                                 staging_owned: false,
                                 old_root_unchanged_since_switch: true,
                                 migration_barrier_held,
+                                migration_barrier_generation: 1,
                                 legacy_writing_safe,
                             };
                             assert!(matches!(
