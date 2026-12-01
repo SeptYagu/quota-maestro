@@ -6,6 +6,7 @@
 //! if any evidence changes. It is not connected to production startup.
 
 pub mod gate;
+pub mod journal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Record {
