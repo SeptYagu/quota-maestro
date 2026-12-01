@@ -3,7 +3,12 @@
 //! A negative result is deliberately `Unknown`: it does not prove that a
 //! program is portable, nor does it cover products registered by another user.
 
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::Path,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock},
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
@@ -41,6 +46,69 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableUpdateRisk {
+    DetectedMsi,
+    Unavailable,
+    Busy,
+    Timeout,
+}
+
+impl fmt::Display for PortableUpdateRisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DetectedMsi => "This program is registered as an MSI installation; the portable update was stopped. Keep the installation and seek recovery help.",
+            Self::Unavailable => "Could not check MSI ownership; the portable update was stopped.",
+            Self::Busy => "An MSI ownership check is still running; the portable update was stopped.",
+            Self::Timeout => "The MSI ownership check timed out; the portable update was stopped.",
+        })
+    }
+}
+impl std::error::Error for PortableUpdateRisk {}
+
+struct ProbeLease(Arc<AtomicBool>);
+impl Drop for ProbeLease {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+
+fn bounded_probe(
+    busy: Arc<AtomicBool>, timeout: Duration,
+    probe: impl FnOnce() -> Result<Ownership, ()> + Send + 'static,
+) -> Result<Ownership, PortableUpdateRisk> {
+    if busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(PortableUpdateRisk::Busy);
+    }
+    let lease = ProbeLease(busy);
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("msi-ownership-check".into()).spawn(move || {
+        let _lease = lease;
+        let _ = send.send(probe());
+    }).map_err(|_| PortableUpdateRisk::Unavailable)?;
+    match receive.recv_timeout(timeout) {
+        Ok(Ok(owner)) => Ok(owner),
+        Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(PortableUpdateRisk::Unavailable),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(PortableUpdateRisk::Timeout),
+    }
+}
+
+/// Detect and stop the known MSI-as-portable case. `Unknown` is deliberately
+/// not evidence that a program is portable; older update heuristics remain
+/// unsafe until a complete installation identity contract is available.
+pub fn reject_detected_msi_for_portable_update(executable: &Path) -> Result<(), PortableUpdateRisk> {
+    static BUSY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    let path = executable.to_path_buf();
+    let owner = bounded_probe(BUSY.get_or_init(|| Arc::new(AtomicBool::new(false))).clone(),
+        Duration::from_secs(5), move || find_legacy_msi_owner(&path).map_err(|_| ()))?;
+    reject_known_msi(owner)
+}
+
+fn reject_known_msi(owner: Ownership) -> Result<(), PortableUpdateRisk> {
+    match owner {
+        Ownership::Msi => Err(PortableUpdateRisk::DetectedMsi),
+        Ownership::Unknown => Ok(()),
+    }
+}
+
 #[cfg(any(windows, test))]
 fn legacy_file_name(name: &str) -> bool {
     name.rsplit('|')
@@ -70,15 +138,14 @@ mod windows_impl {
         path::{Path, PathBuf},
     };
     use windows::{
-        core::{PCWSTR, PWSTR},
+        core::{PCSTR, PCWSTR, PWSTR},
         Win32::{
-            Foundation::HANDLE,
+            Foundation::{FreeLibrary, HANDLE, HMODULE},
             Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
             Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO},
-            System::ApplicationInstallationAndServicing::{
-                MsiCloseHandle, MsiDatabaseOpenViewW, MsiEnumRelatedProductsW, MsiGetComponentPathW,
-                MsiGetProductInfoW, MsiOpenDatabaseW, MsiRecordGetStringW, MsiViewExecute,
-                MsiViewFetch, INSTALLSTATE_LOCAL, MSIDBOPEN_READONLY, MSIHANDLE,
+            System::{
+                ApplicationInstallationAndServicing::{INSTALLSTATE, INSTALLSTATE_LOCAL, MSIDBOPEN_READONLY, MSIHANDLE},
+                LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             },
         },
     };
@@ -90,13 +157,58 @@ mod windows_impl {
     const UPGRADE_CODE: &str = "{11409595-8169-536D-B99D-59B7831A5755}";
     const QUERY: &str = "SELECT `File`.`FileName`, `Component`.`ComponentId` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`";
 
-    struct Handle(MSIHANDLE);
+    struct Module(HMODULE);
+    impl Drop for Module {
+        fn drop(&mut self) { let _ = unsafe { FreeLibrary(self.0) }; }
+    }
 
-    impl Drop for Handle {
+    // Avoid forcing MSI into process startup. Resolve only the system copy
+    // and hold it until every MSI handle has closed.
+    struct MsiApi {
+        _module: Module,
+        close: unsafe extern "system" fn(MSIHANDLE) -> u32,
+        database_open_view: unsafe extern "system" fn(MSIHANDLE, PCWSTR, *mut MSIHANDLE) -> u32,
+        enum_related: unsafe extern "system" fn(PCWSTR, u32, u32, PWSTR) -> u32,
+        component_path: unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> INSTALLSTATE,
+        product_info: unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> u32,
+        open_database: unsafe extern "system" fn(PCWSTR, PCWSTR, *mut MSIHANDLE) -> u32,
+        record_string: unsafe extern "system" fn(MSIHANDLE, u32, PWSTR, *mut u32) -> u32,
+        view_execute: unsafe extern "system" fn(MSIHANDLE, MSIHANDLE) -> u32,
+        view_fetch: unsafe extern "system" fn(MSIHANDLE, *mut MSIHANDLE) -> u32,
+    }
+    impl MsiApi {
+        fn load() -> Result<Self, Error> {
+            let module = Module(unsafe { LoadLibraryExW(windows::core::w!("msi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|_| Error::invalid("Could not load system Windows Installer"))?);
+            macro_rules! resolve {
+                ($name:literal, $kind:ty) => {{
+                    let address = unsafe { GetProcAddress(module.0, PCSTR(concat!($name, "\0").as_ptr())) }
+                        .ok_or_else(|| Error::invalid("Windows Installer entry point is unavailable"))?;
+                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $kind>(address) }
+                }};
+            }
+            Ok(Self {
+                close: resolve!("MsiCloseHandle", unsafe extern "system" fn(MSIHANDLE) -> u32),
+                database_open_view: resolve!("MsiDatabaseOpenViewW", unsafe extern "system" fn(MSIHANDLE, PCWSTR, *mut MSIHANDLE) -> u32),
+                enum_related: resolve!("MsiEnumRelatedProductsW", unsafe extern "system" fn(PCWSTR, u32, u32, PWSTR) -> u32),
+                component_path: resolve!("MsiGetComponentPathW", unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> INSTALLSTATE),
+                product_info: resolve!("MsiGetProductInfoW", unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> u32),
+                open_database: resolve!("MsiOpenDatabaseW", unsafe extern "system" fn(PCWSTR, PCWSTR, *mut MSIHANDLE) -> u32),
+                record_string: resolve!("MsiRecordGetStringW", unsafe extern "system" fn(MSIHANDLE, u32, PWSTR, *mut u32) -> u32),
+                view_execute: resolve!("MsiViewExecute", unsafe extern "system" fn(MSIHANDLE, MSIHANDLE) -> u32),
+                view_fetch: resolve!("MsiViewFetch", unsafe extern "system" fn(MSIHANDLE, *mut MSIHANDLE) -> u32),
+                _module: module,
+            })
+        }
+    }
+
+    struct Handle<'a>(MSIHANDLE, &'a MsiApi);
+
+    impl Drop for Handle<'_> {
         fn drop(&mut self) {
             if self.0 .0 != 0 {
                 unsafe {
-                    MsiCloseHandle(self.0);
+                    (self.1.close)(self.0);
                 }
             }
         }
@@ -166,15 +278,15 @@ mod windows_impl {
         String::from_utf16(units).map_err(|_| Error::invalid("Invalid Installer string"))
     }
 
-    fn record_string(record: MSIHANDLE, field: u32) -> Result<String, Error> {
+    fn record_string(api: &MsiApi, record: MSIHANDLE, field: u32) -> Result<String, Error> {
         let mut buffer = vec![0u16; BUFFER_SIZE];
         let mut length = (BUFFER_SIZE - 1) as u32;
         let code = unsafe {
-            MsiRecordGetStringW(
+            (api.record_string)(
                 record,
                 field,
-                Some(PWSTR(buffer.as_mut_ptr())),
-                Some(&mut length),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
             )
         };
         if code != SUCCESS {
@@ -183,16 +295,16 @@ mod windows_impl {
         text(&buffer, length)
     }
 
-    fn local_package(product: &[u16]) -> Result<String, Error> {
+    fn local_package(api: &MsiApi, product: &[u16]) -> Result<String, Error> {
         let attribute = wide(OsStr::new("LocalPackage"));
         let mut buffer = vec![0u16; BUFFER_SIZE];
         let mut length = (BUFFER_SIZE - 1) as u32;
         let code = unsafe {
-            MsiGetProductInfoW(
+            (api.product_info)(
                 PCWSTR(product.as_ptr()),
                 PCWSTR(attribute.as_ptr()),
-                Some(PWSTR(buffer.as_mut_ptr())),
-                Some(&mut length),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
             )
         };
         if code != SUCCESS {
@@ -205,16 +317,16 @@ mod windows_impl {
         Ok(value)
     }
 
-    fn component_path(product: &[u16], component: &str) -> Result<String, Error> {
+    fn component_path(api: &MsiApi, product: &[u16], component: &str) -> Result<String, Error> {
         let component = wide(OsStr::new(component));
         let mut buffer = vec![0u16; BUFFER_SIZE];
         let mut length = (BUFFER_SIZE - 1) as u32;
         let state = unsafe {
-            MsiGetComponentPathW(
+            (api.component_path)(
                 PCWSTR(product.as_ptr()),
                 PCWSTR(component.as_ptr()),
-                Some(PWSTR(buffer.as_mut_ptr())),
-                Some(&mut length),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
             )
         };
         if state != INSTALLSTATE_LOCAL {
@@ -225,25 +337,25 @@ mod windows_impl {
         text(&buffer, length)
     }
 
-    fn matching_components(product: &[u16], target: &FileEvidence) -> Result<usize, Error> {
-        let cache = local_package(product)?;
+    fn matching_components(api: &MsiApi, product: &[u16], target: &FileEvidence) -> Result<usize, Error> {
+        let cache = local_package(api, product)?;
         let cache = wide(OsStr::new(&cache));
         let mut raw = MSIHANDLE(0);
         let code =
-            unsafe { MsiOpenDatabaseW(PCWSTR(cache.as_ptr()), MSIDBOPEN_READONLY, &mut raw) };
+            unsafe { (api.open_database)(PCWSTR(cache.as_ptr()), MSIDBOPEN_READONLY, &mut raw) };
         if code != SUCCESS {
             return Err(Error::at("Could not open cached MSI", code));
         }
-        let database = Handle(raw);
+        let database = Handle(raw, api);
         let query = wide(OsStr::new(QUERY));
         let mut raw_view = MSIHANDLE(0);
         let code =
-            unsafe { MsiDatabaseOpenViewW(database.0, PCWSTR(query.as_ptr()), &mut raw_view) };
+            unsafe { (api.database_open_view)(database.0, PCWSTR(query.as_ptr()), &mut raw_view) };
         if code != SUCCESS {
             return Err(Error::at("Could not inspect MSI components", code));
         }
-        let view = Handle(raw_view);
-        let code = unsafe { MsiViewExecute(view.0, MSIHANDLE(0)) };
+        let view = Handle(raw_view, api);
+        let code = unsafe { (api.view_execute)(view.0, MSIHANDLE(0)) };
         if code != SUCCESS {
             return Err(Error::at("Could not query MSI components", code));
         }
@@ -251,24 +363,24 @@ mod windows_impl {
         let mut matches = 0usize;
         loop {
             let mut raw_record = MSIHANDLE(0);
-            let code = unsafe { MsiViewFetch(view.0, &mut raw_record) };
+            let code = unsafe { (api.view_fetch)(view.0, &mut raw_record) };
             if code == NO_MORE_ITEMS {
                 break;
             }
             if code != SUCCESS {
                 return Err(Error::at("Could not enumerate MSI components", code));
             }
-            let record = Handle(raw_record);
-            let name = record_string(record.0, 1)?;
+            let record = Handle(raw_record, api);
+            let name = record_string(api, record.0, 1)?;
             if !legacy_file_name(&name) {
                 continue;
             }
             seen += 1;
-            let component = record_string(record.0, 2)?;
+            let component = record_string(api, record.0, 2)?;
             if component.is_empty() {
                 return Err(Error::invalid("MSI executable component has no GUID"));
             }
-            let path = component_path(product, &component)?;
+            let path = component_path(api, product, &component)?;
             let component = FileEvidence::open(Path::new(&path))?;
             if target.same_component(&component)? {
                 matches += 1;
@@ -284,14 +396,15 @@ mod windows_impl {
 
     pub fn find(executable: &Path) -> Result<Ownership, Error> {
         let target = FileEvidence::open(executable)?;
+        let api = MsiApi::load()?;
         let upgrade = wide(OsStr::new(UPGRADE_CODE));
         let mut matches = 0usize;
         for index in 0..MAX_PRODUCTS {
             let mut product = [0u16; 39];
             let code = unsafe {
-                MsiEnumRelatedProductsW(
+                (api.enum_related)(
                     PCWSTR(upgrade.as_ptr()),
-                    None,
+                    0,
                     index,
                     PWSTR(product.as_mut_ptr()),
                 )
@@ -305,7 +418,7 @@ mod windows_impl {
                     code,
                 ));
             }
-            matches += matching_components(&product, &target)?;
+            matches += matching_components(&api, &product, &target)?;
         }
         Err(Error::invalid("Too many related MSI products"))
     }
@@ -314,6 +427,11 @@ mod windows_impl {
     mod tests {
         use super::*;
         use std::{ffi::OsString, os::windows::ffi::OsStringExt, time::{SystemTime, UNIX_EPOCH}};
+
+        #[test]
+        fn system_installer_entry_points_can_be_loaded_and_released() {
+            let _api = MsiApi::load().unwrap();
+        }
 
         #[test]
         fn component_matching_uses_exact_utf16_paths_and_live_file_identity() {
@@ -378,6 +496,37 @@ mod tests {
         assert_eq!(ownership_from_matches(0).unwrap(), Ownership::Unknown);
         assert_eq!(ownership_from_matches(1).unwrap(), Ownership::Msi);
         assert!(ownership_from_matches(2).is_err());
+    }
+
+    #[test]
+    fn portable_guard_stops_known_msi_but_unknown_is_not_a_portability_proof() {
+        assert_eq!(reject_known_msi(Ownership::Msi), Err(PortableUpdateRisk::DetectedMsi));
+        assert!(reject_known_msi(Ownership::Unknown).is_ok());
+        assert_eq!(bounded_probe(Arc::new(AtomicBool::new(false)), Duration::from_secs(1), || Err(())),
+            Err(PortableUpdateRisk::Unavailable));
+    }
+
+    #[test]
+    fn timeout_does_not_start_duplicate_stuck_probes() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let result = bounded_probe(busy.clone(), Duration::from_millis(200), move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(Ownership::Unknown)
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result, Err(PortableUpdateRisk::Timeout));
+        assert_eq!(bounded_probe(busy.clone(), Duration::from_secs(1), || Ok(Ownership::Unknown)),
+            Err(PortableUpdateRisk::Busy));
+        release_tx.send(()).unwrap();
+        let started = std::time::Instant::now();
+        while busy.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(bounded_probe(busy, Duration::from_secs(1), || Ok(Ownership::Unknown)), Ok(Ownership::Unknown));
     }
 
     #[cfg(windows)]

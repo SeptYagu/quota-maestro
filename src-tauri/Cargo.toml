@@ -26,6 +26,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 agent-bridge = { path = "crates/agent-bridge" }
+legacy-msi-owner = { path = "crates/legacy-msi-owner" }
 portable-update-archive = { path = "crates/portable-update-archive" }
 # In-place recovery uses the versioned native tray window API.
 tauri = { version = "=2.12.0", features = ["tray-icon"] }

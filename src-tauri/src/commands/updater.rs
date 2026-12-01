@@ -38,6 +38,14 @@ fn ensure_current_target(update: &tauri_plugin_updater::Update) -> Result<(), St
     ensure_target_matches(&update.target, crate::config::updater_target())
 }
 
+fn reject_detected_msi_portable_target(target: &str) -> Result<(), String> {
+    if target != crate::config::updater_target_for(std::env::consts::ARCH, crate::config::PackageKind::Portable) {
+        return Ok(());
+    }
+    let executable = std::env::current_exe().map_err(|_| "Could not locate the program for MSI ownership checking".to_string())?;
+    legacy_msi_owner::reject_detected_msi_for_portable_update(&executable).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn check_for_updates(
     app: AppHandle,
@@ -88,7 +96,11 @@ pub(crate) async fn check_and_store_update(
 
     let _check_guard = state.update_check.lock().await;
     let include_prereleases = state.settings.lock().await.include_prerelease_updates;
-    let mut builder = app.updater_builder().target(crate::config::updater_target());
+    let target = crate::config::updater_target();
+    tauri::async_runtime::spawn_blocking(move || reject_detected_msi_portable_target(target))
+        .await.map_err(|_| "Could not complete MSI ownership checking".to_string())??;
+    ensure_target_matches(target, crate::config::updater_target())?;
+    let mut builder = app.updater_builder().target(target);
     if include_prereleases {
         let endpoint = crate::update_channel::prerelease_endpoint().await?;
         builder = builder.endpoints(vec![endpoint]).map_err(|error| error.to_string())?;
@@ -255,6 +267,8 @@ fn install_verified_bytes(
     exiting: bool,
 ) -> Result<(), String> {
     state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
+    ensure_current_target(update)?;
+    reject_detected_msi_portable_target(&update.target)?;
     ensure_current_target(update)?;
     if crate::config::is_installed_environment() {
         let update = update.clone().restart_after_install(!exiting);

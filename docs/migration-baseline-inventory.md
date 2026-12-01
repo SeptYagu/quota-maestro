@@ -61,9 +61,11 @@
 
 [只读 MSI 归属原型](../scripts/Find-LegacyMsiOwner.ps1)通过旧 UpgradeCode 列举当前可见的相关产品，读取已注册的 MSI 缓存并将程序组件路径与给定文件精确比对。未匹配返回 `Unknown`，无法读取或有多个归属时报错；它不会把未知文件当作便携版，也不修改安装记录。该原型尚未接入应用，跨用户、跨架构、损坏缓存、修复和卸载行为仍需验证。
 
-[原生 MSI 归属组件](../src-tauri/crates/legacy-msi-owner/src/lib.rs)是相同的只读验证原型，暂未接入更新器；没有匹配时返回 `Unknown`。禁止把 `Unknown` 当作 portable。真实已安装 MSI、独立副本、损坏缓存、多个产品及用户上下文仍须按矩阵分别验证。
+[原生 MSI 归属组件](../src-tauri/crates/legacy-msi-owner/src/lib.rs)是只读验证原型，没有匹配时返回 `Unknown`；该结果不能证明 portable。真实已安装 MSI、独立副本、损坏缓存、多个产品及用户上下文仍须按矩阵分别验证。
 
 该原型现保留原始 UTF-16 路径，通过 Windows 的 [CompareStringOrdinal](https://learn.microsoft.com/windows/win32/api/stringapiset/nf-stringapiset-comparestringordinal) 比较规范路径，并要求两个打开的文件句柄的卷序列号及 [FILE_ID_INFO](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_id_info) 一致；不同路径的硬链接不视作已登记的安装路径，同一路径身份变化则报错。合成测试覆盖文件身份、硬链接和无法用 Unicode 字符串无损表示的名称。文件 ID 无法读取时停止；文件系统、路径可信性、后续改写和跨用户产品枚举仍未证明，原型不能授权更新。
+
+当前更新器在旧启发式选中便携包时调用该只读组件：如果识别到当前程序属于 MSI，就停止该便携更新；检查失败、超时或已有未结束检查时也停止。调用方等待至多 5 秒，超时后的查询线程可能继续运行，但同一进程不重复启动查询；退出时安装也需复查，因此可能延迟退出。**未匹配仍沿用原有便携启发式，不构成便携身份的证明**，无法发现的其他用户注册、检查后的变化及已发布旧版均不受保护。这是已知误判的部分拦截，尚不满足完整的包型识别契约，不能据此发布或声称自动升级安全。
 
 2026-12-01 [原生归属组件实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46600833242)：在 x64 与 ARM64 一次性运行器中，真实签名 `v1.11.3` MSI 安装到自定义路径后，原生组件均识别 MSI 归属，并对复制到另一位置的可执行文件返回 `Unknown`。这不证明跨用户、损坏缓存、多产品、旧客户端首次跳版或后续修复 / 卸载行为。
 

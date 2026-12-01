@@ -256,6 +256,15 @@ if ($LASTEXITCODE -ne 0 -or ($nativeUnknown | Out-String).Trim() -cne 'unknown')
     throw 'The native ownership prototype misidentified a separate copy.'
 }
 Write-Output "PASS: native $Arch MSI ownership identifies the installed path and leaves a separate copy unknown"
+$blockedMsi = & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p legacy-msi-owner -- --reject-detected-msi $installedExe
+if ($LASTEXITCODE -ne 0 -or ($blockedMsi | Out-String).Trim() -cne 'blocked') {
+    throw 'The portable update guard did not reject the known MSI installation.'
+}
+$notDetected = & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p legacy-msi-owner -- --reject-detected-msi $portableCopy
+if ($LASTEXITCODE -ne 0 -or ($notDetected | Out-String).Trim() -cne 'not-detected') {
+    throw 'The portable update guard incorrectly rejected the separate sample.'
+}
+Write-Output "PASS: portable update guard rejects the identified $Arch MSI; the unmatched copy remains unproven"
 Write-Output "PASS: signed v1.11.3 $Arch MSI installed into a custom directory with neither old detection marker; no application was launched by the probe"
 & cargo run --quiet --manifest-path src-tauri/Cargo.toml --locked -p migration-policy --bin migration-path-probe
 if ($LASTEXITCODE -ne 0) { throw 'Directory rename diagnostic failed.' }
