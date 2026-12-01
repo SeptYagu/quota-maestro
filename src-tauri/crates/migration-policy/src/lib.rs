@@ -14,6 +14,8 @@ pub mod journal_log;
 pub mod leaf_guard;
 #[cfg(windows)]
 pub mod stage_file;
+#[cfg(windows)]
+pub mod stage_tree;
 pub mod user_context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

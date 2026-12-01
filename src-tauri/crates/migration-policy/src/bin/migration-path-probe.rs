@@ -396,6 +396,123 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             error.raw_os_error()
         ),
     }
+
+    struct ProbeBarrier {
+        binding: [u8; 32],
+        calls: std::cell::Cell<usize>,
+        stop_after: Option<usize>,
+    }
+    impl migration_policy::gate::BarrierEvidence for ProbeBarrier {
+        fn is_held(&self) -> bool {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            self.stop_after.is_none_or(|limit| calls <= limit)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn old_baseline_unchanged(&self) -> bool {
+            true
+        }
+        fn current_user_matches(&self, binding: [u8; 32]) -> bool {
+            binding == self.binding
+        }
+    }
+    let tree_source = root.join("whole-tree-source");
+    let tree_parent = root.join("whole-tree-parent");
+    fs::create_dir(&tree_source)?;
+    fs::create_dir(&tree_parent)?;
+    fs::create_dir(tree_source.join("nested"))?;
+    fs::create_dir(tree_source.join("nested").join("empty"))?;
+    fs::write(tree_source.join("unknown"), b"fixture content")?;
+    let user = migration_policy::user_context::current_user_context()
+        .map_err(|error| format!("Could not get fixture process context: {error:?}"))?;
+    let journal = migration_policy::journal::Journal::new_for_user(
+        &user,
+        migration_policy::journal::Origin::Legacy,
+    )
+    .map_err(|error| format!("Could not create fixture journal: {error:?}"))?;
+    let barrier = ProbeBarrier {
+        binding: user.user_binding(),
+        calls: std::cell::Cell::new(0),
+        stop_after: None,
+    };
+    let mut source = migration_policy::leaf_guard::acquire_leaf_directory(&tree_source)
+        .map_err(|error| format!("Could not open tree source: {error:?}"))?;
+    let parent = migration_policy::leaf_guard::acquire_leaf_directory(&tree_parent)
+        .map_err(|error| format!("Could not open tree parent: {error:?}"))?;
+    let staged = migration_policy::stage_tree::stage_tree(
+        &mut source,
+        &parent,
+        &user,
+        &journal,
+        &barrier,
+        limits,
+        4096,
+        4096,
+    )
+    .map_err(|error| format!("Could not stage synthetic tree: {error:?}"))?;
+    if staged.file_count() != 1 || staged.byte_count() != 15 {
+        return Err("Synthetic tree receipt mismatch".into());
+    }
+    let staged_path = tree_parent.join(staged.directory_name());
+    drop(staged);
+    if fs::read(staged_path.join("unknown"))? != b"fixture content"
+        || !staged_path.join("nested").join("empty").is_dir()
+    {
+        return Err("Synthetic tree content or empty directory missing".into());
+    }
+    println!("tree staging: verified unknown file and empty directory");
+    let second_journal = migration_policy::journal::Journal::new_for_user(
+        &user,
+        migration_policy::journal::Origin::Legacy,
+    )
+    .map_err(|error| format!("Could not create interruption journal: {error:?}"))?;
+    let stopping = ProbeBarrier {
+        binding: user.user_binding(),
+        calls: std::cell::Cell::new(0),
+        stop_after: Some(4),
+    };
+    if !matches!(
+        migration_policy::stage_tree::stage_tree(
+            &mut source,
+            &parent,
+            &user,
+            &second_journal,
+            &stopping,
+            limits,
+            4096,
+            4096
+        ),
+        Err(migration_policy::stage_tree::TreeStageError::BarrierLost)
+    ) {
+        return Err("Tree staging did not stop after the fixture barrier was lost".into());
+    }
+    if fs::read(tree_source.join("unknown"))? != b"fixture content" {
+        return Err("Fixture source changed after barrier loss".into());
+    }
+    println!("tree staging barrier loss: stopped and source preserved");
+    drop(parent);
+    drop(source);
+
+    let create_dir = root.join("create-link-fixture");
+    fs::create_dir(&create_dir)?;
+    let absent_target = create_dir.join("absent-target");
+    let link = create_dir.join("link");
+    match std::os::windows::fs::symlink_dir(&absent_target, &link) {
+        Ok(()) => {
+            let parent = migration_policy::leaf_guard::acquire_leaf_directory(&create_dir)
+                .map_err(|error| format!("Could not open create-link fixture: {error:?}"))?;
+            if parent.create_child(OsStr::new("link")).is_ok() || absent_target.exists() {
+                return Err("Directory creation followed an existing symlink".into());
+            }
+            println!("relative directory creation through symlink: rejected");
+        }
+        Err(error) => println!(
+            "create-directory link test unavailable (OS code {:?})",
+            error.raw_os_error()
+        ),
+    }
     // The runner is disposable; no cleanup or user process is touched.
     Ok(())
 }

@@ -127,6 +127,16 @@ mod windows_impl {
             open_journal(self.0, false)
         }
 
+        pub fn create_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            Ok(RelativeDirectoryLease {
+                handle: create_directory(self.0, name)?,
+                _parent: PhantomData,
+            })
+        }
+
         pub fn open_child<'a>(
             &'a self,
             name: &OsStr,
@@ -159,6 +169,16 @@ mod windows_impl {
 
         pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
             open_journal(self.handle.0, false)
+        }
+
+        pub fn create_child<'a>(
+            &'a self,
+            name: &OsStr,
+        ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+            Ok(RelativeDirectoryLease {
+                handle: create_directory(self.handle.0, name)?,
+                _parent: PhantomData,
+            })
         }
 
         pub fn open_child<'a>(
@@ -237,6 +257,47 @@ mod windows_impl {
             return Err(LeafError::NotDirectory);
         }
         Ok(handle)
+    }
+
+    fn create_directory(parent: HANDLE, name: &OsStr) -> Result<DirectoryHandle, LeafError> {
+        let mut units =
+            crate::stage_file::valid_name(name).map_err(|_| LeafError::UnsupportedPath)?;
+        let bytes = u16::try_from(units.len() * 2).map_err(|_| LeafError::UnsupportedPath)?;
+        let unicode = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: PWSTR(units.as_mut_ptr()),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent,
+            ObjectName: &unicode,
+            ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                None,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+                0,
+            )
+        };
+        if status.0 != 0 {
+            if !handle.is_invalid() {
+                let _ = unsafe { CloseHandle(handle) };
+            }
+            return Err(LeafError::OpenFailed);
+        }
+        check_directory(DirectoryHandle(handle))
     }
 
     fn open_journal<'a>(
@@ -499,6 +560,12 @@ pub fn acquire_volume_anchor(_drive: char) -> Result<VolumeAnchor, LeafError> {
 
 #[cfg(not(windows))]
 impl LeafDirectoryLease {
+    pub fn create_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
     pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
@@ -521,6 +588,12 @@ impl LeafDirectoryLease {
 
 #[cfg(not(windows))]
 impl RelativeDirectoryLease<'_> {
+    pub fn create_child<'a>(
+        &'a self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
+        Err(LeafError::UnsupportedPath)
+    }
     pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
@@ -587,6 +660,30 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn create_child_never_reuses_existing_directory_or_follows_link() {
+        let root =
+            std::env::temp_dir().join(format!("quota-create-child-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let existing = root.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep"), b"unchanged").unwrap();
+        let parent = acquire_leaf_directory(&root).unwrap();
+        assert!(parent.create_child(OsStr::new("existing")).is_err());
+        assert_eq!(fs::read(existing.join("keep")).unwrap(), b"unchanged");
+        let target = root.join("uncreated-target");
+        let link = root.join("link");
+        if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+            assert!(parent.create_child(OsStr::new("link")).is_err());
+            assert!(!target.exists());
+            fs::remove_dir(link).unwrap();
+        }
+        drop(parent);
+        fs::remove_file(existing.join("keep")).unwrap();
+        fs::remove_dir(existing).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn relative_journal_refuses_hardlinks_and_preserves_existing_data() {

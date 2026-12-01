@@ -1,0 +1,573 @@
+//! Experimental transaction-owned tree staging, not a production migration.
+//!
+//! This combines inventory and content copying but does not establish trusted
+//! roots, private ACLs, a real writer barrier, metadata preservation, durable
+//! directory creation, anti-replay, publication, or crash recovery. Callers
+//! must not use it to switch authority or copy actual user data until those
+//! requirements are independently implemented and verified.
+
+use crate::{
+    directory_inventory::{
+        directory_identity, inventory_child_tree, inventory_tree, EntryKind, InventoryError,
+        Limits, TreeInventory,
+    },
+    gate::BarrierEvidence,
+    journal::{Journal, Origin, Phase},
+    leaf_guard::{LeafDirectoryLease, LeafError, RelativeDirectoryLease},
+    stage_file::{self, CopyReceipt, StageError},
+    user_context::UserContext,
+};
+use std::ffi::{OsStr, OsString};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeStageError {
+    Refused,
+    BarrierLost,
+    UnsafeRoots,
+    Limit,
+    Changed,
+    Directory,
+    File,
+    Inventory,
+}
+
+impl From<LeafError> for TreeStageError {
+    fn from(_: LeafError) -> Self {
+        Self::Directory
+    }
+}
+impl From<StageError> for TreeStageError {
+    fn from(_: StageError) -> Self {
+        Self::File
+    }
+}
+impl From<InventoryError> for TreeStageError {
+    fn from(_: InventoryError) -> Self {
+        Self::Inventory
+    }
+}
+
+/// This retains the staging directory and barrier reference, but is not proof
+/// of durable storage, exclusive source access, ACL safety or publishability.
+pub struct StagedTree<'a, B: BarrierEvidence> {
+    _directory: RelativeDirectoryLease<'a>,
+    name: OsString,
+    barrier: &'a B,
+    generation: u64,
+    user_binding: [u8; 32],
+    files: usize,
+    bytes: u64,
+}
+impl<B: BarrierEvidence> StagedTree<'_, B> {
+    pub fn directory_name(&self) -> &OsStr {
+        &self.name
+    }
+    pub fn file_count(&self) -> usize {
+        self.files
+    }
+    pub fn byte_count(&self) -> u64 {
+        self.bytes
+    }
+    /// This only rechecks the caller-provided barrier, not directory integrity.
+    pub fn barrier_still_valid(&self) -> bool {
+        self.barrier.is_held()
+            && self.barrier.generation() == self.generation
+            && self.barrier.current_user_matches(self.user_binding)
+            && self.barrier.old_baseline_unchanged()
+    }
+}
+
+fn check_barrier<B: BarrierEvidence>(
+    barrier: &B,
+    generation: u64,
+    binding: [u8; 32],
+) -> Result<(), TreeStageError> {
+    if !barrier.is_held()
+        || barrier.generation() != generation
+        || !barrier.current_user_matches(binding)
+        || !barrier.old_baseline_unchanged()
+    {
+        return Err(TreeStageError::BarrierLost);
+    }
+    Ok(())
+}
+
+fn stage_root_entry(
+    source: &LeafDirectoryLease,
+    stage: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    kind: EntryKind,
+    maximum: u64,
+) -> Result<Option<CopyReceipt>, TreeStageError> {
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        return match kind {
+            EntryKind::Directory => {
+                drop(stage.create_child(first)?);
+                Ok(None)
+            }
+            EntryKind::File => {
+                let mut src = stage_file::open_source(source, first)?;
+                let mut dst = stage_file::create_stage_in_child(stage, first)?;
+                Ok(Some(stage_file::copy_verified(
+                    &mut src, &mut dst, maximum,
+                )?))
+            }
+        };
+    }
+    let src = source.open_child(first)?;
+    let dst = stage.open_child(first)?;
+    stage_child_entry(&src, &dst, rest, kind, maximum)
+}
+
+fn stage_child_entry(
+    source: &RelativeDirectoryLease<'_>,
+    stage: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    kind: EntryKind,
+    maximum: u64,
+) -> Result<Option<CopyReceipt>, TreeStageError> {
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        return match kind {
+            EntryKind::Directory => {
+                drop(stage.create_child(first)?);
+                Ok(None)
+            }
+            EntryKind::File => {
+                let mut src = stage_file::open_source_in_child(source, first)?;
+                let mut dst = stage_file::create_stage_in_child(stage, first)?;
+                Ok(Some(stage_file::copy_verified(
+                    &mut src, &mut dst, maximum,
+                )?))
+            }
+        };
+    }
+    let src = source.open_child(first)?;
+    let dst = stage.open_child(first)?;
+    stage_child_entry(&src, &dst, rest, kind, maximum)
+}
+
+fn verify_root_entry(
+    source: &LeafDirectoryLease,
+    stage: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    receipt: &CopyReceipt,
+    maximum: u64,
+) -> Result<(), TreeStageError> {
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        let mut src = stage_file::open_source(source, first)?;
+        let mut dst = stage_file::open_source_in_child(stage, first)?;
+        return stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)
+            .map_err(Into::into);
+    }
+    let src = source.open_child(first)?;
+    let dst = stage.open_child(first)?;
+    verify_child_entry(&src, &dst, rest, receipt, maximum)
+}
+
+fn verify_child_entry(
+    source: &RelativeDirectoryLease<'_>,
+    stage: &RelativeDirectoryLease<'_>,
+    parts: &[OsString],
+    receipt: &CopyReceipt,
+    maximum: u64,
+) -> Result<(), TreeStageError> {
+    let (first, rest) = parts.split_first().ok_or(TreeStageError::Changed)?;
+    if rest.is_empty() {
+        let mut src = stage_file::open_source_in_child(source, first)?;
+        let mut dst = stage_file::open_source_in_child(stage, first)?;
+        return stage_file::verify_against_receipt(&mut src, &mut dst, receipt, maximum)
+            .map_err(Into::into);
+    }
+    let src = source.open_child(first)?;
+    let dst = stage.open_child(first)?;
+    verify_child_entry(&src, &dst, rest, receipt, maximum)
+}
+
+/// Create a new transaction-named staging directory and copy its inventory.
+/// The caller must establish all documented security and durability invariants.
+/// On failure, any created staging directory and files are left untouched.
+pub fn stage_tree<'a, B: BarrierEvidence>(
+    source: &mut LeafDirectoryLease,
+    stage_parent: &'a LeafDirectoryLease,
+    user: &UserContext,
+    journal: &Journal,
+    barrier: &'a B,
+    inventory_limits: Limits,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<StagedTree<'a, B>, TreeStageError> {
+    if !journal.belongs_to(user)
+        || journal.origin() != Origin::Legacy
+        || !matches!(
+            journal.phase(),
+            Phase::Discovered | Phase::LegacyAuthoritative
+        )
+    {
+        return Err(TreeStageError::Refused);
+    }
+    let generation = barrier.generation();
+    let binding = user.user_binding();
+    check_barrier(barrier, generation, binding)?;
+    let before: TreeInventory = inventory_tree(source, inventory_limits)?;
+    check_barrier(barrier, generation, binding)?;
+    let parent_id = directory_identity(stage_parent.raw_directory_handle())?;
+    if before.contains_directory(parent_id) {
+        return Err(TreeStageError::UnsafeRoots);
+    }
+    let mut total = 0u64;
+    for entry in before.entries() {
+        if entry.kind() == EntryKind::File {
+            if entry.size() > max_file_bytes {
+                return Err(TreeStageError::Limit);
+            }
+            total = total
+                .checked_add(entry.size())
+                .ok_or(TreeStageError::Limit)?;
+            if total > max_total_bytes {
+                return Err(TreeStageError::Limit);
+            }
+        }
+    }
+    check_barrier(barrier, generation, binding)?;
+    let name = OsString::from(format!(
+        ".quota-maestro-stage-{}",
+        uuid::Uuid::from_bytes(journal.transaction_id())
+    ));
+    let mut directory = stage_parent.create_child(&name)?;
+    if !inventory_child_tree(&mut directory, inventory_limits)?
+        .entries()
+        .is_empty()
+    {
+        return Err(TreeStageError::Changed);
+    }
+    let mut receipts: Vec<(Vec<OsString>, CopyReceipt)> = Vec::new();
+    for entry in before.entries() {
+        check_barrier(barrier, generation, binding)?;
+        let receipt = stage_root_entry(
+            source,
+            &directory,
+            entry.components(),
+            entry.kind(),
+            max_file_bytes,
+        )?;
+        if let Some(receipt) = receipt {
+            if receipt.size() != entry.size() {
+                return Err(TreeStageError::Changed);
+            }
+            receipts.push((entry.components().to_vec(), receipt));
+        }
+        check_barrier(barrier, generation, binding)?;
+    }
+    if !before.same_as(&inventory_tree(source, inventory_limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    if !before.same_layout(&inventory_child_tree(&mut directory, inventory_limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    for (path, receipt) in &receipts {
+        check_barrier(barrier, generation, binding)?;
+        verify_root_entry(source, &directory, path, receipt, max_file_bytes)?;
+        check_barrier(barrier, generation, binding)?;
+    }
+    if !before.same_as(&inventory_tree(source, inventory_limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    if !before.same_layout(&inventory_child_tree(&mut directory, inventory_limits)?) {
+        return Err(TreeStageError::Changed);
+    }
+    check_barrier(barrier, generation, binding)?;
+    Ok(StagedTree {
+        _directory: directory,
+        name,
+        barrier,
+        generation,
+        user_binding: binding,
+        files: receipts.len(),
+        bytes: total,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leaf_guard::acquire_leaf_directory;
+    use std::{cell::Cell, fs, path::PathBuf};
+
+    struct Barrier {
+        binding: [u8; 32],
+        calls: Cell<usize>,
+        stop_after: Option<usize>,
+        mutate: Option<PathBuf>,
+    }
+    impl BarrierEvidence for Barrier {
+        fn is_held(&self) -> bool {
+            let next = self.calls.get() + 1;
+            self.calls.set(next);
+            if next == 5 {
+                if let Some(path) = &self.mutate {
+                    fs::write(path, b"changed!").unwrap();
+                }
+            }
+            self.stop_after.is_none_or(|limit| next <= limit)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn old_baseline_unchanged(&self) -> bool {
+            true
+        }
+        fn current_user_matches(&self, binding: [u8; 32]) -> bool {
+            binding == self.binding
+        }
+    }
+    fn barrier(user: &UserContext) -> Barrier {
+        Barrier {
+            binding: user.user_binding(),
+            calls: Cell::new(0),
+            stop_after: None,
+            mutate: None,
+        }
+    }
+    fn limits() -> Limits {
+        Limits {
+            entries: 100,
+            depth: 8,
+            path_units: 4096,
+        }
+    }
+    fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("quota-stage-tree-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        (root, source, target)
+    }
+    fn stage_path(target: &std::path::Path, journal: &Journal) -> PathBuf {
+        target.join(format!(
+            ".quota-maestro-stage-{}",
+            uuid::Uuid::from_bytes(journal.transaction_id())
+        ))
+    }
+    fn finish(root: PathBuf, source: PathBuf, target: PathBuf) {
+        fs::remove_dir(source).unwrap();
+        fs::remove_dir(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn stages_unknown_files_and_empty_directories_without_overwriting() {
+        let (root, source_path, target_path) = fixture();
+        fs::create_dir(source_path.join("历史 空格")).unwrap();
+        fs::create_dir(source_path.join("历史 空格").join("empty")).unwrap();
+        fs::write(source_path.join("unknown.bin"), b"first").unwrap();
+        fs::write(source_path.join("历史 空格").join("opaque"), b"second").unwrap();
+        let user = UserContext::for_test([31; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let barrier = barrier(&user);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        let stage = stage_tree(
+            &mut source,
+            &target,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            200,
+        )
+        .unwrap();
+        assert_eq!(stage.file_count(), 2);
+        assert_eq!(stage.byte_count(), 11);
+        assert!(stage.barrier_still_valid());
+        let staged = target_path.join(stage.directory_name());
+        drop(stage);
+        assert_eq!(fs::read(staged.join("unknown.bin")).unwrap(), b"first");
+        assert_eq!(
+            fs::read(staged.join("历史 空格").join("opaque")).unwrap(),
+            b"second"
+        );
+        assert!(staged.join("历史 空格").join("empty").is_dir());
+        assert!(stage_tree(
+            &mut source,
+            &target,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            200
+        )
+        .is_err());
+        assert_eq!(fs::read(staged.join("unknown.bin")).unwrap(), b"first");
+        drop(target);
+        drop(source);
+        fs::remove_file(staged.join("unknown.bin")).unwrap();
+        fs::remove_file(staged.join("历史 空格").join("opaque")).unwrap();
+        fs::remove_dir(staged.join("历史 空格").join("empty")).unwrap();
+        fs::remove_dir(staged.join("历史 空格")).unwrap();
+        fs::remove_dir(staged).unwrap();
+        fs::remove_file(source_path.join("unknown.bin")).unwrap();
+        fs::remove_file(source_path.join("历史 空格").join("opaque")).unwrap();
+        fs::remove_dir(source_path.join("历史 空格").join("empty")).unwrap();
+        fs::remove_dir(source_path.join("历史 空格")).unwrap();
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn barrier_loss_keeps_partial_stage_and_never_changes_source() {
+        let (root, source_path, target_path) = fixture();
+        fs::write(source_path.join("sample"), b"original").unwrap();
+        let user = UserContext::for_test([32; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let mut barrier = barrier(&user);
+        barrier.stop_after = Some(4);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        assert!(matches!(
+            stage_tree(
+                &mut source,
+                &target,
+                &user,
+                &journal,
+                &barrier,
+                limits(),
+                100,
+                100
+            ),
+            Err(TreeStageError::BarrierLost)
+        ));
+        let staged = stage_path(&target_path, &journal);
+        assert_eq!(fs::read(staged.join("sample")).unwrap(), b"original");
+        assert_eq!(fs::read(source_path.join("sample")).unwrap(), b"original");
+        drop(target);
+        drop(source);
+        fs::remove_file(staged.join("sample")).unwrap();
+        fs::remove_dir(staged).unwrap();
+        fs::remove_file(source_path.join("sample")).unwrap();
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn same_size_source_change_is_caught_by_content_recheck() {
+        let (root, source_path, target_path) = fixture();
+        let original = source_path.join("sample");
+        fs::write(&original, b"original").unwrap();
+        let user = UserContext::for_test([33; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let mut barrier = barrier(&user);
+        barrier.mutate = Some(original.clone());
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        assert!(matches!(
+            stage_tree(
+                &mut source,
+                &target,
+                &user,
+                &journal,
+                &barrier,
+                limits(),
+                100,
+                100
+            ),
+            Err(TreeStageError::File)
+        ));
+        let staged = stage_path(&target_path, &journal);
+        assert_eq!(fs::read(&original).unwrap(), b"changed!");
+        assert_eq!(fs::read(staged.join("sample")).unwrap(), b"original");
+        drop(target);
+        drop(source);
+        fs::remove_file(staged.join("sample")).unwrap();
+        fs::remove_dir(staged).unwrap();
+        fs::remove_file(original).unwrap();
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn refuses_source_descendant_and_overlapping_names_before_copy() {
+        let (root, source_path, target_path) = fixture();
+        let nested = source_path.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let user = UserContext::for_test([34; 32]);
+        let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+        let barrier = barrier(&user);
+        let mut source = acquire_leaf_directory(&source_path).unwrap();
+        let nested_handle = acquire_leaf_directory(&nested).unwrap();
+        assert!(stage_tree(
+            &mut source,
+            &nested_handle,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            100
+        )
+        .is_err());
+        assert!(fs::read_dir(&nested).unwrap().next().is_none());
+        drop(nested_handle);
+        let staged = stage_path(&target_path, &journal);
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("keep"), b"untouched").unwrap();
+        let target = acquire_leaf_directory(&target_path).unwrap();
+        assert!(stage_tree(
+            &mut source,
+            &target,
+            &user,
+            &journal,
+            &barrier,
+            limits(),
+            100,
+            100
+        )
+        .is_err());
+        assert_eq!(fs::read(staged.join("keep")).unwrap(), b"untouched");
+        drop(target);
+        drop(source);
+        fs::remove_file(staged.join("keep")).unwrap();
+        fs::remove_dir(staged).unwrap();
+        fs::remove_dir(nested).unwrap();
+        finish(root, source_path, target_path);
+    }
+
+    #[test]
+    fn unsupported_stream_is_preserved_and_staging_remains_uncommitted() {
+        let (root, source_path, target_path) = fixture();
+        let file = source_path.join("sample");
+        fs::write(&file, b"original").unwrap();
+        let stream = PathBuf::from(format!("{}:extra", file.display()));
+        if fs::write(&stream, b"private stream").is_ok() {
+            let user = UserContext::for_test([35; 32]);
+            let journal = Journal::new_for_user(&user, Origin::Legacy).unwrap();
+            let barrier = barrier(&user);
+            let mut source = acquire_leaf_directory(&source_path).unwrap();
+            let target = acquire_leaf_directory(&target_path).unwrap();
+            assert!(matches!(
+                stage_tree(
+                    &mut source,
+                    &target,
+                    &user,
+                    &journal,
+                    &barrier,
+                    limits(),
+                    100,
+                    100
+                ),
+                Err(TreeStageError::File)
+            ));
+            let staged = stage_path(&target_path, &journal);
+            assert!(fs::read_dir(&staged).unwrap().next().is_none());
+            assert_eq!(fs::read(&stream).unwrap(), b"private stream");
+            drop(target);
+            drop(source);
+            fs::remove_dir(staged).unwrap();
+        }
+        fs::remove_file(file).unwrap();
+        finish(root, source_path, target_path);
+    }
+}

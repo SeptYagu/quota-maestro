@@ -18,11 +18,11 @@ use windows::{
     Win32::{
         Foundation::{ERROR_HANDLE_EOF, HANDLE, STATUS_NO_MORE_FILES},
         Storage::FileSystem::{
-            FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            FileIdInfo, FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ATTRIBUTE_SPARSE_FILE,
+            FILE_ATTRIBUTE_SPARSE_FILE, FILE_ID_INFO,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -66,6 +66,7 @@ pub struct TreeEntry {
     kind: EntryKind,
     size: u64,
     attributes: u32,
+    directory_id: Option<DirectoryIdentity>,
 }
 impl TreeEntry {
     pub fn components(&self) -> &[OsString] {
@@ -82,6 +83,7 @@ impl TreeEntry {
 #[derive(PartialEq, Eq)]
 pub struct TreeInventory {
     entries: Vec<TreeEntry>,
+    root_id: DirectoryIdentity,
 }
 impl TreeInventory {
     pub fn entries(&self) -> &[TreeEntry] {
@@ -92,6 +94,55 @@ impl TreeInventory {
     pub fn same_as(&self, other: &Self) -> bool {
         self == other
     }
+
+    pub(crate) fn contains_directory(&self, id: DirectoryIdentity) -> bool {
+        self.root_id == id
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.directory_id == Some(id))
+    }
+
+    /// Compare names, kinds and lengths only. This does not compare content,
+    /// permissions, timestamps, attributes or file identity.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(left, right)| {
+                    left.components == right.components
+                        && left.kind == right.kind
+                        && (left.kind == EntryKind::Directory || left.size == right.size)
+                })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectoryIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+pub(crate) fn directory_identity(handle: HANDLE) -> Result<DirectoryIdentity, InventoryError> {
+    let mut info = FILE_ID_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(|_| InventoryError::Unsupported)?;
+    if info.FileId.Identifier == [0; 16] {
+        return Err(InventoryError::Unsupported);
+    }
+    Ok(DirectoryIdentity {
+        volume: info.VolumeSerialNumber,
+        id: info.FileId.Identifier,
+    })
 }
 
 struct Item {
@@ -299,6 +350,7 @@ struct Collector {
     path_units: usize,
     components: usize,
     limits: Limits,
+    directories: BTreeSet<DirectoryIdentity>,
 }
 impl Collector {
     fn add(&mut self, prefix: &[OsString], item: &Item) -> Result<(), InventoryError> {
@@ -334,6 +386,7 @@ impl Collector {
             kind: item.kind,
             size: item.size,
             attributes: item.attributes,
+            directory_id: None,
         });
         Ok(())
     }
@@ -361,6 +414,15 @@ fn visit_child(
             let mut child = parent
                 .open_child(&item.name)
                 .map_err(|_| InventoryError::Changed)?;
+            let id = directory_identity(child.raw_directory_handle())?;
+            if !collector.directories.insert(id) {
+                return Err(InventoryError::Changed);
+            }
+            collector
+                .entries
+                .last_mut()
+                .ok_or(InventoryError::Malformed)?
+                .directory_id = Some(id);
             prefix.push(item.name);
             visit_child(&mut child, prefix, collector)?;
             prefix.pop();
@@ -384,11 +446,15 @@ pub fn inventory_tree(
     {
         return Err(InventoryError::InvalidLimits);
     }
+    let root_id = directory_identity(root.raw_directory_handle())?;
+    let mut directories = BTreeSet::new();
+    directories.insert(root_id);
     let mut collector = Collector {
         entries: Vec::new(),
         path_units: 0,
         components: 0,
         limits,
+        directories,
     };
     let items = list(
         root.raw_directory_handle(),
@@ -402,6 +468,15 @@ pub fn inventory_tree(
             let mut child = root
                 .open_child(&item.name)
                 .map_err(|_| InventoryError::Changed)?;
+            let id = directory_identity(child.raw_directory_handle())?;
+            if !collector.directories.insert(id) {
+                return Err(InventoryError::Changed);
+            }
+            collector
+                .entries
+                .last_mut()
+                .ok_or(InventoryError::Malformed)?
+                .directory_id = Some(id);
             prefix.push(item.name);
             visit_child(&mut child, &mut prefix, &mut collector)?;
             prefix.pop();
@@ -410,6 +485,37 @@ pub fn inventory_tree(
     check_directory(root.raw_directory_handle())?;
     Ok(TreeInventory {
         entries: collector.entries,
+        root_id,
+    })
+}
+
+pub(crate) fn inventory_child_tree(
+    root: &mut RelativeDirectoryLease<'_>,
+    limits: Limits,
+) -> Result<TreeInventory, InventoryError> {
+    if limits.entries == 0
+        || limits.entries > MAX_ENTRIES
+        || limits.depth == 0
+        || limits.depth > MAX_DEPTH
+        || limits.path_units == 0
+        || limits.path_units > MAX_PATH_UNITS
+    {
+        return Err(InventoryError::InvalidLimits);
+    }
+    let root_id = directory_identity(root.raw_directory_handle())?;
+    let mut directories = BTreeSet::new();
+    directories.insert(root_id);
+    let mut collector = Collector {
+        entries: Vec::new(),
+        path_units: 0,
+        components: 0,
+        limits,
+        directories,
+    };
+    visit_child(root, &mut Vec::new(), &mut collector)?;
+    Ok(TreeInventory {
+        entries: collector.entries,
+        root_id,
     })
 }
 

@@ -357,6 +357,27 @@ pub fn copy_verified(
     })
 }
 
+pub(crate) fn verify_against_receipt(
+    source: &mut SourceFile<'_>,
+    staged: &mut SourceFile<'_>,
+    receipt: &CopyReceipt,
+    maximum: u64,
+) -> Result<(), StageError> {
+    if receipt.size > maximum {
+        return Err(StageError::TooLarge);
+    }
+    if inspect(&source.file)? != receipt.size
+        || inspect(&staged.file)? != receipt.size
+        || hash_file(&mut source.file, maximum)? != (receipt.size, receipt.hash)
+        || hash_file(&mut staged.file, maximum)? != (receipt.size, receipt.hash)
+        || inspect(&source.file)? != receipt.size
+        || inspect(&staged.file)? != receipt.size
+    {
+        return Err(StageError::Changed);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
