@@ -5,6 +5,7 @@
 ## 已核对的入口与样本
 
 - GitHub Release API 显示旧仓库最新正式版为 `v1.11.2`，新仓库为 `v1.11.3`；两者各列出 x64 / ARM64 的 NSIS、MSI、portable 包及签名、DSH 包、`latest.json` 和校验文件。旧仓库最近 30 项含 `v1.11.2`，新仓库当前只有 `v1.11.3`。这是资产清单检查，不是下载、验签或安装证据。
+- 对当前仓库本地的 58 个 `v*` tag 静态读取 `tauri.conf.json`：`v1.0.0` 无 updater，56 个从 `v1.0.1` 至 `v1.11.1` 的 tag 使用旧仓库稳定入口，`v1.11.3` 使用新仓库入口；这 57 个带 updater 的配置均启用 `requireSignedVersion` 且公钥字符串哈希一致。另从旧桥接仓库的 `v1.11.2` tag 核对了相同公钥、签名要求和新仓库稳定入口。此为 tag 配置清点，不证明各 tag 均为公开 Release，也不证明预览发现、各版本代码、资产或原生跳版已通过。
 - 公开 `v1.0.0` Release 只有安装包、便携包和校验文件，tag 对应 Tauri 配置没有 updater；`v1.0.1` 有旧仓库更新入口及签名资产。`v1.0.1` 的 [旧助手源码](https://github.com/SeptYagu/codex-usage-overlay/blob/v1.0.1/src-tauri/src/bin/portable_updater.rs)使用旧参数，客户端从 ZIP 只提取旧名主程序并启动已有助手。故 `v1.0.0` 需手动升级，`v1.0.1` 的跳版需以真实样本验证；配置存在不等于升级已通过。
 - 旧样本 `v1.11.1` 的已验签资产、MSI UpgradeCode、两跳下载验签和便携助手回放见[既有验收记录](migration-acceptance.md)。其中各架构、包型的真实安装及设置和历史连续性仍未完成；文中 2026-11-30 草稿状态是历史记录，不代表目前的公开状态。
 - 已发布 `v1.11.3` 的预览发现地址和资产前缀硬编码在 [update_channel.rs](../src-tauri/src/update_channel.rs)，正式地址在 [tauri.conf.json](../src-tauri/tauri.conf.json)；不能通过修改当前源码改变已安装客户端。
@@ -47,3 +48,7 @@
 2026-12-01 [原生归属组件实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46600833242)：在 x64 与 ARM64 一次性运行器中，真实签名 `v1.11.3` MSI 安装到自定义路径后，原生组件均识别 MSI 归属，并对复制到另一位置的可执行文件返回 `Unknown`。这不证明跨用户、损坏缓存、多产品、旧客户端首次跳版或后续修复 / 卸载行为。
 
 2026-12-01 [文件锁实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46601266240)：两种架构的已验签 `v1.11.3` Claude 钩子，在旧快照文件被持有读共享锁时仍能写入旧目录的另一状态文件。不能把单文件锁作为整个旧目录的写入屏障。独立 DSH 适配层另以冻结 SHA-256 核对发布包，并在一次性运行器中验证；DSH 包的哈希核对不等同于更新包的签名验签。
+
+2026-12-01 [DSH 写入者实验](https://github.com/SeptYagu/quota-maestro/actions/runs/46601693059)：x64 和原生 ARM64 一次性运行器使用固定 SHA-256 的 `0.1.2` 发布适配层，在旧应用互斥对象被持有、旧快照文件被锁时，适配层仍通过自身默认路径在旧根 `dsh-bridges/` 创建合成发现记录。实验使用合成连接，不输出令牌；因此仅协调主程序或锁住单个快照不能阻止该写入者。适配层包以哈希固定，并非通过 Tauri 更新签名验证。
+
+[迁移决策组件](../src-tauri/crates/migration-policy/src/lib.rs)只对已验证证据作保守决策：记录不明、双根冲突、旧根基线变化或屏障缺失时停止；新根可能写入后不会选择旧根回退。它不读取 / 写入文件、不取得锁，也尚未接入任何程序；证据采集、锁持有、持久标记和断电恢复仍未实现，不能把纯逻辑测试当作迁移验收。
