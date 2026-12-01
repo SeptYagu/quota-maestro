@@ -91,6 +91,43 @@ try {
         & node (Join-Path $PSScriptRoot 'Test-PublishedDshWriter.mjs') (Join-Path $dshExtract 'package')
         if ($LASTEXITCODE -ne 0) { throw 'Historical DSH companion probe failed.' }
     } finally { $lockedFile.Dispose() }
+
+    # Directory share modes and child-file opens have separate semantics. Test
+    # the published writer itself; never treat a successful directory open as
+    # evidence that all descendants are protected.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class MigrationDirectoryProbe {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+}
+'@
+    $directoryHandle = [MigrationDirectoryProbe]::CreateFileW(
+        $oldRoot, 0x81, 0, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+    if ($directoryHandle.IsInvalid) {
+        $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $directoryHandle.Dispose()
+        throw "Could not open the synthetic old root with exclusive sharing (Windows error $errorCode)."
+    }
+    try {
+        '{"rate_limits":{"five_hour":{"used_percentage":41}}}' | & $helper statusline | Out-Null
+        $helperExit = $LASTEXITCODE
+    } finally { $directoryHandle.Dispose() }
+    $observed = (Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json).fiveHour.usedPercent
+    if ($observed -eq 41) {
+        Write-Output "OBSERVED: signed v1.11.3 $Arch helper wrote under an exclusively opened old-root directory; exit $helperExit"
+    } else {
+        Write-Output "OBSERVED: signed v1.11.3 $Arch helper did not persist the synthetic value under an exclusively opened old-root directory; exit $helperExit"
+    }
+    # Confirm the same writer and destination remain functional after release.
+    '{"rate_limits":{"five_hour":{"used_percentage":42}}}' | & $helper statusline | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json).fiveHour.usedPercent -ne 42) {
+        throw 'Historical writer did not recover after directory handle release.'
+    }
+    Write-Output "PASS: signed v1.11.3 $Arch helper wrote after directory handle release"
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
