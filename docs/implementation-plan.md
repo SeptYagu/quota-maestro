@@ -2,6 +2,8 @@
 
 更新于 2026-11-29。本文是新仓库的执行入口。旧规划中的升级兼容约定和两个专项需求继续作为验收依据。[品牌与升级契约](product-renaming-plan.md) · [周重置与会话投递](weekly-reset-target-session-message-requirements.md) · [Claude 缓存保温](anthropic-cache-keeper-requirements.md)
 
+2026-12-01 补充：旧仓库 `v1.11.2` 桥接版和新仓库 `v1.11.3` 已公开；下文 M2 的草稿及切换前描述保留为当时的证据记录。用户可见安装名称、程序和数据目录的完整迁移另见[完整改名与数据迁移方案](full-product-migration-plan.md)，目前为规划，原生升级和数据连续性仍需按矩阵验收。
+
 ## 交付目标和起点
 
 让 Codex Usage Overlay 老用户通过应用内更新进入 QuotaMaestro，保留安装、设置、历史和原有桥接。在此基础上，让用户查看多来源的用量预测、按额度保护任务，并在其明确启用的来源和会话内提供有证据支持的任务恢复、周窗口激活和缓存维护能力。
