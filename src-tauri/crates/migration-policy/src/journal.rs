@@ -5,6 +5,7 @@
 //! write marker means writes never occurred. No filesystem operations are
 //! performed here, and this prototype is not connected to production.
 
+use crate::user_context::UserContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -23,9 +24,15 @@ pub enum Phase {
     Verified,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Journal {
+    data: JournalData,
+}
+
+// Private wire type: callers cannot deserialize an unchecked Journal directly.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalData {
     schema_version: u32,
     transaction_id: [u8; 16],
     user_binding: [u8; 32],
@@ -33,10 +40,20 @@ pub struct Journal {
     phase: Phase,
 }
 
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("schema_version", &self.data.schema_version)
+            .field("sequence", &self.data.sequence)
+            .field("phase", &self.data.phase)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
-    journal: Journal,
+    journal: JournalData,
     checksum: [u8; 32],
 }
 
@@ -49,32 +66,43 @@ pub enum JournalError {
 }
 
 impl Journal {
-    pub fn new(transaction_id: [u8; 16], user_binding: [u8; 32]) -> Result<Self, JournalError> {
+    /// Bind to the verified process context; the caller must still confirm
+    /// that this account is the intended interactive user.
+    pub fn new_for_user(
+        transaction_id: [u8; 16],
+        user: &UserContext,
+    ) -> Result<Self, JournalError> {
+        Self::new_bound(transaction_id, user.user_binding())
+    }
+
+    fn new_bound(transaction_id: [u8; 16], user_binding: [u8; 32]) -> Result<Self, JournalError> {
         if transaction_id == [0; 16] || user_binding == [0; 32] {
             return Err(JournalError::Invalid);
         }
         Ok(Self {
-            schema_version: SCHEMA_VERSION,
-            transaction_id,
-            user_binding,
-            sequence: 1,
-            phase: Phase::Discovered,
+            data: JournalData {
+                schema_version: SCHEMA_VERSION,
+                transaction_id,
+                user_binding,
+                sequence: 1,
+                phase: Phase::Discovered,
+            },
         })
     }
 
     pub fn phase(&self) -> Phase {
-        self.phase
+        self.data.phase
     }
 
     pub fn sequence(&self) -> u64 {
-        self.sequence
+        self.data.sequence
     }
 
     /// This is only an in-memory transition. A caller must durably persist the
     /// result and hold all required barriers before taking any dependent action.
     pub fn advance(&self, next: Phase) -> Result<Self, JournalError> {
         let valid = matches!(
-            (self.phase, next),
+            (self.data.phase, next),
             (
                 Phase::Discovered,
                 Phase::LegacyAuthoritative | Phase::Staged
@@ -87,48 +115,61 @@ impl Journal {
         if !valid {
             return Err(JournalError::InvalidTransition);
         }
-        let sequence = self.sequence.checked_add(1).ok_or(JournalError::Invalid)?;
+        let sequence = self
+            .data
+            .sequence
+            .checked_add(1)
+            .ok_or(JournalError::Invalid)?;
         Ok(Self {
-            phase: next,
-            sequence,
-            ..self.clone()
+            data: JournalData {
+                phase: next,
+                sequence,
+                ..self.data.clone()
+            },
         })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, JournalError> {
         self.validate()?;
-        let payload = serde_json::to_vec(self).map_err(|_| JournalError::Invalid)?;
+        let payload = serde_json::to_vec(&self.data).map_err(|_| JournalError::Invalid)?;
         let checksum: [u8; 32] = Sha256::digest(&payload).into();
         serde_json::to_vec(&Envelope {
-            journal: self.clone(),
+            journal: self.data.clone(),
             checksum,
         })
         .map_err(|_| JournalError::Invalid)
     }
 
-    pub fn decode(bytes: &[u8], expected_user: [u8; 32]) -> Result<Self, JournalError> {
+    pub fn decode_for_user(bytes: &[u8], user: &UserContext) -> Result<Self, JournalError> {
+        Self::decode_bound(bytes, user.user_binding())
+    }
+
+    fn decode_bound(bytes: &[u8], expected_user: [u8; 32]) -> Result<Self, JournalError> {
         if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES || expected_user == [0; 32] {
             return Err(JournalError::Invalid);
         }
         let envelope: Envelope =
             serde_json::from_slice(bytes).map_err(|_| JournalError::Corrupt)?;
-        envelope.journal.validate()?;
-        let payload = serde_json::to_vec(&envelope.journal).map_err(|_| JournalError::Corrupt)?;
+        let journal = Self {
+            data: envelope.journal,
+        };
+        journal.validate()?;
+        let payload = serde_json::to_vec(&journal.data).map_err(|_| JournalError::Corrupt)?;
         let checksum: [u8; 32] = Sha256::digest(&payload).into();
         if checksum != envelope.checksum {
             return Err(JournalError::Corrupt);
         }
-        if envelope.journal.user_binding != expected_user {
+        if journal.data.user_binding != expected_user {
             return Err(JournalError::WrongUser);
         }
-        Ok(envelope.journal)
+        Ok(journal)
     }
 
     fn validate(&self) -> Result<(), JournalError> {
-        if self.schema_version != SCHEMA_VERSION
-            || self.transaction_id == [0; 16]
-            || self.user_binding == [0; 32]
-            || self.sequence == 0
+        if self.data.schema_version != SCHEMA_VERSION
+            || self.data.transaction_id == [0; 16]
+            || self.data.user_binding == [0; 32]
+            || self.data.sequence == 0
         {
             return Err(JournalError::Invalid);
         }
@@ -142,33 +183,39 @@ mod tests {
 
     #[test]
     fn round_trip_is_bound_to_the_expected_user() {
-        let record = Journal::new([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
         let bytes = record.encode().unwrap();
-        assert_eq!(Journal::decode(&bytes, [2; 32]).unwrap(), record);
+        assert_eq!(Journal::decode_bound(&bytes, [2; 32]).unwrap(), record);
         assert_eq!(
-            Journal::decode(&bytes, [3; 32]),
+            Journal::decode_bound(&bytes, [3; 32]),
             Err(JournalError::WrongUser)
         );
-        assert_eq!(Journal::new([0; 16], [2; 32]), Err(JournalError::Invalid));
+        assert_eq!(
+            Journal::new_bound([0; 16], [2; 32]),
+            Err(JournalError::Invalid)
+        );
+        let debug = format!("{record:?}");
+        assert!(!debug.contains("user_binding"));
+        assert!(!debug.contains("transaction_id"));
     }
 
     #[test]
     fn corruption_or_an_unsupported_record_is_not_accepted() {
-        let record = Journal::new([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
         let encoded = String::from_utf8(record.encode().unwrap()).unwrap();
         let tampered = encoded.replace("\"sequence\":1", "\"sequence\":2");
         assert_ne!(tampered, encoded);
         assert_eq!(
-            Journal::decode(tampered.as_bytes(), [2; 32]),
+            Journal::decode_bound(tampered.as_bytes(), [2; 32]),
             Err(JournalError::Corrupt)
         );
-        assert!(Journal::decode(&[b' '; MAX_RECORD_BYTES + 1], [2; 32]).is_err());
-        assert!(Journal::decode(b"{", [2; 32]).is_err());
+        assert!(Journal::decode_bound(&[b' '; MAX_RECORD_BYTES + 1], [2; 32]).is_err());
+        assert!(Journal::decode_bound(b"{", [2; 32]).is_err());
     }
 
     #[test]
     fn phases_cannot_skip_the_write_marker_or_return_to_legacy() {
-        let record = Journal::new([1; 16], [2; 32]).unwrap();
+        let record = Journal::new_bound([1; 16], [2; 32]).unwrap();
         assert_eq!(
             record.advance(Phase::Committed),
             Err(JournalError::InvalidTransition)
@@ -196,13 +243,13 @@ mod tests {
 
     #[test]
     fn an_old_valid_record_is_not_proof_against_replay() {
-        let old = Journal::new([1; 16], [2; 32]).unwrap();
+        let old = Journal::new_bound([1; 16], [2; 32]).unwrap();
         let new = old.advance(Phase::Staged).unwrap();
         assert!(new.sequence() > old.sequence());
         // Detecting replacement by this older valid record needs separate,
         // durable evidence; the checksum cannot provide that guarantee.
         assert_eq!(
-            Journal::decode(&old.encode().unwrap(), [2; 32]).unwrap(),
+            Journal::decode_bound(&old.encode().unwrap(), [2; 32]).unwrap(),
             old
         );
     }

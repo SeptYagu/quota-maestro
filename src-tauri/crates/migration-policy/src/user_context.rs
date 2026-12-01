@@ -203,6 +203,11 @@ mod tests {
         let original = current_user_context().expect("Current user context unavailable");
         assert!(original.local_app_data().is_absolute());
         assert_ne!(original.user_binding(), [0; 32]);
+        let record = crate::journal::Journal::new_for_user([7; 16], &original).unwrap();
+        assert_eq!(
+            crate::journal::Journal::decode_for_user(&record.encode().unwrap(), &original).unwrap(),
+            record
+        );
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
