@@ -82,4 +82,6 @@
 
 2026-12-01 [最早旧助手实验结果](https://github.com/SeptYagu/quota-maestro/actions/runs/46609002589)：x64 一次性运行器验签 `v1.0.1` 便携 ZIP 及其签名版本，再以旧助手的三参数调用完成合成程序替换和重启；ZIP SHA-256 为 `a96c3b32dcbbeb162597f4f59706115b50e4266628de0f65719e442aecf74abb`。这不证明应用内发现、真实目标程序启动或数据连续性。
 
+2026-12-01 [MSI 升级标识诊断](https://github.com/SeptYagu/quota-maestro/actions/runs/46611590496)：源码 `994bf32` 在 x64 和 ARM64 托管运行器分别生成未签名调试 MSI，只读检查其 `UpgradeCode` 与配置及旧样本一致；SHA-256 分别为 `f504621b9a05669accb0b01fb347b0005acdb644db01bd9e5e9f5fc3d53c2e4e`、`126a44a6e2b66bd1ab160ed889fa8d9961a1f67db3460e5f94bd440f37f55cc7`。这只验证生成产物的属性，不证明正式包、安装升级、回滚、修复或卸载行为。
+
 路径层的后续候选是以已验证目录句柄逐个打开相对名称，并对每个打开的对象检查重解析点；[Microsoft 的 NtCreateFile 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile)描述了相对于目录句柄的名称和打开重解析点的选项，但这些描述本身不能证明卷根初始化、祖先稳定、并发替换或断电行为。所需的调用组合和目标文件系统必须单独验证；在此之前保持失败关闭。
