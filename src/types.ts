@@ -127,6 +127,8 @@ export interface OverlaySettings {
   claudeCacheObservation: boolean;
   antigravityLivePolling?: boolean;
   antigravityPool?: AntigravityPool;
+  /** A specific agy CLI to run; empty uses the newest installed copy. */
+  antigravityCliPath?: string;
   showProviderLogo: boolean;
   overlayLayout: 'grouped' | 'stacks';
   /** Light or dark for every window; `system` follows Windows' app mode. */
@@ -185,6 +187,7 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   claudeCacheObservation: false,
   antigravityLivePolling: true,
   antigravityPool: 'auto',
+  antigravityCliPath: '',
   showProviderLogo: true,
   overlayLayout: 'grouped',
   theme: 'system',
@@ -330,6 +333,26 @@ export interface AntigravityConnectionStatus {
   error: string | null;
   readFailure: string | null;
   readHttpStatus: number | null;
+  /** The installed agy CLIs and the one live reading runs. */
+  cli?: AgyDiscovery;
+}
+
+export interface AgyInstallation {
+  path: string;
+  /** setting: the path set in Settings; ide: kept current by the Antigravity IDE. */
+  origin: 'setting' | 'ide' | 'path' | 'known';
+  version: string | null;
+  incompatible: boolean;
+  updating: boolean;
+  chosen: boolean;
+}
+
+export interface AgyDiscovery {
+  installations: AgyInstallation[];
+  chosenPath: string | null;
+  chosenVersion: string | null;
+  supportsProfiles: boolean;
+  settingMissing: boolean;
 }
 
 export interface DisplayState {

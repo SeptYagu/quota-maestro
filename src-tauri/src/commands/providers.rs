@@ -489,12 +489,18 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
     let bridge = crate::antigravity::install::bridge_path();
     let runtime = state.monitors.get(Provider::Antigravity);
     let settings = runtime.settings.lock().await.clone();
+    // Finding a new copy's version starts it once, so keep that off the async runtime.
+    let cli_setting = settings.antigravity_cli_path.clone();
+    let cli = tokio::task::spawn_blocking(move || crate::antigravity::discovery::discover(&cli_setting))
+        .await
+        .unwrap_or_default();
     let mut status = crate::antigravity::install::status(
         settings_path.as_deref(),
         hooks_path.as_deref(),
         state.config_manager.runtime_dir(),
         bridge.as_deref(),
         settings.antigravity_pool,
+        cli,
     );
     let live_failure = settings
         .antigravity_live_polling

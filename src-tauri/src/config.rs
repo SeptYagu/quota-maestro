@@ -325,6 +325,10 @@ pub struct OverlaySettings {
     /// Which Antigravity quota pool (`auto`, `gemini`, `argon`, `3p`) to display and guard.
     #[serde(default)]
     pub antigravity_pool: AntigravityPool,
+    /// A specific `agy` CLI to run; empty searches every installed copy and
+    /// runs the newest that works.
+    #[serde(default)]
+    pub antigravity_cli_path: String,
     /// Whether the capsule shows the active provider's logo.
     #[serde(default = "default_true")]
     pub show_provider_logo: bool,
@@ -419,6 +423,7 @@ impl Default for OverlaySettings {
             claude_cache_observation: false,
             antigravity_live_polling: default_true(),
             antigravity_pool: AntigravityPool::default(),
+            antigravity_cli_path: String::new(),
             show_provider_logo: default_true(),
             overlay_layout: OverlayLayout::default(),
             theme: ThemePreference::default(),

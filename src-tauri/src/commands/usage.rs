@@ -201,7 +201,7 @@ async fn read_antigravity_live(
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let result = live::fetch(now, settings.show_credits).await;
+    let result = live::fetch(now, settings.show_credits, &settings.antigravity_cli_path).await;
     state
         .antigravity_live
         .lock()

@@ -17,6 +17,8 @@ pub struct AntigravityConnectionStatus {
     pub hooks: bool,
     pub bridge_available: bool,
     pub cli_available: bool,
+    /// The installed `agy` CLIs and the one probes run.
+    pub cli: super::discovery::Discovery,
     pub settings_path: Option<String>,
     pub hooks_path: Option<String>,
     pub snapshot_captured_at: Option<i64>,
@@ -56,6 +58,7 @@ pub fn status(
     runtime_dir: &Path,
     bridge: Option<&Path>,
     configured_pool: PoolKind,
+    cli: super::discovery::Discovery,
 ) -> AntigravityConnectionStatus {
     let settings_doc = settings_path.map(|p| read_json_doc(p, "Antigravity CLI settings"));
     let hooks_doc = hooks_file_path.map(|p| read_json_doc(p, "Antigravity hooks configuration"));
@@ -75,7 +78,8 @@ pub fn status(
         status_line: connection.status_line,
         hooks: connection.hooks,
         bridge_available: bridge.is_some_and(Path::is_file),
-        cli_available: super::live::cli_available(),
+        cli_available: !cli.order.is_empty(),
+        cli,
         settings_path: settings_path.map(|p| p.display().to_string()),
         hooks_path: hooks_file_path.map(|p| p.display().to_string()),
         snapshot_captured_at: snapshot.as_ref().map(|s| s.captured_at),
@@ -252,7 +256,7 @@ mod tests {
         fs::write(&hooks_path, serde_json::to_string_pretty(&orig_hooks).unwrap()).unwrap();
 
         connect(&settings_path, &hooks_path, &runtime, &bridge).unwrap();
-        let current = status(Some(&settings_path), Some(&hooks_path), &runtime, Some(&bridge), PoolKind::Auto);
+        let current = status(Some(&settings_path), Some(&hooks_path), &runtime, Some(&bridge), PoolKind::Auto, Default::default());
         assert!(current.status_line && current.hooks && current.bridge_available && current.error.is_none());
         assert_eq!(read_bridge_config(&runtime, shared::BRIDGE_FILE).chained_command(), Some("bash ~/.gemini/line.sh"));
         assert!(settings_path.with_extension("json.codex-overlay.bak").exists());

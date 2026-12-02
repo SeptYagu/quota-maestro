@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AntigravityConnectionStatus, AntigravityPool, OverlaySettings } from '../types';
+import { AgyDiscovery, AntigravityConnectionStatus, AntigravityPool, OverlaySettings } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 
 interface AntigravityConnectionViewProps {
@@ -9,6 +9,73 @@ interface AntigravityConnectionViewProps {
 }
 
 const POOLS: AntigravityPool[] = ['auto', 'gemini', 'argon', '3p'];
+/** Running several accounts side by side needs agy's per-profile sign-ins. */
+export const AGY_PROFILES_MIN_VERSION = '1.5.16';
+
+/**
+ * Which agy CLI live reading runs, the other copies found, and a path that
+ * overrides the search. Empty means the newest installed copy.
+ */
+export function AgyCliPanel({ cli, setting, onPatchSettings }: {
+  cli?: AgyDiscovery;
+  setting: string;
+  onPatchSettings: (patch: Partial<OverlaySettings>) => void;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState(setting);
+  useEffect(() => { setDraft(setting); }, [setting]);
+  const save = () => {
+    const next = draft.trim();
+    if (next !== setting) onPatchSettings({ antigravityCliPath: next });
+  };
+  const chosen = cli?.installations.find(install => install.chosen);
+  const others = cli?.installations.filter(install => !install.chosen) ?? [];
+  const note = 'text-xs text-slate-500 dark:text-slate-400 break-all';
+  return (
+    <div className="space-y-1.5 pt-1" data-agy-cli>
+      {cli?.settingMissing && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('antigravityCliSettingMissing')}</p>}
+      {chosen && (
+        <p className={note}>
+          {chosen.version
+            ? t('antigravityCliUsing', { version: chosen.version, path: chosen.path })
+            : t('antigravityCliUsingUnknown', { path: chosen.path })}
+          {chosen.origin === 'ide' && ` ${t('antigravityCliIde')}`}
+        </p>
+      )}
+      {chosen && !cli?.supportsProfiles && (
+        <p className={note}>{t('antigravityCliProfilesNeeded', { version: AGY_PROFILES_MIN_VERSION })}</p>
+      )}
+      {others.length > 0 && (
+        <div className={note}>
+          <span>{t('antigravityCliOthers')}</span>
+          <ul className="list-disc pl-4">
+            {others.map(install => (
+              <li key={install.path}>
+                {install.version ? `${install.version} · ` : ''}{install.path}
+                {install.incompatible && ` (${t('antigravityCliIncompatible')})`}
+                {install.updating && ` (${t('antigravityCliUpdating')})`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <label htmlFor="antigravity-cli-path" className="block text-sm font-medium pt-1">{t('antigravityCliPathLabel')}</label>
+      <input
+        id="antigravity-cli-path"
+        type="text"
+        spellCheck={false}
+        value={draft}
+        placeholder={t('antigravityCliPathPlaceholder')}
+        aria-describedby="antigravity-cli-path-hint"
+        onChange={event => setDraft(event.target.value)}
+        onBlur={save}
+        onKeyDown={event => { if (event.key === 'Enter') save(); }}
+        className="w-full bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-xs rounded-md px-2 py-1 font-mono focus:outline-none focus:ring-1 focus:ring-cyan-500"
+      />
+      <p id="antigravity-cli-path-hint" className={note}>{t('antigravityCliPathHint')}</p>
+    </div>
+  );
+}
 
 /**
  * Connects the bundled `antigravity-usage-bridge` helper to Antigravity CLI
@@ -95,6 +162,7 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 })}
               </p>
             )}
+            {live && <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />}
           </>
         );
       }}

@@ -5,7 +5,7 @@
 //! while sharing the logged-in Antigravity Desktop / CLI account.
 use serde_json::Value;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 #[cfg(test)]
@@ -22,56 +22,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub type LiveState = crate::live_poll::LiveState<Snapshot>;
 pub type LiveStep = crate::live_poll::LiveStep<Snapshot>;
-
-/// Locates the `agy` CLI executable on `PATH` or standard Windows/user install paths.
-pub fn cli_path() -> Option<PathBuf> {
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default();
-
-    #[cfg(windows)]
-    let candidates = windows_cli_candidates(
-        &on_path,
-        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
-        dirs::home_dir().as_deref(),
-    );
-
-    #[cfg(not(windows))]
-    let candidates = {
-        let home_bin = dirs::home_dir().map(|home| home.join(".local").join("bin").join("agy"));
-        on_path
-            .iter()
-            .map(|dir| dir.join("agy"))
-            .chain(home_bin)
-            .collect::<Vec<_>>()
-    };
-
-    candidates.into_iter().find(|path| path.is_file())
-}
-
-#[cfg(windows)]
-fn windows_cli_candidates(
-    on_path: &[PathBuf],
-    local_app_data: Option<&Path>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let scripts_in = |dir: &Path| [dir.join("agy.exe"), dir.join("agy.cmd")];
-    let mut paths: Vec<_> = on_path.iter().flat_map(|dir| scripts_in(dir)).collect();
-    if let Some(local) = local_app_data {
-        // The Windows installer uses this path before other processes inherit its PATH update.
-        paths.push(local.join(r"agy\bin\agy.exe"));
-        paths.push(local.join(r"Microsoft\WinGet\Links\agy.exe"));
-        paths.extend(scripts_in(&local.join(r"Programs\Antigravity\bin")));
-    }
-    if let Some(home) = home {
-        paths.extend(scripts_in(&home.join(r".local\bin")));
-    }
-    paths
-}
-
-pub fn cli_available() -> bool {
-    cli_path().is_some()
-}
 
 fn looks_like_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -197,6 +147,12 @@ async fn run_cli_command(cli: &Path, prompt: &str) -> Result<Value, ReadFailure>
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout_text = String::from_utf8_lossy(&output.stdout);
 
+    // An old CLI (1.0.x) rejects `--output-format`; another copy may work.
+    if rejects_probe_flags(&stderr) {
+        super::discovery::mark_incompatible(cli);
+        return Err(ReadFailure::new(ReadStage::Spawn, FailureKind::MissingExecutable));
+    }
+
     if looks_like_auth_error(&stderr) || looks_like_auth_error(&stdout_text) {
         return Err(ReadFailure::new(ReadStage::Quota, FailureKind::Authentication));
     }
@@ -227,15 +183,31 @@ where
     Ok(snapshot)
 }
 
+fn rejects_probe_flags(stderr: &str) -> bool {
+    stderr.contains("flags provided but not defined")
+}
+
 /// Fetches the current Antigravity quota snapshot via `agy -p "/usage"`
-/// (and optionally `/credits`), using zero model tokens.
-pub async fn fetch(now: i64, include_credits: bool) -> Result<Snapshot, ReadFailure> {
-    let cli = cli_path().ok_or_else(|| ReadFailure::new(ReadStage::Discovery, FailureKind::MissingExecutable))?;
-    fetch_with(now, include_credits, |prompt| {
-        let cli = cli.clone();
-        async move { run_cli_command(&cli, prompt).await }
-    })
-    .await
+/// (and optionally `/credits`), using zero model tokens. Tries the installed
+/// copies best first and moves past one that rejects the probe's flags.
+pub async fn fetch(now: i64, include_credits: bool, cli_setting: &str) -> Result<Snapshot, ReadFailure> {
+    let setting = cli_setting.to_string();
+    let order = tokio::task::spawn_blocking(move || super::discovery::discover(&setting).order)
+        .await
+        .unwrap_or_default();
+    let mut last = ReadFailure::new(ReadStage::Discovery, FailureKind::MissingExecutable);
+    for cli in order {
+        let result = fetch_with(now, include_credits, |prompt| {
+            let cli = cli.clone();
+            async move { run_cli_command(&cli, prompt).await }
+        })
+        .await;
+        match result {
+            Err(failure) if super::discovery::is_incompatible(&cli) => last = failure,
+            result => return result,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -244,23 +216,26 @@ mod tests {
     use crate::antigravity::shared::{PoolWindows, WindowSnapshot};
     use serde_json::json;
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_discovery_finds_the_official_cli_directory_after_path() {
-        let local = Path::new(r"C:\profile\AppData\Local");
-        let home = Path::new(r"C:\profile");
-        let fallback = windows_cli_candidates(&[], Some(local), Some(home));
-        assert_eq!(fallback.first(), Some(&local.join(r"agy\bin\agy.exe")));
-        assert!(fallback.contains(&local.join(r"Microsoft\WinGet\Links\agy.exe")));
-        assert!(fallback.contains(&home.join(r".local\bin\agy.cmd")));
+    /// Probes this machine's quota through discovery, printing only which
+    /// windows came back. Run explicitly: `cargo test real_fetch -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "runs this machine's agy CLI"]
+    async fn real_fetch() {
+        let snapshot = fetch(crate::codex::reader::unix_now(), false, "").await.expect("live probe");
+        println!(
+            "gemini 5h {} weekly {}; third-party 5h {} weekly {}",
+            snapshot.gemini.five_hour.is_some(),
+            snapshot.gemini.weekly.is_some(),
+            snapshot.third_party.five_hour.is_some(),
+            snapshot.third_party.weekly.is_some(),
+        );
+    }
 
-        let custom = PathBuf::from(r"D:\cli");
-        let paths = windows_cli_candidates(std::slice::from_ref(&custom), Some(local), None);
-        assert_eq!(paths[..3], [
-            custom.join("agy.exe"),
-            custom.join("agy.cmd"),
-            local.join(r"agy\bin\agy.exe"),
-        ]);
+    #[test]
+    fn an_old_cli_rejecting_the_probe_flags_is_recognised() {
+        assert!(rejects_probe_flags("flags provided but not defined: -output-format
+Usage of agy.exe:"));
+        assert!(!rejects_probe_flags("not logged in"));
     }
 
     #[tokio::test]

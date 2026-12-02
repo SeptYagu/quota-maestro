@@ -254,6 +254,8 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_strict_pool")]
     pub antigravity_pool: Option<crate::config::AntigravityPool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub antigravity_cli_path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub show_provider_logo: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_strict_layout")]
     pub overlay_layout: Option<crate::config::OverlayLayout>,
@@ -333,6 +335,9 @@ impl SettingsPatch {
         if let Some(v) = self.antigravity_pool {
             settings.antigravity_pool = v;
         }
+        if let Some(v) = &self.antigravity_cli_path {
+            settings.antigravity_cli_path = v.trim().to_string();
+        }
         if let Some(v) = self.show_provider_logo {
             settings.show_provider_logo = v;
         }
@@ -393,6 +398,16 @@ impl SettingsPatch {
     }
 }
 
+/// Empty searches automatically; otherwise an absolute path to a program.
+fn valid_cli_path(path: &str) -> bool {
+    let path = path.trim();
+    path.is_empty()
+        || (path.len() <= 1024
+            && !path.chars().any(char::is_control)
+            && std::path::Path::new(path).is_absolute()
+            && std::path::Path::new(path).file_name().is_some())
+}
+
 pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> Result<SettingsPatch, String> {
     let map = patch.as_object().ok_or("Settings patch must be an object")?;
     if map.is_empty() {
@@ -422,6 +437,9 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
         .is_some_and(|n| !(100..=250).contains(&n) || n % 5 != 0)
     {
         return Err("Invalid settings field: scalePercent".into());
+    }
+    if parsed.antigravity_cli_path.as_deref().is_some_and(|path| !valid_cli_path(path)) {
+        return Err("Invalid settings field: antigravityCliPath".into());
     }
     if parsed
         .background_transparency_percent
@@ -649,6 +667,30 @@ mod settings_patch_tests {
         }
         for bad in [serde_json::json!("sepia"), serde_json::json!("Dark"), serde_json::json!(null), serde_json::json!(1)] {
             assert!(validate_settings_patch(&serde_json::json!({"theme": bad}), false).is_err());
+        }
+    }
+
+    #[test]
+    fn the_agy_path_defaults_to_searching_and_takes_only_absolute_paths() {
+        assert_eq!(crate::config::OverlaySettings::default().antigravity_cli_path, "");
+        let absent: crate::config::OverlaySettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.antigravity_cli_path, "");
+        let set = if cfg!(windows) { r"C:\Users\me\.gemini\bin\agy.exe" } else { "/usr/local/bin/agy" };
+        let changes = validate_settings_patch(&serde_json::json!({"antigravityCliPath": format!("  {set}  ")}), false).unwrap();
+        let mut settings = crate::config::OverlaySettings::default();
+        changes.apply_to(&mut settings);
+        assert_eq!(settings.antigravity_cli_path, set, "saved trimmed");
+        let cleared = validate_settings_patch(&serde_json::json!({"antigravityCliPath": ""}), false).unwrap();
+        cleared.apply_to(&mut settings);
+        assert_eq!(settings.antigravity_cli_path, "");
+        for bad in [
+            serde_json::json!("agy.exe"),
+            serde_json::json!(r"relative\agy.exe"),
+            serde_json::json!(null),
+            serde_json::json!(5),
+            serde_json::json!(format!("{set}\u{7}")),
+        ] {
+            assert!(validate_settings_patch(&serde_json::json!({"antigravityCliPath": bad}), false).is_err(), "{bad}");
         }
     }
 

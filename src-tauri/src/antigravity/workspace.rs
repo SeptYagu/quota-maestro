@@ -6,7 +6,7 @@ use std::process::Stdio;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -37,10 +37,19 @@ struct SessionInfo {
 pub(crate) async fn inspect_antigravity_workspace(
     app: AppHandle,
 ) -> Result<Option<WorkspaceReport>, String> {
-    let Some(path) = pick_directory(app).await? else {
+    let Some(path) = pick_directory(app.clone()).await? else {
         return Ok(None);
     };
-    let cli = live::cli_path().ok_or("cliUnavailable")?;
+    let setting = {
+        let state = app.state::<std::sync::Arc<crate::commands::AppState>>();
+        let settings = state.settings.lock().await;
+        settings.antigravity_cli_path.clone()
+    };
+    let cli = tokio::task::spawn_blocking(move || super::discovery::cli_path(&setting))
+        .await
+        .ok()
+        .flatten()
+        .ok_or("cliUnavailable")?;
     inspect_workspace(&cli, &path)
         .await
         .map(Some)
