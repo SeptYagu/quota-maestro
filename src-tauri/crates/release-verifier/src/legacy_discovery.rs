@@ -1,4 +1,4 @@
-//! Read-only check of the endpoints embedded in the published v1.11.3 client.
+//! Read-only check of the endpoints embedded in the published v1.11.1 and v1.11.3 clients.
 //! It checks discovery and manifest addresses, not package signatures or safety.
 
 use super::{validate_manifest_urls, Manifest};
@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::io::Read;
 
 const REPOSITORY: &str = "SeptYagu/quota-maestro";
+const ORIGINAL_REPOSITORY: &str = "SeptYagu/codex-usage-overlay";
 const MANIFEST_NAME: &str = "latest.json";
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -36,9 +37,9 @@ struct Snapshot {
     preview_manifest: Manifest,
 }
 
-// Match the selection code frozen in v1.11.3, including its first matching
-// asset, semver parsing, and the GitHub API's first 30 release results.
-fn selected_preview(releases: &[Release]) -> Option<String> {
+// v1.11.1 checked the URL prefix only. v1.11.3 also bound it to the tag.
+fn selected_preview<'a>(releases: &'a [Release], repository: &str) -> Option<&'a str> {
+    let prefix = format!("https://github.com/{repository}/releases/download/");
     releases
         .iter()
         .filter(|release| !release.draft)
@@ -48,18 +49,19 @@ fn selected_preview(releases: &[Release]) -> Option<String> {
                 .assets
                 .iter()
                 .find(|asset| asset.name == MANIFEST_NAME)?;
-            let expected = format!(
-                "https://github.com/{REPOSITORY}/releases/download/{}/{MANIFEST_NAME}",
-                release.tag_name
-            );
-            (asset.browser_download_url == expected)
-                .then(|| (version, asset.browser_download_url.clone()))
+            let url = asset.browser_download_url.as_str();
+            let valid = if repository == ORIGINAL_REPOSITORY {
+                url.starts_with(&prefix)
+            } else {
+                url == format!("{prefix}{}/{MANIFEST_NAME}", release.tag_name)
+            };
+            valid.then_some((version, url))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, url)| url)
 }
 
-fn check(snapshot: &Snapshot, version: &Version) -> Result<()> {
+fn check(snapshot: &Snapshot, version: &Version, repository: &str) -> Result<()> {
     ensure!(
         version.pre.is_empty(),
         "Expected a stable migration version"
@@ -76,19 +78,20 @@ fn check(snapshot: &Snapshot, version: &Version) -> Result<()> {
         "Stable release endpoint does not select the expected published stable tag"
     );
     let expected_preview =
-        format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{MANIFEST_NAME}");
+        format!("https://github.com/{repository}/releases/download/{tag}/{MANIFEST_NAME}");
     ensure!(
-        selected_preview(&snapshot.preview_releases).as_deref() == Some(expected_preview.as_str()),
+        selected_preview(&snapshot.preview_releases, repository) == Some(expected_preview.as_str()),
         "Preview discovery does not select the expected tag in the first 30 releases"
     );
-    validate_manifest_urls(&snapshot.stable_manifest, version, REPOSITORY, &tag)
+    validate_manifest_urls(&snapshot.stable_manifest, version, repository, &tag)
         .context("Stable manifest is not bound to the expected release")?;
-    validate_manifest_urls(&snapshot.preview_manifest, version, REPOSITORY, &tag)
+    validate_manifest_urls(&snapshot.preview_manifest, version, repository, &tag)
         .context("Preview manifest is not bound to the expected release")?;
     Ok(())
 }
 
-pub(super) fn check_stdin(expected: &str) -> Result<()> {
+pub(super) fn check_stdin(expected: &str, repository: &str) -> Result<()> {
+    ensure!(matches!(repository, REPOSITORY | ORIGINAL_REPOSITORY), "Unsupported legacy release repository");
     let version = Version::parse(expected).context("Invalid expected stable version")?;
     let mut input = Vec::new();
     std::io::stdin()
@@ -100,8 +103,8 @@ pub(super) fn check_stdin(expected: &str) -> Result<()> {
     );
     let snapshot: Snapshot =
         serde_json::from_slice(&input).context("Invalid discovery response")?;
-    check(&snapshot, &version)?;
-    println!("Legacy stable and preview discovery selected v{version}; signatures and installation were not verified.");
+    check(&snapshot, &version, repository)?;
+    println!("{repository}: stable and preview discovery selected v{version}.");
     Ok(())
 }
 
@@ -146,7 +149,7 @@ mod tests {
     }
     fn accepted(value: &Value) -> bool {
         let snapshot: Snapshot = serde_json::from_value(value.clone()).unwrap();
-        check(&snapshot, &Version::parse("1.11.3").unwrap()).is_ok()
+        check(&snapshot, &Version::parse("1.11.3").unwrap(), REPOSITORY).is_ok()
     }
 
     #[test]
@@ -175,5 +178,27 @@ mod tests {
         let mut changed = good;
         changed["stable_manifest"]["version"] = "1.11.2".into();
         assert!(!accepted(&changed));
+    }
+
+    #[test]
+    fn original_preview_applies_its_published_prefix_rule() {
+        let raw = fixture().to_string().replace(REPOSITORY, ORIGINAL_REPOSITORY);
+        let mut snapshot: Snapshot = serde_json::from_str(&raw).unwrap();
+        let version = Version::parse("1.11.3").unwrap();
+        assert!(check(&snapshot, &version, ORIGINAL_REPOSITORY).is_ok());
+        let alternative_url = format!(
+            "https://github.com/{ORIGINAL_REPOSITORY}/releases/download/v1.12.0-preview.1/other.json"
+        );
+        snapshot.preview_releases.push(Release {
+            tag_name: "v1.12.0-preview.1".into(),
+            draft: false,
+            prerelease: true,
+            assets: vec![Asset {
+                name: MANIFEST_NAME.into(),
+                browser_download_url: alternative_url.clone(),
+            }],
+        });
+        assert_eq!(selected_preview(&snapshot.preview_releases, ORIGINAL_REPOSITORY), Some(alternative_url.as_str()));
+        assert!(check(&snapshot, &version, ORIGINAL_REPOSITORY).is_err());
     }
 }

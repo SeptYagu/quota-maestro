@@ -220,11 +220,12 @@ fn main() -> Result<()> {
             let version = version.to_str().context("Historical version is not UTF-8")?;
             verify_sample(Path::new(app_config), Path::new(package), Path::new(signature), version)
         }
-        [flag, version] if flag == "--check-legacy-discovery" => {
+        [flag, version, repository] if flag == "--check-legacy-discovery" => {
             let version = version.to_str().context("Expected version is not UTF-8")?;
-            legacy_discovery::check_stdin(version)
+            let repository = repository.to_str().context("Release repository is not UTF-8")?;
+            legacy_discovery::check_stdin(version, repository)
         }
-        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> (JSON on stdin)"),
+        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> <repository> (JSON on stdin)"),
     }
 }
 

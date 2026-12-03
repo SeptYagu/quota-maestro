@@ -630,12 +630,19 @@ mod settings_patch_tests {
             version: "2.0.0".into(), current_version: "1.0.0".into(), notes: None,
         });
         *state.update_error.lock().await = Some("update-msi-detected".into());
-        let in_flight_check = state.update_check.lock().await;
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            apply_settings_patch(&NoWindow, &state, serde_json::json!({"includePrereleaseUpdates": true}), false),
-        ).await.expect("changing the channel must not wait for the network check").unwrap();
-        assert!(result.settings.include_prerelease_updates);
+        let in_flight_check = state.update_operation.lock().await;
+        {
+            let pending_handoff = state.pending_update.lock().await;
+            let mut change = std::pin::pin!(apply_settings_patch(
+                &NoWindow, &state, serde_json::json!({"includePrereleaseUpdates": true}), false,
+            ));
+            assert!(futures_util::poll!(&mut change).is_pending());
+            assert!(!dir.join("settings.json").exists(), "the old package can still be handed off");
+            drop(pending_handoff);
+            let result = tokio::time::timeout(Duration::from_secs(2), change)
+                .await.expect("the channel change must not wait for the network check").unwrap();
+            assert!(result.settings.include_prerelease_updates);
+        }
         assert!(state.available_update.lock().await.is_none());
         assert_eq!(state.update_error.lock().await.as_deref(), Some("update-msi-detected"));
         drop(in_flight_check);
@@ -883,10 +890,35 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         let mut next = settings.clone();
         changes.apply_to(&mut next);
         reconcile_update_preferences(&mut next, &changes);
+        let channel_changed = settings.include_prerelease_updates != next.include_prerelease_updates;
+        let auto_install_disabled = settings.auto_install_updates && !next.auto_install_updates;
+        // Installers hold pending_update while handing a checked package to
+        // the installer. Order a channel change before or after that handoff.
+        let mut pending = if channel_changed {
+            Some(state.pending_update.lock().await)
+        } else {
+            None
+        };
         state.config_manager.save_settings_checked(&next)?;
         let auto_check_just_enabled = !settings.auto_check_updates && next.auto_check_updates;
         let auto_install_just_enabled = !settings.auto_install_updates && next.auto_install_updates;
         *settings = next.clone();
+        if let Some(pending) = pending.as_mut() {
+            **pending = None;
+            *state.available_update.lock().await = None;
+            let mut error = state.update_error.lock().await;
+            if !error.as_deref().is_some_and(super::updater::is_msi_issue) {
+                *error = None;
+            }
+            if let Some(app) = sink.app_handle() {
+                let _ = app.emit("update_channel_changed", ());
+            }
+        }
+        if channel_changed || auto_install_disabled {
+            if let Ok(mut prepared) = state.prepared_update.lock() {
+                *prepared = None;
+            }
+        }
         let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
         (
             SettingsEnvelope::new(state, revision, next.clone()),
@@ -897,7 +929,7 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
             was_mouse_passthrough != next.mouse_passthrough,
             was_mouse_passthrough,
             overlay_geometry_changed(&previous_settings, &next),
-            previous_settings.include_prerelease_updates != next.include_prerelease_updates,
+            channel_changed,
         )
     };
 
@@ -905,22 +937,6 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         state.history.set_retention(retention, crate::codex::reader::unix_now())
             .err().map(|error| format!("History retention saved, but cleanup is incomplete: {error}"))
     });
-
-    // An update found on the other channel must not stay offered or prepared.
-    if update_channel_changed {
-        // A check revalidates the channel under the settings lock before it
-        // publishes. Do not wait for its network request to finish here.
-        let mut pending = state.pending_update.lock().await;
-        *pending = None;
-        *state.available_update.lock().await = None;
-        let mut error = state.update_error.lock().await;
-        if !error.as_deref().is_some_and(super::updater::is_msi_issue) { *error = None; }
-        drop(error);
-        if let Ok(mut prepared) = state.prepared_update.lock() {
-            *prepared = None;
-        }
-        drop(pending);
-    }
 
     let next_dsh_enabled = dsh_monitor_enabled(&envelope.settings);
     if previous_dsh_enabled != next_dsh_enabled {
@@ -1004,12 +1020,6 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         }
     }
     let new_settings = &envelope.settings;
-    if !new_settings.auto_install_updates {
-        if let Ok(mut prepared) = state.prepared_update.lock() {
-            *prepared = None;
-        }
-    }
-
     crate::tray::repaint_tray(sink, state).await;
     state.status_wake.notify_one();
 

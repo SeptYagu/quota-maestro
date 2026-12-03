@@ -12,13 +12,13 @@ use std::{
     time::Duration,
 };
 
-const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];
+use portable_update_archive::{BRIDGES, PORTABLE_APP};
+
 const UPDATE_LOCK_NAME: &str = ".quota-maestro-portable-update.lock";
 const UPDATE_LOCK_MARKER: &[u8] = b"QuotaMaestro portable update lock v1\n";
 
 struct StagedUpdate<'a> {
     directory: &'a Path,
-    staged_app: &'a Path,
     install_directory: &'a Path,
 }
 
@@ -37,8 +37,7 @@ impl<'a> StagedUpdate<'a> {
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix(".quota-maestro-update-"));
         if directory.parent() != Some(install_directory)
-            || staged_app.file_name().and_then(|name| name.to_str())
-                != Some("CodexUsageOverlay.exe")
+            || staged_app.file_name().and_then(|name| name.to_str()) != Some(PORTABLE_APP)
             || !id
                 .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
@@ -46,32 +45,41 @@ impl<'a> StagedUpdate<'a> {
         }
         Ok(Self {
             directory,
-            staged_app,
             install_directory,
         })
     }
 
-    fn install_bridges(&self) {
+    fn install_bridges(&self, check_root: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         for bridge in BRIDGES {
-            // A missing entry or a bridge in use leaves the old copy intact.
-            let _ = fs::rename(
-                self.directory.join(bridge),
-                self.install_directory.join(bridge),
-            );
+            let staged = self.directory.join(bridge);
+            match fs::symlink_metadata(&staged) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                result => { result?; }
+            }
+            check_root()?;
+            fs::rename(staged, self.install_directory.join(bridge))
+                .map_err(|error| io::Error::other(format!("Could not replace {bridge}: {error}")))?;
         }
+        Ok(())
     }
 }
 
-impl StagedUpdate<'_> {
-    // Only discard staged artifacts after successful installation. On failure,
-    // leave them in place for diagnosis and recovery.
-    fn cleanup_after_success(&self) {
-        let _ = fs::remove_file(self.staged_app);
-        for bridge in BRIDGES {
-            let _ = fs::remove_file(self.directory.join(bridge));
-        }
-        let _ = fs::remove_dir(self.directory);
+fn replace_helper(
+    source: &Path,
+    target: &Path,
+    check_root: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    check_root()?;
+    let mut source = fs::File::open(source)?;
+    let temporary = target.with_extension(format!("exe.update-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = copied.and_then(|()| check_root()).and_then(|()| fs::rename(&temporary, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    result
 }
 
 #[cfg(windows)]
@@ -250,6 +258,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let check_root = || root_guard.check().map_err(|_| io::Error::other("Data location requires recovery; update was not installed"));
     check_root()?;
     wait_for_process(pid)?;
+    // Published clients can launch this helper after selecting a ZIP using
+    // older package detection. Recheck ownership before touching the install.
+    legacy_msi_owner::reject_detected_msi_for_portable_update(&current)?;
     install_update_checked(
         &current,
         &staged,
@@ -321,14 +332,14 @@ fn install_update_checked(
         }
     }
 
-    // Leave both old bridges available throughout restart and any rollback.
+    // Keep each staged bridge until it has been moved successfully.
     if let Some(staging) = staging {
-        staging.install_bridges();
+        staging.install_bridges(check_root)?;
     }
 
-    let _ = fs::copy(env::current_exe()?, helper_target);
+    replace_helper(&env::current_exe()?, helper_target, check_root)?;
     if let Some(staging) = staging {
-        staging.cleanup_after_success();
+        let _ = fs::remove_dir(staging.directory);
     }
     Ok(())
 }
@@ -342,9 +353,17 @@ fn main() {
                 core::w,
                 Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
             };
+            let message = match error.downcast_ref::<legacy_msi_owner::PortableUpdateRisk>() {
+                Some(legacy_msi_owner::PortableUpdateRisk::DetectedMsi) =>
+                    w!("This program belongs to an MSI installation. The portable update was stopped. Keep the installation and its data and use the project's recovery instructions.\n\n此程序属于 MSI 安装，已停止便携更新。请保留安装和数据，并查阅项目的恢复说明。"),
+                Some(_) =>
+                    w!("MSI ownership could not be checked. The portable update was stopped.\n\n无法核对 MSI 安装归属，已停止便携更新。"),
+                None =>
+                    w!("The update could not be completed. In the application folder, keep any .exe.previous or .exe.previous-* backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
+            };
             let _ = MessageBoxW(
                 None,
-                w!("The update could not be completed. In the application folder, keep any .exe.previous or .exe.previous-* backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
+                message,
                 w!("QuotaMaestro update"),
                 MB_OK | MB_ICONERROR,
             );
@@ -426,6 +445,33 @@ mod tests {
         assert!(helper.is_file());
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
         assert!(!staged.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn busy_bridge_leaves_both_versions_available_for_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let old_bridge = fixture.0.join(BRIDGES[0]);
+        let _in_use = fs::OpenOptions::new().read(true).share_mode(1).open(&old_bridge).unwrap();
+        let helper = fixture.0.join("CodexUsageUpdater.exe");
+        let error = install_update(&current, &staged, &helper, None, Some(&staging)).unwrap_err();
+
+        assert!(error.to_string().contains(BRIDGES[0]));
+        assert_eq!(fs::read(&old_bridge).unwrap(), b"old bridge");
+        assert_eq!(fs::read(staging.directory.join(BRIDGES[0])).unwrap(), b"new bridge");
+        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn failed_helper_copy_keeps_the_previous_helper() {
+        let (fixture, _, _) = Fixture::new();
+        let target = fixture.0.join("CodexUsageUpdater.exe");
+        fs::write(&target, b"old helper").unwrap();
+        assert!(replace_helper(&fixture.0.join("missing.exe"), &target, &|| Ok(())).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old helper");
     }
 
     #[test]

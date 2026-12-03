@@ -30,8 +30,6 @@ jobs:
     runs-on: windows-latest
     outputs:
       commit: ${{ steps.validate.outputs.commit }}
-      updater_repository: ${{ steps.validate.outputs.updater_repository }}
-      migration_build: ${{ steps.validate.outputs.migration_build }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -44,21 +42,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           . ./scripts/ReleaseDraftPolicy.ps1
-          $channel = Get-ReleaseChannelPlan -Contract (Get-Content -LiteralPath 'release-channel.json' -Raw | ConvertFrom-Json) -Tag $env:RELEASE_TAG
-          Assert-ReleaseChannelReady $channel
+          Assert-LegacyReleaseChannel -Contract (Get-Content -LiteralPath 'release-channel.json' -Raw | ConvertFrom-Json) -Tag $env:RELEASE_TAG
           $null = Get-GitHubReleaseDraft -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG
           $commit = Get-ReleaseSourceCommit -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "updater_repository=$($channel.repository)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "migration_build=$($channel.migrationBuild)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           ./scripts/Test-ReleaseDraftPolicy.ps1
 
   build:
     needs: draft-preflight
     name: Build ${{ matrix.arch }}
-    env:
-      QM_UPDATER_REPOSITORY: ${{ needs.draft-preflight.outputs.updater_repository }}
-      QM_MIGRATION_BUILD: ${{ needs.draft-preflight.outputs.migration_build }}
     # Each architecture builds and runs its tests natively on its own runner.
     strategy:
       fail-fast: true

@@ -194,6 +194,34 @@ test('default startup preserves a discovery record if conflict appears during pu
   });
 });
 
+test('default bridge pauses if the discovery directory is redirected after startup', async () => {
+  const root = await directory();
+  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
+  const script = `import assert from 'node:assert/strict';
+    import * as fs from 'node:fs/promises';
+    import path from 'node:path';
+    import { startBridge } from ${JSON.stringify(moduleUrl)};
+    const connection = { createPeer() { return { async dispose() {} }; },
+      createSharedFetchHandler() { return { async fetch() { throw new Error('unexpected upstream request'); } }; } };
+    const bridge = await startBridge({ connection });
+    try {
+      const original = path.dirname(bridge.recordPath);
+      const moved = original + '-saved';
+      const record = JSON.parse(await fs.readFile(bridge.recordPath, 'utf8'));
+      await fs.rename(original, moved);
+      await fs.symlink(moved, original, process.platform === 'win32' ? 'junction' : 'dir');
+      const result = await fetch(record.origin + '/api/codex-subscription/status', { method: 'POST',
+        headers: { authorization: 'Bearer ' + record.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method: 'codex-subscription/status', payload: {} }) });
+      assert.equal(result.status, 503);
+      await bridge.dispose();
+      assert.equal((await fs.stat(path.join(moved, path.basename(bridge.recordPath)))).isFile(), true);
+    } finally { await bridge.dispose(); }`;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
+  });
+});
+
 test('discovery is private, non-OAuth, unique per instance and owner Peer is interaction-free', async (t) => {
   const root = await directory();
   const a = await fixture(t, { discoveryDirectory: root, profileLabel: 'Desktop' });

@@ -108,7 +108,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const [languageOpen, setLanguageOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateState>({ kind: 'idle' });
   const updateActionRevision = useRef(0);
-  const updateBlockRevision = useRef(0);
+  const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
   const dprCompRef = useRef(1);
@@ -219,18 +219,23 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       const reason = ownershipIssue(event.payload);
       if (!reason) return;
       eventSeen = true;
-      updateBlockRevision.current += 1;
+      updateInvalidation.current += 1;
       setUpdateState({ kind: 'ownership', reason });
     });
     const updateUnblocked = listen('update_check_unblocked', () => {
       eventSeen = true;
       setUpdateState((current) => current.kind === 'ownership' ? { kind: 'idle' } : current);
     });
-    const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
+    const channelChanged = listen('update_channel_changed', () => {
       eventSeen = true;
-      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'installing', progress: event.payload });
+      updateInvalidation.current += 1;
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'idle' });
     });
-    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateProgress, updateBlocked, updateUnblocked])
+    const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
+      setUpdateState((current) => current.kind === 'installing'
+        ? { kind: 'installing', progress: event.payload } : current);
+    });
+    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged])
       .then(() => Promise.all([
         invoke<UpdateInfo | null>('get_available_update'),
         invoke<string | null>('get_update_error'),
@@ -254,6 +259,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       updateProgress.then((unlisten) => unlisten());
       updateBlocked.then((unlisten) => unlisten());
       updateUnblocked.then((unlisten) => unlisten());
+      channelChanged.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -278,20 +284,20 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
 
   const checkForUpdates = async () => {
     updateActionRevision.current += 1;
-    const blockRevision = updateBlockRevision.current;
+    const revision = updateInvalidation.current;
     setUpdateState({ kind: 'checking' });
     try {
       const update = await invoke<UpdateInfo | null>('check_for_updates');
-      if (updateBlockRevision.current !== blockRevision) return;
+      if (updateInvalidation.current !== revision) return;
       if (!update) setUpdateState({ kind: 'current' });
       else {
         const ready = await invoke<boolean>('get_update_ready');
-        if (updateBlockRevision.current !== blockRevision) return;
+        if (updateInvalidation.current !== revision) return;
         setUpdateState(ready ? { kind: 'ready', update } : { kind: 'available', update });
       }
     } catch (error) {
       console.error('Update check failed:', error);
-      if (updateBlockRevision.current !== blockRevision) return;
+      if (updateInvalidation.current !== revision) return;
       const reason = ownershipIssue(error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error' });
     }
@@ -299,7 +305,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
 
   const installUpdate = async () => {
     updateActionRevision.current += 1;
-    const blockRevision = updateBlockRevision.current;
+    const revision = updateInvalidation.current;
     const update = updateState.kind === 'available' || updateState.kind === 'ready' || updateState.kind === 'error'
       ? updateState.update : undefined;
     setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
@@ -307,7 +313,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       await invoke('install_update');
     } catch (error) {
       console.error('Update installation failed:', error);
-      if (updateBlockRevision.current !== blockRevision) return;
+      if (updateInvalidation.current !== revision) return;
       const reason = ownershipIssue(error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update });
     }

@@ -314,6 +314,31 @@ it('restores an MSI warning instead of offering a stale prepared update', async 
   expect(screen.queryByRole('menuitem', { name: /ready — install now/ })).toBeNull();
 });
 
+it('drops an update offer and in-flight results when the channel changes', async () => {
+  const update = { version: '1.2.1', currentVersion: '1.2.0' };
+  let completeCheck!: (value: typeof update) => void;
+  const oldCheck = new Promise<typeof update>((resolve) => { completeCheck = resolve; });
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'get_available_update') return update;
+    if (command === 'check_for_updates') return oldCheck;
+    return null;
+  });
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await screen.findByRole('menuitem', { name: /click to install/ });
+  act(() => { tauri.listeners.get('update_channel_changed')?.({ payload: null }); });
+  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+  fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
+  act(() => {
+    tauri.listeners.get('update_channel_changed')?.({ payload: null });
+    tauri.listeners.get('update_progress')?.({ payload: { downloaded: 1, total: 2 } });
+  });
+  await act(async () => { completeCheck(update); await oldCheck; });
+  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+  expect(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }).hasAttribute('disabled')).toBe(false);
+});
+
 it('opens the usage history window from the tray menu', async () => {
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Usage History…' }));

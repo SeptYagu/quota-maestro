@@ -869,10 +869,33 @@ impl ConfigManager {
             }
         }
         let path = self.settings_path();
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let content = fs::read(&path).map_err(|_| "Could not read the existing settings file")?;
-                let value: serde_json::Value = serde_json::from_slice(&content)
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        #[cfg(not(windows))]
+        if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
+            return Err("The settings file is redirected".into());
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                let info = file.metadata().map_err(|_| "Could not inspect the existing settings file")?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                        return Err("The settings file is redirected".into());
+                    }
+                }
+                if !info.is_file() {
+                    return Err("The settings path is not a regular file".into());
+                }
+                let value: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
                     .map_err(|_| "The existing settings file is not valid JSON")?;
                 let object = value.as_object().ok_or("The settings file is not a JSON object")?;
                 if let Some(version) = object.get("schemaVersion") {
@@ -1655,6 +1678,34 @@ mod independent_preferences_tests {
         assert!(manager.load_settings_checked().is_err());
         assert!(manager.save_settings_checked(&initial).is_err());
         fs::remove_dir(manager.settings_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redirected_settings_are_neither_loaded_nor_replaced() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-link-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let source = dir.join("external.json");
+        let content = br#"{"scalePercent":150}"#;
+        fs::write(&source, content).unwrap();
+        let settings = manager.settings_path();
+        match std::os::windows::fs::symlink_file(&source, &settings) {
+            Ok(()) => {
+                assert!(manager.load_settings_checked().is_err());
+                assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+                assert_eq!(fs::read(&source).unwrap(), content);
+                fs::remove_file(&source).unwrap();
+                assert!(manager.load_settings_checked().is_err());
+                assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+                assert_eq!(fs::read_link(&settings).unwrap(), source);
+                fs::remove_file(&settings).unwrap();
+            }
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                fs::remove_file(source).unwrap();
+            }
+            Err(error) => panic!("could not create settings fixture: {error}"),
+        }
         fs::remove_dir(dir).unwrap();
     }
 }

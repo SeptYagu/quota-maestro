@@ -180,9 +180,8 @@ mod tests {
     fn runtime_endpoints_use_the_compiled_repository() {
         let repository = configured_repository();
         assert!(release_channel::valid_repository(repository));
-        if let Ok(expected) = std::env::var("QM_TEST_EXPECTED_REPOSITORY") {
-            assert_eq!(repository, expected);
-        }
+        let contract = serde_json::from_str(include_str!("../../release-channel.json")).unwrap();
+        assert_eq!(release_channel::release_repository(&contract, env!("CARGO_PKG_VERSION")), Ok(repository));
         assert_eq!(stable_endpoint().unwrap(), stable_url(repository).unwrap());
         let tag = "v2.0.0";
         let expected = format!("https://github.com/{repository}/releases/download/{tag}/latest.json");

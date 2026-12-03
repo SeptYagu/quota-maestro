@@ -15,32 +15,22 @@ try {
         if (-not $failed) { throw "Policy accepted $Case" }
     }
     $channel = [pscustomobject]@{ version = '1.2.3'; kind = 'legacy'; updaterRepository = 'SeptYagu/quota-maestro' }
-    $plan = Get-ReleaseChannelPlan $channel 'v1.2.3'
-    Assert-ReleaseChannelReady $plan
-    if ($plan.repository -cne 'SeptYagu/quota-maestro' -or $plan.migrationBuild -cne '') { throw 'Legacy build selected the wrong channel.' }
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.4' } 'a channel version mismatch'
+    Assert-LegacyReleaseChannel $channel 'v1.2.3'
+    Must-Fail { Assert-LegacyReleaseChannel $channel 'v1.2.4' } 'a channel version mismatch'
     $channel.version = '01.2.3'
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v01.2.3' } 'a noncanonical version'
+    Must-Fail { Assert-LegacyReleaseChannel $channel 'v01.2.3' } 'a noncanonical version'
     $channel.version = '1.2.3'
     $channel.updaterRepository = 'ExampleOwner/other'
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.3' } 'a legacy release targeting another channel'
+    Must-Fail { Assert-LegacyReleaseChannel $channel 'v1.2.3' } 'a legacy release targeting another channel'
     $channel.kind = 'migration'
-    $plan = Get-ReleaseChannelPlan $channel 'v1.2.3'
-    if ($plan.repository -cne 'ExampleOwner/other' -or $plan.migrationBuild -cne '1') { throw 'Migration build selected the wrong channel.' }
-    Must-Fail { Assert-ReleaseChannelReady $plan } 'a migration release without the cross-repository gate'
-    $channel.updaterRepository = 'septyagu/QUOTA-MAESTRO'
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.3' } 'a migration release targeting the old channel'
-    $channel.updaterRepository = 'ExampleOwner/other?x=1'
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.3' } 'a malformed channel repository'
-    $channel.updaterRepository = 'ExampleOwner/other'
-    $channel.kind = 'Migration'
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.3' } 'an unknown channel kind'
-    $channel.kind = 'migration'
+    Must-Fail { Assert-LegacyReleaseChannel $channel 'v1.2.3' } 'a migration release without the cross-repository gate'
+    $channel.kind = 'legacy'
+    $channel.updaterRepository = 'SeptYagu/quota-maestro'
     $channel | Add-Member -NotePropertyName extra -NotePropertyValue $true
-    Must-Fail { Get-ReleaseChannelPlan $channel 'v1.2.3' } 'an unexpected channel contract field'
+    Must-Fail { Assert-LegacyReleaseChannel $channel 'v1.2.3' } 'an unexpected channel contract field'
     $currentVersion = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
     $currentContract = Get-Content -LiteralPath 'release-channel.json' -Raw | ConvertFrom-Json
-    Assert-ReleaseChannelReady (Get-ReleaseChannelPlan $currentContract "v$currentVersion")
+    Assert-LegacyReleaseChannel $currentContract "v$currentVersion"
     if (@(Get-DraftAssetsToUpload $release 'v1.2.3' $files).Count -ne 2) { throw 'Empty draft must require both files.' }
     $release.assets = @([pscustomobject]@{ name = 'first.zip'; digest = $digest })
     $pending = @(Get-DraftAssetsToUpload $release 'v1.2.3' $files)
