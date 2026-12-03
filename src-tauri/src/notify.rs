@@ -505,6 +505,22 @@ pub fn show_update_notification(app: &AppHandle, language: &str, version: &str, 
     }
 }
 
+pub fn show_update_blocked_notification(app: &AppHandle, language: &str) {
+    let (title, body) = update_blocked_notification_copy(language);
+    if let Err(error) = show_default_notification(app, title, body) {
+        eprintln!("Could not show update warning: {error}");
+    }
+}
+
+pub(crate) fn update_blocked_notification_copy(language: &str) -> (&'static str, &'static str) {
+    match crate::commands::resolve_locale(language) {
+        "zh-CN" => ("QuotaMaestro 更新已暂停", "无法安全选择更新包。请打开托盘菜单查看恢复提示。"),
+        "zh-Hant" => ("QuotaMaestro 更新已暫停", "無法安全選擇更新套件。請開啟系統匣選單查看復原提示。"),
+        "ru-RU" => ("Обновление QuotaMaestro приостановлено", "Не удалось безопасно выбрать пакет. Откройте меню в системном трее для дальнейших действий."),
+        _ => ("QuotaMaestro update paused", "The update package could not be selected safely. Open the tray menu for recovery guidance."),
+    }
+}
+
 /// `ready` means the update was downloaded and installs when the app quits.
 pub(crate) fn update_notification_copy(language: &str, version: &str, ready: bool) -> (&'static str, String) {
     match crate::commands::resolve_locale(language) {
@@ -708,6 +724,15 @@ pub fn get_notification_status(app: AppHandle) -> NotificationStatus {
 mod tests {
     use super::*;
     use crate::codex::QuotaSnapshot;
+
+    #[test]
+    fn update_blocked_notification_points_to_the_tray_in_all_languages() {
+        for language in ["en-US", "zh-CN", "zh-Hant", "ru-RU"] {
+            let (title, body) = update_blocked_notification_copy(language);
+            assert!(!title.is_empty() && !body.is_empty());
+            assert!(!body.contains('%') && !body.contains("http"));
+        }
+    }
 
     fn five_hour_sample(at: i64, used: Option<f64>, boundary: Option<i64>, account: &str) -> RawCodexUsage {
         RawCodexUsage {

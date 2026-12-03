@@ -33,7 +33,7 @@ if ($keyHash -cne 'b77f4aba4a91140e55d2ea953f41941b8236b18db882dc1d7613dd1ff8b33
 $config.version = '1.11.3'
 $configPath = Join-Path $sampleRoot 'verification-config.json'
 $config | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
-& cargo run --manifest-path src-tauri/Cargo.toml --locked -p release-verifier -- $configPath $sampleRoot
+& cargo run --manifest-path src-tauri/Cargo.toml --locked -p release-verifier -- $configPath $sampleRoot 'SeptYagu/quota-maestro' 'v1.11.3'
 if ($LASTEXITCODE -ne 0) { throw 'Historical release signature verification failed.' }
 # Inspect the actual signed MSI without installing it or launching the app.
 $msiPath = Join-Path $sampleRoot "codex-usage-overlay_1.11.3_${Arch}_en-US.msi"

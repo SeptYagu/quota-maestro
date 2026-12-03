@@ -15,6 +15,8 @@ use std::{fs::File, marker::PhantomData, path::Path};
 pub struct RelativeJournalFile<'a> {
     file: File,
     created: bool,
+    #[cfg(windows)]
+    acl: crate::private_acl::PrivateAcl,
     _parent: PhantomData<&'a ()>,
 }
 
@@ -59,15 +61,24 @@ impl RelativeJournalFile<'_> {
     }
 
     #[cfg(windows)]
-    pub(crate) fn validate(&self) -> Result<(), LeafError> {
+    pub(crate) fn validate(
+        &self,
+        user: &crate::user_context::UserContext,
+    ) -> Result<(), LeafError> {
         use std::os::windows::io::AsRawHandle;
-        windows_impl::check_journal_handle(windows::Win32::Foundation::HANDLE(
-            self.file.as_raw_handle(),
-        ))
+        let handle = windows::Win32::Foundation::HANDLE(self.file.as_raw_handle());
+        windows_impl::check_journal_handle(handle)?;
+        crate::stage_file::inspect(&self.file).map_err(|_| LeafError::NotRegularFile)?;
+        self.acl
+            .validate(handle, user, false)
+            .map_err(|_| LeafError::UntrustedAcl)
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn validate(&self) -> Result<(), LeafError> {
+    pub(crate) fn validate(
+        &self,
+        _user: &crate::user_context::UserContext,
+    ) -> Result<(), LeafError> {
         Err(LeafError::UnsupportedPath)
     }
 }
@@ -153,12 +164,18 @@ mod windows_impl {
             self.0
         }
 
-        pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
-            open_journal(self.0, true)
+        pub fn create_journal(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.0, true, user)
         }
 
-        pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
-            open_journal(self.0, false)
+        pub fn open_journal(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.0, false, user)
         }
         pub fn create_authority(
             &self,
@@ -224,12 +241,18 @@ mod windows_impl {
             self.handle.0
         }
 
-        pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
-            open_journal(self.handle.0, true)
+        pub fn create_journal(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.handle.0, true, user)
         }
 
-        pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
-            open_journal(self.handle.0, false)
+        pub fn open_journal(
+            &self,
+            user: &crate::user_context::UserContext,
+        ) -> Result<RelativeJournalFile<'_>, LeafError> {
+            open_journal(self.handle.0, false, user)
         }
         pub fn create_authority(
             &self,
@@ -510,7 +533,9 @@ mod windows_impl {
     fn open_journal<'a>(
         parent: HANDLE,
         created: bool,
+        user: &crate::user_context::UserContext,
     ) -> Result<RelativeJournalFile<'a>, LeafError> {
+        let acl = crate::private_acl::PrivateAcl::new(user).map_err(|_| LeafError::UntrustedAcl)?;
         let mut units: Vec<u16> = "quota-maestro-migration.journal".encode_utf16().collect();
         let bytes = u16::try_from(units.len() * 2).map_err(|_| LeafError::UnsupportedPath)?;
         let name = UNICODE_STRING {
@@ -522,6 +547,11 @@ mod windows_impl {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent,
             ObjectName: &name,
+            SecurityDescriptor: if created {
+                acl.descriptor().cast()
+            } else {
+                std::ptr::null_mut()
+            },
             ..Default::default()
         };
         let mut handle = HANDLE::default();
@@ -529,7 +559,12 @@ mod windows_impl {
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
-                FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                FILE_READ_DATA
+                    | FILE_WRITE_DATA
+                    | FILE_READ_ATTRIBUTES
+                    | DELETE
+                    | SYNCHRONIZE
+                    | READ_CONTROL,
                 &attributes,
                 &mut status_block,
                 None,
@@ -549,14 +584,19 @@ mod windows_impl {
         }
         let owned = DirectoryHandle(handle);
         check_journal_handle(owned.0)?;
+        acl.validate(owned.0, user, false)
+            .map_err(|_| LeafError::UntrustedAcl)?;
         let raw = owned.0 .0;
         std::mem::forget(owned);
         let file = unsafe { std::fs::File::from_raw_handle(raw.cast()) };
-        Ok(RelativeJournalFile {
+        let leased = RelativeJournalFile {
             file,
             created,
+            acl,
             _parent: PhantomData,
-        })
+        };
+        leased.validate(user)?;
+        Ok(leased)
     }
 
     pub(super) fn check_journal_handle(handle: HANDLE) -> Result<(), LeafError> {
@@ -791,10 +831,16 @@ impl LeafDirectoryLease {
     ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
-    pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+    pub fn create_journal(
+        &self,
+        _user: &crate::user_context::UserContext,
+    ) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
-    pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+    pub fn open_journal(
+        &self,
+        _user: &crate::user_context::UserContext,
+    ) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
     pub fn open_child<'a>(
@@ -819,10 +865,16 @@ impl RelativeDirectoryLease<'_> {
     ) -> Result<RelativeDirectoryLease<'a>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
-    pub fn create_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+    pub fn create_journal(
+        &self,
+        _user: &crate::user_context::UserContext,
+    ) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
-    pub fn open_journal(&self) -> Result<RelativeJournalFile<'_>, LeafError> {
+    pub fn open_journal(
+        &self,
+        _user: &crate::user_context::UserContext,
+    ) -> Result<RelativeJournalFile<'_>, LeafError> {
         Err(LeafError::UnsupportedPath)
     }
     pub fn open_child<'a>(
@@ -912,6 +964,7 @@ mod tests {
 
     #[test]
     fn relative_journal_refuses_hardlinks_and_preserves_existing_data() {
+        let user = crate::user_context::current_user_context().unwrap();
         let root =
             std::env::temp_dir().join(format!("quota-journal-links-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -921,10 +974,10 @@ mod tests {
         fs::hard_link(&target, &journal).unwrap();
         let parent = acquire_leaf_directory(&root).unwrap();
         assert!(matches!(
-            parent.open_journal(),
+            parent.open_journal(&user),
             Err(LeafError::MultipleLinks)
         ));
-        assert!(parent.create_journal().is_err());
+        assert!(parent.create_journal(&user).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"preserve fixture data");
         drop(parent);
         fs::remove_file(journal).unwrap();
@@ -933,7 +986,32 @@ mod tests {
     }
 
     #[test]
+    fn relative_journal_rejects_wrong_user_and_unprotected_existing_file() {
+        let root = std::env::temp_dir().join(format!("quota-journal-acl-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let user = crate::user_context::current_user_context().unwrap();
+        let wrong = crate::user_context::UserContext::for_test([0; 32]);
+        let path = root.join("quota-maestro-migration.journal");
+        let parent = acquire_leaf_directory(&root).unwrap();
+        assert!(matches!(
+            parent.create_journal(&wrong),
+            Err(LeafError::UntrustedAcl)
+        ));
+        assert!(!path.exists());
+        fs::write(&path, b"preserve untrusted journal").unwrap();
+        assert!(matches!(
+            parent.open_journal(&user),
+            Err(LeafError::UntrustedAcl)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"preserve untrusted journal");
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn relative_journal_refuses_file_symlinks_when_available() {
+        let user = crate::user_context::current_user_context().unwrap();
         let root =
             std::env::temp_dir().join(format!("quota-journal-symlink-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -942,8 +1020,8 @@ mod tests {
         fs::write(&target, b"preserve fixture data").unwrap();
         if std::os::windows::fs::symlink_file(&target, &journal).is_ok() {
             let parent = acquire_leaf_directory(&root).unwrap();
-            assert!(parent.open_journal().is_err());
-            assert!(parent.create_journal().is_err());
+            assert!(parent.open_journal(&user).is_err());
+            assert!(parent.create_journal(&user).is_err());
             assert_eq!(fs::read(&target).unwrap(), b"preserve fixture data");
             drop(parent);
             fs::remove_file(journal).unwrap();

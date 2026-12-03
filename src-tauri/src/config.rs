@@ -846,6 +846,13 @@ impl ConfigManager {
     /// A missing settings file is a fresh install; an existing but unreadable
     /// or invalid file must not be confused with one.
     pub fn load_settings_checked(&self) -> Result<OverlaySettings, String> {
+        self.load_settings_document().map(|(settings, _)| settings)
+    }
+
+    /// Retain unknown top-level values when saving a settings document created
+    /// by a compatible newer version. Keep these values out of the serialized
+    /// settings returned to the UI. This is not a cross-process write barrier.
+    fn load_settings_document(&self) -> Result<(OverlaySettings, Option<serde_json::Map<String, serde_json::Value>>), String> {
         // A failed or interrupted save may contain newer data even when the
         // main file is absent or valid. Never guess which version is current.
         let entries = fs::read_dir(&self.runtime_dir)
@@ -874,13 +881,14 @@ impl ConfigManager {
                         return Err("Settings were created by a newer application".into());
                     }
                 }
-                OverlaySettings::from_json_migrated(&value)
-                    .map_err(|_| "The existing settings cannot be safely loaded".into())
+                let settings = OverlaySettings::from_json_migrated(&value)
+                    .map_err(|_| "The existing settings cannot be safely loaded".to_string())?;
+                Ok((settings, Some(object.clone())))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = OverlaySettings::default();
                 settings.migrate();
-                Ok(settings)
+                Ok((settings, None))
             }
             Err(_) => Err("Could not inspect the existing settings file".into()),
         }
@@ -898,8 +906,13 @@ impl ConfigManager {
             return Err("Settings were created by a newer application; refusing to overwrite them".into());
         }
         // Recheck before every save. This does not coordinate concurrent writers.
-        self.load_settings_checked()?;
-        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        let (_, existing) = self.load_settings_document()?;
+        let mut document = existing.unwrap_or_default();
+        let mut current = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        let current = current.as_object_mut().ok_or("Settings did not serialize as an object")?;
+        preserve_provider_extensions(&document, current);
+        document.extend(current.clone());
+        let json = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
         // Never overwrite a previous interrupted save: it may be recoverable data.
         let tmp = self.runtime_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
@@ -1009,10 +1022,66 @@ impl ConfigManager {
     }
 }
 
+/// Preserve fields outside the known provider contract without recursively
+/// merging arbitrary maps or reviving values the user explicitly cleared.
+fn preserve_provider_extensions(
+    existing: &serde_json::Map<String, serde_json::Value>,
+    current: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(before) = existing.get("providerPreferences").and_then(serde_json::Value::as_object) else { return; };
+    let Some(after) = current.get_mut("providerPreferences").and_then(serde_json::Value::as_object_mut) else { return; };
+    for (provider, previous) in before {
+        if !Provider::ALL.iter().any(|known| known.key() == provider) {
+            after.insert(provider.clone(), previous.clone());
+            continue;
+        }
+        let Some(previous) = previous.as_object() else { continue; };
+        let Some(next) = after.get_mut(provider).and_then(serde_json::Value::as_object_mut) else { continue; };
+        for (name, value) in previous {
+            if !next.contains_key(name) { next.insert(name.clone(), value.clone()); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saving_settings_preserves_unknown_values_without_exposing_them_to_ui() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-extension-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let mut original = serde_json::to_value(OverlaySettings::default()).unwrap();
+        original["antigravityCliPath"] = json!(r"C:\fixture\agy.exe");
+        original["futureExtension"] = json!({"nested": [1, null, {"value": "synthetic"}]});
+        original["providerPreferences"]["codex"]["futurePolicy"] = json!({"option": "synthetic"});
+        original["providerPreferences"]["futureProvider"] = json!({"futureOnly": ["synthetic"]});
+        original["providerPreferences"]["futureOpaque"] = json!("preserve without interpreting");
+        fs::write(manager.settings_path(), serde_json::to_vec(&original).unwrap()).unwrap();
+
+        let mut settings = manager.load_settings_checked().unwrap();
+        let visible = serde_json::to_value(&settings).unwrap();
+        assert!(visible.get("futureExtension").is_none());
+        assert!(visible["providerPreferences"]["codex"].get("futurePolicy").is_none());
+        assert!(visible["providerPreferences"]["futureProvider"].get("futureOnly").is_none());
+        settings.scale_percent = 150;
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        manager.save_settings_checked(&settings).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(manager.settings_path()).unwrap()).unwrap();
+        assert_eq!(saved["scalePercent"], 150);
+        assert_eq!(saved["antigravityCliPath"], original["antigravityCliPath"]);
+        assert_eq!(saved["futureExtension"], original["futureExtension"]);
+        assert_eq!(saved["providerPreferences"]["codex"]["monitorEnabled"], false);
+        assert_eq!(saved["providerPreferences"]["codex"]["futurePolicy"], original["providerPreferences"]["codex"]["futurePolicy"]);
+        assert_eq!(saved["providerPreferences"]["futureProvider"], original["providerPreferences"]["futureProvider"]);
+        assert_eq!(saved["providerPreferences"]["futureOpaque"], original["providerPreferences"]["futureOpaque"]);
+        assert_eq!(manager.load_settings_checked().unwrap().scale_percent, 150);
+
+        fs::remove_file(manager.settings_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn detected_root_conflict_stops_settings_and_remains_latched_across_clones() {

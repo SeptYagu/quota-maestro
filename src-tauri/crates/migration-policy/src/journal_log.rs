@@ -56,9 +56,9 @@ impl Storage<'_> {
         }
     }
 
-    fn validate(&self) -> Result<(), LogError> {
+    fn validate(&self, user: &UserContext) -> Result<(), LogError> {
         match self {
-            Self::Relative(file) => file.validate().map_err(|_| LogError::Changed),
+            Self::Relative(file) => file.validate(user).map_err(|_| LogError::Changed),
             #[cfg(test)]
             Self::Unchecked(_) => Ok(()),
         }
@@ -176,7 +176,7 @@ impl<'a> JournalLog<'a> {
         if !first.belongs_to(user) || first.phase() != Phase::Discovered || first.sequence() != 1 {
             return Err(LogError::Invalid);
         }
-        file.validate()?;
+        file.validate(user)?;
         if !read_bounded(file.file_mut())?.is_empty() {
             return Err(LogError::Invalid);
         }
@@ -186,7 +186,7 @@ impl<'a> JournalLog<'a> {
         inner.seek(SeekFrom::Start(0)).map_err(|_| LogError::Io)?;
         inner.write_all(&bytes).map_err(|_| LogError::Io)?;
         inner.sync_all().map_err(|_| LogError::Io)?;
-        file.validate()?;
+        file.validate(user)?;
         Ok(Self {
             file,
             user,
@@ -206,10 +206,10 @@ impl<'a> JournalLog<'a> {
     }
 
     fn recover_storage(mut file: Storage<'a>, user: &'a UserContext) -> Result<Self, LogError> {
-        file.validate()?;
+        file.validate(user)?;
         let expected = read_bounded(file.file_mut())?;
         let current = decode(&expected, user)?;
-        file.validate()?;
+        file.validate(user)?;
         Ok(Self {
             file,
             user,
@@ -254,12 +254,12 @@ impl<'a> JournalLog<'a> {
         if self.poisoned {
             return Err(LogError::Poisoned);
         }
-        if self.file.validate().is_err() {
+        if self.file.validate(self.user).is_err() {
             self.poisoned = true;
             return Err(LogError::Changed);
         }
         match read_bounded(self.file.file_mut()) {
-            Ok(bytes) if bytes == self.expected && self.file.validate().is_ok() => Ok(()),
+            Ok(bytes) if bytes == self.expected && self.file.validate(self.user).is_ok() => Ok(()),
             Ok(_) => {
                 self.poisoned = true;
                 Err(LogError::Changed)
@@ -330,7 +330,7 @@ impl<'a> JournalLog<'a> {
             self.poisoned = true;
             return Err(LogError::Io);
         }
-        if self.file.validate().is_err() {
+        if self.file.validate(self.user).is_err() {
             self.poisoned = true;
             return Err(LogError::Changed);
         }
@@ -367,7 +367,7 @@ impl DurableWriteMarker for JournalLog<'_> {
                     self.poisoned = true;
                     return Err(LogError::Io);
                 }
-                if self.file.validate().is_err() {
+                if self.file.validate(self.user).is_err() {
                     self.poisoned = true;
                     return Err(LogError::Changed);
                 }
@@ -426,28 +426,204 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("quota-maestro-migration.journal");
         let parent = acquire_leaf_directory(&root).unwrap();
-        let user = UserContext::for_test([11; 32]);
+        let user = crate::user_context::current_user_context().unwrap();
         let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
 
-        let created = parent.create_journal().unwrap();
+        let created = parent.create_journal(&user).unwrap();
         assert!(JournalLog::recover(created, &user).is_err());
         assert!(
-            JournalLog::initialize(parent.open_journal().unwrap(), &user, first.clone()).is_err()
+            JournalLog::initialize(parent.open_journal(&user).unwrap(), &user, first.clone())
+                .is_err()
         );
         fs::remove_file(&path).unwrap();
 
         let mut log =
-            JournalLog::initialize(parent.create_journal().unwrap(), &user, first).unwrap();
-        assert!(parent.open_journal().is_err());
+            JournalLog::initialize(parent.create_journal(&user).unwrap(), &user, first).unwrap();
+        assert!(parent.open_journal(&user).is_err());
         assert!(fs::read(&path).is_err());
         log.advance(Phase::Staged).unwrap();
         drop(log);
         let original = fs::read(&path).unwrap();
-        assert!(parent.create_journal().is_err());
+        assert!(parent.create_journal(&user).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
-        let recovered = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+        let recovered = JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
         assert_eq!(recovered.current().unwrap().phase(), Phase::Staged);
         drop(recovered);
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_journal_never_writes_for_a_different_user_binding() {
+        use crate::leaf_guard::acquire_leaf_directory;
+        let root =
+            std::env::temp_dir().join(format!("quota-journal-identity-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let user = crate::user_context::current_user_context().unwrap();
+        let wrong = UserContext::for_test([1; 32]);
+        let journal = parent.create_journal(&user).unwrap();
+        let first = Journal::new_for_user(&wrong, Origin::Fresh).unwrap();
+        assert!(matches!(
+            JournalLog::initialize(journal, &wrong, first),
+            Err(LogError::Changed)
+        ));
+        let path = root.join("quota-maestro-migration.journal");
+        assert!(fs::read(&path).unwrap().is_empty());
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_journal_with_an_extra_stream_is_not_recovered_when_supported() {
+        use crate::leaf_guard::acquire_leaf_directory;
+        let root =
+            std::env::temp_dir().join(format!("quota-journal-stream-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("quota-maestro-migration.journal");
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let user = crate::user_context::current_user_context().unwrap();
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let log =
+            JournalLog::initialize(parent.create_journal(&user).unwrap(), &user, first).unwrap();
+        drop(log);
+        let original = fs::read(&path).unwrap();
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":fixture");
+        let stream = std::path::PathBuf::from(stream);
+        if fs::write(&stream, b"synthetic stream").is_ok() {
+            assert!(parent.open_journal(&user).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&stream).unwrap(), b"synthetic stream");
+            println!("Extra stream was created, rejected and preserved.");
+        } else {
+            println!("Extra stream unavailable on this fixture filesystem.");
+        }
+        drop(parent);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changed_journal_acl_poisoning_stops_further_writes() {
+        use crate::leaf_guard::acquire_leaf_directory;
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::{LocalFree, HANDLE, HLOCAL},
+            Security::{
+                Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+                InitializeAcl, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            },
+            Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+            },
+        };
+
+        // The restore handle points only at a freshly created synthetic file.
+        // Restoring in Drop also runs if an assertion fails after the change.
+        struct RestoreAcl<'a> {
+            file: &'a File,
+            original: *mut ACL,
+            descriptor: PSECURITY_DESCRIPTOR,
+            changed: bool,
+        }
+        impl Drop for RestoreAcl<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.changed {
+                        let _ = SetSecurityInfo(
+                            HANDLE(self.file.as_raw_handle()),
+                            SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION,
+                            None,
+                            None,
+                            Some(self.original),
+                            None,
+                        );
+                    }
+                    let _ = LocalFree(Some(HLOCAL(self.descriptor.0)));
+                }
+            }
+        }
+
+        let temp = std::env::temp_dir();
+        let canonical_temp = fs::canonicalize(&temp).unwrap();
+        let root = temp.join(format!("quota-journal-acl-change-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        assert_eq!(
+            fs::canonicalize(&root).unwrap().parent(),
+            Some(canonical_temp.as_path())
+        );
+        let path = root.join("quota-maestro-migration.journal");
+        let parent = acquire_leaf_directory(&root).unwrap();
+        let user = crate::user_context::current_user_context().unwrap();
+        let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
+        let initial =
+            JournalLog::initialize(parent.create_journal(&user).unwrap(), &user, first).unwrap();
+        drop(initial);
+        let before = fs::read(&path).unwrap();
+        let security = fs::OpenOptions::new()
+            .access_mode(WRITE_DAC.0 | READ_CONTROL.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&path)
+            .unwrap();
+        let handle = HANDLE(security.as_raw_handle());
+        let mut dacl = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let result = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        assert_eq!(result.0, 0);
+        assert!(!dacl.is_null() && !descriptor.0.is_null());
+        let mut restore = RestoreAcl {
+            file: &security,
+            original: dacl,
+            descriptor,
+            changed: false,
+        };
+        let mut log = JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
+        let mut empty_acl = ACL::default();
+        unsafe {
+            InitializeAcl(
+                &mut empty_acl,
+                std::mem::size_of::<ACL>() as u32,
+                ACL_REVISION,
+            )
+        }
+        .unwrap();
+        let result = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&empty_acl),
+                None,
+            )
+        };
+        assert_eq!(result.0, 0);
+        restore.changed = true;
+        assert_eq!(log.advance(Phase::Staged), Err(LogError::Changed));
+        assert_eq!(log.current(), Err(LogError::Poisoned));
+        drop(log);
+        drop(restore);
+        drop(security);
+        assert_eq!(fs::read(&path).unwrap(), before);
         drop(parent);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
@@ -463,16 +639,17 @@ mod tests {
         let path = root.join("quota-maestro-migration.journal");
         let alias = root.join("alias");
         let parent = acquire_leaf_directory(&root).unwrap();
-        let user = UserContext::for_test([12; 32]);
+        let user = crate::user_context::current_user_context().unwrap();
         let first = Journal::new_for_user(&user, Origin::Fresh).unwrap();
         let mut log =
-            JournalLog::initialize(parent.create_journal().unwrap(), &user, first).unwrap();
+            JournalLog::initialize(parent.create_journal(&user).unwrap(), &user, first).unwrap();
         if fs::hard_link(&path, &alias).is_ok() {
             assert_eq!(log.advance(Phase::Staged), Err(LogError::Changed));
             assert_eq!(log.current(), Err(LogError::Poisoned));
             drop(log);
             fs::remove_file(&alias).unwrap();
-            let recovered = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+            let recovered =
+                JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
             assert_eq!(recovered.current().unwrap().phase(), Phase::Discovered);
             drop(recovered);
         } else {

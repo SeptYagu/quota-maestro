@@ -1068,9 +1068,12 @@ mod tests {
             };
             let mut source = acquire_leaf_directory(&source_path).unwrap();
             let parent = acquire_leaf_directory(&target_path).unwrap();
-            let mut log =
-                JournalLog::initialize(parent.create_journal().unwrap(), &user, journal.clone())
-                    .unwrap();
+            let mut log = JournalLog::initialize(
+                parent.create_journal(&user).unwrap(),
+                &user,
+                journal.clone(),
+            )
+            .unwrap();
             let mut stage = stage_tree(
                 &mut source,
                 &parent,
@@ -1092,7 +1095,7 @@ mod tests {
             stage.publish_prepared(&mut log, &user, true).unwrap();
             drop(stage);
             drop(log);
-            let mut log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+            let mut log = JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
             assert_eq!(log.current().unwrap().phase(), Phase::Prepared);
             let mut destination_lease = acquire_leaf_directory(&destination).unwrap();
             if mode == "source_changed" {
@@ -1203,9 +1206,12 @@ mod tests {
         let barrier = barrier(&user);
         let mut source = acquire_leaf_directory(&source_path).unwrap();
         let parent = acquire_leaf_directory(&target_path).unwrap();
-        let mut log =
-            JournalLog::initialize(parent.create_journal().unwrap(), &user, journal.clone())
-                .unwrap();
+        let mut log = JournalLog::initialize(
+            parent.create_journal(&user).unwrap(),
+            &user,
+            journal.clone(),
+        )
+        .unwrap();
         let mut authority =
             AuthorityStore::create(parent.create_authority(&user).unwrap(), &user).unwrap();
         let mut stage = stage_tree(
@@ -1229,7 +1235,7 @@ mod tests {
         stage.publish_prepared(&mut log, &user, true).unwrap();
         drop(stage);
         drop(log);
-        let mut log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+        let mut log = JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
         let mut target = acquire_leaf_directory(&destination).unwrap();
         let prerequisites = CommitPrerequisites {
             user_and_paths_verified: true,
@@ -1269,7 +1275,7 @@ mod tests {
         assert!(authority
             .matches(journal.transaction_id(), identity, content, metadata)
             .unwrap());
-        let log = JournalLog::recover(parent.open_journal().unwrap(), &user).unwrap();
+        let log = JournalLog::recover(parent.open_journal(&user).unwrap(), &user).unwrap();
         assert_eq!(log.current().unwrap().phase(), Phase::Committed);
         drop(log);
         drop(authority);
@@ -1331,9 +1337,12 @@ mod tests {
             let barrier = barrier(&user);
             let mut source = acquire_leaf_directory(&source_path).unwrap();
             let target = acquire_leaf_directory(&target_path).unwrap();
-            let mut log =
-                JournalLog::initialize(target.create_journal().unwrap(), &user, journal.clone())
-                    .unwrap();
+            let mut log = JournalLog::initialize(
+                target.create_journal(&user).unwrap(),
+                &user,
+                journal.clone(),
+            )
+            .unwrap();
             let mut stage = stage_tree(
                 &mut source,
                 &target,
@@ -1402,7 +1411,8 @@ mod tests {
             assert!(!journal_bytes
                 .windows("私密".as_bytes().len())
                 .any(|part| part == "私密".as_bytes()));
-            let mut recovered = JournalLog::recover(target.open_journal().unwrap(), &user).unwrap();
+            let mut recovered =
+                JournalLog::recover(target.open_journal(&user).unwrap(), &user).unwrap();
             if mode == "success" || mode == "collision" {
                 let mut published = acquire_leaf_directory(&final_path).unwrap();
                 assert_eq!(

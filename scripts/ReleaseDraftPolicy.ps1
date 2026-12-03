@@ -1,4 +1,40 @@
 # Shared policy for release preflight and asset uploads. Dot-source this file.
+function Get-ReleaseChannelPlan {
+    param($Contract, [string]$Tag)
+    if ($null -eq $Contract -or $Contract -isnot [pscustomobject]) { throw 'Release channel contract is missing or invalid.' }
+    $names = @($Contract.PSObject.Properties.Name)
+    if ($names.Count -ne 3 -or $names -cnotcontains 'version' -or
+        $names -cnotcontains 'kind' -or $names -cnotcontains 'updaterRepository') {
+        throw 'Release channel contract has missing or unexpected fields.'
+    }
+    if ($Contract.version -isnot [string] -or $Contract.kind -isnot [string] -or
+        $Contract.updaterRepository -isnot [string] -or
+        $Contract.version -cnotmatch '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-preview\.[1-9][0-9]*)?$' -or
+        $Tag -cne "v$($Contract.version)" -or
+        $Contract.updaterRepository -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$') {
+        throw 'Release channel contract has an invalid version, tag, or repository.'
+    }
+    $legacy = 'SeptYagu/quota-maestro'
+    switch -CaseSensitive ($Contract.kind) {
+        'legacy' {
+            if ($Contract.updaterRepository -cne $legacy) { throw 'Legacy builds must retain the existing update repository.' }
+            return [pscustomobject]@{ kind = 'legacy'; repository = $legacy; migrationBuild = '' }
+        }
+        'migration' {
+            if ($Contract.updaterRepository -ieq $legacy) { throw 'Migration builds require a distinct update repository.' }
+            return [pscustomobject]@{ kind = 'migration'; repository = $Contract.updaterRepository; migrationBuild = '1' }
+        }
+        default { throw 'Unknown release channel kind.' }
+    }
+}
+
+function Assert-ReleaseChannelReady {
+    param($Plan)
+    if (-not $Plan -or $Plan.kind -cne 'legacy') {
+        throw 'Migration publication is blocked until cross-repository coordination and acceptance are implemented.'
+    }
+}
+
 function Assert-ReleaseDraft {
     param($Release, [string]$Tag)
     if (-not $Release -or $Release.tagName -cne $Tag -or $Release.isDraft -cne $true) {

@@ -464,13 +464,33 @@ fn abort_instance_startup() -> ! {
     std::process::exit(1);
 }
 
+#[cfg(windows)]
+fn root_recovery_message(legacy: &std::path::Path) -> String {
+    fn display_candidate(path: &std::path::Path) -> String {
+        // Paths are untrusted and display-only. Avoid allowing control
+        // characters to impersonate instructions in the recovery dialog.
+        path.as_os_str().to_string_lossy().chars()
+            .take(1024)
+            .map(|character| if character.is_control() { '\u{fffd}' } else { character })
+            .collect()
+    }
+    let locations = match legacy.parent().filter(|parent| legacy.is_absolute() && parent.is_absolute()) {
+        Some(parent) => format!("\n\nOld candidate / 旧目录候选:\n{}\nNew candidate / 新目录候选:\n{}",
+            display_candidate(legacy), display_candidate(&parent.join("QuotaMaestro"))),
+        None => "\n\nCandidate locations could not be determined. / 无法确定候选位置。".to_string(),
+    };
+    format!("QuotaMaestro could not safely choose its data directory, so it did not start. Close known app copies and related hosts. Keep any existing data and backups; do not merge, overwrite or delete them. If a path is redirected, do not remove or follow it before seeking recovery help. The locations below are unverified and may be incomplete.\n\n无法安全确定数据目录，程序未启动。请关闭已知程序副本和相关宿主，保留现有数据及备份，不要合并、覆盖或删除。如果路径被重定向，请先寻求恢复帮助，不要删除或跟随该路径。下列位置未经验证，可能不完整。{locations}")
+}
+
 fn abort_root_startup(error: agent_bridge::LegacyRootError) -> ! {
     eprintln!("Could not safely choose the existing data root: {error:?}");
     #[cfg(windows)]
     unsafe {
-        use windows::{core::w, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+        use windows::{core::{w, PCWSTR}, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+        let message = root_recovery_message(&agent_bridge::runtime_dir());
+        let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
         let _ = MessageBoxW(None,
-            w!("QuotaMaestro could not safely choose its data directory. The new directory may already exist, a data path may be redirected, or its state could not be checked. The app did not start. Keep both CodexUsageOverlay and QuotaMaestro folders, including backups; do not merge or overwrite them. Close other app copies and seek recovery help.\n\n无法安全确定数据目录：新目录可能已存在、数据路径可能被重定向，或无法检查其状态。程序未启动。请保留 CodexUsageOverlay 和 QuotaMaestro 两个目录及备份，不要合并或覆盖；关闭其他程序副本并寻求恢复帮助。"),
+            PCWSTR(wide.as_ptr()),
             w!("QuotaMaestro data / 数据"), MB_OK | MB_ICONERROR);
     }
     std::process::exit(1);
@@ -637,6 +657,18 @@ pub(crate) async fn refresh_provider_background(handle: &AppHandle, state: &Arc<
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn recovery_dialog_labels_unverified_candidates_and_sanitizes_controls() {
+        let message = super::root_recovery_message(std::path::Path::new("C:\\Fixture\\bad\nname"));
+        assert!(message.contains("Old candidate / 旧目录候选"));
+        assert!(message.contains("New candidate / 新目录候选"));
+        assert!(message.contains("unverified"));
+        assert!(message.contains("bad\u{fffd}name"));
+        assert!(!message.contains("bad\nname"));
+        let unknown = super::root_recovery_message(std::path::Path::new("relative-root"));
+        assert!(unknown.contains("could not be determined"));
+    }
     use super::*;
     use tauri::{PhysicalPosition, PhysicalSize};
 

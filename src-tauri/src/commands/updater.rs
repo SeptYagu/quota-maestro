@@ -38,12 +38,40 @@ fn ensure_current_target(update: &tauri_plugin_updater::Update) -> Result<(), St
     ensure_target_matches(&update.target, crate::config::updater_target())
 }
 
-fn reject_detected_msi_portable_target(target: &str) -> Result<(), String> {
+const MSI_DETECTED: &str = "update-msi-detected";
+const MSI_CHECK_UNAVAILABLE: &str = "update-msi-check-unavailable";
+const UPDATE_OPERATION_WAIT: Duration = Duration::from_secs(5);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn wait_for_update_operation(
+    lock: &tokio::sync::Mutex<()>,
+    wait: Duration,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    tokio::time::timeout(wait, lock.lock()).await
+        .map_err(|_| "Another update operation is still running; try checking again".to_string())
+}
+
+fn msi_issue_code(risk: legacy_msi_owner::PortableUpdateRisk) -> &'static str {
+    match risk {
+        legacy_msi_owner::PortableUpdateRisk::DetectedMsi => MSI_DETECTED,
+        _ => MSI_CHECK_UNAVAILABLE,
+    }
+}
+
+pub(super) fn is_msi_issue(code: &str) -> bool {
+    code == MSI_DETECTED || code == MSI_CHECK_UNAVAILABLE
+}
+
+fn should_notify_msi_block(previous: Option<&str>, code: &str, automatic: bool) -> bool {
+    automatic && is_msi_issue(code) && previous != Some(code)
+}
+
+fn reject_detected_msi_portable_target(target: &str) -> Result<(), legacy_msi_owner::PortableUpdateRisk> {
     if target != crate::config::updater_target_for(std::env::consts::ARCH, crate::config::PackageKind::Portable) {
         return Ok(());
     }
-    let executable = std::env::current_exe().map_err(|_| "Could not locate the program for MSI ownership checking".to_string())?;
-    legacy_msi_owner::reject_detected_msi_for_portable_update(&executable).map_err(|error| error.to_string())
+    let executable = std::env::current_exe().map_err(|_| legacy_msi_owner::PortableUpdateRisk::Unavailable)?;
+    legacy_msi_owner::reject_detected_msi_for_portable_update(&executable)
 }
 
 #[tauri::command]
@@ -51,7 +79,7 @@ pub async fn check_for_updates(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<AvailableUpdate>, String> {
-    let found = check_and_store_update(&app, &state).await?;
+    let found = check_and_store_update(&app, &state, false).await?;
     if found.is_some() && state.settings.lock().await.auto_install_updates {
         let app_for_prepare = app.clone();
         let state_for_prepare = state.inner().clone();
@@ -82,6 +110,8 @@ pub fn get_update_installing(state: State<'_, Arc<AppState>>) -> bool {
 #[tauri::command]
 pub fn get_update_ready(state: State<'_, Arc<AppState>>) -> bool {
     let Ok(pending) = state.pending_update.try_lock() else { return false; };
+    let Ok(error) = state.update_error.try_lock() else { return false; };
+    if error.as_deref().is_some_and(is_msi_issue) { return false; }
     state.prepared_update.lock().is_ok_and(|prepared| {
         prepared.as_ref().zip(pending.as_ref())
             .is_some_and(|(package, checked)| update_identity(&package.update) == update_identity(checked))
@@ -91,27 +121,59 @@ pub fn get_update_ready(state: State<'_, Arc<AppState>>) -> bool {
 pub(crate) async fn check_and_store_update(
     app: &AppHandle,
     state: &AppState,
+    notify_block: bool,
 ) -> Result<Option<AvailableUpdate>, String> {
     use tauri_plugin_updater::UpdaterExt;
 
     let _check_guard = state.update_check.lock().await;
+    // A check may clear a safety warning only after any earlier preparation or
+    // installation attempt has finished. Exit-time installs use try_lock and
+    // skip rather than racing a check or blocking shutdown.
+    let _install_guard = wait_for_update_operation(&state.update_install, UPDATE_OPERATION_WAIT).await?;
     let include_prereleases = state.settings.lock().await.include_prerelease_updates;
     let target = crate::config::updater_target();
-    tauri::async_runtime::spawn_blocking(move || reject_detected_msi_portable_target(target))
-        .await.map_err(|_| "Could not complete MSI ownership checking".to_string())??;
-    ensure_target_matches(target, crate::config::updater_target())?;
-    let mut builder = app.updater_builder().target(target);
-    if include_prereleases {
-        let endpoint = crate::update_channel::prerelease_endpoint().await?;
-        builder = builder.endpoints(vec![endpoint]).map_err(|error| error.to_string())?;
+    let ownership_check = tauri::async_runtime::spawn_blocking(move || reject_detected_msi_portable_target(target))
+        .await.unwrap_or(Err(legacy_msi_owner::PortableUpdateRisk::Unavailable));
+    if let Err(risk) = ownership_check {
+        let code = msi_issue_code(risk);
+        let mut pending = state.pending_update.lock().await;
+        *pending = None;
+        if let Ok(mut prepared) = state.prepared_update.lock() { *prepared = None; }
+        drop(pending);
+        *state.available_update.lock().await = None;
+        let previous = state.update_error.lock().await.replace(code.into());
+        let _ = app.emit("update_check_blocked", code);
+        if should_notify_msi_block(previous.as_deref(), code, notify_block) {
+            let language = state.settings.lock().await.language.clone();
+            crate::notify::show_update_blocked_notification(app, &language);
+        }
+        return Err(code.into());
     }
-    let updater = builder.build().map_err(|error| error.to_string())?;
-    let update = updater.check().await.map_err(|error| error.to_string())?;
+    ensure_target_matches(target, crate::config::updater_target())?;
+    let update = tokio::time::timeout(UPDATE_CHECK_TIMEOUT, async {
+        let mut builder = app.updater_builder().target(target);
+        if include_prereleases {
+            let endpoint = crate::update_channel::prerelease_endpoint().await?;
+            builder = builder.endpoints(vec![endpoint]).map_err(|error| error.to_string())?;
+        } else {
+            let endpoint = crate::update_channel::stable_endpoint()?;
+            builder = builder.endpoints(vec![endpoint]).map_err(|error| error.to_string())?;
+        }
+        let updater = builder.build().map_err(|error| error.to_string())?;
+        updater.check().await.map_err(|error| error.to_string())
+    }).await.map_err(|_| "Update check timed out; try again".to_string())??;
     let info = update.as_ref().map(|update| AvailableUpdate {
         version: update.version.clone(),
         current_version: update.current_version.clone(),
         notes: update.body.clone(),
     });
+    // Do not publish a result fetched for a channel that was changed while
+    // the network request was in flight. Keep this setting stable while the
+    // pending and visible state is replaced.
+    let settings = state.settings.lock().await;
+    if settings.include_prerelease_updates != include_prereleases {
+        return Err("The update channel changed during checking; check again".into());
+    }
     let mut pending = state.pending_update.lock().await;
     if let Ok(mut prepared) = state.prepared_update.lock() {
         if prepared.as_ref().zip(update.as_ref())
@@ -121,9 +183,13 @@ pub(crate) async fn check_and_store_update(
         }
     }
     *pending = update;
-    drop(pending);
     *state.available_update.lock().await = info.clone();
-    *state.update_error.lock().await = None;
+    let previous_error = state.update_error.lock().await.take();
+    drop(pending);
+    drop(settings);
+    if previous_error.as_deref().is_some_and(is_msi_issue) {
+        let _ = app.emit("update_check_unblocked", ());
+    }
     Ok(info)
 }
 
@@ -154,7 +220,7 @@ pub(crate) fn claim_update_notice(last: &mut Option<String>, version: &str, read
 
 /// Returns whether the check itself succeeded (finding no update counts).
 pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppState) -> bool {
-    let update = match check_and_store_update(app, state).await {
+    let update = match check_and_store_update(app, state, true).await {
         Ok(Some(update)) => update,
         Ok(None) => return true,
         Err(error) => {
@@ -175,14 +241,25 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
     } else {
         false
     };
+    // A newer check may have blocked or replaced the pending package while
+    // this task prepared it. Keep the check result stable through the event;
+    // otherwise a stale availability event can hide a later safety warning.
+    let language = state.settings.lock().await.language.clone();
+    let pending = state.pending_update.lock().await;
+    if pending.as_ref().is_none_or(|checked| checked.version != update.version) {
+        return false;
+    }
+    if state.update_error.lock().await.as_deref().is_some_and(is_msi_issue) {
+        return false;
+    }
     let should_notify = claim_update_notice(&mut *state.last_auto_notified_version.lock().await, &update.version, ready);
     if should_notify {
         if !auto_install {
             let _ = app.emit("update_available", &update);
         }
-        let language = state.settings.lock().await.language.clone();
         crate::notify::show_update_notification(app, &language, &update.version, ready);
     }
+    drop(pending);
     true
 }
 
@@ -198,18 +275,31 @@ async fn attempt_install_update(app: &AppHandle, state: &AppState) -> Result<(),
     if state.update_installing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Ok(());
     }
-    *state.update_error.lock().await = None;
+    {
+        let mut error = state.update_error.lock().await;
+        if let Some(issue) = error.as_ref().filter(|code| is_msi_issue(code)).cloned() {
+            state.update_installing.store(false, Ordering::SeqCst);
+            return Err(issue);
+        }
+        *error = None;
+    }
     let _ = app.emit("update_install_started", ());
     let result = install_pending_update(app, state).await;
     state.update_installing.store(false, Ordering::SeqCst);
-    if let Err(error) = &result {
-        *state.update_error.lock().await = Some(error.clone());
-        if let Some(update) = state.available_update.lock().await.clone() {
+    if let Err(error) = result {
+        let mut stored = state.update_error.lock().await;
+        let effective = stored.as_ref().filter(|code| is_msi_issue(code)).cloned().unwrap_or(error);
+        *stored = Some(effective.clone());
+        drop(stored);
+        if is_msi_issue(&effective) {
+            let _ = app.emit("update_check_blocked", &effective);
+        } else if let Some(update) = state.available_update.lock().await.clone() {
             let _ = app.emit("update_install_failed", update);
         }
-        eprintln!("Update installation failed: {error}");
+        eprintln!("Update installation failed: {effective}");
+        return Err(effective);
     }
-    result
+    Ok(())
 }
 
 async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
@@ -268,7 +358,7 @@ fn install_verified_bytes(
 ) -> Result<(), String> {
     state.config_manager.check_root_for_write().map_err(|error| error.to_string())?;
     ensure_current_target(update)?;
-    reject_detected_msi_portable_target(&update.target)?;
+    reject_detected_msi_portable_target(&update.target).map_err(|risk| msi_issue_code(risk).to_string())?;
     ensure_current_target(update)?;
     if crate::config::is_installed_environment() {
         let update = update.clone().restart_after_install(!exiting);
@@ -357,9 +447,16 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
     let bytes = match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            *state.update_error.lock().await = Some(error.to_string());
-            if let Some(info) = state.available_update.lock().await.clone() {
-                let _ = app.emit("update_install_failed", info);
+            let pending = state.pending_update.lock().await;
+            if pending.as_ref().is_some_and(|current| update_identity(current) == update_identity(&update)) {
+                let mut stored = state.update_error.lock().await;
+                if !stored.as_deref().is_some_and(is_msi_issue) {
+                    *stored = Some(error.to_string());
+                    drop(stored);
+                    if let Some(info) = state.available_update.lock().await.clone() {
+                        let _ = app.emit("update_install_failed", info);
+                    }
+                }
             }
             eprintln!("Automatic update download failed: {error}");
             return Err(error.to_string());
@@ -374,16 +471,25 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
         return Ok(());
     }
     ensure_current_target(&update)?;
+    let mut stored = state.update_error.lock().await;
+    if let Some(issue) = stored.as_ref().filter(|code| is_msi_issue(code)).cloned() {
+        return Err(issue);
+    }
     *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(PreparedUpdate { update, bytes });
-    drop(pending);
-    *state.update_error.lock().await = None;
+    *stored = None;
+    drop(stored);
     if let Some(info) = state.available_update.lock().await.clone() {
         let _ = app.emit("update_ready", info);
     }
+    drop(pending);
     Ok(())
 }
 
 pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState) {
+    let Ok(_install_guard) = state.update_install.try_lock() else {
+        eprintln!("An update operation is still running; exit-time installation skipped");
+        return;
+    };
     if let Ok(mut prepared) = state.prepared_update.lock() {
         if prepared.is_none() {
             return;
@@ -415,6 +521,32 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
 
 #[cfg(test)]
 mod portable_archive_contract_tests {
+    #[tokio::test]
+    async fn a_busy_update_operation_times_out_and_can_be_checked_after_release() {
+        let lock = tokio::sync::Mutex::new(());
+        let running = lock.lock().await;
+        let result = super::wait_for_update_operation(&lock, std::time::Duration::from_millis(20)).await;
+        assert!(result.is_err());
+        assert!(lock.try_lock().is_err());
+        drop(running);
+        assert!(super::wait_for_update_operation(&lock, std::time::Duration::from_secs(1)).await.is_ok());
+    }
+
+    #[test]
+    fn msi_guard_issues_have_stable_redacted_codes() {
+        use legacy_msi_owner::PortableUpdateRisk;
+        assert_eq!(super::msi_issue_code(PortableUpdateRisk::DetectedMsi), "update-msi-detected");
+        for risk in [PortableUpdateRisk::Unavailable, PortableUpdateRisk::Busy, PortableUpdateRisk::Timeout] {
+            assert_eq!(super::msi_issue_code(risk), "update-msi-check-unavailable");
+        }
+        assert!(super::is_msi_issue("update-msi-detected"));
+        assert!(super::is_msi_issue("update-msi-check-unavailable"));
+        assert!(!super::is_msi_issue("unrelated error"));
+        assert!(super::should_notify_msi_block(None, "update-msi-detected", true));
+        assert!(!super::should_notify_msi_block(Some("update-msi-detected"), "update-msi-detected", true));
+        assert!(!super::should_notify_msi_block(None, "update-msi-detected", false));
+    }
+
     #[test]
     fn update_cache_requires_the_same_target_url_and_signature() {
         let original = super::UpdateIdentity {

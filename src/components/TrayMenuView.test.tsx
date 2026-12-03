@@ -1,13 +1,16 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
 import { DEFAULT_SETTINGS } from '../types';
 import { APP_VERSION } from '../version';
 import { TrayMenuView, trayMenuWidthForText } from './TrayMenuView';
 
-const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Map<string, (event: { payload: unknown }) => void>() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
+  tauri.listeners.set(name, callback);
+  return () => { tauri.listeners.delete(name); };
+} }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     scaleFactor: async () => 1,
@@ -28,6 +31,7 @@ let originalRangeRect: PropertyDescriptor | undefined;
 beforeEach(async () => {
   await i18n.changeLanguage('en-US');
   tauri.invoke.mockReset();
+  tauri.listeners.clear();
   tauri.invoke.mockImplementation(async (command: string) => {
     if (command === 'get_tray_menu_generation') return 3;
     if (command === 'layout_tray_menu') return 300;
@@ -215,6 +219,99 @@ it('shows a prepared update in the status line with an immediate install action'
   render(<TrayMenuView settings={{ ...DEFAULT_SETTINGS, autoInstallUpdates: true }} onPatchSettings={() => {}} />);
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Version 1.2.1 ready — install now' }));
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('install_update'));
+});
+
+it('explains an MSI block during manual checking without offering an unsafe retry', async () => {
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'check_for_updates') throw 'update-msi-detected';
+    return null;
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
+  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
+  expect(screen.queryByRole('menuitem', { name: 'Retry installation' })).toBeNull();
+});
+
+it('does not replace a manual MSI warning with an older startup snapshot', async () => {
+  let releaseSnapshot!: (value: null) => void;
+  const snapshot = new Promise<null>((resolve) => { releaseSnapshot = resolve; });
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'get_update_error') return snapshot;
+    if (command === 'check_for_updates') throw 'update-msi-detected';
+    return null;
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_update_error'));
+  fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
+  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
+  await act(async () => { releaseSnapshot(null); await snapshot; });
+  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
+});
+
+it('shows automatic MSI check failures and clears the warning after a successful recheck', async () => {
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await waitFor(() => expect(tauri.listeners.has('update_check_blocked')).toBe(true));
+  act(() => { tauri.listeners.get('update_check_blocked')?.({ payload: 'update-msi-check-unavailable' }); });
+  expect(screen.getByRole('alert').textContent).toContain('installation could not be checked');
+  act(() => { tauri.listeners.get('update_check_unblocked')?.({ payload: null }); });
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('keeps an MSI warning when older update events arrive after it', async () => {
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await waitFor(() => expect(tauri.listeners.has('update_check_blocked')).toBe(true));
+  const stale = { version: '1.2.1', currentVersion: '1.2.0' };
+  act(() => {
+    tauri.listeners.get('update_check_blocked')?.({ payload: 'update-msi-detected' });
+    tauri.listeners.get('update_ready')?.({ payload: stale });
+    tauri.listeners.get('update_available')?.({ payload: stale });
+    tauri.listeners.get('update_progress')?.({ payload: { downloaded: 1, total: 2 } });
+  });
+  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
+  expect(screen.queryByRole('menuitem', { name: /install now/ })).toBeNull();
+  act(() => {
+    tauri.listeners.get('update_check_unblocked')?.({ payload: null });
+    tauri.listeners.get('update_available')?.({ payload: stale });
+  });
+  expect(screen.getByRole('menuitem', { name: 'Version 1.2.1 available — click to install' })).toBeTruthy();
+});
+
+it('does not replace an MSI warning with an older manual check result', async () => {
+  let releaseCheck!: (value: { version: string; currentVersion: string }) => void;
+  const check = new Promise<{ version: string; currentVersion: string }>((resolve) => { releaseCheck = resolve; });
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'check_for_updates') return check;
+    return null;
+  });
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await waitFor(() => expect(tauri.listeners.has('update_check_blocked')).toBe(true));
+  fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
+  act(() => { tauri.listeners.get('update_check_blocked')?.({ payload: 'update-msi-detected' }); });
+  await act(async () => { releaseCheck({ version: '1.2.1', currentVersion: '1.2.0' }); await check; });
+  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
+  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+});
+
+it('restores an MSI warning instead of offering a stale prepared update', async () => {
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'get_available_update') return { version: '1.2.1', currentVersion: '1.2.0' };
+    if (command === 'get_update_error') return 'update-msi-detected';
+    if (command === 'get_update_ready') return true;
+    return null;
+  });
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
+  expect(screen.queryByRole('menuitem', { name: /ready — install now/ })).toBeNull();
 });
 
 it('opens the usage history window from the tray menu', async () => {

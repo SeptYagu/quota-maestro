@@ -615,6 +615,36 @@ mod settings_patch_tests {
         }), false).is_err());
     }
 
+    #[tokio::test]
+    async fn changing_update_channel_does_not_wait_for_network_check_or_clear_msi_warning() {
+        struct NoWindow;
+        impl TrayPresentationSink for NoWindow {
+            fn present(&self, _: crate::tray::TrayPresentation) {}
+            fn app_handle(&self) -> Option<&tauri::AppHandle> { None }
+        }
+
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("quota-channel-change-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(AppState::new(ConfigManager::with_runtime_dir(dir.clone()), OverlaySettings::default()));
+        *state.available_update.lock().await = Some(crate::commands::AvailableUpdate {
+            version: "2.0.0".into(), current_version: "1.0.0".into(), notes: None,
+        });
+        *state.update_error.lock().await = Some("update-msi-detected".into());
+        let in_flight_check = state.update_check.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            apply_settings_patch(&NoWindow, &state, serde_json::json!({"includePrereleaseUpdates": true}), false),
+        ).await.expect("changing the channel must not wait for the network check").unwrap();
+        assert!(result.settings.include_prerelease_updates);
+        assert!(state.available_update.lock().await.is_none());
+        assert_eq!(state.update_error.lock().await.as_deref(), Some("update-msi-detected"));
+        drop(in_flight_check);
+        drop(state);
+        let resolved = dir.canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(temp.as_path()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
     /// P2-1: the closed allowlist is the toggle's only user entry point. Without the
     /// key registered here the whole patch is rejected and the switch can never
     /// persist, while a frontend-only assertion stays green.
@@ -878,12 +908,18 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
 
     // An update found on the other channel must not stay offered or prepared.
     if update_channel_changed {
-        *state.pending_update.lock().await = None;
+        // A check revalidates the channel under the settings lock before it
+        // publishes. Do not wait for its network request to finish here.
+        let mut pending = state.pending_update.lock().await;
+        *pending = None;
         *state.available_update.lock().await = None;
-        *state.update_error.lock().await = None;
+        let mut error = state.update_error.lock().await;
+        if !error.as_deref().is_some_and(super::updater::is_msi_issue) { *error = None; }
+        drop(error);
         if let Ok(mut prepared) = state.prepared_update.lock() {
             *prepared = None;
         }
+        drop(pending);
     }
 
     let next_dsh_enabled = dsh_monitor_enabled(&envelope.settings);

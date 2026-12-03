@@ -283,21 +283,61 @@ fn write_json_atomic_checked(path: &Path, value: &impl Serialize, mut check: imp
     fs::rename(&tmp, path)
 }
 
+/// Read and update the known fields without discarding extensions from a newer
+/// version. An existing unreadable, redirected or malformed file is not a
+/// fresh state. These checks do not coordinate unmodified old writers.
+fn next_guard_state(path: &Path, now: i64) -> std::io::Result<Map<String, Value>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut object = match metadata {
+        None => Map::new(),
+        Some(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state is redirected"));
+                }
+            }
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state is not a regular file"));
+            }
+            let file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_INPUT_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state is too large"));
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state is invalid JSON"))?;
+            value.as_object().cloned().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state is not an object"))?
+        }
+    };
+    let mut state: GuardState = serde_json::from_value(Value::Object(object.clone()))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Guard state fields are invalid"))?;
+    state.blocked_count = state.blocked_count.saturating_add(1);
+    state.last_blocked_at = Some(now);
+    object.insert("blockedCount".into(), Value::from(state.blocked_count));
+    object.insert("lastBlockedAt".into(), Value::from(now));
+    Ok(object)
+}
+
 pub fn record_block_guarded(dir: &Path, guard_state_file: &str, now: i64, guard: &LegacyWriteGuard) -> std::io::Result<()> {
     guard.check_write()?;
     let path = dir.join(guard_state_file);
-    let mut state: GuardState = read_json(&path).unwrap_or_default();
-    state.blocked_count = state.blocked_count.saturating_add(1);
-    state.last_blocked_at = Some(now);
+    let state = next_guard_state(&path, now)?;
     write_json_atomic_guarded(&path, &state, guard)
 }
 
 pub fn record_block(dir: &Path, guard_state_file: &str, now: i64) {
     let path = dir.join(guard_state_file);
-    let mut state: GuardState = read_json(&path).unwrap_or_default();
-    state.blocked_count = state.blocked_count.saturating_add(1);
-    state.last_blocked_at = Some(now);
-    let _ = write_json_atomic(&path, &state);
+    if let Ok(state) = next_guard_state(&path, now) {
+        let _ = write_json_atomic(&path, &state);
+    }
 }
 
 pub fn disconnect_status_line(
@@ -684,6 +724,66 @@ mod guarded_write_tests {
         write_json_atomic_guarded(&path, &serde_json::json!({"test": 1}), &guard).unwrap();
         assert_eq!(read_json::<serde_json::Value>(&path).unwrap()["test"], 1);
         fs::remove_file(path).unwrap();
+        fs::remove_dir(legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn guard_counter_preserves_extensions_and_refuses_invalid_existing_data() {
+        let base = std::env::temp_dir().join(format!("bridge-counter-safety-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        fs::create_dir(&legacy).unwrap();
+        let path = legacy.join("guard.json");
+        let guard = LegacyWriteGuard::new(legacy.clone());
+        record_block_guarded(&legacy, "guard.json", 10, &guard).unwrap();
+        assert_eq!(read_json::<Value>(&path).unwrap()["blockedCount"], 1);
+        let original = serde_json::json!({"blockedCount": 4, "lastBlockedAt": 8, "future": {"data": [1, 2]}});
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        record_block_guarded(&legacy, "guard.json", 20, &guard).unwrap();
+        let updated: Value = read_json(&path).unwrap();
+        assert_eq!(updated["blockedCount"], 5);
+        assert_eq!(updated["lastBlockedAt"], 20);
+        assert_eq!(updated["future"], original["future"]);
+
+        for invalid in [b"{broken".as_slice(), b"null", b"[]", b"{\"blockedCount\":\"bad\"}", b"{\"lastBlockedAt\":{}}"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(record_block_guarded(&legacy, "guard.json", 30, &guard).is_err());
+            record_block(&legacy, "guard.json", 30);
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
+        }
+        let oversized = vec![b'x'; MAX_INPUT_BYTES as usize + 1];
+        fs::write(&path, &oversized).unwrap();
+        assert!(record_block_guarded(&legacy, "guard.json", 30, &guard).is_err());
+        assert_eq!(fs::read(&path).unwrap(), oversized);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_counter_refuses_a_redirected_state_when_symlinks_are_available() {
+        let base = std::env::temp_dir().join(format!("bridge-counter-link-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let legacy = base.join("CodexUsageOverlay");
+        fs::create_dir(&legacy).unwrap();
+        let target = base.join("target.json");
+        let path = legacy.join("guard.json");
+        fs::write(&target, b"{\"blockedCount\":7}").unwrap();
+        if std::os::windows::fs::symlink_file(&target, &path).is_ok() {
+            let guard = LegacyWriteGuard::new(legacy.clone());
+            assert!(record_block_guarded(&legacy, "guard.json", 30, &guard).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"{\"blockedCount\":7}");
+            fs::remove_file(&path).unwrap();
+            println!("A synthetic file symlink was rejected and its target preserved.");
+        } else {
+            println!("File symlink creation is unavailable on this test system.");
+        }
+        fs::remove_file(target).unwrap();
         fs::remove_dir(legacy).unwrap();
         fs::remove_dir(base).unwrap();
     }

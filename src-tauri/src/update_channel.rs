@@ -1,7 +1,7 @@
 //! Update channel selection.
 //!
-//! The stable channel uses the endpoint in `tauri.conf.json`, GitHub's
-//! `releases/latest`, which never names a prerelease. With prereleases
+//! The stable channel uses GitHub's `releases/latest`, which never names a
+//! prerelease. The build selects the same repository for both channels. With prereleases
 //! enabled, the newest published release (stable or preview) is looked up
 //! through the GitHub API and its `latest.json` is checked instead. The
 //! manifest is still verified by the updater's signature check, so the API
@@ -9,10 +9,28 @@
 use serde::Deserialize;
 use std::time::Duration;
 
-const RELEASES_API: &str = "https://api.github.com/repos/SeptYagu/quota-maestro/releases?per_page=30";
+#[path = "../release_channel.rs"]
+mod release_channel;
+
+#[cfg(test)]
 const DOWNLOAD_PREFIX: &str = "https://github.com/SeptYagu/quota-maestro/releases/download/";
 const MANIFEST: &str = "latest.json";
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn configured_repository() -> &'static str { env!("QM_UPDATER_REPOSITORY") }
+
+fn stable_url(repository: &str) -> Result<tauri::Url, String> {
+    if !release_channel::valid_repository(repository) { return Err("Invalid updater repository".into()); }
+    format!("https://github.com/{repository}/releases/latest/download/{MANIFEST}")
+        .parse().map_err(|_| "Invalid stable update endpoint".into())
+}
+
+fn releases_api(repository: &str) -> Result<String, String> {
+    if !release_channel::valid_repository(repository) { return Err("Invalid updater repository".into()); }
+    Ok(format!("https://api.github.com/repos/{repository}/releases?per_page=30"))
+}
+
+pub fn stable_endpoint() -> Result<tauri::Url, String> { stable_url(configured_repository()) }
 
 #[derive(Debug, Deserialize)]
 pub struct Release {
@@ -32,6 +50,11 @@ pub struct Asset {
 /// The manifest of the highest-versioned published release that carries one.
 /// A release still uploading its assets has no manifest yet and is skipped.
 pub fn newest_manifest_url(releases: &[Release]) -> Option<String> {
+    newest_manifest_url_for(releases, configured_repository())
+}
+
+fn newest_manifest_url_for(releases: &[Release], repository: &str) -> Option<String> {
+    if !release_channel::valid_repository(repository) { return None; }
     releases
         .iter()
         .filter(|release| !release.draft)
@@ -39,7 +62,7 @@ pub fn newest_manifest_url(releases: &[Release]) -> Option<String> {
             let version = semver::Version::parse(release.tag_name.trim_start_matches('v')).ok()?;
             let manifest = release.assets.iter().find(|asset| asset.name == MANIFEST)?;
             // Only the manifest for this tag in the destination repository is trusted for discovery.
-            (manifest.browser_download_url == format!("{DOWNLOAD_PREFIX}{}/{MANIFEST}", release.tag_name))
+            (manifest.browser_download_url == format!("https://github.com/{repository}/releases/download/{}/{MANIFEST}", release.tag_name))
                 .then(|| (version, manifest.browser_download_url.clone()))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
@@ -61,7 +84,7 @@ pub fn http_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
 pub async fn prerelease_endpoint() -> Result<tauri::Url, String> {
     let client = http_client(TIMEOUT).map_err(|error| error.to_string())?;
     let releases: Vec<Release> = client
-        .get(RELEASES_API)
+        .get(releases_api(configured_repository())?)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -103,11 +126,11 @@ mod tests {
             release("v1.7.0-preview", false, None),
             release("nightly", false, Some(&url("nightly"))),
         ];
-        assert_eq!(newest_manifest_url(&releases), Some(url("v1.5.0-preview")));
+        assert_eq!(newest_manifest_url_for(&releases, release_channel::LEGACY_REPOSITORY), Some(url("v1.5.0-preview")));
         // A stable release supersedes its own preview.
         let mut with_stable = releases;
         with_stable.push(release("v1.5.0", false, Some(&url("v1.5.0"))));
-        assert_eq!(newest_manifest_url(&with_stable), Some(url("v1.5.0")));
+        assert_eq!(newest_manifest_url_for(&with_stable, release_channel::LEGACY_REPOSITORY), Some(url("v1.5.0")));
     }
 
     #[test]
@@ -117,15 +140,15 @@ mod tests {
             release("v1.11.2", false, Some("https://github.com/SeptYagu/codex-usage-overlay/releases/download/v1.11.2/latest.json")),
             release("v1.11.3", false, Some("https://github.com/SeptYagu/quota-maestro/releases/download/v1.11.4/latest.json")),
         ];
-        assert_eq!(newest_manifest_url(&releases), None);
-        assert_eq!(newest_manifest_url(&[]), None);
+        assert_eq!(newest_manifest_url_for(&releases, release_channel::LEGACY_REPOSITORY), None);
+        assert_eq!(newest_manifest_url_for(&[], release_channel::LEGACY_REPOSITORY), None);
     }
 
     #[test]
     fn the_github_release_list_shape_deserializes() {
         let raw = r#"[{"tag_name":"v1.11.4-preview.1","draft":false,"prerelease":true,"assets":[{"name":"latest.json","browser_download_url":"https://github.com/SeptYagu/quota-maestro/releases/download/v1.11.4-preview.1/latest.json","size":1}]}]"#;
         let releases: Vec<Release> = serde_json::from_str(raw).unwrap();
-        assert!(newest_manifest_url(&releases).unwrap().ends_with("/v1.11.4-preview.1/latest.json"));
+        assert!(newest_manifest_url_for(&releases, release_channel::LEGACY_REPOSITORY).unwrap().ends_with("/v1.11.4-preview.1/latest.json"));
     }
 
     #[test]
@@ -133,6 +156,36 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(config["plugins"]["updater"]["endpoints"],
             serde_json::json!(["https://github.com/SeptYagu/quota-maestro/releases/latest/download/latest.json"]));
-        assert_eq!(RELEASES_API, "https://api.github.com/repos/SeptYagu/quota-maestro/releases?per_page=30");
+        assert_eq!(stable_url(release_channel::LEGACY_REPOSITORY).unwrap().as_str(), "https://github.com/SeptYagu/quota-maestro/releases/latest/download/latest.json");
+        assert_eq!(releases_api(release_channel::LEGACY_REPOSITORY).unwrap(), "https://api.github.com/repos/SeptYagu/quota-maestro/releases?per_page=30");
+    }
+
+    #[test]
+    fn alternate_build_channel_keeps_stable_and_preview_on_one_repository() {
+        let repository = "ExampleOwner/future-updates";
+        let tag = "v2.0.0-preview.1";
+        let expected = format!("https://github.com/{repository}/releases/download/{tag}/latest.json");
+        let releases = vec![release(tag, false, Some(&expected)), release("v9.0.0", false, Some("https://github.com/SeptYagu/quota-maestro/releases/download/v9.0.0/latest.json"))];
+        assert_eq!(stable_url(repository).unwrap().as_str(), "https://github.com/ExampleOwner/future-updates/releases/latest/download/latest.json");
+        assert_eq!(releases_api(repository).unwrap(), "https://api.github.com/repos/ExampleOwner/future-updates/releases?per_page=30");
+        assert_eq!(newest_manifest_url_for(&releases, repository), Some(expected));
+        for invalid in ["", "a", "a/..", "a/b/c", "a/b?x=1", "a@evil/b", "a/b\\c", "a/é"] {
+            assert!(stable_url(invalid).is_err());
+            assert!(releases_api(invalid).is_err());
+            assert!(newest_manifest_url_for(&releases, invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_endpoints_use_the_compiled_repository() {
+        let repository = configured_repository();
+        assert!(release_channel::valid_repository(repository));
+        if let Ok(expected) = std::env::var("QM_TEST_EXPECTED_REPOSITORY") {
+            assert_eq!(repository, expected);
+        }
+        assert_eq!(stable_endpoint().unwrap(), stable_url(repository).unwrap());
+        let tag = "v2.0.0";
+        let expected = format!("https://github.com/{repository}/releases/download/{tag}/latest.json");
+        assert_eq!(newest_manifest_url(&[release(tag, false, Some(&expected))]), Some(expected));
     }
 }

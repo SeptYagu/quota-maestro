@@ -181,6 +181,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             error.raw_os_error()
         ),
     }
+    let user = migration_policy::user_context::current_user_context()
+        .map_err(|error| format!("Could not get fixture process context: {error:?}"))?;
     let hard_root = root.join("journal-hardlink");
     fs::create_dir(&hard_root)?;
     let original = hard_root.join("original");
@@ -190,12 +192,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let parent = migration_policy::leaf_guard::acquire_leaf_directory(&hard_root)
         .map_err(|error| format!("Could not open hardlink fixture: {error:?}"))?;
     if !matches!(
-        parent.open_journal(),
+        parent.open_journal(&user),
         Err(migration_policy::leaf_guard::LeafError::MultipleLinks)
     ) {
         return Err("Journal hard link was not rejected".into());
     }
-    if parent.create_journal().is_ok() || fs::read(&original)? != b"synthetic fixture" {
+    if parent.create_journal(&user).is_ok() || fs::read(&original)? != b"synthetic fixture" {
         return Err("Existing hard-linked file was changed".into());
     }
     drop(parent);
@@ -210,7 +212,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(()) => {
             let parent = migration_policy::leaf_guard::acquire_leaf_directory(&symlink_root)
                 .map_err(|error| format!("Could not open symlink fixture: {error:?}"))?;
-            if parent.open_journal().is_ok() || parent.create_journal().is_ok() {
+            if parent.open_journal(&user).is_ok() || parent.create_journal(&user).is_ok() {
                 return Err("Journal file symlink was accepted".into());
             }
             if fs::read(&original)? != b"synthetic fixture" {
@@ -238,10 +240,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let parent = migration_policy::leaf_guard::acquire_leaf_directory(&held_root)
         .map_err(|error| format!("Could not open journal fixture: {error:?}"))?;
     let file = parent
-        .create_journal()
+        .create_journal(&user)
         .map_err(|error| format!("Could not create journal fixture: {error:?}"))?;
-    let user = migration_policy::user_context::current_user_context()
-        .map_err(|error| format!("Could not get fixture process context: {error:?}"))?;
     let first = migration_policy::journal::Journal::new_for_user(
         &user,
         migration_policy::journal::Origin::Fresh,

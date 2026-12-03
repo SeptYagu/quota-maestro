@@ -10,6 +10,8 @@
 
 截至本文日期，旧仓库 [v1.11.2 桥接版](https://github.com/SeptYagu/codex-usage-overlay/releases/tag/v1.11.2)与新仓库 [v1.11.3](https://github.com/SeptYagu/quota-maestro/releases/tag/v1.11.3)均已公开。旧仓库桥接版访问新仓库更新；两端的公开资产须继续可访问。已有签名回放和便携助手替换证据，但[现有验收矩阵](migration-acceptance.md)的独立 Windows 原生升级、设置和历史连续性仍待实测；本次方案不把回放当作已完成的安装验收。既有文档中有关草稿和旧仓库仍为最新入口的描述是当时记录，不代表当前状态。
 
+后续只读复核时，新仓库已公开 `v1.12.0`，旧入口的稳定与 `v1.11.3` 预览发现均选择该版本，详见[基线清点](migration-baseline-inventory.md)。`v1.12.0` 不是已验收的 M；实际迁移版本必须高于它，并把该版新增的 Antigravity CLI 设置和旧版再次保存的兼容风险纳入跳版及恢复验收。最终以发布前的实时清点为准。
+
 现行源码锚点：
 
 | 对象 | 现状及风险 | 设计处理 |

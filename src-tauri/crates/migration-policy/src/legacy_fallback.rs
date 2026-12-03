@@ -251,9 +251,12 @@ mod tests {
             };
             let old = acquire_leaf_directory(&old_path).unwrap();
             let state = acquire_leaf_directory(&state_path).unwrap();
-            let mut log =
-                JournalLog::initialize(state.create_journal().unwrap(), &user, journal.clone())
-                    .unwrap();
+            let mut log = JournalLog::initialize(
+                state.create_journal(&user).unwrap(),
+                &user,
+                journal.clone(),
+            )
+            .unwrap();
             let mut authority =
                 AuthorityStore::create(state.create_authority(&user).unwrap(), &user).unwrap();
             let identity = directory_identity(old.raw_directory_handle())
@@ -330,7 +333,8 @@ mod tests {
             drop(log);
             drop(authority);
             if mode == "success" {
-                let mut log = JournalLog::recover(state.open_journal().unwrap(), &user).unwrap();
+                let mut log =
+                    JournalLog::recover(state.open_journal(&user).unwrap(), &user).unwrap();
                 let mut authority =
                     AuthorityStore::open(state.open_authority(&user).unwrap(), &user).unwrap();
                 assert!(recovered_record_matches(
