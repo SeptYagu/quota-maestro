@@ -31,6 +31,13 @@ try {
     $currentVersion = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
     $currentContract = Get-Content -LiteralPath 'release-channel.json' -Raw | ConvertFrom-Json
     Assert-LegacyReleaseChannel $currentContract "v$currentVersion"
+    Assert-MigrationCutoverOrder '1.12.1' '1.13.0' '1.13.1' 'example/new-releases'
+    Assert-MigrationCutoverOrder '1.13.0' '1.13.0' '1.13.1' 'example/new-releases'
+    Must-Fail { Assert-MigrationCutoverOrder '1.12.1' '1.13.0' '1.13.1' 'septyagu/QUOTA-MAESTRO' } 'a successor in the original discovery channel'
+    Must-Fail { Assert-MigrationCutoverOrder '1.11.1' '1.11.2' '1.11.3' 'example/new-releases' } 'a migration version equal to the original bridge'
+    Must-Fail { Assert-MigrationCutoverOrder '1.13.1' '1.13.0' '1.13.2' 'example/new-releases' } 'a legacy entry beyond the migration version'
+    Must-Fail { Assert-MigrationCutoverOrder '1.12.1' '1.13.0' '1.13.0' 'example/new-releases' } 'a non-increasing successor version'
+    Must-Fail { Assert-MigrationCutoverOrder '1.12.1' '1.13.0' '1.13.1-preview.1' 'example/new-releases' } 'a prerelease successor'
     if (@(Get-DraftAssetsToUpload $release 'v1.2.3' $files).Count -ne 2) { throw 'Empty draft must require both files.' }
     $release.assets = @([pscustomobject]@{ name = 'first.zip'; digest = $digest })
     $pending = @(Get-DraftAssetsToUpload $release 'v1.2.3' $files)

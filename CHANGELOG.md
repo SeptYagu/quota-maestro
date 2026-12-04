@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Codex manual resume stops after a possible submission without a matching delivery receipt and asks the user to check the chat before trying again.
 
+## [1.12.1] - 2026-12-03
+
+- Keep legacy Windows installer and data identities. Recheck MSI ownership before portable replacement and preserve staged bridge files if replacement fails.
+- Invalidate prepared updates when switching update channels, and preserve settings or discovery records when their paths are redirected.
+- Identify Codex quota-pause and continuation prompts as messages delegated by the user.
+
 ## [1.11.3]
 
 ### Changed

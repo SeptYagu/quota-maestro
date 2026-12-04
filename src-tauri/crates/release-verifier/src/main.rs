@@ -26,13 +26,13 @@ struct UpdaterConfig {
     pubkey: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Manifest {
     version: String,
     platforms: BTreeMap<String, Platform>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Platform {
     url: String,
     signature: String,
@@ -71,12 +71,22 @@ fn verify_package(
 
 fn verify_release(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
     let config: AppConfig = read_json(app_config)?;
+    verify_release_assets(&config, &config.version, assets, repository, tag)
+}
+
+fn verify_release_assets(
+    config: &AppConfig,
+    expected_version: &str,
+    assets: &Path,
+    repository: &str,
+    tag: &str,
+) -> Result<()> {
     let manifest: Manifest = read_json(&assets.join("latest.json"))?;
     ensure!(
-        manifest.version == config.version,
-        "Manifest version {} does not match app version {}",
+        manifest.version == expected_version,
+        "Manifest version {} does not match expected version {}",
         manifest.version,
-        config.version
+        expected_version
     );
     let version = Version::parse(&manifest.version)?;
     ensure!(
@@ -122,6 +132,22 @@ fn verify_release(app_config: &Path, assets: &Path, repository: &str, tag: &str)
         }
     }
     Ok(())
+}
+
+fn verify_successor(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
+    let config: AppConfig = read_json(app_config)?;
+    let migration = Version::parse(&config.version)?;
+    let successor = Version::parse(tag.strip_prefix('v').context("Invalid successor tag")?)?;
+    ensure!(
+        migration.pre.is_empty()
+            && migration.build.is_empty()
+            && successor.pre.is_empty()
+            && successor.build.is_empty()
+            && successor > migration,
+        "The successor must be a higher stable version than the migration app"
+    );
+    // Check the successor with the key embedded in the migration app.
+    verify_release_assets(&config, &successor.to_string(), assets, repository, tag)
 }
 
 fn validate_manifest_urls(
@@ -225,7 +251,12 @@ fn main() -> Result<()> {
             let repository = repository.to_str().context("Release repository is not UTF-8")?;
             legacy_discovery::check_stdin(version, repository)
         }
-        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> <repository> (JSON on stdin)"),
+        [flag, app_config, assets, repository, tag] if flag == "--check-successor" => verify_successor(
+            Path::new(app_config), Path::new(assets),
+            repository.to_str().context("Successor repository is not UTF-8")?,
+            tag.to_str().context("Successor tag is not UTF-8")?,
+        ),
+        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> <repository> (JSON on stdin) | --check-successor <migration tauri.conf.json> <successor assets> <repository> <tag>"),
     }
 }
 

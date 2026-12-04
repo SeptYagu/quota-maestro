@@ -1,12 +1,13 @@
 //! Read-only check of the endpoints embedded in the published v1.11.1 and v1.11.3 clients.
 //! It checks discovery and manifest addresses, not package signatures or safety.
 
-use super::{validate_manifest_urls, Manifest};
+use super::{validate_manifest_urls, validate_repository, Manifest};
 use anyhow::{ensure, Context, Result};
 use semver::Version;
 use serde::Deserialize;
 use std::io::Read;
 
+#[cfg(test)]
 const REPOSITORY: &str = "SeptYagu/quota-maestro";
 const ORIGINAL_REPOSITORY: &str = "SeptYagu/codex-usage-overlay";
 const MANIFEST_NAME: &str = "latest.json";
@@ -50,7 +51,7 @@ fn selected_preview<'a>(releases: &'a [Release], repository: &str) -> Option<&'a
                 .iter()
                 .find(|asset| asset.name == MANIFEST_NAME)?;
             let url = asset.browser_download_url.as_str();
-            let valid = if repository == ORIGINAL_REPOSITORY {
+            let valid = if repository.eq_ignore_ascii_case(ORIGINAL_REPOSITORY) {
                 url.starts_with(&prefix)
             } else {
                 url == format!("{prefix}{}/{MANIFEST_NAME}", release.tag_name)
@@ -87,11 +88,12 @@ fn check(snapshot: &Snapshot, version: &Version, repository: &str) -> Result<()>
         .context("Stable manifest is not bound to the expected release")?;
     validate_manifest_urls(&snapshot.preview_manifest, version, repository, &tag)
         .context("Preview manifest is not bound to the expected release")?;
+    ensure!(snapshot.stable_manifest == snapshot.preview_manifest, "Stable and preview package signatures disagree");
     Ok(())
 }
 
 pub(super) fn check_stdin(expected: &str, repository: &str) -> Result<()> {
-    ensure!(matches!(repository, REPOSITORY | ORIGINAL_REPOSITORY), "Unsupported legacy release repository");
+    validate_repository(repository)?;
     let version = Version::parse(expected).context("Invalid expected stable version")?;
     let mut input = Vec::new();
     std::io::stdin()
@@ -174,6 +176,9 @@ mod tests {
         let mut changed = good.clone();
         changed["preview_manifest"]["platforms"]["windows-x86_64-msi"]["url"] =
             "https://example.invalid/file.msi".into();
+        assert!(!accepted(&changed));
+        let mut changed = good.clone();
+        changed["preview_manifest"]["platforms"]["windows-x86_64-msi"]["signature"] = "a different signature".into();
         assert!(!accepted(&changed));
         let mut changed = good;
         changed["stable_manifest"]["version"] = "1.11.2".into();
