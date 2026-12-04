@@ -1465,31 +1465,42 @@ mod tests {
 /// Detects whether the current executable is running from an installed environment
 /// (e.g. NSIS or MSI installer) vs standalone portable executable.
 pub fn is_installed_environment() -> bool {
+    current_package_kind() != PackageKind::Portable
+}
+
+fn current_package_kind() -> PackageKind {
+    // Tauri marks the executable separately for each native bundle. Its
+    // unmarked build is also used to produce our portable archive.
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    match bundle_type() {
+        Some(BundleType::Nsis) => return PackageKind::Nsis,
+        Some(BundleType::Msi) => return PackageKind::Msi,
+        _ => {}
+    }
+
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(_) => return PackageKind::Portable,
     };
 
     let exe_dir = match exe.parent() {
         Some(d) => d,
-        None => return false,
+        None => return PackageKind::Portable,
     };
 
     // 1. NSIS installer creates uninstall.exe next to the main binary
     if exe_dir.join("uninstall.exe").exists() {
-        return true;
+        return PackageKind::Nsis;
     }
 
-    // 2. Installed in standard Windows program directory locations
+    // 2. Recognize both current and legacy MSI default program folders.
     let exe_lower = exe.to_string_lossy().to_lowercase();
-    if exe_lower.contains(r"\appdata\local\programs\codex-usage-overlay")
-        || exe_lower.contains(r"\program files\codex-usage-overlay")
-        || exe_lower.contains(r"\program files (x86)\codex-usage-overlay")
-    {
-        return true;
-    }
-
-    false
+    let standard_program_folder = ["quotamaestro", "codex-usage-overlay"].iter().any(|name| {
+        exe_lower.contains(&format!(r"\program files\{name}\"))
+            || exe_lower.contains(&format!(r"\program files (x86)\{name}\"))
+            || exe_lower.contains(&format!(r"\appdata\local\programs\{name}\"))
+    });
+    if standard_program_folder { PackageKind::Msi } else { PackageKind::Portable }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1514,18 +1525,7 @@ pub fn updater_target_for(arch: &str, package: PackageKind) -> &'static str {
 }
 
 pub fn updater_target() -> &'static str {
-    let package = if !is_installed_environment() {
-        PackageKind::Portable
-    } else if std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("uninstall.exe")))
-        .is_some_and(|uninstaller| uninstaller.exists())
-    {
-        PackageKind::Nsis
-    } else {
-        PackageKind::Msi
-    };
-    updater_target_for(std::env::consts::ARCH, package)
+    updater_target_for(std::env::consts::ARCH, current_package_kind())
 }
 
 #[cfg(test)]

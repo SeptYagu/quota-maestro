@@ -21,12 +21,12 @@ $version = $config.version
 # one, so a preview tag must name the preview's own version.
 if ($Tag -cne "v$version") { throw 'Tag and app versions must match.' }
 
-$binary = Join-Path $repositoryRoot 'src-tauri\target\release\codex-usage-overlay.exe'
+$binary = Join-Path $repositoryRoot 'src-tauri\target\release\QuotaMaestro.exe'
 $updaterHelper = Join-Path $repositoryRoot 'src-tauri\target\release\codex-usage-updater.exe'
 $claudeBridge = Join-Path $repositoryRoot 'src-tauri\target\release\claude-usage-bridge.exe'
 $antigravityBridge = Join-Path $repositoryRoot 'src-tauri\target\release\antigravity-usage-bridge.exe'
-$installerName = "codex-usage-overlay_${version}_${Arch}-setup.exe"
-$msiName = "codex-usage-overlay_${version}_${Arch}_en-US.msi"
+$installerName = "QuotaMaestro_${version}_${Arch}-setup.exe"
+$msiName = "QuotaMaestro_${version}_${Arch}_en-US.msi"
 # Updater platform keys use Rust's architecture names.
 $platformArch = @{ x64 = 'x86_64'; arm64 = 'aarch64' }[$Arch]
 $expectedMachine = @{ x64 = 0x8664; arm64 = 0xAA64 }[$Arch]
@@ -59,9 +59,11 @@ $installerSignatureName = "$installerName.sig"
 $msiSignatureName = "$msiName.sig"
 Copy-Item -LiteralPath $installerSignature -Destination (Join-Path $outputPath $installerSignatureName) -Force
 Copy-Item -LiteralPath $msiSignature -Destination (Join-Path $outputPath $msiSignatureName) -Force
-$zipName = "CodexUsageOverlay-$Tag-Windows-$Arch.zip"
+$zipName = "QuotaMaestro-$Tag-Windows-$Arch.zip"
 $zipPath = Join-Path $outputPath $zipName
 $archiveSources = [ordered]@{
+    'QuotaMaestro.exe' = $binary
+    # Older updaters extract this fixed entry from a signed portable archive.
     'CodexUsageOverlay.exe' = $binary
     'CodexUsageUpdater.exe' = $updaterHelper
     'claude-usage-bridge.exe' = $claudeBridge

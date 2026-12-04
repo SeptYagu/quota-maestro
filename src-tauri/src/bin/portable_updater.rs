@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use portable_update_archive::{BRIDGES, PORTABLE_APP};
+use portable_update_archive::{executable_digest, BRIDGES, NEW_APP, PORTABLE_APP};
 
 const UPDATE_LOCK_NAME: &str = ".quota-maestro-portable-update.lock";
 const UPDATE_LOCK_MARKER: &[u8] = b"QuotaMaestro portable update lock v1\n";
@@ -64,9 +64,10 @@ impl<'a> StagedUpdate<'a> {
     }
 }
 
-fn replace_helper(
+fn publish_executable_copy(
     source: &Path,
     target: &Path,
+    replace: bool,
     check_root: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     check_root()?;
@@ -75,11 +76,51 @@ fn replace_helper(
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
     drop(file);
-    let result = copied.and_then(|()| check_root()).and_then(|()| fs::rename(&temporary, target));
+    let result = copied.and_then(|()| check_root()).and_then(|()| {
+        if replace { fs::rename(&temporary, target) } else { move_without_replace(&temporary, target) }
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// Keep the old standard entry usable and start the branded entry on future
+/// updates. A different executable at either name belongs to the user.
+fn sync_portable_names(
+    current: &Path,
+    backup: &Path,
+    check_root: &dyn Fn() -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let from_legacy = name.eq_ignore_ascii_case(PORTABLE_APP);
+    let alternate = if from_legacy {
+        current.with_file_name(NEW_APP)
+    } else if name.eq_ignore_ascii_case(NEW_APP) {
+        current.with_file_name(PORTABLE_APP)
+    } else {
+        return Ok(current.to_path_buf());
+    };
+    let replace = match fs::symlink_metadata(&alternate) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Ok(current.to_path_buf());
+                }
+            }
+            if !metadata.is_file() || executable_digest(&alternate)? != executable_digest(backup)? {
+                return Ok(current.to_path_buf());
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current.to_path_buf()),
+        Err(error) => return Err(error),
+    };
+    publish_executable_copy(current, &alternate, replace, check_root)?;
+    Ok(if from_legacy { alternate } else { current.to_path_buf() })
 }
 
 #[cfg(windows)]
@@ -315,11 +356,12 @@ fn install_update_checked(
         return Err(error.into());
     }
 
+    let launch = sync_portable_names(current, &backup, check_root)?;
     if let Some(restart_args) = restart_args {
         // Once the new program is published, a launch or another entry point
         // may have written data. Keep both executables on ambiguous failure;
         // an old binary must not be restarted without a migration decision.
-        let mut updated_app = Command::new(current).args(restart_args).spawn()?;
+        let mut updated_app = Command::new(launch).args(restart_args).spawn()?;
 
         for _ in 0..30 {
             if let Some(status) = updated_app.try_wait()? {
@@ -337,7 +379,7 @@ fn install_update_checked(
         staging.install_bridges(check_root)?;
     }
 
-    replace_helper(&env::current_exe()?, helper_target, check_root)?;
+    publish_executable_copy(&env::current_exe()?, helper_target, true, check_root)?;
     if let Some(staging) = staging {
         let _ = fs::remove_dir(staging.directory);
     }
@@ -470,8 +512,32 @@ mod tests {
         let (fixture, _, _) = Fixture::new();
         let target = fixture.0.join("CodexUsageUpdater.exe");
         fs::write(&target, b"old helper").unwrap();
-        assert!(replace_helper(&fixture.0.join("missing.exe"), &target, &|| Ok(())).is_err());
+        assert!(publish_executable_copy(&fixture.0.join("missing.exe"), &target, true, &|| Ok(())).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"old helper");
+    }
+
+    #[test]
+    fn standard_portable_upgrade_publishes_the_new_name_and_keeps_the_old_entry_current() {
+        let (fixture, current, staged) = Fixture::new();
+        let legacy = fixture.0.join(PORTABLE_APP);
+        let branded = fixture.0.join(NEW_APP);
+        let helper = fixture.0.join("helper.exe");
+        fs::rename(&current, &legacy).unwrap();
+        fs::write(&staged, b"renamed build").unwrap();
+        install_update(&legacy, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"renamed build");
+        assert_eq!(fs::read(&branded).unwrap(), b"renamed build");
+
+        fs::write(&staged, b"next build").unwrap();
+        install_update(&branded, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"next build");
+        assert_eq!(fs::read(&branded).unwrap(), b"next build");
+
+        fs::write(&legacy, b"other executable").unwrap();
+        fs::write(&staged, b"newer build").unwrap();
+        install_update(&branded, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"other executable");
+        assert_eq!(fs::read(&branded).unwrap(), b"newer build");
     }
 
     #[test]

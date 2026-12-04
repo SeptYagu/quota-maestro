@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Codex manual resume stops after a possible submission without a matching delivery receipt and asks the user to check the chat before trying again.
 
+## [1.12.2] - 2026-12-04
+
+- Name Windows downloads, installed app, Start menu entry and main executable QuotaMaestro.
+- Fresh NSIS and MSI installations use a QuotaMaestro program directory. In-place updates use the registered location and retain compatible entry points.
+
 ## [1.12.1] - 2026-12-03
 
 - Keep legacy Windows installer and data identities. Recheck MSI ownership before portable replacement and preserve staged bridge files if replacement fails.

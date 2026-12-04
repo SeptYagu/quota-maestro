@@ -29,11 +29,11 @@ The earlier repository migration published bridge `v1.11.2` and destination `v1.
 
 `Build-TauriRelease.ps1` and `Merge-TauriRelease.ps1` use the publishing repository for asset URLs. GitHub Actions passes its own repository explicitly. For a local bridge packaging check, pass `-ReleaseRepository SeptYagu/codex-usage-overlay` to both scripts. The run-time stable and preview endpoints for the bridge are set to `SeptYagu/quota-maestro`.
 
-Expected assets for `v1.6.0-preview.1`:
+Expected assets for `v1.12.2`:
 
-- `codex-usage-overlay_1.6.0-preview.1_x64-setup.exe` and its `.sig`
-- `codex-usage-overlay_1.6.0-preview.1_x64_en-US.msi` and its `.sig`
-- `CodexUsageOverlay-v1.6.0-preview.1-Windows-x64.zip` and its `.sig`
+- `QuotaMaestro_1.12.2_x64-setup.exe` and its `.sig`
+- `QuotaMaestro_1.12.2_x64_en-US.msi` and its `.sig`
+- `QuotaMaestro-v1.12.2-Windows-x64.zip` and its `.sig`
 - the same three packages and signatures with `arm64` in place of `x64`
 - `dsh-codex-usage-overlay-bridge-<version>.tgz`
 - `SHA256SUMS.txt`
@@ -45,10 +45,10 @@ Local packaging check:
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin claude-usage-bridge
 npm run tauri -- build --ci --bundles nsis,msi
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin codex-usage-updater
-.\scripts\Build-TauriRelease.ps1 -Tag v1.6.0-preview.1
+.\scripts\Build-TauriRelease.ps1 -Tag v1.12.2
 ```
 
-The NSIS and MSI bundlers install every Cargo binary that exists at bundle time, including `claude-usage-bridge.exe`, so build the bridge before `tauri build`. Do not also list it as a bundle resource: the MSI would install the same file from two components and fail WiX validation (ICE30). The portable ZIP contains `CodexUsageOverlay.exe`, `CodexUsageUpdater.exe`, `claude-usage-bridge.exe`, and the Chinese/English README files. It does not include a PowerShell launcher.
+Build the bridges before `tauri build`. The MSI and NSIS bundlers include existing Cargo binaries. The before-bundle hook prepares templates from the pinned Tauri CLI release and verifies their hashes. The portable ZIP provides `QuotaMaestro.exe`, the identical legacy `CodexUsageOverlay.exe` entry, `CodexUsageUpdater.exe`, both bridge helpers and the two README files.
 
 Preview releases are published as GitHub prereleases with `latest.json`. Installed copies only see them when "Include preview releases" is on, because the stable endpoint (`releases/latest`) never names a prerelease.
 

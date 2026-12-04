@@ -1,9 +1,9 @@
 # QuotaMaestro · 额度指挥家（原 Codex Usage Overlay）
 
-[![GitHub Release](https://img.shields.io/github/v/release/SeptYagu/codex-usage-overlay?color=3b82f6&logo=github)](https://github.com/SeptYagu/codex-usage-overlay/releases/latest)
+[![GitHub Release](https://img.shields.io/github/v/release/SeptYagu/quota-maestro?color=3b82f6&logo=github)](https://github.com/SeptYagu/quota-maestro/releases/latest)
 [![CI](https://github.com/SeptYagu/quota-maestro/actions/workflows/ci.yml/badge.svg)](https://github.com/SeptYagu/quota-maestro/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://github.com/SeptYagu/codex-usage-overlay/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://github.com/SeptYagu/quota-maestro/releases/latest)
 
 简体中文 · [English](README.en.md)
 
@@ -21,10 +21,11 @@
 
 ## 安装
 
-本仓库用于 QuotaMaestro 的开发。现行 Windows 版仍从原项目下载和更新。 从[发布页](https://github.com/SeptYagu/codex-usage-overlay/releases/latest)下载最新版本。每个版本提供 NSIS 安装程序（`-setup.exe`）、MSI 安装包和便携 ZIP：
+从 QuotaMaestro 的[发布页](https://github.com/SeptYagu/quota-maestro/releases/latest)下载 NSIS 安装程序（`-setup.exe`）、MSI 安装包或便携 ZIP。
 
 - `x64` 适用于常见的 Intel/AMD 电脑，`arm64` 适用于 Snapdragon 等 ARM 电脑。
-- 便携版解压后运行 `CodexUsageOverlay.exe`。
+- 全新 NSIS 默认安装到 `%LOCALAPPDATA%\Programs\QuotaMaestro`，MSI 默认安装到 `%ProgramFiles%\QuotaMaestro`。原地升级沿用已注册的路径。
+- 便携版解压后运行 `QuotaMaestro.exe`。原来的 `CodexUsageOverlay.exe` 是兼容入口。
 - `SHA256SUMS.txt` 包含全部安装包的校验值。
 
 需要 Windows 10 或 11、WebView2，以及至少一个已安装并登录的受支持来源。

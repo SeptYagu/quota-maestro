@@ -99,20 +99,7 @@ fn verify_release_assets(
         .context("Invalid app updater public key")?;
 
     for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
-        for (kind, name) in [
-            (
-                "nsis",
-                format!("codex-usage-overlay_{version}_{asset_arch}-setup.exe"),
-            ),
-            (
-                "msi",
-                format!("codex-usage-overlay_{version}_{asset_arch}_en-US.msi"),
-            ),
-            (
-                "portable",
-                format!("CodexUsageOverlay-v{version}-Windows-{asset_arch}.zip"),
-            ),
-        ] {
+        for (kind, name) in platform_asset_names(&version, asset_arch) {
             let platform = format!("windows-{platform_arch}-{kind}");
             let entry = manifest
                 .platforms
@@ -132,6 +119,19 @@ fn verify_release_assets(
         }
     }
     Ok(())
+}
+
+fn platform_asset_names(version: &Version, arch: &str) -> [(&'static str, String); 3] {
+    let (installer, portable) = if (version.major, version.minor, version.patch) >= (1, 12, 2) {
+        ("QuotaMaestro", "QuotaMaestro")
+    } else {
+        ("codex-usage-overlay", "CodexUsageOverlay")
+    };
+    [
+        ("nsis", format!("{installer}_{version}_{arch}-setup.exe")),
+        ("msi", format!("{installer}_{version}_{arch}_en-US.msi")),
+        ("portable", format!("{portable}-v{version}-Windows-{arch}.zip")),
+    ]
 }
 
 fn verify_successor(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
@@ -166,20 +166,7 @@ fn validate_manifest_urls(
         "Expected six updater platforms"
     );
     for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
-        for (kind, name) in [
-            (
-                "nsis",
-                format!("codex-usage-overlay_{version}_{asset_arch}-setup.exe"),
-            ),
-            (
-                "msi",
-                format!("codex-usage-overlay_{version}_{asset_arch}_en-US.msi"),
-            ),
-            (
-                "portable",
-                format!("CodexUsageOverlay-v{version}-Windows-{asset_arch}.zip"),
-            ),
-        ] {
+        for (kind, name) in platform_asset_names(version, asset_arch) {
             let platform = format!("windows-{platform_arch}-{kind}");
             let entry = manifest
                 .platforms
@@ -284,6 +271,18 @@ mod tests {
         "50eHQKcndRTGw2RUZ3RjBrZDd1MGd6ODdROUw5T254K25TbGJhTER0aW5waUVvWTJKTkdOVGxSd01yaytJc25HdkhT",
         "cGEwVVgrT09hNWJFV3A2Wm1hZEJGQ1E9PQo=",
     );
+
+    #[test]
+    fn package_names_match_historical_and_branded_tags() {
+        let old = Version::parse("1.12.1").unwrap();
+        let new = Version::parse("1.12.2").unwrap();
+        assert_eq!(platform_asset_names(&old, "x64")[0].1, "codex-usage-overlay_1.12.1_x64-setup.exe");
+        assert_eq!(platform_asset_names(&new, "arm64").map(|(_, name)| name), [
+            "QuotaMaestro_1.12.2_arm64-setup.exe",
+            "QuotaMaestro_1.12.2_arm64_en-US.msi",
+            "QuotaMaestro-v1.12.2-Windows-arm64.zip",
+        ]);
+    }
 
     #[test]
     fn authentic_preview_cannot_be_advertised_as_stable() {

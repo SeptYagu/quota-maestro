@@ -13,7 +13,7 @@ try {
     foreach ($relative in @('README.md', 'README.en.md')) {
         [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), "test fixture: $relative")
     }
-    $executables = @('codex-usage-overlay.exe', 'codex-usage-updater.exe', 'claude-usage-bridge.exe', 'antigravity-usage-bridge.exe')
+    $executables = @('QuotaMaestro.exe', 'codex-usage-updater.exe', 'claude-usage-bridge.exe', 'antigravity-usage-bridge.exe')
     # Minimal PE headers: the packaging script checks each binary's machine type.
     function Write-FixtureBinaries([int]$Machine) {
         foreach ($name in $executables) {
@@ -28,8 +28,8 @@ try {
     }
     Write-FixtureBinaries 0x8664
     foreach ($arch in @('x64', 'arm64')) {
-        foreach ($relative in @("src-tauri\target\release\bundle\nsis\codex-usage-overlay_1.2.1_$arch-setup.exe",
-            "src-tauri\target\release\bundle\msi\codex-usage-overlay_1.2.1_${arch}_en-US.msi")) {
+        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.2.1_$arch-setup.exe",
+            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.2.1_${arch}_en-US.msi")) {
             [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), "test fixture: $relative")
         }
     }
@@ -41,8 +41,8 @@ try {
     $cliDirectory = Join-Path $fixtureRoot 'node_modules\.bin'
     [IO.File]::WriteAllText((Join-Path $cliDirectory 'signature.fixture.txt'), $encodedSignature)
     foreach ($arch in @('x64', 'arm64')) {
-        foreach ($relative in @("src-tauri\target\release\bundle\nsis\codex-usage-overlay_1.2.1_$arch-setup.exe.sig",
-            "src-tauri\target\release\bundle\msi\codex-usage-overlay_1.2.1_${arch}_en-US.msi.sig")) {
+        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.2.1_$arch-setup.exe.sig",
+            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.2.1_${arch}_en-US.msi.sig")) {
             [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), $encodedSignature)
         }
     }
@@ -80,6 +80,13 @@ exit 0
                 throw 'Portable manifest signature came from console output instead of the .sig file'
             }
             if (@(Get-ChildItem -LiteralPath $caseOutput -File).Count -ne 8) { throw 'Expected eight assets' }
+            $archivePath = Join-Path $caseOutput 'QuotaMaestro-v1.2.1-Windows-x64.zip'
+            $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
+            try {
+                foreach ($entryName in 'QuotaMaestro.exe', 'CodexUsageOverlay.exe', 'CodexUsageUpdater.exe') {
+                    if (-not $archive.GetEntry($entryName)) { throw "Missing portable entry $entryName" }
+                }
+            } finally { $archive.Dispose() }
         } else {
             if (-not $failure) { throw "Packaging accepted $mode signature" }
             if (Test-Path -LiteralPath $manifestPath) { throw "Manifest generated for $mode signature" }
@@ -117,7 +124,7 @@ exit 0
     if (($armPlatforms -join ',') -cne 'windows-aarch64-msi,windows-aarch64-nsis,windows-aarch64-portable') {
         throw "Unexpected arm64 platforms: $($armPlatforms -join ',')"
     }
-    if ($armManifest.platforms.'windows-aarch64-portable'.url -notlike '*/CodexUsageOverlay-v1.2.1-Windows-arm64.zip') {
+    if ($armManifest.platforms.'windows-aarch64-portable'.url -cnotlike '*/QuotaMaestro-v1.2.1-Windows-arm64.zip') {
         throw 'Unexpected arm64 portable URL'
     }
     if (@(Get-ChildItem -LiteralPath $armOutput -File).Count -ne 8) { throw 'Expected eight arm64 assets' }
@@ -172,7 +179,7 @@ exit 0
     if (-not $failure -or -not $failure.Contains('Unexpected download URL')) {
         throw "Merge accepted assets for the wrong repository: $failure"
     }
-    $signaturePath = Join-Path $bridgeParts[0] 'codex-usage-overlay_1.2.1_x64-setup.exe.sig'
+    $signaturePath = Join-Path $bridgeParts[0] 'QuotaMaestro_1.2.1_x64-setup.exe.sig'
     [IO.File]::WriteAllText($signaturePath, 'wrong signature')
     $failure = $null
     try {

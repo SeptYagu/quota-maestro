@@ -131,7 +131,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Tauri release build failed.' }
           $msi = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/msi' -Filter '*.msi' -File)
           if ($msi.Count -ne 1) { throw 'Expected exactly one generated MSI.' }
-          ./scripts/Test-MsiUpgradeIdentity.ps1 -MsiPath $msi[0].FullName
+          ./scripts/Test-MsiUpgradeIdentity.ps1 -MsiPath $msi[0].FullName -CheckBrand
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin codex-usage-updater
           if ($LASTEXITCODE -ne 0) { throw 'Portable updater helper build failed.' }
 
