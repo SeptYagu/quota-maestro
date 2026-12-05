@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate};
@@ -18,6 +18,7 @@ use crate::config::HistoryRetention;
 
 /// Files are pruned at most this often while the app runs.
 const PRUNE_INTERVAL_SECS: i64 = 24 * 60 * 60;
+const PRUNE_RETRY_SECS: i64 = 60;
 
 pub struct Store {
     dir: PathBuf,
@@ -27,7 +28,7 @@ pub struct Store {
 #[derive(Default)]
 struct Inner {
     series: HashMap<String, Vec<Record>>,
-    last_prune: i64,
+    last_prune: Option<i64>,
     retention: HistoryRetention,
     cleanup_error: Option<String>,
 }
@@ -97,17 +98,27 @@ fn ends_mid_line(file: &mut fs::File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
-const PENDING_REWRITE: &str = "An interrupted history cleanup requires recovery; preserve the history files and backups";
-
-fn pending_rewrite(path: &std::path::Path) -> std::io::Result<bool> {
-    for suffix in ["jsonl.backup", "jsonl.rewrite"] {
-        match fs::symlink_metadata(path.with_extension(suffix)) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-    Ok(false)
+}
+
+fn recover_month(path: &Path) -> std::io::Result<()> {
+    let backup = path.with_extension("jsonl.backup");
+    match (fs::symlink_metadata(path), fs::symlink_metadata(&backup)) {
+        (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        (Err(error), Ok(metadata)) if error.kind() == std::io::ErrorKind::NotFound && metadata.is_file() => {
+            move_without_replace(&backup, path)?;
+        }
+        (Ok(metadata), Ok(backup_metadata)) if metadata.is_file() && backup_metadata.is_file() => {
+            remove_if_present(&backup)?;
+        }
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+        _ => return Err(std::io::Error::other("History backup or destination is not a file")),
+    }
+    remove_if_present(&path.with_extension("jsonl.rewrite"))
 }
 
 #[cfg(windows)]
@@ -136,55 +147,53 @@ impl Store {
     }
 
     pub fn with_retention(dir: PathBuf, retention: HistoryRetention) -> Self {
-        let store = Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }) };
-        if let Err(error) = store.check_pending_rewrites() {
-            store.inner.lock().unwrap_or_else(|p| p.into_inner()).cleanup_error = Some(error.to_string());
-        }
-        store
+        Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }) }
     }
 
-    fn check_pending_rewrites(&self) -> std::io::Result<()> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let name = entry?.file_name();
+    fn entries(&self) -> std::io::Result<Vec<fs::DirEntry>> {
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => entries.collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn recover_interrupted_rewrites(&self) -> std::io::Result<()> {
+        let mut months = BTreeSet::new();
+        for entry in self.entries()? {
+            let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let Some(original) = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")) else { continue };
             if parse_file_name(original).is_some() {
-                return Err(std::io::Error::other(PENDING_REWRITE));
+                months.insert(self.dir.join(original));
             }
+        }
+        for path in months {
+            recover_month(&path)?;
         }
         Ok(())
     }
 
-    fn files(&self, include_backup: bool) -> Vec<(String, NaiveDate, PathBuf)> {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return Vec::new() };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let original_name = if let Some(original) = name.strip_suffix(".backup") {
-                    if !include_backup { return None; }
-                    // A lone backup can be displayed read-only. Do not restore or
-                    // merge it, and never mistake an inaccessible original for absence.
-                    match fs::symlink_metadata(self.dir.join(original)) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => original,
-                        _ => return None,
-                    }
-                } else {
-                    &name
-                };
-                let (series, month) = parse_file_name(original_name)?;
-                Some((series.to_string(), month, entry.path()))
-            })
-            .collect()
+    fn files(&self) -> std::io::Result<Vec<(String, NaiveDate, PathBuf)>> {
+        Ok(self.entries()?.into_iter().filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let original_name = if let Some(original) = name.strip_suffix(".backup") {
+                // If restoring a lone backup is temporarily blocked, it is
+                // still the best available source for reads and storage info.
+                match fs::symlink_metadata(self.dir.join(original)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => original,
+                    _ => return None,
+                }
+            } else {
+                &name
+            };
+            let (series, month) = parse_file_name(original_name)?;
+            Some((series.to_string(), month, entry.path()))
+        }).collect())
     }
 
     fn load(&self, series: &str, now: i64, retention: HistoryRetention) -> Vec<Record> {
-        let mut files: Vec<_> = self.files(true).into_iter().filter(|(s, _, _)| s == series).collect();
+        let mut files: Vec<_> = self.files().unwrap_or_default().into_iter().filter(|(s, _, _)| s == series).collect();
         files.sort_by_key(|(_, month, _)| *month);
         let cutoff = (now - RETENTION_SECS).max(retention.cutoff(now).unwrap_or(i64::MIN));
         let mut records: Vec<Record> = Vec::new();
@@ -194,10 +203,10 @@ impl Store {
                 eprintln!("Could not open history file {}", path.display());
                 continue;
             };
-            for line in BufReader::new(file).lines() {
+            for line in BufReader::new(file).split(b'\n') {
                 match line {
                     Ok(line) => {
-                        if let Ok(record) = serde_json::from_str::<Record>(line.trim()) {
+                        if let Ok(record) = serde_json::from_slice::<Record>(&line) {
                             if record.t >= cutoff { records.push(record); }
                         }
                     }
@@ -219,12 +228,13 @@ impl Store {
     }
 
     fn prune_if_due(&self, inner: &mut Inner, now: i64) {
-        if now - inner.last_prune < PRUNE_INTERVAL_SECS {
+        let interval = if inner.cleanup_error.is_some() { PRUNE_RETRY_SECS } else { PRUNE_INTERVAL_SECS };
+        if inner.last_prune.is_some_and(|last| now.saturating_sub(last) < interval) {
             return;
         }
+        inner.last_prune = Some(now);
         match self.prune(inner.retention, now) {
             Ok(()) => {
-                inner.last_prune = now;
                 inner.cleanup_error = None;
                 let view_cutoff = (now - RETENTION_SECS).max(inner.retention.cutoff(now).unwrap_or(i64::MIN));
                 for records in inner.series.values_mut() {
@@ -239,10 +249,9 @@ impl Store {
     }
 
     fn prune(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
-        self.check_pending_rewrites()?;
+        self.recover_interrupted_rewrites()?;
         let Some(cutoff) = retention.cutoff(now) else { return Ok(()) };
-        for (_, month, path) in self.files(false) {
-            if pending_rewrite(&path)? { return Err(std::io::Error::other(PENDING_REWRITE)); }
+        for (_, month, path) in self.files()? {
             if month_end(month) <= cutoff {
                 fs::remove_file(&path)?;
                 continue;
@@ -254,40 +263,33 @@ impl Store {
         Ok(())
     }
 
-    fn rewrite_boundary(&self, path: &PathBuf, cutoff: i64) -> std::io::Result<()> {
-        let temporary = path.with_extension("jsonl.rewrite");
-        let backup = path.with_extension("jsonl.backup");
-        if pending_rewrite(path)? { return Err(std::io::Error::other(PENDING_REWRITE)) }
+    fn rewrite_boundary(&self, path: &Path, cutoff: i64) -> std::io::Result<()> {
         let source = fs::File::open(path)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut retained = Vec::new();
         let mut changed = false;
-        for line in BufReader::new(source).lines() {
+        for line in BufReader::new(source).split(b'\n') {
             let line = line?;
-            let record: Record = serde_json::from_str(line.trim()).map_err(std::io::Error::other)?;
-            if record.t >= cutoff {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
+            if serde_json::from_slice::<Record>(&line).is_ok_and(|record| record.t >= cutoff) {
+                retained.extend_from_slice(&line);
+                retained.push(b'\n');
             } else {
                 changed = true;
             }
         }
-        if !changed {
-            drop(file);
-            fs::remove_file(temporary)?;
-            return Ok(());
-        }
-        file.sync_all()?;
+        if !changed { return Ok(()); }
+        let temporary = path.with_extension("jsonl.rewrite");
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let written = file.write_all(&retained).and_then(|()| file.sync_all());
         drop(file);
-        move_without_replace(path, &backup)?;
-        move_without_replace(&temporary, path)?;
-        fs::remove_file(backup)?;
-        Ok(())
+        written.and_then(|()| agent_bridge::rename_with_retry(&temporary, path)).inspect_err(|_| {
+            let _ = fs::remove_file(&temporary);
+        })
     }
 
     pub fn set_retention(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.retention = retention;
-        inner.last_prune = 0;
+        inner.last_prune = None;
         inner.series.clear();
         self.prune_if_due(&mut inner, now);
         inner.cleanup_error.as_ref().map_or(Ok(()), |error| Err(std::io::Error::other(error.clone())))
@@ -295,36 +297,22 @@ impl Store {
 
     pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
         let cutoff = target.cutoff(now);
-        let cleanup_error = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(error) = self.check_pending_rewrites() {
-                inner.cleanup_error = Some(error.to_string());
-            }
-            inner.cleanup_error.clone()
-        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.cleanup_error.is_some() {
+            self.prune_if_due(&mut inner, now);
+        }
         let mut info = StorageInfo {
             as_of: now,
             total_bytes: 0, first_at: None, last_at: None, delete_bytes_estimate: 0,
             delete_records: 0, delete_before: cutoff,
-            cleanup_error,
+            cleanup_error: inner.cleanup_error.clone(),
         };
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(info),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-            if parse_file_name(name).is_none() { continue; }
+        for (_, _, path) in self.files()? {
             let file = fs::File::open(&path)?;
             info.total_bytes += file.metadata()?.len();
-            for line in BufReader::new(file).lines() {
+            for line in BufReader::new(file).split(b'\n') {
                 let line = line?;
-                let record: Record = serde_json::from_str(line.trim()).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {error}", path.display()))
-                })?;
+                let Ok(record) = serde_json::from_slice::<Record>(&line) else { continue };
                 info.first_at = Some(info.first_at.map_or(record.t, |first| first.min(record.t)));
                 info.last_at = Some(info.last_at.map_or(record.t, |last| last.max(record.t)));
                 if cutoff.is_some_and(|cutoff| record.t < cutoff) {
@@ -345,9 +333,9 @@ impl Store {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.prune_if_due(&mut inner, now);
         let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
-        if pending_rewrite(&path)? {
-            inner.cleanup_error = Some(PENDING_REWRITE.to_string());
-            return Err(std::io::Error::other(PENDING_REWRITE));
+        if let Err(error) = recover_month(&path) {
+            inner.cleanup_error = Some(error.to_string());
+            return Err(error);
         }
         let records = self.series_mut(&mut inner, series, now);
         if !should_record(records.last(), &record) {
@@ -383,7 +371,7 @@ impl Store {
 
     /// Every series that has history files or was recorded this session.
     pub fn series(&self) -> Vec<String> {
-        let mut names: BTreeSet<String> = self.files(true).into_iter().map(|(series, _, _)| series).collect();
+        let mut names: BTreeSet<String> = self.files().unwrap_or_default().into_iter().map(|(series, _, _)| series).collect();
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         names.extend(inner.series.iter().filter(|(_, r)| !r.is_empty()).map(|(s, _)| s.clone()));
         names.into_iter().collect()
@@ -392,25 +380,15 @@ impl Store {
     /// Deletes every history file and forgets the cached records.
     pub fn clear(&self) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(error) = self.check_pending_rewrites() {
-            inner.cleanup_error = Some(error.to_string());
-            return Err(error);
-        }
         inner.series.clear();
         let mut first_error = None;
-        if self.dir.exists() {
-            for entry in fs::read_dir(&self.dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-                if let Some(original) = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")) {
-                    if parse_file_name(original).is_some() {
-                        first_error.get_or_insert_with(|| std::io::Error::other(PENDING_REWRITE));
-                    }
-                    continue;
-                }
-                if parse_file_name(name).is_none() { continue; }
-                if let Err(error) = fs::remove_file(&path) {
+        // Clear the remnants too, including a backup without its primary file.
+        for entry in self.entries()? {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+            let original = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")).unwrap_or(name);
+            if parse_file_name(original).is_some() {
+                if let Err(error) = remove_if_present(&path) {
                     first_error.get_or_insert(error);
                 }
             }
@@ -553,71 +531,54 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_boundary_file_is_kept_and_reports_pending_cleanup() {
+    fn truncated_boundary_line_does_not_block_storage_info_or_pruning() {
         let dir = temp_dir("broken-boundary");
-        fs::create_dir_all(&dir).unwrap();
         let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
         let path = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
-        fs::write(&path, format!("{}\n{{broken\n", serde_json::to_string(&record(cutoff - 60, 1.0)).unwrap())).unwrap();
+        let old = serde_json::to_string(&record(cutoff - 60, 1.0)).unwrap();
+        let keep = serde_json::to_string(&record(cutoff + 60, 2.0)).unwrap();
+        fs::write(&path, format!("{old}\n{keep}\n{{broken")).unwrap();
         let store = Store::new(dir.clone());
-        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
-        assert!(fs::read_to_string(&path).unwrap().contains("{broken"));
-        assert_eq!(store.storage_info(HistoryRetention::All, NOW).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let before = store.storage_info(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert_eq!(before.delete_records, 1);
+        assert_eq!(before.last_at, Some(cutoff + 60));
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{keep}\n"));
+        assert!(!path.with_extension("jsonl.rewrite").exists());
+        assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_none());
         cleanup_fixture(dir);
     }
 
     #[test]
-    fn interrupted_rewrite_preserves_backup_and_blocks_writes_and_cleanup() {
+    fn lone_backup_can_be_read_and_recovered_before_appending() {
         let dir = temp_dir("restore-boundary");
-        fs::create_dir_all(&dir).unwrap();
-        let backup = dir.join("codex-2026-11.jsonl.backup");
-        fs::write(&backup, format!("{}\n", serde_json::to_string(&record(NOW, 1.0)).unwrap())).unwrap();
-        let store = Store::new(dir.clone());
-        let saved = fs::read(&backup).unwrap();
-        assert!(store.append("codex", record(NOW + 60, 2.0), NOW + 60).is_err());
-        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
-        assert!(store.clear().is_err());
-        assert_eq!(fs::read(&backup).unwrap(), saved);
-        assert!(!dir.join("codex-2026-11.jsonl").exists());
-        assert_eq!(store.records("codex", NOW).len(), 1);
-        assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_some());
-        cleanup_fixture(dir);
-    }
-
-    #[test]
-    fn conflicting_history_artifacts_are_not_overwritten_or_deleted() {
-        let dir = temp_dir("conflicting-rewrite");
-        let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
-        let path = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
-        let backup = path.with_extension("jsonl.backup");
-        let rewrite = path.with_extension("jsonl.rewrite");
-        fs::write(&path, b"new original").unwrap();
-        fs::write(&backup, b"older backup").unwrap();
-        fs::write(&rewrite, b"unfinished rewrite").unwrap();
-        let store = Store::new(dir.clone());
-        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
-        assert!(store.rewrite_boundary(&path, cutoff).is_err());
-        assert!(store.clear().is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"new original");
-        assert_eq!(fs::read(&backup).unwrap(), b"older backup");
-        assert_eq!(fs::read(&rewrite).unwrap(), b"unfinished rewrite");
-        cleanup_fixture(dir);
-    }
-
-    #[test]
-    fn unfinished_rewrite_blocks_only_its_months_append() {
-        let dir = temp_dir("pending-rewrite");
-        let original = dir.join("codex-2026-11.jsonl");
+        let original = dir.join(format!("codex-{}.jsonl", month_label(NOW)));
+        let backup = original.with_extension("jsonl.backup");
         let rewrite = original.with_extension("jsonl.rewrite");
-        let original_contents = format!("{}\n", serde_json::to_string(&record(NOW, 0.5)).unwrap());
-        fs::write(&original, &original_contents).unwrap();
-        fs::write(&rewrite, b"unfinished rewrite").unwrap();
+        let saved = format!("{}\n", serde_json::to_string(&record(NOW, 1.0)).unwrap());
+        fs::write(&backup, &saved).unwrap();
+        fs::write(&rewrite, b"incomplete").unwrap();
         let store = Store::new(dir.clone());
-        assert!(store.append("codex", record(NOW, 1.0), NOW).is_err());
-        assert!(store.append("claude", record(NOW, 1.0), NOW).unwrap());
-        assert_eq!(fs::read_to_string(&original).unwrap(), original_contents);
-        assert_eq!(fs::read(&rewrite).unwrap(), b"unfinished rewrite");
+        let info = store.storage_info(HistoryRetention::All, NOW).unwrap();
+        assert_eq!(info.total_bytes, saved.len() as u64);
+        assert_eq!(info.first_at, Some(NOW));
+        assert_eq!(store.records("codex", NOW).len(), 1);
+        assert!(store.append("codex", record(NOW + 60, 2.0), NOW + 60).unwrap());
+        assert_eq!(fs::read_to_string(&original).unwrap().lines().count(), 2);
+        assert!(!backup.exists() && !rewrite.exists());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn storage_info_clears_cleanup_error_after_retry_succeeds() {
+        let dir = temp_dir("retry-cleanup");
+        let rewrite = dir.join(format!("codex-{}.jsonl.rewrite", month_label(NOW)));
+        fs::create_dir(&rewrite).unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.set_retention(HistoryRetention::All, NOW).is_err());
+        fs::remove_dir(&rewrite).unwrap();
         assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_some());
+        assert!(store.storage_info(HistoryRetention::All, NOW + PRUNE_RETRY_SECS).unwrap().cleanup_error.is_none());
         cleanup_fixture(dir);
     }
 
@@ -640,7 +601,11 @@ mod tests {
         let store = Store::new(dir.clone());
         store.append("antigravity", record(NOW, 1.0), NOW).unwrap();
         fs::write(dir.join("unrelated.txt"), "keep").unwrap();
+        for name in ["codex-2025-08.jsonl.backup", "codex-2025-08.jsonl.rewrite"] {
+            fs::write(dir.join(name), "interrupted").unwrap();
+        }
         store.clear().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(store.records("antigravity", NOW).is_empty());
         assert!(store.series().is_empty());
         assert!(dir.join("unrelated.txt").is_file());

@@ -37,15 +37,12 @@ use tray::setup_tray;
 fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     let runtime_dir = agent_bridge::runtime_dir();
     let config_manager = ConfigManager::new(runtime_dir);
-    let initial_settings = match config_manager.load_settings_checked() {
+    let initial_settings = match config_manager.initialize_settings() {
         Ok(settings) => settings,
         Err(error) => abort_settings_startup(&error, config_manager.runtime_dir()),
     };
     // Before any provider-specific state is loaded below.
     config_manager.set_source(&initial_settings);
-    if let Err(error) = config_manager.save_settings_checked(&initial_settings) {
-        abort_settings_startup(&error, config_manager.runtime_dir());
-    }
     if let Err(error) = claude::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
         eprintln!("Could not write the Claude guard preferences: {error}");
     }

@@ -814,22 +814,7 @@ impl ConfigManager {
 
     /// A missing settings file is a fresh install; an existing but unreadable
     /// or invalid file must not be confused with one.
-    pub fn load_settings_checked(&self) -> Result<OverlaySettings, String> {
-        // A failed or interrupted save may contain newer data even when the
-        // main file is absent or valid. Never guess which version is current.
-        let entries = fs::read_dir(&self.runtime_dir)
-            .map_err(|_| "Could not inspect the settings directory")?;
-        for entry in entries {
-            let entry = entry.map_err(|_| "Could not inspect the settings directory")?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let pending = name == "settings.json.tmp" || name.strip_prefix(".settings-")
-                .and_then(|name| name.strip_suffix(".tmp"))
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
-            if pending {
-                return Err("An interrupted settings save requires recovery".into());
-            }
-        }
+    fn load_settings_checked(&self) -> Result<(OverlaySettings, bool), String> {
         let path = self.settings_path();
         match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -843,21 +828,33 @@ impl ConfigManager {
                         return Err("Settings were created by a newer application".into());
                     }
                 }
-                OverlaySettings::from_json_migrated(&value)
-                    .map_err(|_| "The existing settings cannot be safely loaded".into())
+                let settings = OverlaySettings::from_json_migrated(&value)
+                    .map_err(|_| "The existing settings cannot be safely loaded")?;
+                let migrated = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
+                Ok((settings, value != migrated))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = OverlaySettings::default();
                 settings.migrate();
-                Ok(settings)
+                Ok((settings, true))
             }
             Err(_) => Err("Could not inspect the existing settings file".into()),
         }
     }
 
+    pub fn initialize_settings(&self) -> Result<OverlaySettings, String> {
+        let (settings, needs_save) = self.load_settings_checked()?;
+        if needs_save {
+            if let Err(error) = self.save_settings_checked(&settings) {
+                eprintln!("Could not save initial settings: {error}");
+            }
+        }
+        Ok(settings)
+    }
+
     #[cfg(test)]
     pub fn load_settings(&self) -> OverlaySettings {
-        self.load_settings_checked().expect("test settings must be valid")
+        self.load_settings_checked().expect("test settings must be valid").0
     }
 
     pub fn save_settings_checked(&self, settings: &OverlaySettings) -> Result<(), String> {
@@ -868,15 +865,16 @@ impl ConfigManager {
         // Recheck before every save. This does not coordinate concurrent writers.
         self.load_settings_checked()?;
         let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        // Never overwrite a previous interrupted save: it may be recoverable data.
         let tmp = self.runtime_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
             .map_err(|e| e.to_string())?;
         use std::io::Write;
-        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        written
+            .and_then(|()| agent_bridge::rename_with_retry(&tmp, &path))
+            .inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+            .map_err(|error| error.to_string())
     }
 
     pub fn load_position(&self) -> Option<WindowPosition> {
@@ -1451,21 +1449,7 @@ mod independent_preferences_tests {
         let dir = std::env::temp_dir().join(format!("quota-settings-recovery-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let manager = ConfigManager::with_runtime_dir(dir.clone());
-        let initial = manager.load_settings_checked().unwrap();
-        let interrupted = manager.settings_path().with_extension("json.tmp");
-        fs::write(&interrupted, b"prior interrupted save").unwrap();
-        assert!(manager.save_settings_checked(&initial).is_err());
-        assert_eq!(fs::read(&interrupted).unwrap(), b"prior interrupted save");
-        fs::remove_file(interrupted).unwrap();
-        manager.save_settings_checked(&initial).unwrap();
-        assert!(manager.load_settings_checked().is_ok());
-        let pending = dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&pending, b"pending settings").unwrap();
-        assert!(manager.load_settings_checked().is_err());
-        assert!(manager.save_settings_checked(&initial).is_err());
-        assert_eq!(fs::read(&pending).unwrap(), b"pending settings");
-        fs::remove_file(pending).unwrap();
-
+        let initial = manager.load_settings();
         for invalid in [
             b"{broken".as_slice(),
             b"null".as_slice(),
@@ -1481,16 +1465,55 @@ mod independent_preferences_tests {
             assert!(!manager.settings_path().with_extension("json.tmp").exists());
         }
         fs::write(manager.settings_path(), r#"{"schemaVersion":2,"scalePercent":150}"#).unwrap();
-        let old = manager.load_settings_checked().unwrap();
+        let (old, needs_save) = manager.load_settings_checked().unwrap();
+        assert!(needs_save);
         assert_eq!(old.scale_percent, 150);
         manager.save_settings_checked(&old).unwrap();
-        assert_eq!(manager.load_settings_checked().unwrap().scale_percent, 150);
+        assert_eq!(manager.load_settings().scale_percent, 150);
         fs::remove_file(manager.settings_path()).unwrap();
         fs::create_dir(manager.settings_path()).unwrap();
         assert!(manager.load_settings_checked().is_err());
         assert!(manager.save_settings_checked(&initial).is_err());
         fs::remove_dir(manager.settings_path()).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_uses_valid_settings_without_rewriting_or_waiting_for_old_temps() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-startup-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let pending = dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&pending, b"").unwrap();
+        let initial = manager.initialize_settings().unwrap();
+        let path = manager.settings_path();
+        let bytes = serde_json::to_vec(&initial).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::write(&pending, b"interrupted save").unwrap();
+        assert!(!manager.load_settings_checked().unwrap().1);
+        manager.initialize_settings().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        manager.save_settings_checked(&initial).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_settings_rename_preserves_settings_and_cleans_its_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("quota-settings-sharing-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = manager.initialize_settings().unwrap();
+        let path = manager.settings_path();
+        let bytes = fs::read(&path).unwrap();
+        // Allow the validation read, but deny deletes/renames until dropped.
+        let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        settings.scale_percent = 150;
+        assert!(manager.save_settings_checked(&settings).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(lock);
+        manager.save_settings_checked(&settings).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
