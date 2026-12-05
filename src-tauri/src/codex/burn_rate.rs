@@ -373,13 +373,8 @@ impl BurnRateTracker {
     }
 
     pub fn save(&mut self, config: &ConfigManager) -> Result<(), String> {
-        config.check_root_for_write().map_err(|error| error.to_string())?;
-        let path = config.burn_rate_state_path();
-        let tmp = path.with_extension("json.tmp");
-        let serialized = serde_json::to_vec_pretty(&self.state).map_err(|e| e.to_string())?;
-        fs::write(&tmp, serialized).map_err(|e| e.to_string())?;
-        config.check_root_for_write().map_err(|error| error.to_string())?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        agent_bridge::write_json_atomic(&config.burn_rate_state_path(), &self.state)
+            .map_err(|error| error.to_string())?;
         self.state_dirty = false;
         Ok(())
     }

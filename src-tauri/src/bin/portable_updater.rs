@@ -246,9 +246,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         None
     };
     let restart_args: Vec<_> = args.collect();
-    let root_guard = agent_bridge::LegacyWriteGuard::new(agent_bridge::runtime_dir());
-    let check_root = || root_guard.check().map_err(|_| io::Error::other("Data location requires recovery; update was not installed"));
-    check_root()?;
     wait_for_process(pid)?;
     install_update_checked(
         &current,
@@ -257,7 +254,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         restart.then_some(&restart_args),
         staging.as_ref(),
         expected_base,
-        &check_root,
     )
 }
 
@@ -271,7 +267,7 @@ fn install_update(
     restart_args: Option<&[std::ffi::OsString]>,
     staging: Option<&StagedUpdate<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    install_update_checked(current, staged, helper_target, restart_args, staging, None, &|| Ok(()))
+    install_update_checked(current, staged, helper_target, restart_args, staging, None)
 }
 
 fn install_update_checked(
@@ -281,9 +277,7 @@ fn install_update_checked(
     restart_args: Option<&[std::ffi::OsString]>,
     staging: Option<&StagedUpdate<'_>>,
     expected_base: Option<[u8; 32]>,
-    check_root: &dyn Fn() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
-    check_root()?;
     let _update_lock = acquire_update_lock(current)?;
     if let Some(expected) = expected_base {
         if portable_update_archive::executable_digest(current)? != expected {
@@ -293,7 +287,6 @@ fn install_update_checked(
             );
         }
     }
-    check_root()?;
     // A successful spawn, a short-lived process, or an update on exit is not
     // proof of application health. Keep a distinct old executable for every
     // attempt until a future, verified recovery/retention policy can retire it.
@@ -643,7 +636,6 @@ mod tests {
             None,
             Some(&staging),
             Some(base),
-            &|| Ok(())
         )
         .is_err());
         assert_eq!(
@@ -667,33 +659,10 @@ mod tests {
             None,
             Some(&staging),
             Some(base),
-            &|| Ok(()),
         )
         .unwrap();
         assert_eq!(fs::read(&current).unwrap(), b"staged update");
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
-    }
-
-    #[test]
-    fn new_root_conflict_before_or_during_preflight_preserves_both_programs() {
-        use std::cell::Cell;
-        for conflict_at in [1, 2] {
-            let (fixture, current, staged) = Fixture::new();
-            fs::write(&staged, b"staged update").unwrap();
-            let target = fixture.0.join("QuotaMaestro");
-            let guard = agent_bridge::LegacyWriteGuard::new(fixture.0.join("CodexUsageOverlay"));
-            let calls = Cell::new(0);
-            let check = || {
-                calls.set(calls.get() + 1);
-                if calls.get() == conflict_at { fs::create_dir(&target)?; }
-                guard.check().map_err(|_| io::Error::other("fixture root conflict"))
-            };
-            assert!(install_update_checked(&current, &staged, &fixture.0.join("helper.exe"), None, None, None, &check).is_err());
-            assert_eq!(fs::read(&current).unwrap(), b"old executable");
-            assert_eq!(fs::read(&staged).unwrap(), b"staged update");
-            assert!(retained_backups(&current).is_empty());
-            assert_eq!(fs::read(fixture.0.join(BRIDGES[0])).unwrap(), b"old bridge");
-        }
     }
 
     #[test]

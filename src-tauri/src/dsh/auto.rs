@@ -378,9 +378,18 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
     };
     // A live old companion can still answer quota requests. Upgrade only a
     // bridge previously staged by this overlay, using the existing setup gate.
-    if allow_setup && super::setup::managed_bridge_upgrade_needed(state.config_manager.runtime_dir()).unwrap_or(false) {
-        setup(sink, state, false).await;
-        return;
+    if allow_setup {
+        match super::setup::managed_bridge_upgrade_needed(state.config_manager.runtime_dir()) {
+            Ok(true) => {
+                setup(sink, state, false).await;
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The companion can still be used if optional setup is unavailable.
+                eprintln!("Could not check the managed DSH companion: {error}");
+            }
+        }
     }
     let cached = state.dsh.cached_status();
     let existing = cached.connected
@@ -561,11 +570,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
     let Some(before) = state.dsh_auto.ticket() else {
         return;
     };
-    if let Err(error) = state.config_manager.check_root_for_write() {
-        state.dsh_auto.phase(before, "error", Some(&error.to_string()));
-        publish_status(sink, state);
-        return;
-    }
     {
         let mut control = state
             .dsh_auto

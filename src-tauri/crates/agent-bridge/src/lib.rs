@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -33,9 +33,7 @@ pub enum ShellMode {
     CmdUnlessBashSyntax,
 }
 
-/// Shared legacy runtime directory used by the main program and helpers.
-/// This preserves the existing fallback and is not migration authorization or
-/// proof that the path belongs to the intended user.
+/// Shared runtime directory used by the overlay and bridge helpers.
 pub fn runtime_dir() -> PathBuf {
     let dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -48,94 +46,6 @@ pub fn runtime_dir() -> PathBuf {
         return override_dir;
     }
     dir
-}
-
-/// A startup conflict check only: it is neither a lock nor proof of directory
-/// identity, transaction history, interactive user, or persistent authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyRootError {
-    NewRootPresent,
-    Indeterminate,
-}
-
-// Inspect the named entry itself, rather than following a redirected directory.
-// This is still not an ancestor, owner or ACL check and cannot prevent races.
-fn ordinary_directory_or_missing(path: &Path) -> Result<(), LegacyRootError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err(LegacyRootError::Indeterminate);
-                }
-            }
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(LegacyRootError::Indeterminate);
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(LegacyRootError::Indeterminate),
-    }
-}
-
-pub fn check_legacy_root(legacy: &Path) -> Result<(), LegacyRootError> {
-    let parent = legacy.parent().filter(|parent| parent.is_absolute())
-        .ok_or(LegacyRootError::Indeterminate)?;
-    if !legacy.is_absolute() || legacy.file_name().is_none() {
-        return Err(LegacyRootError::Indeterminate);
-    }
-    ordinary_directory_or_missing(parent)?;
-    ordinary_directory_or_missing(legacy)?;
-    match fs::symlink_metadata(parent.join("QuotaMaestro")) {
-        Ok(_) => Err(LegacyRootError::NewRootPresent),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(LegacyRootError::Indeterminate),
-    }
-}
-
-pub fn checked_runtime_dir() -> Result<PathBuf, LegacyRootError> {
-    let legacy = runtime_dir();
-    check_legacy_root(&legacy)?;
-    Ok(legacy)
-}
-
-/// Process-local, conservative recheck. Once a conflict is observed, writes
-/// stay blocked until restart; this is not an interprocess or filesystem lock.
-pub struct LegacyWriteGuard {
-    legacy: PathBuf,
-    blocked: AtomicBool,
-    warning_claimed: AtomicBool,
-}
-
-impl LegacyWriteGuard {
-    pub fn new(legacy: PathBuf) -> Self {
-        Self { legacy, blocked: AtomicBool::new(false), warning_claimed: AtomicBool::new(false) }
-    }
-
-    pub fn check(&self) -> Result<(), LegacyRootError> {
-        if self.blocked.load(Ordering::Acquire) {
-            return Err(LegacyRootError::Indeterminate);
-        }
-        match check_legacy_root(&self.legacy) {
-            Ok(()) if !self.blocked.load(Ordering::Acquire) => Ok(()),
-            Ok(()) => Err(LegacyRootError::Indeterminate),
-            Err(error) => {
-                self.blocked.store(true, Ordering::Release);
-                Err(error)
-            }
-        }
-    }
-
-    pub fn claim_warning(&self) -> bool {
-        self.blocked.load(Ordering::Acquire) && !self.warning_claimed.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn check_write(&self) -> std::io::Result<()> {
-        self.check().map_err(|_| std::io::Error::other("Data location requires recovery; writes are paused"))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -246,50 +156,46 @@ pub fn backup_once(path: &Path, backup_suffix: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes through a per-process temporary file so concurrent CLI sessions and
-/// the overlay never observe a partial file.
+/// Replace the destination only after its complete new contents are on disk.
 pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
+    let (tmp, mut file) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".tmp-{}-{sequence}", std::process::id()));
+        let tmp = PathBuf::from(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    written.and_then(|()| rename_with_retry(&tmp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }
 
-/// Rechecks the process-local conflict guard around each write boundary.
-/// This cannot exclude older processes or prevent a change after a check.
-/// Failed or interrupted temporary files are retained, never overwritten.
-pub fn write_json_atomic_guarded(path: &Path, value: &impl Serialize, guard: &LegacyWriteGuard) -> std::io::Result<()> {
-    write_json_atomic_checked(path, value, || guard.check_write())
-}
-
-fn write_json_atomic_checked(path: &Path, value: &impl Serialize, mut check: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-    use std::io::Write;
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let data = serde_json::to_vec_pretty(value)?;
-    check()?;
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-    check()?;
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp-{}-{sequence}", std::process::id()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    check()?;
-    file.write_all(&data)?;
-    drop(file);
-    check()?;
-    fs::rename(&tmp, path)
-}
-
-pub fn record_block_guarded(dir: &Path, guard_state_file: &str, now: i64, guard: &LegacyWriteGuard) -> std::io::Result<()> {
-    guard.check_write()?;
-    let path = dir.join(guard_state_file);
-    let mut state: GuardState = read_json(&path).unwrap_or_default();
-    state.blocked_count = state.blocked_count.saturating_add(1);
-    state.last_blocked_at = Some(now);
-    write_json_atomic_guarded(&path, &state, guard)
+/// Windows file scanners can briefly deny a rename of a closed file.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for delay in [25, 50, 75, 100] {
+        match fs::rename(from, to) {
+            Err(error) if cfg!(windows) && (
+                error.kind() == std::io::ErrorKind::PermissionDenied ||
+                matches!(error.raw_os_error(), Some(32 | 33))
+            ) => std::thread::sleep(Duration::from_millis(delay)),
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
 }
 
 pub fn record_block(dir: &Path, guard_state_file: &str, now: i64) {
@@ -580,111 +486,49 @@ fn git_bash() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod guarded_write_tests {
+mod atomic_write_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn non_directory_legacy_root_is_indeterminate() {
-        let base = std::env::temp_dir().join(format!("bridge-root-file-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir(&base).unwrap();
-        let legacy = base.join("CodexUsageOverlay");
-        fs::write(&legacy, b"keep").unwrap();
-        assert_eq!(check_legacy_root(&legacy), Err(LegacyRootError::Indeterminate));
-        assert_eq!(fs::read(&legacy).unwrap(), b"keep");
-        fs::remove_file(legacy).unwrap();
-        fs::remove_dir(base).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn junction_at_legacy_root_or_parent_is_rejected_and_target_preserved() {
-        // Node is already a project build dependency; its Windows junction
-        // creation does not require symlink developer mode or elevation.
-        let base = std::env::temp_dir().join(format!("bridge-root-junction-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir(&base).unwrap();
-        let target = base.join("external");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("keep"), b"keep").unwrap();
-        let legacy = base.join("CodexUsageOverlay");
-        let junction = |link: &Path| {
-            let status = Command::new("node")
-                .args(["-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"])
-                .arg(&target).arg(link).status().unwrap();
-            assert!(status.success());
-        };
-        junction(&legacy);
-        let guard = LegacyWriteGuard::new(legacy.clone());
-        assert_eq!(guard.check(), Err(LegacyRootError::Indeterminate));
-        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
-        fs::remove_dir(&legacy).unwrap();
-        fs::create_dir(&legacy).unwrap();
-        assert!(guard.check().is_err());
-        fs::remove_dir(&legacy).unwrap();
-
-        let parent_link = base.join("redirected-parent");
-        junction(&parent_link);
-        assert_eq!(check_legacy_root(&parent_link.join("CodexUsageOverlay")), Err(LegacyRootError::Indeterminate));
-        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
-        fs::remove_dir(parent_link).unwrap();
-        fs::remove_file(target.join("keep")).unwrap();
-        fs::remove_dir(target).unwrap();
-        fs::remove_dir(base).unwrap();
+    fn fixture() -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-bridge-atomic-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        directory
     }
 
     #[test]
-    fn conflicts_at_each_write_boundary_preserve_old_file_and_temporary_data() {
-        for conflict_at in 1..=4 {
-            let base = std::env::temp_dir().join(format!("bridge-write-conflict-{}-{}-{}", std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(), conflict_at));
-            fs::create_dir(&base).unwrap();
-            let legacy = base.join("CodexUsageOverlay");
-            let target = base.join("QuotaMaestro");
-            fs::create_dir(&legacy).unwrap();
-            let path = legacy.join("state.json");
-            fs::write(&path, b"old state").unwrap();
-            let guard = LegacyWriteGuard::new(legacy.clone());
-            let mut count = 0;
-            let result = write_json_atomic_checked(&path, &serde_json::json!({"test": 1}), || {
-                count += 1;
-                if count == conflict_at { fs::create_dir(&target)?; }
-                guard.check_write()
-            });
-            assert!(result.is_err());
-            assert_eq!(fs::read(&path).unwrap(), b"old state");
-            let temporary: Vec<_> = fs::read_dir(&legacy).unwrap().map(|entry| entry.unwrap().path())
-                .filter(|entry| entry != &path).collect();
-            assert_eq!(temporary.len(), if conflict_at >= 3 { 1 } else { 0 });
-            if conflict_at == 3 { assert!(fs::read(&temporary[0]).unwrap().is_empty()); }
-            if conflict_at == 4 { assert!(fs::read_to_string(&temporary[0]).unwrap().contains("\"test\"")); }
-            fs::remove_dir(&target).unwrap();
-            assert!(write_json_atomic_guarded(&path, &serde_json::json!({"test": 2}), &guard).is_err());
-            for file in temporary {
-                assert!(file.file_name().unwrap().to_string_lossy().starts_with(&format!("state.json.tmp-{}-", std::process::id())));
-                fs::remove_file(file).unwrap();
+    fn concurrent_writers_publish_complete_json() {
+        let dir = fixture();
+        let path = dir.join("state.json");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let path = &path;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write_json_atomic(path, &vec![writer; 4096]).unwrap();
+                });
             }
-            fs::remove_file(path).unwrap();
-            fs::remove_dir(legacy).unwrap();
-            fs::remove_dir(base).unwrap();
-        }
+        });
+        let result = read_json::<Vec<u8>>(&path).unwrap();
+        assert_eq!(result.len(), 4096);
+        assert!(result.iter().all(|value| *value == result[0]));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn guarded_write_replaces_existing_file_when_roots_are_unambiguous() {
-        let base = std::env::temp_dir().join(format!("bridge-write-ok-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir(&base).unwrap();
-        let legacy = base.join("CodexUsageOverlay");
-        fs::create_dir(&legacy).unwrap();
-        let path = legacy.join("state.json");
-        fs::write(&path, b"old state").unwrap();
-        let guard = LegacyWriteGuard::new(legacy.clone());
-        write_json_atomic_guarded(&path, &serde_json::json!({"test": 1}), &guard).unwrap();
-        assert_eq!(read_json::<serde_json::Value>(&path).unwrap()["test"], 1);
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(legacy).unwrap();
-        fs::remove_dir(base).unwrap();
+    fn failed_rename_removes_temporary_file() {
+        let dir = fixture();
+        let path = dir.join("state.json");
+        fs::create_dir(&path).unwrap();
+        assert!(write_json_atomic(&path, &0).is_err());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -247,20 +247,49 @@ fn checked_setup_root(runtime_dir: &Path, local: Option<&std::ffi::OsStr>) -> Re
 fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        fn normalized(path: &Path) -> Vec<u16> {
-            let mut units: Vec<u16> = path.as_os_str().encode_wide().map(|value| match value {
-                47 => 92,
-                65..=90 => value + 32,
-                _ => value,
-            }).collect();
-            while units.last() == Some(&92) { units.pop(); }
-            units
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        fn normal_disk_path(path: &Path) -> PathBuf {
+            let raw: Vec<_> = path.as_os_str().encode_wide().collect();
+            let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+            let units = raw.strip_prefix(prefix.as_slice()).unwrap_or(&raw);
+            let mut cleaned = Vec::with_capacity(units.len());
+            for &unit in units {
+                let unit = if unit == 47 { 92 } else { unit };
+                if unit != 92 || cleaned.last() != Some(&92) {
+                    cleaned.push(unit);
+                }
+            }
+            PathBuf::from(std::ffi::OsString::from_wide(&cleaned))
         }
-        // Preserve every UTF-16 unit. Lossy conversion can turn different
-        // Windows paths into the same replacement-character string. Rejecting
-        // some equivalent non-ASCII case variants is a safe false negative.
-        normalized(left) == normalized(right)
+
+        fn resolved(path: &Path) -> PathBuf {
+            // Resolve existing parents too, so a missing leaf under an 8.3
+            // alias still compares equal to the same leaf under its long name.
+            for ancestor in path.ancestors() {
+                if let Ok(existing) = fs::canonicalize(ancestor) {
+                    let rest = path.strip_prefix(ancestor).expect("ancestor of the path");
+                    return normal_disk_path(&existing.join(rest));
+                }
+            }
+            path.to_owned()
+        }
+
+        fn key(path: &Path) -> Vec<u16> {
+            let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+            while units.last() == Some(&92) { units.pop(); }
+            match String::from_utf16(&units) {
+                Ok(value) => value.to_lowercase().encode_utf16().collect(),
+                Err(_) => units.into_iter().map(|unit| match unit {
+                    65..=90 => unit + 32,
+                    _ => unit,
+                }).collect(),
+            }
+        }
+
+        let left = normal_disk_path(left);
+        let right = normal_disk_path(right);
+        key(&left) == key(&right) || key(&resolved(&left)) == key(&resolved(&right))
     }
     #[cfg(not(windows))]
     {
@@ -798,6 +827,7 @@ mod tests {
         let right = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd801]);
         assert!(!same_path(Path::new(&left), Path::new(&right)));
         assert!(same_path(Path::new("C:\\TEST\\DATA\\"), Path::new("c:/test/data")));
+        assert!(same_path(Path::new(r"\\?\C:\TEST\\DATA"), Path::new("c:/test/data")));
     }
 
     #[test]

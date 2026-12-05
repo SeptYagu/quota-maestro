@@ -96,30 +96,10 @@ test('package exposes an ESM-only Host plugin and matching bundle patch', async 
   assert.match(await fs.readFile(path.join(here, '..', 'cordis.patch.yml'), 'utf8'), /name: 'dsh-codex-usage-overlay-bridge'/);
 });
 
-test('default discovery refuses an existing new root before creating an old root', async () => {
+test('default discovery uses the compatibility directory alongside an unrelated QuotaMaestro directory', async () => {
   const root = await directory();
   const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
-  await fs.mkdir(local, { recursive: true });
-  const target = path.join(local, 'QuotaMaestro');
-  await fs.mkdir(target);
-  await fs.writeFile(path.join(target, 'keep'), 'fixture');
-  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
-  const script = `import { startBridge } from ${JSON.stringify(moduleUrl)};
-    let called = false;
-    const connection = { createPeer() { called = true; throw new Error('unexpected'); },
-      createSharedFetchHandler() { throw new Error('unexpected'); } };
-    try { await startBridge({ connection }); process.exitCode = 1; }
-    catch (error) { if (!/data root requires recovery/.test(error.message) || called) process.exitCode = 2; }`;
-  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
-    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
-  });
-  await assert.rejects(fs.lstat(path.join(local, 'CodexUsageOverlay')), { code: 'ENOENT' });
-  assert.equal(await fs.readFile(path.join(target, 'keep'), 'utf8'), 'fixture');
-});
-
-test('default discovery keeps working when the new root is absent', async () => {
-  const root = await directory();
-  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
+  await fs.mkdir(path.join(local, 'QuotaMaestro'), { recursive: true });
   const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
   const script = `import { startBridge } from ${JSON.stringify(moduleUrl)};
     const connection = { createPeer() { return { async dispose() {} }; },
@@ -129,69 +109,7 @@ test('default discovery keeps working when the new root is absent', async () => 
     env: { ...process.env, LOCALAPPDATA: root, HOME: root },
   });
   assert.deepEqual(await fs.readdir(path.join(local, 'CodexUsageOverlay', 'dsh-bridges')), []);
-  await assert.rejects(fs.lstat(path.join(local, 'QuotaMaestro')), { code: 'ENOENT' });
-});
-
-test('default bridge latches a runtime conflict and preserves its discovery record', async () => {
-  const root = await directory();
-  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
-  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
-  const script = `import assert from 'node:assert/strict';
-    import * as fs from 'node:fs/promises';
-    import path from 'node:path';
-    import { startBridge } from ${JSON.stringify(moduleUrl)};
-    let calls = 0, hold = false, release;
-    let entered;
-    const started = new Promise(resolve => { entered = resolve; });
-    const connection = { createPeer() { return { async dispose() {} }; },
-      createSharedFetchHandler() { return { async fetch(req) { calls++;
-        const body = await req.json();
-        if (hold) { entered(); await new Promise(resolve => { release = resolve; }); }
-        return Response.json({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: {} } });
-      } }; } };
-    const bridge = await startBridge({ connection });
-    const record = JSON.parse(await fs.readFile(bridge.recordPath, 'utf8'));
-    const call = () => fetch(record.origin + '/api/codex-subscription/status', { method: 'POST',
-      headers: { authorization: 'Bearer ' + record.token, 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method: 'codex-subscription/status', payload: {} }) });
-    assert.equal((await call()).status, 200); assert.equal(calls, 1);
-    hold = true; const pending = call(); await started;
-    const target = path.join(${JSON.stringify(local)}, 'QuotaMaestro');
-    await fs.mkdir(target); await fs.writeFile(path.join(target, 'keep'), 'fixture');
-    const response = await call(); assert.equal(response.status, 503);
-    assert.match((await response.json()).result.error.message, /requires recovery/); assert.equal(calls, 2);
-    release(); assert.equal((await pending).status, 503);
-    await fs.unlink(path.join(target, 'keep')); await fs.rmdir(target);
-    assert.equal((await call()).status, 503); assert.equal(calls, 2);
-    await bridge.dispose();
-    assert.equal((await fs.stat(bridge.recordPath)).isFile(), true);`;
-  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
-    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
-  });
-});
-
-test('default startup preserves a discovery record if conflict appears during publication', async () => {
-  const root = await directory();
-  const local = process.platform === 'win32' ? root : path.join(root, '.local', 'state');
-  const moduleUrl = pathToFileURL(path.resolve(here, '..', 'index.js')).href;
-  const securityUrl = pathToFileURL(path.resolve(here, '..', 'file-security.js')).href;
-  const script = `import assert from 'node:assert/strict';
-    import * as fs from 'node:fs/promises';
-    import path from 'node:path';
-    import { startBridge } from ${JSON.stringify(moduleUrl)};
-    import { restrictPath } from ${JSON.stringify(securityUrl)};
-    const connection = { createPeer() { return { async dispose() {} }; },
-      createSharedFetchHandler() { return { async fetch() { return Response.json({}); } }; } };
-    const securePath = async (target, kind, signal) => {
-      await restrictPath(target, kind, signal);
-      if (kind === 'file') await fs.mkdir(path.join(${JSON.stringify(local)}, 'QuotaMaestro'));
-    };
-    await assert.rejects(startBridge({ connection, securePath }), /data root requires recovery/);
-    const records = await fs.readdir(path.join(${JSON.stringify(local)}, 'CodexUsageOverlay', 'dsh-bridges'));
-    assert.equal(records.filter(name => name.endsWith('.json')).length, 1);`;
-  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
-    env: { ...process.env, LOCALAPPDATA: root, HOME: root },
-  });
+  assert.deepEqual(await fs.readdir(path.join(local, 'QuotaMaestro')), []);
 });
 
 test('discovery is private, non-OAuth, unique per instance and owner Peer is interaction-free', async (t) => {

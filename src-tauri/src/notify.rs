@@ -100,13 +100,8 @@ pub fn load_reset_state(config: &ConfigManager) -> ResetStateFile {
 }
 
 fn save_reset_state(config: &ConfigManager, state: &ResetStateFile) -> Result<(), String> {
-    config.check_root_for_write().map_err(|error| error.to_string())?;
-    let path = config.reset_state_path();
-    let tmp = path.with_extension("json.tmp");
-    let serialized = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
-    fs::write(&tmp, serialized).map_err(|error| error.to_string())?;
-    config.check_root_for_write().map_err(|error| error.to_string())?;
-    fs::rename(&tmp, &path).map_err(|error| error.to_string())
+    agent_bridge::write_json_atomic(&config.reset_state_path(), state)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,8 +450,7 @@ pub async fn announce_claude_sign_in(app: &AppHandle, state: &ProviderRuntime) {
     let notice = sign_in_notice(&mut sent, alert);
     if sent == before { return; }
     // Record first: a notice that cannot be recorded would repeat every read.
-    if let Err(error) = state.config_manager.check_root_for_write()
-        .and_then(|_| agent_bridge::write_json_atomic(&path, &sent)) {
+    if let Err(error) = agent_bridge::write_json_atomic(&path, &sent) {
         eprintln!("Could not record the Claude sign-in notice: {error}");
         return;
     }

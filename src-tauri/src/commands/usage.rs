@@ -228,8 +228,7 @@ async fn read_antigravity_live(
             stored.credits_balance = previous.credits_balance;
         }
     }
-    if let Err(error) = state.config_manager.check_root_for_write()
-        .and_then(|_| shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored)) {
+    if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Antigravity limits: {error}");
     }
     Ok(AntigravityLiveRead { weekly: Some((stored.captured_at, weekly)), snapshot: stored })
@@ -290,8 +289,7 @@ async fn read_claude_live(state: &ProviderRuntime, now: i64) -> Result<crate::cl
     if let Some(previous) = shared::read_snapshot(dir) {
         stored.claude_version = previous.claude_version;
     }
-    if let Err(error) = state.config_manager.check_root_for_write()
-        .and_then(|_| shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored)) {
+    if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Claude limits: {error}");
     }
     Ok(snapshot)
@@ -349,8 +347,7 @@ fn queue_reader_history(app: &AppHandle, context: &ProviderRuntime) {
                 let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
                 (reader.history.clone(), reader.revision, state.config_manager.quota_history_path())
             };
-            let guard = state.config_manager.root_guard();
-            let saved = tokio::task::spawn_blocking(move || history.save_guarded(&path, &guard)).await;
+            let saved = tokio::task::spawn_blocking(move || history.save(&path)).await;
             if state.source_generation.load(Ordering::Acquire) != generation || !state.is_current() { return; }
             let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
             if !matches!(saved, Ok(Ok(()))) || reader.revision == revision {

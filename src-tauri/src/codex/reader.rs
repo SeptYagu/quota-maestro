@@ -363,28 +363,12 @@ impl ReadHistory {
             self.events.remove(0);
         }
     }
-    #[cfg(test)]
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        self.save_checked(path, || Ok(()))
-    }
-
-    pub fn save_guarded(&self, path: &std::path::Path, guard: &agent_bridge::LegacyWriteGuard) -> std::io::Result<()> {
-        self.save_checked(path, || guard.check().map_err(|_| {
-            crate::config::report_root_conflict(guard);
-            std::io::Error::other("Data location requires recovery; writes are paused")
-        }))
-    }
-
-    fn save_checked(&self, path: &std::path::Path, check: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
-        check()?;
         let mut current = self.clone();
         current.prune(unix_now());
-        let bytes = serde_json::to_vec(&current)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)?;
-        check()?;
-        std::fs::rename(tmp, path)
+        agent_bridge::write_atomic(path, &serde_json::to_vec(&current)?)
     }
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

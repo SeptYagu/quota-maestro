@@ -192,7 +192,7 @@ impl std::ops::Deref for AppState {
 
 impl AppState {
     pub fn new(config_manager: ConfigManager, settings: OverlaySettings) -> Self {
-        let history = crate::history::Store::with_guard(config_manager.runtime_dir().join("history"), settings.history_retention, config_manager.root_guard());
+        let history = crate::history::Store::with_retention(config_manager.runtime_dir().join("history"), settings.history_retention);
         if let Err(error) = history.set_retention(settings.history_retention, crate::codex::reader::unix_now()) {
             eprintln!("Could not apply usage history retention at startup: {error}");
         }

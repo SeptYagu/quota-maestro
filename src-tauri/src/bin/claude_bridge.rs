@@ -2,7 +2,7 @@
 //! Codex Usage Overlay registers with Claude Code.
 
 use agent_bridge::claude as shared;
-use agent_bridge::{read_json, read_stdin, record_block_guarded, run_chained, unix_now, BridgeConfig, GuardDecision, LegacyWriteGuard, ShellMode};
+use agent_bridge::{read_json, read_stdin, record_block, run_chained, unix_now, BridgeConfig, GuardDecision, ShellMode};
 use serde_json::{json, Value};
 use std::io::Write;
 
@@ -19,8 +19,8 @@ fn main() {
         ["statusline"] => statusline(),
         ["hook", "prompt"] => hook(Hook::Prompt),
         ["hook", "tool"] => hook(Hook::Tool),
-        ["renew", "plugin-list", cli] => std::process::exit(checked_renew(cli, &["plugin", "list"])),
-        ["renew", "doctor", cli] => std::process::exit(checked_renew(cli, &["doctor"])),
+        ["renew", "plugin-list", cli] => std::process::exit(renew(cli, &["plugin", "list"])),
+        ["renew", "doctor", cli] => std::process::exit(renew(cli, &["doctor"])),
         _ => {
             eprintln!("usage: claude-usage-bridge statusline | hook prompt | hook tool");
             std::process::exit(1);
@@ -28,21 +28,11 @@ fn main() {
     }
 }
 
-const ROOT_WARNING: &str = "QuotaMaestro data location is uncertain; open the app for recovery.";
-
-fn checked_renew(cli: &str, args: &[&str]) -> i32 {
-    let dir = match agent_bridge::checked_runtime_dir() {
-        Ok(dir) => dir,
-        Err(_) => { eprintln!("{ROOT_WARNING}"); return 1; }
-    };
-    renew(cli, args, &LegacyWriteGuard::new(dir))
-}
-
 /// Run one bounded login-renewal command inside a kill-on-close Windows job.
 /// The job is created before the CLI starts, so a .cmd shim and every process
 /// it spawns belong to this worker rather than accumulating under the overlay.
 #[cfg(windows)]
-fn renew(cli: &str, args: &[&str], guard: &LegacyWriteGuard) -> i32 {
+fn renew(cli: &str, args: &[&str]) -> i32 {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -82,7 +72,6 @@ fn renew(cli: &str, args: &[&str], guard: &LegacyWriteGuard) -> i32 {
         command.current_dir(home); // doctor reads project settings in cwd
     }
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    if guard.check().is_err() { eprintln!("{ROOT_WARNING}"); return 1; }
     let result = match command.spawn() {
         Ok(mut child) => {
             let started = Instant::now();
@@ -106,29 +95,20 @@ fn renew(cli: &str, args: &[&str], guard: &LegacyWriteGuard) -> i32 {
 }
 
 #[cfg(not(windows))]
-fn renew(_cli: &str, _args: &[&str], _guard: &LegacyWriteGuard) -> i32 { 1 }
+fn renew(_cli: &str, _args: &[&str]) -> i32 { 1 }
 
 fn statusline() {
     let raw = read_stdin();
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let now = unix_now();
-    let dir = match agent_bridge::checked_runtime_dir() {
-        Ok(dir) => dir,
-        Err(_) => {
-            println!("{ROOT_WARNING}");
-            return;
-        }
-    };
-    let guard = LegacyWriteGuard::new(dir.clone());
-    if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
+    let dir = agent_bridge::runtime_dir();
     let stored = shared::read_snapshot(&dir);
     let quota = shared::parse_statusline(&input, now);
     let observe_cache = read_json::<shared::GuardConfig>(&dir.join(shared::GUARD_FILE))
         .is_some_and(|config| config.observe_cache);
     let account_id = (observe_cache || quota.is_some()).then(shared::account_identity).flatten();
     if observe_cache {
-        if let Err(error) = shared::cache::record_guarded(&dir, &input, account_id.clone(), now, &guard) {
-            if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
+        if let Err(error) = shared::cache::record(&dir, &input, account_id.clone(), now) {
             eprintln!("Could not store the Claude cache observation: {error}");
         }
     }
@@ -136,8 +116,7 @@ fn statusline() {
         Some(mut next) => {
             next.account_id = account_id;
             if shared::should_write(stored.as_ref(), &next) {
-                if let Err(error) = agent_bridge::write_json_atomic_guarded(&dir.join(shared::SNAPSHOT_FILE), &next, &guard) {
-                    if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
+                if let Err(error) = agent_bridge::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &next) {
                     eprintln!("Could not store the Claude rate limits: {error}");
                 }
             }
@@ -146,19 +125,15 @@ fn statusline() {
         None => stored,
     };
 
-    if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
 
     let config: BridgeConfig = read_json(&dir.join(shared::BRIDGE_FILE)).unwrap_or_default();
-    if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
     if let Some(output) = config
         .chained_command()
         .and_then(|command| run_chained(command, &raw, ShellMode::PreferGitBash))
     {
-        if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
         let _ = std::io::stdout().write_all(&output);
         return;
     }
-    if guard.check().is_err() { println!("{ROOT_WARNING}"); return; }
     println!("{}", default_line(&input, snapshot.as_ref(), now));
 }
 
@@ -180,24 +155,13 @@ fn default_line(input: &Value, snapshot: Option<&shared::Snapshot>, now: i64) ->
 fn hook(kind: Hook) {
     let _ = read_stdin();
     let now = unix_now();
-    let dir = match agent_bridge::checked_runtime_dir() {
-        Ok(dir) => dir,
-        Err(_) => {
-            warn_hook(kind);
-            return;
-        }
-    };
-    let guard = LegacyWriteGuard::new(dir.clone());
-    if guard.check().is_err() { warn_hook(kind); return; }
+    let dir = agent_bridge::runtime_dir();
     let config: Option<shared::GuardConfig> = read_json(&dir.join(shared::GUARD_FILE));
     let snapshot = shared::read_snapshot(&dir);
-    if guard.check().is_err() { warn_hook(kind); return; }
     let GuardDecision::Block(reason) = shared::guard_decision(config.as_ref(), snapshot.as_ref(), now) else {
-        if guard.check().is_err() { warn_hook(kind); }
         return;
     };
-    let _ = record_block_guarded(&dir, shared::GUARD_STATE_FILE, now, &guard);
-    if guard.check().is_err() { warn_hook(kind); return; }
+    record_block(&dir, shared::GUARD_STATE_FILE, now);
     let output = match kind {
         Hook::Prompt => json!({ "decision": "block", "reason": reason }),
         Hook::Tool => json!({
@@ -207,17 +171,6 @@ fn hook(kind: Hook) {
                 "permissionDecisionReason": reason
             }
         }),
-    };
-    println!("{output}");
-}
-
-fn warn_hook(kind: Hook) {
-    let output = match kind {
-        Hook::Prompt => json!({ "decision": "block", "reason": ROOT_WARNING }),
-        Hook::Tool => json!({ "hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": ROOT_WARNING
-        }}),
     };
     println!("{output}");
 }

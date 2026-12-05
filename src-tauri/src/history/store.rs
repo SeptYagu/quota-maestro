@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate};
 use serde::Serialize;
@@ -22,7 +22,6 @@ const PRUNE_INTERVAL_SECS: i64 = 24 * 60 * 60;
 pub struct Store {
     dir: PathBuf,
     inner: Mutex<Inner>,
-    root_guard: Option<Arc<agent_bridge::LegacyWriteGuard>>,
 }
 
 #[derive(Default)]
@@ -136,31 +135,12 @@ impl Store {
         Self::with_retention(dir, HistoryRetention::All)
     }
 
-    #[cfg(test)]
     pub fn with_retention(dir: PathBuf, retention: HistoryRetention) -> Self {
-        Self::with_optional_guard(dir, retention, None)
-    }
-
-    pub(crate) fn with_guard(dir: PathBuf, retention: HistoryRetention, guard: Arc<agent_bridge::LegacyWriteGuard>) -> Self {
-        Self::with_optional_guard(dir, retention, Some(guard))
-    }
-
-    fn with_optional_guard(dir: PathBuf, retention: HistoryRetention, root_guard: Option<Arc<agent_bridge::LegacyWriteGuard>>) -> Self {
-        let store = Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }), root_guard };
+        let store = Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }) };
         if let Err(error) = store.check_pending_rewrites() {
             store.inner.lock().unwrap_or_else(|p| p.into_inner()).cleanup_error = Some(error.to_string());
         }
         store
-    }
-
-    fn check_root_for_write(&self) -> std::io::Result<()> {
-        match &self.root_guard {
-            Some(guard) => guard.check().map_err(|_| {
-                crate::config::report_root_conflict(guard);
-                std::io::Error::other("Data location requires recovery; history writes are paused")
-            }),
-            None => Ok(()),
-        }
     }
 
     fn check_pending_rewrites(&self) -> std::io::Result<()> {
@@ -259,11 +239,9 @@ impl Store {
     }
 
     fn prune(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
-        self.check_root_for_write()?;
         self.check_pending_rewrites()?;
         let Some(cutoff) = retention.cutoff(now) else { return Ok(()) };
         for (_, month, path) in self.files(false) {
-            self.check_root_for_write()?;
             if pending_rewrite(&path)? { return Err(std::io::Error::other(PENDING_REWRITE)); }
             if month_end(month) <= cutoff {
                 fs::remove_file(&path)?;
@@ -277,7 +255,6 @@ impl Store {
     }
 
     fn rewrite_boundary(&self, path: &PathBuf, cutoff: i64) -> std::io::Result<()> {
-        self.check_root_for_write()?;
         let temporary = path.with_extension("jsonl.rewrite");
         let backup = path.with_extension("jsonl.backup");
         if pending_rewrite(path)? { return Err(std::io::Error::other(PENDING_REWRITE)) }
@@ -296,23 +273,18 @@ impl Store {
         }
         if !changed {
             drop(file);
-            self.check_root_for_write()?;
             fs::remove_file(temporary)?;
             return Ok(());
         }
         file.sync_all()?;
         drop(file);
-        self.check_root_for_write()?;
         move_without_replace(path, &backup)?;
-        self.check_root_for_write()?;
         move_without_replace(&temporary, path)?;
-        self.check_root_for_write()?;
         fs::remove_file(backup)?;
         Ok(())
     }
 
     pub fn set_retention(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
-        self.check_root_for_write()?;
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.retention = retention;
         inner.last_prune = 0;
@@ -325,9 +297,6 @@ impl Store {
         let cutoff = target.cutoff(now);
         let cleanup_error = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(error) = self.check_root_for_write() {
-                inner.cleanup_error = Some(error.to_string());
-            }
             if let Err(error) = self.check_pending_rewrites() {
                 inner.cleanup_error = Some(error.to_string());
             }
@@ -373,7 +342,6 @@ impl Store {
         if !valid_series(series) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid history series"));
         }
-        self.check_root_for_write()?;
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.prune_if_due(&mut inner, now);
         let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
@@ -385,7 +353,6 @@ impl Store {
         if !should_record(records.last(), &record) {
             return Ok(false);
         }
-        self.check_root_for_write()?;
         fs::create_dir_all(&self.dir)?;
         let mut line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
         line.push('\n');
@@ -394,7 +361,6 @@ impl Store {
             // A crash cut the last line short; start this one on its own line.
             line.insert(0, '\n');
         }
-        self.check_root_for_write()?;
         file.write_all(line.as_bytes())?;
         records.push(record);
         Ok(true)
@@ -425,7 +391,6 @@ impl Store {
 
     /// Deletes every history file and forgets the cached records.
     pub fn clear(&self) -> std::io::Result<()> {
-        self.check_root_for_write()?;
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(error) = self.check_pending_rewrites() {
             inner.cleanup_error = Some(error.to_string());
@@ -435,7 +400,6 @@ impl Store {
         let mut first_error = None;
         if self.dir.exists() {
             for entry in fs::read_dir(&self.dir)? {
-                self.check_root_for_write()?;
                 let entry = entry?;
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
@@ -499,28 +463,6 @@ mod tests {
             assert!(parse_file_name(bad).is_none(), "{bad}");
         }
         assert_eq!(month_end(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()), 1_798_761_600);
-    }
-
-    #[test]
-    fn root_conflict_stops_history_writes_and_remains_latched() {
-        let base = temp_dir("root-conflict");
-        let legacy = base.join("CodexUsageOverlay");
-        let target = base.join("QuotaMaestro");
-        let history = legacy.join("history");
-        fs::create_dir(&legacy).unwrap();
-        let guard = Arc::new(agent_bridge::LegacyWriteGuard::new(legacy.clone()));
-        let store = Store::with_guard(history.clone(), HistoryRetention::All, guard);
-        assert!(store.append("codex", record(NOW, 1.0), NOW).unwrap());
-        let original = fs::read(history.join("codex-2026-11.jsonl")).unwrap();
-        fs::create_dir(&target).unwrap();
-        assert!(store.append("codex", record(NOW + 60, 2.0), NOW + 60).is_err());
-        assert!(store.clear().is_err());
-        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW).is_err());
-        assert!(store.storage_info(HistoryRetention::All, NOW).unwrap().cleanup_error.is_some());
-        fs::remove_dir(target).unwrap();
-        assert!(store.append("codex", record(NOW + 120, 3.0), NOW + 120).is_err());
-        assert_eq!(fs::read(history.join("codex-2026-11.jsonl")).unwrap(), original);
-        cleanup_fixture(base);
     }
 
     #[test]
