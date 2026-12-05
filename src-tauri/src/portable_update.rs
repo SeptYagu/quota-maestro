@@ -129,16 +129,9 @@ pub(crate) fn cleanup_while_locked(current: &Path, active_staging: Option<&Path>
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue; };
         let Ok(ty) = entry.file_type() else { continue; };
-        if ty.is_dir() && is_staging_name(name) {
+        if ty.is_dir() && !ty.is_symlink() && is_staging_name(name) {
             if active_staging.and_then(Path::file_name) == Some(entry.file_name().as_os_str()) {
                 continue;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if !fs::symlink_metadata(entry.path()).is_ok_and(|metadata| metadata.file_attributes() & 0x400 == 0) {
-                    continue;
-                }
             }
             let _ = fs::remove_dir_all(entry.path());
         } else if ty.is_file() && !is_staging_name(name) {

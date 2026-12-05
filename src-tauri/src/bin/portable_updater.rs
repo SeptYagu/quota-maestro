@@ -136,14 +136,31 @@ fn move_without_replace(_current: &Path, _backup: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn wait_for_process(pid: u32, target: &Path) -> Result<(), Box<dyn Error>> {
+fn ensure_target_unlocked(target: &Path) -> Result<(), Box<dyn Error>> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(target)
+        .map(|_| ())
+        .map_err(|error| format!("The update target is still in use: {error}").into())
+}
+
+#[cfg(windows)]
+fn wait_for_process(pid: u32, target: &Path) -> Result<(), Box<dyn Error>> {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
     let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
         Ok(process) => process,
         Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => return Ok(()),
+        Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
+            // Exited PID may have been reused by an elevated or protected process.
+            return ensure_target_unlocked(target);
+        }
         Err(error) => return Err(error.into()),
     };
     // A legacy caller only passes a raw PID. It may have been reused by a
@@ -153,9 +170,7 @@ fn wait_for_process(pid: u32, target: &Path) -> Result<(), Box<dyn Error>> {
     let _ = unsafe { CloseHandle(process) };
     match status {
         WAIT_OBJECT_0 => Ok(()),
-        WAIT_TIMEOUT => fs::OpenOptions::new().write(true).share_mode(0).open(target)
-            .map(|_| ())
-            .map_err(|error| format!("The update target is still in use: {error}").into()),
+        WAIT_TIMEOUT => ensure_target_unlocked(target),
         _ => Err(format!("Could not confirm the old process exited: {wait_error:?}").into()),
     }
 }
@@ -298,12 +313,18 @@ fn install_update_checked(
     let healthy = match outcome {
         Ok(healthy) => healthy,
         Err(error) => {
+            let mut rollback_errors = Vec::new();
             for file in installed_bridges.iter().rev().chain(std::iter::once(&installed_app)) {
                 if let Err(rollback) = file.rollback() {
-                    eprintln!("Could not roll back {}: {rollback}", file.target.display());
+                    let detail = format!("Could not roll back {}: {rollback}", file.target.display());
+                    eprintln!("{detail}");
+                    rollback_errors.push(detail);
                 }
             }
-            return Err(error);
+            if rollback_errors.is_empty() {
+                return Err(error);
+            }
+            return Err(Box::new(io::Error::other(format!("{error}; {}", rollback_errors.join("; ")))));
         }
     };
     if let Err(error) = env::current_exe().and_then(|helper| fs::copy(helper, helper_target)) {

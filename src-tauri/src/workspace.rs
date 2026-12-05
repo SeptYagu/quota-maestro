@@ -44,11 +44,11 @@ pub(crate) async fn pick_directory(app: AppHandle) -> Result<Option<PathBuf>, St
 pub(crate) fn workspace_key(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let normalized = {
-        let path = path.to_str()?.replace('/', "\\");
-        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}").to_lowercase()
+        let path = path.to_str()?.replace('/', "\\").to_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
         } else {
-            path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
         }
     };
     #[cfg(windows)]

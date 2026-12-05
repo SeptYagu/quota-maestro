@@ -235,7 +235,7 @@ mod tests {
                 row(SECOND, "host-one", WORKSPACE, "archived"),
             ],
         });
-        let sessions = match_workspace(&listing.to_string(), Path::new(WORKSPACE)).unwrap();
+        let sessions = match_workspace(&listing.to_string(), &workspace_key(Path::new(WORKSPACE)).unwrap()).unwrap();
         assert!(sessions.is_empty());
         assert!(workspace_key(&Path::new(WORKSPACE).join("../project")).is_none());
     }
@@ -253,7 +253,7 @@ mod tests {
             pipe: "fixture".into(),
             caller_thread_id: THREAD.into(),
         }];
-        let sessions = inspect_candidates(&transport, candidates, Path::new(WORKSPACE))
+        let sessions = inspect_candidates(&transport, candidates, &workspace_key(Path::new(WORKSPACE)).unwrap())
             .await
             .unwrap();
         assert_eq!(sessions.len(), 1);

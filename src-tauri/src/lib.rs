@@ -359,12 +359,28 @@ pub fn run() {
                 });
             });
 
+            if let Ok(current) = std::env::current_exe() {
+                portable_update::mark_startup_ready(&current);
+            }
+
             // With automatic checks on, check right at launch and then every 12
             // hours. A failed check (no network yet after sign-in, say) retries
             // after 30 s, 2 min and 10 min before falling back to that interval.
             let update_handle = app.handle().clone();
             let update_state = app_state_clone.clone();
             tauri::async_runtime::spawn(async move {
+                // Run portable backup cleanup before the first auto-update check so
+                // neither contends on legacy_msi_owner's single-flight BUSY flag.
+                let _ = tokio::task::spawn_blocking(|| {
+                    if config::is_installed_environment() { return; }
+                    if let Ok(current) = std::env::current_exe() {
+                        if portable_update::has_previous_updates(&current)
+                            && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
+                        {
+                            portable_update::cleanup_previous_updates(&current);
+                        }
+                    }
+                }).await;
                 let mut failures = 0;
                 loop {
                     let auto_check = update_state.settings.lock().await.auto_check_updates;
@@ -372,20 +388,6 @@ pub fn run() {
                         || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
                     failures = if checked { 0 } else { failures + 1 };
                     tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
-                }
-            });
-
-            if let Ok(current) = std::env::current_exe() {
-                portable_update::mark_startup_ready(&current);
-            }
-            tauri::async_runtime::spawn_blocking(|| {
-                if config::is_installed_environment() { return; }
-                if let Ok(current) = std::env::current_exe() {
-                    if portable_update::has_previous_updates(&current)
-                        && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
-                    {
-                        portable_update::cleanup_previous_updates(&current);
-                    }
                 }
             });
 
@@ -453,7 +455,7 @@ fn abort_settings_startup(error: &str, directory: &std::path::Path) -> ! {
             core::{w, PCWSTR},
             Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
         };
-        let message = format!("The app could not safely read or save its settings, so it did not start. Keep settings.json, settings.json.tmp, .settings-*.tmp and backups in this folder. Check file access or use the app version that created the settings before restoring a verified backup.\n\n无法安全读取或保存设置，程序未启动。请保留此目录中的 settings.json、settings.json.tmp、.settings-*.tmp 和备份；检查文件权限或使用创建设置的程序版本，确认备份可靠后再恢复。\n\n{}", directory.display());
+        let message = format!("The app could not safely read its settings, so it did not start. Check file access, fix or remove the damaged settings.json, or use the newer app version that created it.\n\n无法安全读取设置，程序未启动。请检查文件权限、修复或备份后移除损坏的 settings.json，或使用创建该设置的更高版本程序。\n\n{}", directory.display());
         let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
         let _ = MessageBoxW(
             None,

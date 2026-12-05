@@ -283,7 +283,7 @@ fn command_version(path: &Path) -> Option<Version> {
     if let Some(tree) = tree.as_mut() {
         tree.disarm();
     }
-    Version::parse(std::str::from_utf8(&bytes).ok()?)
+    Version::parse(&String::from_utf8_lossy(&bytes))
 }
 
 fn updating(path: &Path) -> bool {

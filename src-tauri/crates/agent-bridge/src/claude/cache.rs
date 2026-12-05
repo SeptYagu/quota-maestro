@@ -11,6 +11,7 @@ const DIRECTORY: &str = "claude-cache-observations";
 const RECENT_SECS: i64 = 2 * 60 * 60;
 const RETAIN_SECS: u64 = 24 * 60 * 60;
 const DISPLAY_LIMIT: usize = 12;
+const EXPIRY_SKEW_SECS: i64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheTtl {
@@ -73,7 +74,7 @@ fn parse(input: &Value, account_id: Option<String>, now: i64) -> Option<CacheObs
     };
     // Allow a few seconds for rounding and clock skew between processes.
     let expires_at = cache["expires_at"].as_i64().filter(|expires| {
-        *expires > 0 && ttl.is_some_and(|ttl| *expires <= now.saturating_add(ttl.seconds() + 5))
+        *expires > 0 && ttl.is_some_and(|ttl| *expires <= now.saturating_add(ttl.seconds() + EXPIRY_SKEW_SECS))
     });
     let state = match (cache["caching_observed"].as_bool(), cache["warm"].as_bool()) {
         (Some(true), Some(true)) if expires_at.is_some() => CacheState::Warm,
@@ -163,7 +164,10 @@ pub fn recent(runtime: &Path, account_id: Option<&str>, now: i64) -> Vec<CacheVi
                 match (sample.ttl, sample.expires_at) {
                     (Some(ttl), Some(expires_at))
                         if expires_at > 0
-                            && expires_at <= sample.captured_at.saturating_add(ttl.seconds()) =>
+                            && expires_at
+                                <= sample
+                                    .captured_at
+                                    .saturating_add(ttl.seconds() + EXPIRY_SKEW_SECS) =>
                     {
                         if expires_at > now {
                             CacheState::Warm
@@ -248,10 +252,29 @@ mod tests {
 
     #[test]
     fn allows_small_expiry_rounding_or_clock_skew() {
-        for (ahead, expected) in [(301, CacheState::Warm), (305, CacheState::Warm), (306, CacheState::Unknown)] {
-            let entry = parse(&fixture(A, "5m", NOW + ahead), None, NOW).unwrap();
+        let runtime = std::env::temp_dir().join(format!(
+            "claude-cache-skew-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&runtime).unwrap();
+        for (ahead, expected) in [
+            (301, CacheState::Warm),
+            (305, CacheState::Warm),
+            (306, CacheState::Unknown),
+        ] {
+            let sample = fixture(A, "5m", NOW + ahead);
+            let entry = parse(&sample, None, NOW).unwrap();
             assert_eq!(entry.state, expected);
+            record(&runtime, &sample, None, NOW).unwrap();
+            let views = recent(&runtime, None, NOW + 1);
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].state, expected);
         }
+        let _ = fs::remove_dir_all(runtime);
     }
 
     #[test]

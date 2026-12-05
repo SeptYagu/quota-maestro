@@ -261,7 +261,7 @@ describe('Claude Code sign-in', () => {
     const at = 1_800_000_000;
     const panel = await mountWith({ kind: 'expired', expiresAt: at }, 'authentication');
     expect(panel.getByText('Claude Code sign-in expired; run /login in a terminal. The last reading is retained')).toBeTruthy();
-    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in expired at ${new Date(at * 1000).toLocaleString()} and can no longer renew. Run claude in a terminal and type /login. Until then the overlay keeps the last stored reading.`);
+    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in expired at ${new Date(at * 1000).toLocaleString('en-US')} and can no longer renew. Run claude in a terminal and type /login. Until then the overlay keeps the last stored reading.`);
   });
 
   it('names a refused login without a date', async () => {
@@ -273,7 +273,7 @@ describe('Claude Code sign-in', () => {
     const at = 1_800_100_000;
     const panel = await mountWith({ kind: 'expiring', expiresAt: at }, null);
     expect(panel.getByText('Quota is up to date')).toBeTruthy();
-    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in stops renewing at ${new Date(at * 1000).toLocaleString()}. Run /login in a terminal before then to keep live readings.`);
+    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in stops renewing at ${new Date(at * 1000).toLocaleString('en-US')}. Run /login in a terminal before then to keep live readings.`);
   });
 
   it('keeps the setup message when no login is stored', async () => {

@@ -195,8 +195,13 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
                 });
             }
             Err(error) => {
+                // `prepare_update` already recorded `update_error` and emitted
+                // `update_install_failed` on download failure; only emit
+                // `update_check_failed` if no available update remains.
                 *state.update_error.lock().await = Some(error.clone());
-                let _ = app.emit("update_check_failed", &error);
+                if state.available_update.lock().await.is_none() {
+                    let _ = app.emit("update_check_failed", &error);
+                }
             }
         }
     }
@@ -231,6 +236,8 @@ async fn attempt_install_update(app: &AppHandle, state: &AppState) -> Result<(),
         *state.update_error.lock().await = Some(error.clone());
         if let Some(update) = state.available_update.lock().await.clone() {
             let _ = app.emit("update_install_failed", update);
+        } else {
+            let _ = app.emit("update_check_failed", error);
         }
         eprintln!("Update installation failed: {error}");
     }
@@ -253,6 +260,9 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
                 if pending.as_ref().is_some_and(|current| update_identity(current) == update_identity(&package.update)) {
                     *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
                 }
+            } else {
+                *state.pending_update.lock().await = None;
+                *state.available_update.lock().await = None;
             }
             return Err(error.message);
         }
@@ -281,9 +291,21 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
 
     verify_pending(state, &update).await?;
     let app = app.clone();
-    tokio::task::spawn_blocking(move || install_verified_bytes(&app, &update, &bytes, false))
+    match tokio::task::spawn_blocking(move || install_verified_bytes(&app, &update, &bytes, false))
         .await.map_err(|error| error.to_string())?
-        .map_err(|error| error.message)
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if !error.retryable {
+                *state.pending_update.lock().await = None;
+                if let Ok(mut prepared) = state.prepared_update.lock() {
+                    *prepared = None;
+                }
+                *state.available_update.lock().await = None;
+            }
+            Err(error.message)
+        }
+    }
 }
 
 async fn verify_pending(state: &AppState, update: &tauri_plugin_updater::Update) -> Result<(), String> {

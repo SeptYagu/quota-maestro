@@ -227,6 +227,7 @@ async fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> 
                         | crate::codex::reader::FailureKind::Permission
                         | crate::codex::reader::FailureKind::NotConnected
                         | crate::codex::reader::FailureKind::MissingExecutable
+                        | crate::codex::reader::FailureKind::IncompatibleExecutable
                 )
             });
         if blocked {

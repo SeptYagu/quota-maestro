@@ -1,5 +1,6 @@
 # Option A Stabilization & Cleanup Plan (`fix/option-a-stabilization`)
 
+**Status:** Reviewed and verified on `fix/option-a-stabilization` (2026-12-05); ready to rebase/merge onto `origin/main` (`v1.12.2`).
 **Branch:** `fix/option-a-stabilization` (branched from `main` at `ca83f11` / `v1.12.0`)  
 **Decision baseline:** [docs/data-root-decision.md](data-root-decision.md) (Option A — permanently retain `%LOCALAPPDATA%\CodexUsageOverlay`, Tauri `identifier = "com.codex.usage.overlay"`, and legacy MSI `UpgradeCode`).
 

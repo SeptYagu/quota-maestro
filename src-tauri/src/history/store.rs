@@ -2,7 +2,8 @@
 //! `history` folder, one JSON [`Record`] per line, months in UTC.
 //!
 //! Normal recording appends lines. Retention cleanup rewrites a boundary month
-//! with a recoverable backup; the in-memory query cache stays at 90 days.
+//! atomically via a temporary rewrite file (recovering legacy `.backup` files
+//! if present); the in-memory query cache stays at 90 days.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
