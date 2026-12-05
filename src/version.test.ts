@@ -32,7 +32,7 @@ function cargoLockVersion(relative: string): string | undefined {
 }
 
 describe('the app version', () => {
-  // The version is spelled out in six places. A release that updates only
+  // The version is spelled out in several places. A release that updates only
   // some of them ships an installer whose settings window and tray menu show
   // the previous version, so the agreement is a release gate, not a
   // convention.
@@ -48,6 +48,7 @@ describe('the app version', () => {
       'src-tauri/Cargo.toml': cargoPackageVersion('src-tauri/Cargo.toml'),
       'src-tauri/Cargo.lock': cargoLockVersion('src-tauri/Cargo.lock'),
       'src-tauri/tauri.conf.json': (readJson('src-tauri/tauri.conf.json').version as string),
+      'release-channel.json': readJson('release-channel.json').version as string,
       'src/version.ts': APP_VERSION,
     };
 

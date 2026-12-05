@@ -21,21 +21,22 @@
 
 ## 安装
 
-从[发布页](https://github.com/SeptYagu/quota-maestro/releases/latest)下载最新版本。每个版本提供 NSIS 安装程序（`-setup.exe`）、MSI 安装包和便携 ZIP：
+从 QuotaMaestro 的[发布页](https://github.com/SeptYagu/quota-maestro/releases/latest)下载 NSIS 安装程序（`-setup.exe`）、MSI 安装包或便携 ZIP：
 
 - `x64` 适用于常见的 Intel/AMD 电脑，`arm64` 适用于 Snapdragon 等 ARM 电脑。
-- 便携版解压后运行 `CodexUsageOverlay.exe`。
+- 全新 NSIS 默认安装到 `%LOCALAPPDATA%\Programs\QuotaMaestro`，MSI 默认安装到 `%ProgramFiles%\QuotaMaestro`。原地升级沿用已注册的路径。
+- 便携版解压后运行 `QuotaMaestro.exe`。原来的 `CodexUsageOverlay.exe` 是兼容入口。
 - `SHA256SUMS.txt` 包含全部安装包的校验值。
 
 需要 Windows 10 或 11、WebView2，以及至少一个已安装并登录的受支持来源。
 
 **更新**：有新版本时托盘菜单会提示，点击状态行即可安装。可在设置 → 通用中开启自动检查，以及在退出时自动安装更新；开启“更新时包含预览版”可同时收到预览版。每个副本只更新到同一架构的安装包；在 ARM 电脑上已安装 x64 版时，安装一次 ARM64 版即可改用原生版本，设置和历史都会保留。
 
-**便携版更新**会保留旧程序以便回滚，并在新版本成功启动后自动清理旧备份和暂存文件。
+**便携版更新**会保留旧程序以便回滚，并在新版本成功启动后自动清理旧备份和暂存文件。若检测到当前程序属于 MSI 安装，会阻止便携更新覆盖它。
 
 **设置与历史**会从常见的写入中断中恢复。应用会保留无法读取、已损坏或由更新版本创建的 `settings.json`，避免用默认设置覆盖。用量历史会跳过上次退出时未写完的记录。
 
-**兼容性**方面，QuotaMaestro 永久沿用 `%LOCALAPPDATA%\CodexUsageOverlay`，已有设置、历史和桥接继续使用同一目录。Windows 安装列表、便携可执行文件和钩子名称沿用兼容名称。
+**兼容性**方面，QuotaMaestro 永久沿用 `%LOCALAPPDATA%\CodexUsageOverlay` 数据目录以及原有钩子和桥接标识，已有设置、历史和连接继续使用同一目录。
 
 ## 使用浮窗
 

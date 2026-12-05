@@ -814,12 +814,39 @@ impl ConfigManager {
 
     /// A missing settings file is a fresh install; an existing but unreadable
     /// or invalid file must not be confused with one.
-    fn load_settings_checked(&self) -> Result<(OverlaySettings, bool), String> {
+    #[cfg(test)]
+    pub fn load_settings_checked(&self) -> Result<OverlaySettings, String> {
+        self.load_settings_document().map(|(settings, _, _)| settings)
+    }
+
+    /// Retain unknown top-level values when saving a settings document created
+    /// by a compatible newer version. Keep these values out of the serialized
+    /// settings returned to the UI.
+    fn load_settings_document(
+        &self,
+    ) -> Result<(OverlaySettings, Option<serde_json::Map<String, serde_json::Value>>, bool), String> {
         let path = self.settings_path();
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let content = fs::read(&path).map_err(|_| "Could not read the existing settings file")?;
-                let value: serde_json::Value = serde_json::from_slice(&content)
+        if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
+            return Err("The settings file is redirected".into());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                let info = file.metadata().map_err(|_| "Could not inspect the existing settings file")?;
+                if info.file_type().is_symlink() {
+                    return Err("The settings file is redirected".into());
+                }
+                if !info.is_file() {
+                    return Err("The settings path is not a regular file".into());
+                }
+                let value: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
                     .map_err(|_| "The existing settings file is not valid JSON")?;
                 let object = value.as_object().ok_or("The settings file is not a JSON object")?;
                 if let Some(version) = object.get("schemaVersion") {
@@ -829,21 +856,27 @@ impl ConfigManager {
                     }
                 }
                 let settings = OverlaySettings::from_json_migrated(&value)
-                    .map_err(|_| "The existing settings cannot be safely loaded")?;
-                let migrated = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
-                Ok((settings, value != migrated))
+                    .map_err(|_| "The existing settings cannot be safely loaded".to_string())?;
+                let mut document = object.clone();
+                let mut current = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
+                if let Some(current_obj) = current.as_object_mut() {
+                    preserve_provider_extensions(&document, current_obj);
+                    document.extend(current_obj.clone());
+                }
+                let needs_save = serde_json::Value::Object(document) != value;
+                Ok((settings, Some(object.clone()), needs_save))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = OverlaySettings::default();
                 settings.migrate();
-                Ok((settings, true))
+                Ok((settings, None, true))
             }
             Err(_) => Err("Could not inspect the existing settings file".into()),
         }
     }
 
     pub fn initialize_settings(&self) -> Result<OverlaySettings, String> {
-        let (settings, needs_save) = self.load_settings_checked()?;
+        let (settings, _, needs_save) = self.load_settings_document()?;
         if needs_save {
             if let Err(error) = self.save_settings_checked(&settings) {
                 eprintln!("Could not save initial settings: {error}");
@@ -854,7 +887,7 @@ impl ConfigManager {
 
     #[cfg(test)]
     pub fn load_settings(&self) -> OverlaySettings {
-        self.load_settings_checked().expect("test settings must be valid").0
+        self.load_settings_checked().expect("test settings must be valid")
     }
 
     pub fn save_settings_checked(&self, settings: &OverlaySettings) -> Result<(), String> {
@@ -863,8 +896,13 @@ impl ConfigManager {
             return Err("Settings were created by a newer application; refusing to overwrite them".into());
         }
         // Recheck before every save. This does not coordinate concurrent writers.
-        self.load_settings_checked()?;
-        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        let (_, existing, _) = self.load_settings_document()?;
+        let mut document = existing.unwrap_or_default();
+        let mut current = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        let current = current.as_object_mut().ok_or("Settings did not serialize as an object")?;
+        preserve_provider_extensions(&document, current);
+        document.extend(current.clone());
+        let json = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
         let tmp = self.runtime_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
             .map_err(|e| e.to_string())?;
@@ -950,11 +988,66 @@ impl ConfigManager {
     }
 }
 
+/// Preserve fields outside the known provider contract without recursively
+/// merging arbitrary maps or reviving values the user explicitly cleared.
+fn preserve_provider_extensions(
+    existing: &serde_json::Map<String, serde_json::Value>,
+    current: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(before) = existing.get("providerPreferences").and_then(serde_json::Value::as_object) else { return; };
+    let Some(after) = current.get_mut("providerPreferences").and_then(serde_json::Value::as_object_mut) else { return; };
+    for (provider, previous) in before {
+        if !Provider::ALL.iter().any(|known| known.key() == provider) {
+            after.insert(provider.clone(), previous.clone());
+            continue;
+        }
+        let Some(previous) = previous.as_object() else { continue; };
+        let Some(next) = after.get_mut(provider).and_then(serde_json::Value::as_object_mut) else { continue; };
+        for (name, value) in previous {
+            if !next.contains_key(name) { next.insert(name.clone(), value.clone()); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn saving_settings_preserves_unknown_values_without_exposing_them_to_ui() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-extension-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let mut original = serde_json::to_value(OverlaySettings::default()).unwrap();
+        original["antigravityCliPath"] = json!(r"C:\fixture\agy.exe");
+        original["futureExtension"] = json!({"nested": [1, null, {"value": "synthetic"}]});
+        original["providerPreferences"]["codex"]["futurePolicy"] = json!({"option": "synthetic"});
+        original["providerPreferences"]["futureProvider"] = json!({"futureOnly": ["synthetic"]});
+        original["providerPreferences"]["futureOpaque"] = json!("preserve without interpreting");
+        fs::write(manager.settings_path(), serde_json::to_vec(&original).unwrap()).unwrap();
+
+        let mut settings = manager.load_settings_checked().unwrap();
+        let visible = serde_json::to_value(&settings).unwrap();
+        assert!(visible.get("futureExtension").is_none());
+        assert!(visible["providerPreferences"]["codex"].get("futurePolicy").is_none());
+        assert!(visible["providerPreferences"]["futureProvider"].get("futureOnly").is_none());
+        settings.scale_percent = 150;
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        manager.save_settings_checked(&settings).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(manager.settings_path()).unwrap()).unwrap();
+        assert_eq!(saved["scalePercent"], 150);
+        assert_eq!(saved["antigravityCliPath"], original["antigravityCliPath"]);
+        assert_eq!(saved["futureExtension"], original["futureExtension"]);
+        assert_eq!(saved["providerPreferences"]["codex"]["monitorEnabled"], false);
+        assert_eq!(saved["providerPreferences"]["codex"]["futurePolicy"], original["providerPreferences"]["codex"]["futurePolicy"]);
+        assert_eq!(saved["providerPreferences"]["futureProvider"], original["providerPreferences"]["futureProvider"]);
+        assert_eq!(saved["providerPreferences"]["futureOpaque"], original["providerPreferences"]["futureOpaque"]);
+        assert_eq!(manager.load_settings_checked().unwrap().scale_percent, 150);
+
+        fs::remove_file(manager.settings_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[cfg(debug_assertions)]
     #[test]
     fn runtime_root_child_fixture() {
@@ -1275,31 +1368,42 @@ mod tests {
 /// Detects whether the current executable is running from an installed environment
 /// (e.g. NSIS or MSI installer) vs standalone portable executable.
 pub fn is_installed_environment() -> bool {
+    current_package_kind() != PackageKind::Portable
+}
+
+fn current_package_kind() -> PackageKind {
+    // Tauri marks the executable separately for each native bundle. Its
+    // unmarked build is also used to produce our portable archive.
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    match bundle_type() {
+        Some(BundleType::Nsis) => return PackageKind::Nsis,
+        Some(BundleType::Msi) => return PackageKind::Msi,
+        _ => {}
+    }
+
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(_) => return PackageKind::Portable,
     };
 
     let exe_dir = match exe.parent() {
         Some(d) => d,
-        None => return false,
+        None => return PackageKind::Portable,
     };
 
     // 1. NSIS installer creates uninstall.exe next to the main binary
     if exe_dir.join("uninstall.exe").exists() {
-        return true;
+        return PackageKind::Nsis;
     }
 
-    // 2. Installed in standard Windows program directory locations
+    // 2. Recognize both current and legacy MSI default program folders.
     let exe_lower = exe.to_string_lossy().to_lowercase();
-    if exe_lower.contains(r"\appdata\local\programs\codex-usage-overlay")
-        || exe_lower.contains(r"\program files\codex-usage-overlay")
-        || exe_lower.contains(r"\program files (x86)\codex-usage-overlay")
-    {
-        return true;
-    }
-
-    false
+    let standard_program_folder = ["quotamaestro", "codex-usage-overlay"].iter().any(|name| {
+        exe_lower.contains(&format!(r"\program files\{name}\"))
+            || exe_lower.contains(&format!(r"\program files (x86)\{name}\"))
+            || exe_lower.contains(&format!(r"\appdata\local\programs\{name}\"))
+    });
+    if standard_program_folder { PackageKind::Msi } else { PackageKind::Portable }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1324,18 +1428,7 @@ pub fn updater_target_for(arch: &str, package: PackageKind) -> &'static str {
 }
 
 pub fn updater_target() -> &'static str {
-    let package = if !is_installed_environment() {
-        PackageKind::Portable
-    } else if std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("uninstall.exe")))
-        .is_some_and(|uninstaller| uninstaller.exists())
-    {
-        PackageKind::Nsis
-    } else {
-        PackageKind::Msi
-    };
-    updater_target_for(std::env::consts::ARCH, package)
+    updater_target_for(std::env::consts::ARCH, current_package_kind())
 }
 
 #[cfg(test)]
@@ -1465,7 +1558,7 @@ mod independent_preferences_tests {
             assert!(!manager.settings_path().with_extension("json.tmp").exists());
         }
         fs::write(manager.settings_path(), r#"{"schemaVersion":2,"scalePercent":150}"#).unwrap();
-        let (old, needs_save) = manager.load_settings_checked().unwrap();
+        let (old, _, needs_save) = manager.load_settings_document().unwrap();
         assert!(needs_save);
         assert_eq!(old.scale_percent, 150);
         manager.save_settings_checked(&old).unwrap();
@@ -1489,7 +1582,7 @@ mod independent_preferences_tests {
         let bytes = serde_json::to_vec(&initial).unwrap();
         fs::write(&path, &bytes).unwrap();
         fs::write(&pending, b"interrupted save").unwrap();
-        assert!(!manager.load_settings_checked().unwrap().1);
+        assert!(!manager.load_settings_document().unwrap().2);
         manager.initialize_settings().unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
         manager.save_settings_checked(&initial).unwrap();
@@ -1514,6 +1607,34 @@ mod independent_preferences_tests {
         drop(lock);
         manager.save_settings_checked(&settings).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redirected_settings_are_neither_loaded_nor_replaced() {
+        let dir = std::env::temp_dir().join(format!("quota-settings-link-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let source = dir.join("external.json");
+        let content = br#"{"scalePercent":150}"#;
+        fs::write(&source, content).unwrap();
+        let settings = manager.settings_path();
+        match std::os::windows::fs::symlink_file(&source, &settings) {
+            Ok(()) => {
+                assert!(manager.load_settings_checked().is_err());
+                assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+                assert_eq!(fs::read(&source).unwrap(), content);
+                fs::remove_file(&source).unwrap();
+                assert!(manager.load_settings_checked().is_err());
+                assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+                assert_eq!(fs::read_link(&settings).unwrap(), source);
+                fs::remove_file(&settings).unwrap();
+            }
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                fs::remove_file(source).unwrap();
+            }
+            Err(error) => panic!("could not create settings fixture: {error}"),
+        }
+        fs::remove_dir(dir).unwrap();
     }
 }
 

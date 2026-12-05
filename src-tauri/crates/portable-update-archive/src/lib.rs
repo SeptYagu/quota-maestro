@@ -12,7 +12,7 @@ use std::{
 
 pub const PORTABLE_APP: &str = "CodexUsageOverlay.exe";
 pub const PORTABLE_HELPER: &str = "CodexUsageUpdater.exe";
-const NEW_APP: &str = "QuotaMaestro.exe";
+pub const NEW_APP: &str = "QuotaMaestro.exe";
 const MAX_APP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
 pub const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];

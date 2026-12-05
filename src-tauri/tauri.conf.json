@@ -1,13 +1,15 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "codex-usage-overlay",
-  "version": "1.12.0",
+  "productName": "QuotaMaestro",
+  "mainBinaryName": "QuotaMaestro",
+  "version": "1.12.2",
   "identifier": "com.codex.usage.overlay",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeBuildCommand": "npm run build",
+    "beforeBundleCommand": "pwsh -NoProfile -File scripts/Prepare-WindowsInstallers.ps1"
   },
   "app": {
     "windows": [
@@ -50,6 +52,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "codex",
     "targets": "all",
     "createUpdaterArtifacts": true,
     "icon": [
@@ -61,10 +64,12 @@
     ],
     "windows": {
       "wix": {
-        "version": "1.12.0",
+        "version": "1.12.2",
+        "template": "target/windows-installers/main.wxs",
         "upgradeCode": "11409595-8169-536d-b99d-59b7831a5755"
       },
       "nsis": {
+        "template": "target/windows-installers/installer.nsi",
         "installerIcon": "icons/icon.ico"
       }
     }

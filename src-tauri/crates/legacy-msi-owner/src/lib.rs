@@ -111,10 +111,9 @@ fn reject_known_msi(owner: Ownership) -> Result<(), PortableUpdateRisk> {
 
 #[cfg(any(windows, test))]
 fn legacy_file_name(name: &str) -> bool {
-    name.rsplit('|')
-        .next()
-        .unwrap_or("")
-        .eq_ignore_ascii_case("codex-usage-overlay.exe")
+    let name = name.rsplit('|').next().unwrap_or("");
+    name.eq_ignore_ascii_case("codex-usage-overlay.exe")
+        || name.eq_ignore_ascii_case("QuotaMaestro.exe")
 }
 
 #[cfg(any(windows, test))]

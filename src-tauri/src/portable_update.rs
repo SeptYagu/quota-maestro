@@ -102,7 +102,14 @@ pub(crate) fn acquire_update_lock(_current: &Path) -> io::Result<fs::File> {
 
 fn is_backup(name: &str, executable: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    std::iter::once(executable).chain(BRIDGES).any(|exe| {
+    let standard = executable.eq_ignore_ascii_case(portable_update_archive::PORTABLE_APP)
+        || executable.eq_ignore_ascii_case(portable_update_archive::NEW_APP);
+    let extra: &[&str] = if standard {
+        &[portable_update_archive::PORTABLE_APP, portable_update_archive::NEW_APP]
+    } else {
+        &[]
+    };
+    std::iter::once(executable).chain(extra.iter().copied()).chain(BRIDGES).any(|exe| {
         name.strip_prefix(&exe.to_ascii_lowercase()).is_some_and(|suffix| {
             suffix == ".previous" || suffix.strip_prefix(".previous-")
                 .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))

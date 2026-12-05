@@ -21,21 +21,22 @@ A small always-on-top Windows overlay that shows how much of your AI coding quot
 
 ## Install
 
-Download the latest release from the [releases page](https://github.com/SeptYagu/quota-maestro/releases/latest). Each version comes as an NSIS installer (`-setup.exe`), an MSI installer, or a portable ZIP:
+Get the NSIS installer (`-setup.exe`), MSI installer, or portable ZIP from the [QuotaMaestro releases page](https://github.com/SeptYagu/quota-maestro/releases/latest):
 
 - `x64` is for most Intel and AMD PCs; `arm64` is for ARM PCs such as Snapdragon laptops.
-- For the portable ZIP, extract it and run `CodexUsageOverlay.exe`.
+- New NSIS installs default to `%LOCALAPPDATA%\Programs\QuotaMaestro`; MSI installs default to `%ProgramFiles%\QuotaMaestro`. In-place upgrades use the registered location.
+- For the portable ZIP, extract it and run `QuotaMaestro.exe`. Existing links to `CodexUsageOverlay.exe` can use the compatibility entry.
 - `SHA256SUMS.txt` lists checksums for every package.
 
 You need Windows 10 or 11 with WebView2, plus at least one supported provider installed and signed in.
 
 **Updates.** The tray menu shows when a new version is available; click the status line to install it. In Settings → General you can let the app check automatically and install updates when you exit. Turn on **Include preview releases** to also get preview builds. Each copy only updates to packages of its own architecture. To move an x64 install to the native ARM64 build, install the ARM64 package once; your settings and history are kept.
 
-**Portable updates** retain the previous program for recovery and automatically clean up old backups and staging files after a healthy startup.
+**Portable updates** retain the previous program for recovery and automatically clean up old backups and staging files after a healthy startup. If an MSI installation is detected, portable updates refuse to overwrite it.
 
 **Settings and history** recover from interrupted writes. QuotaMaestro preserves an unreadable, damaged, or newer-schema `settings.json` to protect existing settings. Usage history skips incomplete records left by an interrupted write.
 
-**Compatibility.** QuotaMaestro permanently uses `%LOCALAPPDATA%\CodexUsageOverlay` for settings, usage history, and bridge data. The Windows installed-apps entry, portable executable, and hook names also keep their compatibility names.
+**Compatibility.** QuotaMaestro permanently uses `%LOCALAPPDATA%\CodexUsageOverlay` for settings, usage history, and bridge data, and keeps existing hook/bridge identifiers so upgrades carry forward seamlessly.
 
 ## Using the overlay
 

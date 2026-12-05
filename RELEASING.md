@@ -8,9 +8,9 @@ GitHub Actions 从标签对应的源码生成发布附件。先确认源码提�
 
 Each release has its own app version, because `latest.json` carries it and the updater installs only a higher one: `1.5.0-preview.1` < `1.5.0-preview.2` < `1.5.0`. A preview that reused the stable version would never be offered to the previous preview, nor the stable release to it.
 
-1. Update the app version in `package.json`, `package-lock.json` (the root version and the root package entry), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, and `src/version.ts`. The last one is the frontend constant behind the settings-window badge and the tray menu, so a release that skips it ships an installer that shows the previous version. `src/version.test.ts` fails when the locations drift apart. The two frontend tests that assert the rendered version (`SettingsView.test.tsx`, `TrayMenuView.test.tsx`) read that constant instead of a hardcoded string, so they need no manual update — keep it that way, a hardcoded version there is a seventh place that silently drifts. Windows Installer accepts only numeric versions, so a preview also sets `bundle.windows.wix.version` in `tauri.conf.json` to `X.Y.Z.N` (`1.6.0-preview.1` → `1.6.0.1`); a stable release removes it or sets `X.Y.Z`. The version test checks this too.
+1. Update the app version in `package.json`, `package-lock.json` (the root version and the root package entry), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `release-channel.json`, and `src/version.ts`. The last one is the frontend constant behind the settings-window badge and the tray menu, so a release that skips it ships an installer that shows the previous version. `src/version.test.ts` fails when the locations drift apart. The two frontend tests that assert the rendered version (`SettingsView.test.tsx`, `TrayMenuView.test.tsx`) read that constant instead of a hardcoded string, so they need no manual update. Windows Installer accepts only numeric versions, so a preview also sets `bundle.windows.wix.version` in `tauri.conf.json` to `X.Y.Z.N` (`1.6.0-preview.1` → `1.6.0.1`); a stable release removes it or sets `X.Y.Z`. The version test checks this too.
 2. Commit and push the source branch (`main`), then confirm that its Windows CI run passed `npm test`, `npm run build`, and `cargo test --manifest-path src-tauri/Cargo.toml --locked`. Do not tag a failed or incomplete CI commit.
-3. Complete Windows smoke checks when the environment permits; record any remaining native or installed-package limitations in the release notes before tagging.
+3. Record pending native installation, upgrade and recovery checks in the release notes before tagging. For v1.12.1 and subsequent migration work, the six native package checks follow publication. Source CI, signed assets and independent data-safety checks remain release gates.
 4. Create a draft GitHub Release for the intended tag and source commit before running the tag workflow. The workflow requires a draft and a successful main-branch CI run for the exact tagged commit, pins both build jobs to that commit, and never publishes the draft. If the tag event runs before the draft exists, create the draft and rerun the failed workflow. Then tag the exact CI-verified commit with `v` plus the app version. Packaging fails when they differ:
 
 ```powershell
@@ -23,17 +23,17 @@ git push origin v1.6.0-preview.1
 
 When creating the draft, set its release body from `docs/releases/<tag>.md` when available, or generate appropriate release notes. Include preview limitations and migration changes before publishing.
 
-Before uploading assets, the publish job verifies all six updater packages against the public key in `tauri.conf.json`. Each package must match its manifest signature and sidecar, and its authenticated version must match the manifest and app version.
+Before uploading assets, the publish job verifies all six updater packages against the public key in `tauri.conf.json`. Each package must match its manifest signature and sidecar, its authenticated version must match the manifest and app version, and every manifest URL must exactly match the publishing repository, tag and expected asset name. The verifier takes the repository and tag as explicit arguments; this check does not establish cross-repository serialization or prove that the public entry points select the intended release.
 
 The earlier repository migration published bridge `v1.11.2` (`SeptYagu/codex-usage-overlay`) and destination `v1.11.3` (`SeptYagu/quota-maestro`); the [migration acceptance matrix](docs/migration-acceptance.md) preserves the historical verification record, and [data-root-decision.md](docs/data-root-decision.md) records the decision to permanently retain `%LOCALAPPDATA%\CodexUsageOverlay` and legacy compatibility identifiers.
 
 `Build-TauriRelease.ps1` and `Merge-TauriRelease.ps1` use the publishing repository for asset URLs. GitHub Actions passes its own repository explicitly. For a local bridge packaging check, pass `-ReleaseRepository SeptYagu/codex-usage-overlay` to both scripts. The run-time stable and preview endpoints for the bridge are set to `SeptYagu/quota-maestro`.
 
-Expected assets for `v1.6.0-preview.1`:
+Expected assets for `v1.12.2`:
 
-- `codex-usage-overlay_1.6.0-preview.1_x64-setup.exe` and its `.sig`
-- `codex-usage-overlay_1.6.0-preview.1_x64_en-US.msi` and its `.sig`
-- `CodexUsageOverlay-v1.6.0-preview.1-Windows-x64.zip` and its `.sig`
+- `QuotaMaestro_1.12.2_x64-setup.exe` and its `.sig`
+- `QuotaMaestro_1.12.2_x64_en-US.msi` and its `.sig`
+- `QuotaMaestro-v1.12.2-Windows-x64.zip` and its `.sig`
 - the same three packages and signatures with `arm64` in place of `x64`
 - `dsh-codex-usage-overlay-bridge-<version>.tgz`
 - `SHA256SUMS.txt`
@@ -45,11 +45,15 @@ Local packaging check:
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin claude-usage-bridge --bin antigravity-usage-bridge
 npm run tauri -- build --ci --bundles nsis,msi
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin codex-usage-updater
-.\scripts\Build-TauriRelease.ps1 -Tag v1.6.0-preview.1
+.\scripts\Build-TauriRelease.ps1 -Tag v1.12.2
 ```
 
-The NSIS and MSI bundlers install every Cargo binary that exists at bundle time, including `claude-usage-bridge.exe` and `antigravity-usage-bridge.exe`, so build both bridges before `tauri build`. Do not also list them as bundle resources: the MSI would install the same file from two components and fail WiX validation (ICE30). The portable ZIP contains `CodexUsageOverlay.exe`, `CodexUsageUpdater.exe`, `claude-usage-bridge.exe`, `antigravity-usage-bridge.exe`, and the Chinese/English README files. It does not include a PowerShell launcher.
+Build both bridges before `tauri build`. The MSI and NSIS bundlers include existing Cargo binaries (do not also list them as bundle resources, or MSI fails WiX ICE30). The before-bundle hook prepares templates from the pinned Tauri CLI release and verifies their hashes. The portable ZIP provides `QuotaMaestro.exe`, the identical legacy `CodexUsageOverlay.exe` entry, `CodexUsageUpdater.exe`, `claude-usage-bridge.exe`, `antigravity-usage-bridge.exe`, and the two README files. It does not include a PowerShell launcher.
 
 Preview releases are published as GitHub prereleases with `latest.json`. Installed copies only see them when "Include preview releases" is on, because the stable endpoint (`releases/latest`) never names a prerelease.
 
 A draft check and an upload are separate GitHub operations; do not publish or edit the draft concurrently with a workflow.
+
+The build reads `release-channel.json` from the checked-out source and uses its repository for both stable and preview discovery. The version must match Cargo, `legacy` must use `SeptYagu/quota-maestro`, and `migration` requires a distinct repository. Both architecture jobs build the verified source commit. The publication workflow accepts only `legacy`.
+
+Run `./scripts/Test-LegacyDiscovery.ps1 -ExpectedVersion <stable-version>` to verify both discovery repositories (`v1.11.2` in `SeptYagu/codex-usage-overlay` and the specified version in `SeptYagu/quota-maestro`), checking all six manifest asset URLs and published preview selection rules.

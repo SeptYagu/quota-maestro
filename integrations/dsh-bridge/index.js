@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { prepareDirectory, publishDiscovery, removeOwnedDiscovery, restrictPath } from './file-security.js';
+import { assertSafeDirectory, prepareDirectory, publishDiscovery, removeOwnedDiscovery, restrictPath } from './file-security.js';
 
 export const name = 'codex-usage-overlay-bridge';
 export const inject = ['connection'];

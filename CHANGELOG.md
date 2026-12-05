@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Honor Claude's config directory, tolerate prompt cache and weekly reset timestamp jitter, and keep provider connection and resume status current.
 - Require an exact GitHub release tag and use ordinal asset keys when merging release manifests.
 
+## [1.12.2] - 2026-12-04
+
+- Name Windows downloads, installed app, Start menu entry and main executable QuotaMaestro.
+- Fresh NSIS and MSI installations use a QuotaMaestro program directory. In-place updates use the registered location and retain compatible entry points.
+
+## [1.12.1] - 2026-12-03
+
+- Keep legacy Windows installer and data identities. Recheck MSI ownership before portable replacement and preserve staged bridge files if replacement fails.
+- Invalidate prepared updates when switching update channels, and preserve settings or discovery records when their paths are redirected.
+- Identify Codex quota-pause and continuation prompts as messages delegated by the user.
+
 ## [1.12.0] - 2026-12-01
 
 ### Added

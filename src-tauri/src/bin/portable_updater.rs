@@ -17,11 +17,12 @@ use std::{
 #[path = "../portable_update.rs"]
 mod portable_update;
 use portable_update::{
-    acquire_update_lock, cleanup_while_locked, is_staging_name, BRIDGES,
+    acquire_update_lock, cleanup_while_locked, is_staging_name,
     STARTUP_READY_FILE, STARTUP_STAGE_ENV,
 };
 #[cfg(test)]
 use portable_update::{UPDATE_LOCK_MARKER, UPDATE_LOCK_NAME};
+use portable_update_archive::{executable_digest, BRIDGES, NEW_APP, PORTABLE_APP};
 
 struct StagedUpdate<'a> {
     directory: &'a Path,
@@ -42,8 +43,7 @@ impl<'a> StagedUpdate<'a> {
             .file_name()
             .and_then(|name| name.to_str());
         if directory.parent() != Some(install_directory)
-            || staged_app.file_name().and_then(|name| name.to_str())
-                != Some("CodexUsageOverlay.exe")
+            || staged_app.file_name().and_then(|name| name.to_str()) != Some(PORTABLE_APP)
             || !id.is_some_and(is_staging_name)
         {
             return Err(invalid());
@@ -101,6 +101,60 @@ fn move_with_retry(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     move_without_replace(from, to)
+}
+
+fn publish_executable_copy(
+    source: &Path,
+    target: &Path,
+    replace: bool,
+) -> io::Result<()> {
+    let mut source = fs::File::open(source)?;
+    let temporary = target.with_extension(format!("exe.update-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = copied.and_then(|()| {
+        if replace {
+            agent_bridge::rename_with_retry(&temporary, target)
+        } else {
+            move_with_retry(&temporary, target)
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Keep the old standard entry usable and start the branded entry on future
+/// updates. A different executable at either name belongs to the user.
+fn sync_portable_names(current: &Path, backup: Option<&Path>) -> io::Result<PathBuf> {
+    let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let from_legacy = name.eq_ignore_ascii_case(PORTABLE_APP);
+    let alternate = if from_legacy {
+        current.with_file_name(NEW_APP)
+    } else if name.eq_ignore_ascii_case(NEW_APP) {
+        current.with_file_name(PORTABLE_APP)
+    } else {
+        return Ok(current.to_path_buf());
+    };
+    let replace = match fs::symlink_metadata(&alternate) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Ok(current.to_path_buf());
+            }
+            let Some(backup) = backup else { return Ok(current.to_path_buf()); };
+            if executable_digest(&alternate)? != executable_digest(backup)? {
+                return Ok(current.to_path_buf());
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current.to_path_buf()),
+        Err(error) => return Err(error),
+    };
+    publish_executable_copy(current, &alternate, replace)?;
+    Ok(if from_legacy { alternate } else { current.to_path_buf() })
 }
 
 #[cfg(windows)]
@@ -226,6 +280,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let restart_args: Vec<_> = args.collect();
     wait_for_process(pid, &current)?;
+    // Published clients can launch this helper after selecting a ZIP using
+    // older package detection. Recheck ownership before touching the install.
+    legacy_msi_owner::reject_detected_msi_for_portable_update(&current)?;
     install_update_checked(
         &current,
         &staged,
@@ -285,8 +342,9 @@ fn install_update_checked(
             installed_bridges.push(installed);
         }
 
+        let launch = sync_portable_names(current, installed_app.backup.as_deref())?;
         let Some(restart_args) = restart_args else { return Ok(false); };
-        let mut command = Command::new(current);
+        let mut command = Command::new(&launch);
         command.args(restart_args).env_remove(STARTUP_STAGE_ENV);
         let ready = staging.map(|staging| staging.directory.join(STARTUP_READY_FILE));
         if let Some(name) = staging.and_then(|staging| staging.directory.file_name()) {
@@ -327,7 +385,7 @@ fn install_update_checked(
             return Err(Box::new(io::Error::other(format!("{error}; {}", rollback_errors.join("; ")))));
         }
     };
-    if let Err(error) = env::current_exe().and_then(|helper| fs::copy(helper, helper_target)) {
+    if let Err(error) = env::current_exe().and_then(|helper| publish_executable_copy(&helper, helper_target, true)) {
         eprintln!("Could not refresh the portable helper: {error}");
     }
     if healthy {
@@ -348,12 +406,22 @@ fn main() {
                 core::{w, PCWSTR},
                 Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
             };
-            let message: Vec<_> = format!(
-                "The portable update could not be completed.\n\n{error}\n\nThe update files were retained in the application folder."
-            ).encode_utf16().chain(Some(0)).collect();
+            let formatted: Vec<u16>;
+            let message = match error.downcast_ref::<legacy_msi_owner::PortableUpdateRisk>() {
+                Some(legacy_msi_owner::PortableUpdateRisk::DetectedMsi) =>
+                    w!("This program belongs to an MSI installation. The portable update was stopped.\n\n此程序属于 MSI 安装，已停止便携更新。"),
+                Some(_) =>
+                    w!("MSI ownership could not be checked. The portable update was stopped.\n\n无法核对 MSI 安装归属，已停止便携更新。"),
+                None => {
+                    formatted = format!(
+                        "The portable update could not be completed.\n\n{error}\n\nThe update files were retained in the application folder."
+                    ).encode_utf16().chain(Some(0)).collect();
+                    PCWSTR(formatted.as_ptr())
+                }
+            };
             let _ = MessageBoxW(
                 None,
-                PCWSTR(message.as_ptr()),
+                message,
                 w!("QuotaMaestro update"),
                 MB_OK | MB_ICONERROR,
             );
@@ -435,6 +503,58 @@ mod tests {
         assert!(helper.is_file());
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
         assert!(staged.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn busy_bridge_rolls_back_program_and_keeps_staged_bridges() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (fixture, current, staged) = Fixture::new();
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let old_bridge = fixture.0.join(BRIDGES[0]);
+        let _in_use = fs::OpenOptions::new().read(true).share_mode(1).open(&old_bridge).unwrap();
+        let helper = fixture.0.join("CodexUsageUpdater.exe");
+        let error = install_update(&current, &staged, &helper, None, Some(&staging)).unwrap_err();
+
+        assert!(error.to_string().contains(BRIDGES[0]));
+        assert_eq!(fs::read(&old_bridge).unwrap(), b"old bridge");
+        assert_eq!(fs::read(staging.directory.join(BRIDGES[0])).unwrap(), b"new bridge");
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+    }
+
+    #[test]
+    fn failed_helper_copy_keeps_the_previous_helper() {
+        let (fixture, _, _) = Fixture::new();
+        let target = fixture.0.join("CodexUsageUpdater.exe");
+        fs::write(&target, b"old helper").unwrap();
+        assert!(publish_executable_copy(&fixture.0.join("missing.exe"), &target, true).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old helper");
+    }
+
+    #[test]
+    fn standard_portable_upgrade_publishes_the_new_name_and_keeps_the_old_entry_current() {
+        let (fixture, current, staged) = Fixture::new();
+        let legacy = fixture.0.join(PORTABLE_APP);
+        let branded = fixture.0.join(NEW_APP);
+        let helper = fixture.0.join("helper.exe");
+        fs::rename(&current, &legacy).unwrap();
+        fs::write(&staged, b"renamed build").unwrap();
+        install_update(&legacy, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"renamed build");
+        assert_eq!(fs::read(&branded).unwrap(), b"renamed build");
+
+        fs::write(&staged, b"next build").unwrap();
+        install_update(&branded, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"next build");
+        assert_eq!(fs::read(&branded).unwrap(), b"next build");
+
+        fs::write(&legacy, b"other executable").unwrap();
+        fs::write(&staged, b"newer build").unwrap();
+        install_update(&branded, &staged, &helper, None, None).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"other executable");
+        assert_eq!(fs::read(&branded).unwrap(), b"newer build");
     }
 
     #[test]

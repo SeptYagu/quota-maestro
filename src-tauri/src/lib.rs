@@ -159,10 +159,11 @@ pub fn run() {
                 Ok(())
             })
             .build())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
-        ))
+        .plugin(tauri_plugin_autostart::Builder::new()
+            // Keep one Windows startup entry across the product rename.
+            .app_name("codex-usage-overlay")
+            .args(["--minimized"])
+            .build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())

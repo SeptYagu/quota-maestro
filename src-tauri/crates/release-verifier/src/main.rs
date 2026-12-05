@@ -8,6 +8,8 @@ use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{de::DeserializeOwned, Deserialize};
 
+mod legacy_discovery;
+
 #[derive(Deserialize)]
 struct AppConfig {
     version: String,
@@ -24,13 +26,13 @@ struct UpdaterConfig {
     pubkey: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Manifest {
     version: String,
     platforms: BTreeMap<String, Platform>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Platform {
     url: String,
     signature: String,
@@ -67,50 +69,42 @@ fn verify_package(
     Ok(())
 }
 
-fn verify_release(app_config: &Path, assets: &Path) -> Result<()> {
+fn verify_release(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
     let config: AppConfig = read_json(app_config)?;
+    verify_release_assets(&config, &config.version, assets, repository, tag)
+}
+
+fn verify_release_assets(
+    config: &AppConfig,
+    expected_version: &str,
+    assets: &Path,
+    repository: &str,
+    tag: &str,
+) -> Result<()> {
     let manifest: Manifest = read_json(&assets.join("latest.json"))?;
     ensure!(
-        manifest.version == config.version,
-        "Manifest version {} does not match app version {}",
+        manifest.version == expected_version,
+        "Manifest version {} does not match expected version {}",
         manifest.version,
-        config.version
+        expected_version
     );
     let version = Version::parse(&manifest.version)?;
+    ensure!(
+        tag == format!("v{version}"),
+        "Release tag does not match the verified manifest version"
+    );
+    validate_repository(repository)?;
+    validate_manifest_urls(&manifest, &version, repository, tag)?;
     let key = PublicKey::decode(&decode(&config.plugins.updater.pubkey)?)
         .context("Invalid app updater public key")?;
-    ensure!(
-        manifest.platforms.len() == 6,
-        "Expected six updater platforms"
-    );
 
     for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
-        for (kind, name) in [
-            (
-                "nsis",
-                format!("codex-usage-overlay_{version}_{asset_arch}-setup.exe"),
-            ),
-            (
-                "msi",
-                format!("codex-usage-overlay_{version}_{asset_arch}_en-US.msi"),
-            ),
-            (
-                "portable",
-                format!("CodexUsageOverlay-v{version}-Windows-{asset_arch}.zip"),
-            ),
-        ] {
+        for (kind, name) in platform_asset_names(&version, asset_arch) {
             let platform = format!("windows-{platform_arch}-{kind}");
             let entry = manifest
                 .platforms
                 .get(&platform)
                 .with_context(|| format!("Missing updater platform {platform}"))?;
-            ensure!(
-                entry
-                    .url
-                    .rsplit_once('/')
-                    .is_some_and(|(_, file)| file == name),
-                "Expected {name} in the update URL for {platform}"
-            );
             let signature = fs::read_to_string(assets.join(format!("{name}.sig")))
                 .with_context(|| format!("Could not read {name}.sig"))?;
             ensure!(
@@ -124,6 +118,91 @@ fn verify_release(app_config: &Path, assets: &Path) -> Result<()> {
             println!("Verified {platform}: {name}");
         }
     }
+    Ok(())
+}
+
+fn platform_asset_names(version: &Version, arch: &str) -> [(&'static str, String); 3] {
+    let (installer, portable) = if (version.major, version.minor, version.patch) >= (1, 12, 2) {
+        ("QuotaMaestro", "QuotaMaestro")
+    } else {
+        ("codex-usage-overlay", "CodexUsageOverlay")
+    };
+    [
+        ("nsis", format!("{installer}_{version}_{arch}-setup.exe")),
+        ("msi", format!("{installer}_{version}_{arch}_en-US.msi")),
+        ("portable", format!("{portable}-v{version}-Windows-{arch}.zip")),
+    ]
+}
+
+fn verify_successor(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
+    let config: AppConfig = read_json(app_config)?;
+    let migration = Version::parse(&config.version)?;
+    let successor = Version::parse(tag.strip_prefix('v').context("Invalid successor tag")?)?;
+    ensure!(
+        migration.pre.is_empty()
+            && migration.build.is_empty()
+            && successor.pre.is_empty()
+            && successor.build.is_empty()
+            && successor > migration,
+        "The successor must be a higher stable version than the migration app"
+    );
+    // Check the successor with the key embedded in the migration app.
+    verify_release_assets(&config, &successor.to_string(), assets, repository, tag)
+}
+
+fn validate_manifest_urls(
+    manifest: &Manifest,
+    version: &Version,
+    repository: &str,
+    tag: &str,
+) -> Result<()> {
+    validate_repository(repository)?;
+    ensure!(
+        tag == format!("v{version}") && manifest.version == version.to_string(),
+        "Release tag or manifest version mismatch"
+    );
+    ensure!(
+        manifest.platforms.len() == 6,
+        "Expected six updater platforms"
+    );
+    for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
+        for (kind, name) in platform_asset_names(version, asset_arch) {
+            let platform = format!("windows-{platform_arch}-{kind}");
+            let entry = manifest
+                .platforms
+                .get(&platform)
+                .with_context(|| format!("Missing updater platform {platform}"))?;
+            let expected_url =
+                format!("https://github.com/{repository}/releases/download/{tag}/{name}");
+            ensure!(
+                entry.url == expected_url,
+                "Unexpected update URL for {platform}"
+            );
+            ensure!(
+                !entry.signature.trim().is_empty(),
+                "Missing signature for {platform}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_repository(repository: &str) -> Result<()> {
+    let mut parts = repository.split('/');
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    ensure!(
+        parts.next().is_some_and(valid_part)
+            && parts.next().is_some_and(valid_part)
+            && parts.next().is_none(),
+        "Invalid release repository"
+    );
     Ok(())
 }
 
@@ -145,12 +224,26 @@ fn verify_sample(app_config: &Path, package: &Path, signature: &Path, version: &
 fn main() -> Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match arguments.as_slice() {
-        [app_config, assets] => verify_release(Path::new(app_config), Path::new(assets)),
+        [app_config, assets, repository, tag] => verify_release(
+            Path::new(app_config), Path::new(assets),
+            repository.to_str().context("Release repository is not UTF-8")?,
+            tag.to_str().context("Release tag is not UTF-8")?,
+        ),
         [flag, app_config, package, signature, version] if flag == "--sample" => {
             let version = version.to_str().context("Historical version is not UTF-8")?;
             verify_sample(Path::new(app_config), Path::new(package), Path::new(signature), version)
         }
-        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> | --sample <tauri.conf.json> <package> <signature> <version>"),
+        [flag, version, repository] if flag == "--check-legacy-discovery" => {
+            let version = version.to_str().context("Expected version is not UTF-8")?;
+            let repository = repository.to_str().context("Release repository is not UTF-8")?;
+            legacy_discovery::check_stdin(version, repository)
+        }
+        [flag, app_config, assets, repository, tag] if flag == "--check-successor" => verify_successor(
+            Path::new(app_config), Path::new(assets),
+            repository.to_str().context("Successor repository is not UTF-8")?,
+            tag.to_str().context("Successor tag is not UTF-8")?,
+        ),
+        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> <repository> (JSON on stdin) | --check-successor <migration tauri.conf.json> <successor assets> <repository> <tag>"),
     }
 }
 
@@ -178,6 +271,18 @@ mod tests {
         "50eHQKcndRTGw2RUZ3RjBrZDd1MGd6ODdROUw5T254K25TbGJhTER0aW5waUVvWTJKTkdOVGxSd01yaytJc25HdkhT",
         "cGEwVVgrT09hNWJFV3A2Wm1hZEJGQ1E9PQo=",
     );
+
+    #[test]
+    fn package_names_match_historical_and_branded_tags() {
+        let old = Version::parse("1.12.1").unwrap();
+        let new = Version::parse("1.12.2").unwrap();
+        assert_eq!(platform_asset_names(&old, "x64")[0].1, "codex-usage-overlay_1.12.1_x64-setup.exe");
+        assert_eq!(platform_asset_names(&new, "arm64").map(|(_, name)| name), [
+            "QuotaMaestro_1.12.2_arm64-setup.exe",
+            "QuotaMaestro_1.12.2_arm64_en-US.msi",
+            "QuotaMaestro-v1.12.2-Windows-arm64.zip",
+        ]);
+    }
 
     #[test]
     fn authentic_preview_cannot_be_advertised_as_stable() {
@@ -222,6 +327,91 @@ mod tests {
         let version = Version::parse("1.2.3").unwrap();
         let error = verify_package(&key, CONTENT, UNVERSIONED_SIGNATURE, &version).unwrap_err();
         assert_eq!(error.to_string(), "Signature has no signed app version");
+    }
+
+    #[test]
+    fn signed_release_must_bind_every_platform_to_the_expected_repository_and_tag() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("qm-release-origin-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("config.json");
+        let manifest = root.join("latest.json");
+        let version = "1.2.3-preview.1";
+        let repository = "SeptYagu/quota-maestro";
+        let tag = "v1.2.3-preview.1";
+        fs::write(
+            &config,
+            serde_json::json!({
+                "version": version, "plugins": { "updater": { "pubkey": KEY } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut platforms = serde_json::Map::new();
+        let mut names = Vec::new();
+        for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
+            for (kind, name) in [
+                (
+                    "nsis",
+                    format!("codex-usage-overlay_{version}_{asset_arch}-setup.exe"),
+                ),
+                (
+                    "msi",
+                    format!("codex-usage-overlay_{version}_{asset_arch}_en-US.msi"),
+                ),
+                (
+                    "portable",
+                    format!("CodexUsageOverlay-v{version}-Windows-{asset_arch}.zip"),
+                ),
+            ] {
+                fs::write(root.join(&name), CONTENT).unwrap();
+                fs::write(root.join(format!("{name}.sig")), PREVIEW_SIGNATURE).unwrap();
+                platforms.insert(format!("windows-{platform_arch}-{kind}"), serde_json::json!({
+                    "url": format!("https://github.com/{repository}/releases/download/{tag}/{name}"),
+                    "signature": PREVIEW_SIGNATURE,
+                }));
+                names.push(name);
+            }
+        }
+        let mut data = serde_json::json!({ "version": version, "platforms": platforms });
+        fs::write(&manifest, data.to_string()).unwrap();
+        verify_release(&config, &root, repository, tag).unwrap();
+        assert!(verify_release(&config, &root, "another/repo", tag).is_err());
+        assert!(verify_release(&config, &root, repository, "v1.2.3").is_err());
+        assert!(verify_release(&config, &root, "../repo", tag).is_err());
+        let keys: Vec<String> = data["platforms"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            let original = data["platforms"][&key]["url"].as_str().unwrap().to_owned();
+            for altered in [
+                original.replace("https://github.com/", "https://example.invalid/"),
+                original.replace("/releases/download/", "/releases/download/v0.0.0/../"),
+                format!("{original}?download=1"),
+                original.replace("/v1.2.3-preview.1/", "/v1.2.2/"),
+            ] {
+                data["platforms"][&key]["url"] = altered.into();
+                fs::write(&manifest, data.to_string()).unwrap();
+                assert!(verify_release(&config, &root, repository, tag).is_err());
+            }
+            data["platforms"][&key]["url"] = original.into();
+        }
+        for name in names {
+            fs::remove_file(root.join(format!("{name}.sig"))).unwrap();
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        fs::remove_file(manifest).unwrap();
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

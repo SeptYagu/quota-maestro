@@ -92,13 +92,23 @@ type UpdateState =
   | { kind: 'available'; update: UpdateInfo }
   | { kind: 'ready'; update: UpdateInfo }
   | { kind: 'installing'; progress: UpdateProgress }
+  | { kind: 'ownership'; reason: 'msi' | 'unavailable' }
   | { kind: 'error'; update?: UpdateInfo; message?: string };
+
+const ownershipIssue = (error: unknown): 'msi' | 'unavailable' | undefined => {
+  const code = error instanceof Error ? error.message : error;
+  if (code === 'update-msi-detected') return 'msi';
+  if (code === 'update-msi-check-unavailable') return 'unavailable';
+  return undefined;
+};
 
 export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display }) => {
   const { t } = useTranslation();
   const [isInstalled, setIsInstalled] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateState>({ kind: 'idle' });
+  const updateActionRevision = useRef(0);
+  const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
   const dprCompRef = useRef(1);
@@ -188,31 +198,48 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   useEffect(() => {
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
     let eventSeen = false;
+    const snapshotRevision = updateActionRevision.current;
     const updateAvailable = listen<UpdateInfo>('update_available', (event) => {
       eventSeen = true;
-      setUpdateState({ kind: 'available', update: event.payload });
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'available', update: event.payload });
     });
     const updateStarted = listen('update_install_started', () => {
       eventSeen = true;
-      setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'installing', progress: { downloaded: 0, total: null } });
     });
     const updateReady = listen<UpdateInfo>('update_ready', (event) => {
       eventSeen = true;
-      setUpdateState({ kind: 'ready', update: event.payload });
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'ready', update: event.payload });
     });
     const updateFailed = listen<UpdateInfo>('update_install_failed', (event) => {
       eventSeen = true;
-      setUpdateState({ kind: 'error', update: event.payload });
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', update: event.payload });
+    });
+    const updateBlocked = listen<string>('update_check_blocked', (event) => {
+      const reason = ownershipIssue(event.payload);
+      if (!reason) return;
+      eventSeen = true;
+      updateInvalidation.current += 1;
+      setUpdateState({ kind: 'ownership', reason });
+    });
+    const updateUnblocked = listen('update_check_unblocked', () => {
+      eventSeen = true;
+      setUpdateState((current) => current.kind === 'ownership' ? { kind: 'idle' } : current);
+    });
+    const channelChanged = listen('update_channel_changed', () => {
+      eventSeen = true;
+      updateInvalidation.current += 1;
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'idle' });
     });
     const updateCheckFailed = listen<string>('update_check_failed', (event) => {
       eventSeen = true;
-      setUpdateState({ kind: 'error', message: event.payload });
+      setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', message: event.payload });
     });
     const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
-      eventSeen = true;
-      setUpdateState({ kind: 'installing', progress: event.payload });
+      setUpdateState((current) => current.kind === 'installing'
+        ? { kind: 'installing', progress: event.payload } : current);
     });
-    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress])
+    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged])
       .then(() => Promise.all([
         invoke<UpdateInfo | null>('get_available_update'),
         invoke<string | null>('get_update_error'),
@@ -220,8 +247,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         invoke<boolean>('get_update_ready'),
       ]))
       .then(([update, error, installing, ready]) => {
-        if (eventSeen) return;
+        if (eventSeen || updateActionRevision.current !== snapshotRevision) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
+        else if (ownershipIssue(error)) setUpdateState({ kind: 'ownership', reason: ownershipIssue(error)! });
         else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
         else if (ready && update) setUpdateState({ kind: 'ready', update });
         else if (update) setUpdateState({ kind: 'available', update });
@@ -234,6 +262,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       updateFailed.then((unlisten) => unlisten());
       updateCheckFailed.then((unlisten) => unlisten());
       updateProgress.then((unlisten) => unlisten());
+      updateBlocked.then((unlisten) => unlisten());
+      updateUnblocked.then((unlisten) => unlisten());
+      channelChanged.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -257,21 +288,29 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   const checkForUpdates = async () => {
+    updateActionRevision.current += 1;
+    const revision = updateInvalidation.current;
     setUpdateState({ kind: 'checking' });
     try {
       const update = await invoke<UpdateInfo | null>('check_for_updates');
+      if (updateInvalidation.current !== revision) return;
       if (!update) setUpdateState({ kind: 'current' });
       else {
         const ready = await invoke<boolean>('get_update_ready');
+        if (updateInvalidation.current !== revision) return;
         setUpdateState(ready ? { kind: 'ready', update } : { kind: 'available', update });
       }
     } catch (error) {
       console.error('Update check failed:', error);
-      setUpdateState({ kind: 'error', message: String(error) });
+      if (updateInvalidation.current !== revision) return;
+      const reason = ownershipIssue(error);
+      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', message: String(error) });
     }
   };
 
   const installUpdate = async () => {
+    updateActionRevision.current += 1;
+    const revision = updateInvalidation.current;
     const update = updateState.kind === 'available' || updateState.kind === 'ready' || updateState.kind === 'error'
       ? updateState.update : undefined;
     setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
@@ -279,7 +318,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       await invoke('install_update');
     } catch (error) {
       console.error('Update installation failed:', error);
-      setUpdateState({ kind: 'error', update, message: String(error) });
+      if (updateInvalidation.current !== revision) return;
+      const reason = ownershipIssue(error);
+      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update, message: String(error) });
     }
   };
 
@@ -328,6 +369,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
           </button>
         )}
         {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
+        {updateState.kind === 'ownership' && (
+          <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
+            {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
+          </p>
+        )}
         {updateState.kind === 'error' && (
           <div>
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
