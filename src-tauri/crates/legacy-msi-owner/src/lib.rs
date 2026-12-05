@@ -173,6 +173,7 @@ mod windows_impl {
         product_info: unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> u32,
         open_database: unsafe extern "system" fn(PCWSTR, PCWSTR, *mut MSIHANDLE) -> u32,
         record_string: unsafe extern "system" fn(MSIHANDLE, u32, PWSTR, *mut u32) -> u32,
+        view_close: unsafe extern "system" fn(MSIHANDLE) -> u32,
         view_execute: unsafe extern "system" fn(MSIHANDLE, MSIHANDLE) -> u32,
         view_fetch: unsafe extern "system" fn(MSIHANDLE, *mut MSIHANDLE) -> u32,
     }
@@ -195,6 +196,7 @@ mod windows_impl {
                 product_info: resolve!("MsiGetProductInfoW", unsafe extern "system" fn(PCWSTR, PCWSTR, PWSTR, *mut u32) -> u32),
                 open_database: resolve!("MsiOpenDatabaseW", unsafe extern "system" fn(PCWSTR, PCWSTR, *mut MSIHANDLE) -> u32),
                 record_string: resolve!("MsiRecordGetStringW", unsafe extern "system" fn(MSIHANDLE, u32, PWSTR, *mut u32) -> u32),
+                view_close: resolve!("MsiViewClose", unsafe extern "system" fn(MSIHANDLE) -> u32),
                 view_execute: resolve!("MsiViewExecute", unsafe extern "system" fn(MSIHANDLE, MSIHANDLE) -> u32),
                 view_fetch: resolve!("MsiViewFetch", unsafe extern "system" fn(MSIHANDLE, *mut MSIHANDLE) -> u32),
                 _module: module,
@@ -211,6 +213,16 @@ mod windows_impl {
                     (self.1.close)(self.0);
                 }
             }
+        }
+    }
+
+    struct ViewHandle<'a>(Handle<'a>);
+
+    impl Drop for ViewHandle<'_> {
+        fn drop(&mut self) {
+            let Handle(view, api) = &self.0;
+            unsafe { (api.view_close)(*view); }
+            // Handle closes the MSI handle after the view is closed.
         }
     }
 
@@ -354,16 +366,17 @@ mod windows_impl {
         if code != SUCCESS {
             return Err(Error::at("Could not inspect MSI components", code));
         }
-        let view = Handle(raw_view, api);
-        let code = unsafe { (api.view_execute)(view.0, MSIHANDLE(0)) };
+        let handle = Handle(raw_view, api);
+        let code = unsafe { (api.view_execute)(raw_view, MSIHANDLE(0)) };
         if code != SUCCESS {
             return Err(Error::at("Could not query MSI components", code));
         }
+        let _view = ViewHandle(handle);
         let mut seen = 0usize;
         let mut matches = 0usize;
         loop {
             let mut raw_record = MSIHANDLE(0);
-            let code = unsafe { (api.view_fetch)(view.0, &mut raw_record) };
+            let code = unsafe { (api.view_fetch)(raw_view, &mut raw_record) };
             if code == NO_MORE_ITEMS {
                 break;
             }
@@ -395,20 +408,27 @@ mod windows_impl {
     }
 
     pub fn find(executable: &Path) -> Result<Ownership, Error> {
-        let target = FileEvidence::open(executable)?;
         let api = MsiApi::load()?;
         let upgrade = wide(OsStr::new(UPGRADE_CODE));
+        find_products(
+            executable,
+            |index, product| unsafe {
+                (api.enum_related)(PCWSTR(upgrade.as_ptr()), 0, index, PWSTR(product.as_mut_ptr()))
+            },
+            |product, target| matching_components(&api, product, target),
+        )
+    }
+
+    fn find_products(
+        executable: &Path,
+        enumerate: impl Fn(u32, &mut [u16; 39]) -> u32,
+        matching: impl Fn(&[u16], &FileEvidence) -> Result<usize, Error>,
+    ) -> Result<Ownership, Error> {
+        let mut target = None;
         let mut matches = 0usize;
         for index in 0..MAX_PRODUCTS {
             let mut product = [0u16; 39];
-            let code = unsafe {
-                (api.enum_related)(
-                    PCWSTR(upgrade.as_ptr()),
-                    0,
-                    index,
-                    PWSTR(product.as_mut_ptr()),
-                )
-            };
+            let code = enumerate(index, &mut product);
             if code == NO_MORE_ITEMS {
                 return ownership_from_matches(matches);
             }
@@ -418,7 +438,13 @@ mod windows_impl {
                     code,
                 ));
             }
-            matches += matching_components(&api, &product, &target)?;
+            if product[38] != 0 {
+                return Err(Error::invalid("MSI product code is not null-terminated"));
+            }
+            if target.is_none() {
+                target = Some(FileEvidence::open(executable)?);
+            }
+            matches += matching(&product, target.as_ref().expect("file evidence was initialized"))?;
         }
         Err(Error::invalid("Too many related MSI products"))
     }
@@ -427,6 +453,20 @@ mod windows_impl {
     mod tests {
         use super::*;
         use std::{ffi::OsString, os::windows::ffi::OsStringExt, time::{SystemTime, UNIX_EPOCH}};
+
+        #[test]
+        fn no_related_products_does_not_open_the_executable() {
+            let missing = Path::new("missing-portable-executable");
+            let owner = find_products(missing, |index, _| {
+                assert_eq!(index, 0);
+                NO_MORE_ITEMS
+            }, |_, _| panic!("there is no MSI product to inspect")).unwrap();
+            assert_eq!(owner, Ownership::Unknown);
+
+            assert!(find_products(missing, |_, _| SUCCESS, |_, _| {
+                panic!("the related product should first require live file evidence")
+            }).is_err());
+        }
 
         #[test]
         fn system_installer_entry_points_can_be_loaded_and_released() {
@@ -529,10 +569,4 @@ mod tests {
         assert_eq!(bounded_probe(busy, Duration::from_secs(1), || Ok(Ownership::Unknown)), Ok(Ownership::Unknown));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn nonexistent_path_is_an_error() {
-        let path = std::env::temp_dir().join(format!("missing-msi-owner-{}", std::process::id()));
-        assert!(find_legacy_msi_owner(&path).is_err());
-    }
 }

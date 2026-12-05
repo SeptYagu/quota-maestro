@@ -20,6 +20,7 @@ mod polling;
 mod monitor;
 mod tray;
 mod update_channel;
+mod portable_update;
 mod webview_recovery;
 mod weekly_window;
 mod workspace;
@@ -371,6 +372,20 @@ pub fn run() {
                         || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
                     failures = if checked { 0 } else { failures + 1 };
                     tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
+                }
+            });
+
+            if let Ok(current) = std::env::current_exe() {
+                portable_update::mark_startup_ready(&current);
+            }
+            tauri::async_runtime::spawn_blocking(|| {
+                if config::is_installed_environment() { return; }
+                if let Ok(current) = std::env::current_exe() {
+                    if portable_update::has_previous_updates(&current)
+                        && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
+                    {
+                        portable_update::cleanup_previous_updates(&current);
+                    }
                 }
             });
 

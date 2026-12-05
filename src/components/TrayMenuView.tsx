@@ -92,7 +92,7 @@ type UpdateState =
   | { kind: 'available'; update: UpdateInfo }
   | { kind: 'ready'; update: UpdateInfo }
   | { kind: 'installing'; progress: UpdateProgress }
-  | { kind: 'error'; update?: UpdateInfo };
+  | { kind: 'error'; update?: UpdateInfo; message?: string };
 
 export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display }) => {
   const { t } = useTranslation();
@@ -204,11 +204,15 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       eventSeen = true;
       setUpdateState({ kind: 'error', update: event.payload });
     });
+    const updateCheckFailed = listen<string>('update_check_failed', (event) => {
+      eventSeen = true;
+      setUpdateState({ kind: 'error', message: event.payload });
+    });
     const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
       eventSeen = true;
       setUpdateState({ kind: 'installing', progress: event.payload });
     });
-    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateProgress])
+    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress])
       .then(() => Promise.all([
         invoke<UpdateInfo | null>('get_available_update'),
         invoke<string | null>('get_update_error'),
@@ -218,7 +222,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       .then(([update, error, installing, ready]) => {
         if (eventSeen) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
-        else if (error) setUpdateState({ kind: 'error', update: update ?? undefined });
+        else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
         else if (ready && update) setUpdateState({ kind: 'ready', update });
         else if (update) setUpdateState({ kind: 'available', update });
       })
@@ -228,6 +232,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       updateStarted.then((unlisten) => unlisten());
       updateReady.then((unlisten) => unlisten());
       updateFailed.then((unlisten) => unlisten());
+      updateCheckFailed.then((unlisten) => unlisten());
       updateProgress.then((unlisten) => unlisten());
     };
   }, []);
@@ -262,7 +267,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       }
     } catch (error) {
       console.error('Update check failed:', error);
-      setUpdateState({ kind: 'error' });
+      setUpdateState({ kind: 'error', message: String(error) });
     }
   };
 
@@ -274,7 +279,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       await invoke('install_update');
     } catch (error) {
       console.error('Update installation failed:', error);
-      setUpdateState({ kind: 'error', update });
+      setUpdateState({ kind: 'error', update, message: String(error) });
     }
   };
 
@@ -325,7 +330,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
         {updateState.kind === 'error' && (
           <div>
-            <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}</p>
+            <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
             {updateState.update && <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>{t('retryInstallUpdate')}</button>}
           </div>
         )}

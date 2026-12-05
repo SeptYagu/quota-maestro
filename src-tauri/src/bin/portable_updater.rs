@@ -12,13 +12,19 @@ use std::{
     time::Duration,
 };
 
-const BRIDGES: [&str; 2] = ["claude-usage-bridge.exe", "antigravity-usage-bridge.exe"];
-const UPDATE_LOCK_NAME: &str = ".quota-maestro-portable-update.lock";
-const UPDATE_LOCK_MARKER: &[u8] = b"QuotaMaestro portable update lock v1\n";
+// The app and helper use different entry points into these shared operations.
+#[allow(dead_code)]
+#[path = "../portable_update.rs"]
+mod portable_update;
+use portable_update::{
+    acquire_update_lock, cleanup_while_locked, is_staging_name, BRIDGES,
+    STARTUP_READY_FILE, STARTUP_STAGE_ENV,
+};
+#[cfg(test)]
+use portable_update::{UPDATE_LOCK_MARKER, UPDATE_LOCK_NAME};
 
 struct StagedUpdate<'a> {
     directory: &'a Path,
-    staged_app: &'a Path,
     install_directory: &'a Path,
 }
 
@@ -34,44 +40,67 @@ impl<'a> StagedUpdate<'a> {
         let install_directory = current_app.parent().ok_or_else(invalid)?;
         let id = directory
             .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix(".quota-maestro-update-"));
+            .and_then(|name| name.to_str());
         if directory.parent() != Some(install_directory)
             || staged_app.file_name().and_then(|name| name.to_str())
                 != Some("CodexUsageOverlay.exe")
-            || !id
-                .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || !id.is_some_and(is_staging_name)
         {
             return Err(invalid());
         }
         Ok(Self {
             directory,
-            staged_app,
             install_directory,
         })
     }
 
-    fn install_bridges(&self) {
-        for bridge in BRIDGES {
-            // A missing entry or a bridge in use leaves the old copy intact.
-            let _ = fs::rename(
-                self.directory.join(bridge),
-                self.install_directory.join(bridge),
-            );
+}
+
+struct ReplacedFile<'a> {
+    target: &'a Path,
+    staged: &'a Path,
+    backup: Option<PathBuf>,
+}
+
+impl<'a> ReplacedFile<'a> {
+    fn install(target: &'a Path, staged: &'a Path) -> io::Result<Self> {
+        let backup = match fs::symlink_metadata(target) {
+            Ok(_) => {
+                let backup = target.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
+                move_with_retry(target, &backup)?;
+                Some(backup)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = move_with_retry(staged, target) {
+            if let Some(backup) = &backup {
+                restore_backup_if_absent(target, backup, &error)?;
+            }
+            return Err(error);
         }
+        Ok(Self { target, staged, backup })
+    }
+
+    fn rollback(&self) -> io::Result<()> {
+        move_with_retry(self.target, self.staged)?;
+        if let Some(backup) = &self.backup {
+            move_with_retry(backup, self.target)?;
+        }
+        Ok(())
     }
 }
 
-impl StagedUpdate<'_> {
-    // Only discard staged artifacts after successful installation. On failure,
-    // leave them in place for diagnosis and recovery.
-    fn cleanup_after_success(&self) {
-        let _ = fs::remove_file(self.staged_app);
-        for bridge in BRIDGES {
-            let _ = fs::remove_file(self.directory.join(bridge));
+fn move_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    for delay in [25, 50, 100, 200, 400] {
+        match move_without_replace(from, to) {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
         }
-        let _ = fs::remove_dir(self.directory);
     }
+    move_without_replace(from, to)
 }
 
 #[cfg(windows)]
@@ -98,7 +127,7 @@ fn move_without_replace(from: &Path, to: &Path) -> io::Result<()> {
             MOVE_FILE_FLAGS(0),
         )
     }
-    .map_err(io::Error::other)
+    .map_err(|_| io::Error::last_os_error())
 }
 
 #[cfg(not(windows))]
@@ -106,98 +135,33 @@ fn move_without_replace(_current: &Path, _backup: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only"))
 }
 
-/// Serializes cooperating new helpers for one installation directory. This is
-/// not a migration writer barrier: old helpers and other processes ignore it.
 #[cfg(windows)]
-fn acquire_update_lock(current: &Path) -> io::Result<fs::File> {
-    use std::{
-        io::{Read, Write},
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
-    };
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
+fn wait_for_process(pid: u32, target: &Path) -> Result<(), Box<dyn Error>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
-    if !current.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "update path must be absolute",
-        ));
-    }
-    let path = current
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing update directory"))?
-        .join(UPDATE_LOCK_NAME);
-    let mut options = fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    match options.create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(UPDATE_LOCK_MARKER)?;
-            file.sync_all()?;
-            Ok(file)
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut options = fs::OpenOptions::new();
-            let mut file = options
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .open(&path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file()
-                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                || metadata.len() != UPDATE_LOCK_MARKER.len() as u64
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unrecognized update lock",
-                ));
-            }
-            let mut marker = [0; UPDATE_LOCK_MARKER.len()];
-            file.read_exact(&mut marker)?;
-            if marker != UPDATE_LOCK_MARKER {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unrecognized update lock",
-                ));
-            }
-            Ok(file)
-        }
-        Err(error) => Err(error),
+    let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(process) => process,
+        Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // A legacy caller only passes a raw PID. It may have been reused by a
+    // different process, so fall back to checking the actual update target.
+    let status = unsafe { WaitForSingleObject(process, 15_000) };
+    let wait_error = (status == WAIT_FAILED).then(io::Error::last_os_error);
+    let _ = unsafe { CloseHandle(process) };
+    match status {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => fs::OpenOptions::new().write(true).share_mode(0).open(target)
+            .map(|_| ())
+            .map_err(|error| format!("The update target is still in use: {error}").into()),
+        _ => Err(format!("Could not confirm the old process exited: {wait_error:?}").into()),
     }
 }
 
 #[cfg(not(windows))]
-fn acquire_update_lock(_current: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only"))
-}
-
-#[cfg(windows)]
-fn wait_for_process(pid: u32) -> Result<(), Box<dyn Error>> {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
-    };
-
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid)? };
-    let status = unsafe { WaitForSingleObject(process, INFINITE) };
-    let wait_error = (status != WAIT_OBJECT_0).then(io::Error::last_os_error);
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    if let Some(error) = wait_error {
-        return Err(format!("Could not confirm the old process exited: {error}").into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn wait_for_process(_pid: u32) -> Result<(), Box<dyn Error>> {
+fn wait_for_process(_pid: u32, _target: &Path) -> Result<(), Box<dyn Error>> {
     Err("The portable updater helper is only supported on Windows".into())
 }
 
@@ -206,7 +170,7 @@ fn restore_backup_if_absent(
     backup: &Path,
     cause: &dyn std::fmt::Display,
 ) -> io::Result<()> {
-    move_without_replace(backup, current).map_err(|error| {
+    move_with_retry(backup, current).map_err(|error| {
         io::Error::other(format!(
             "{cause}; could not safely restore {backup:?}: {error}"
         ))
@@ -246,7 +210,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         None
     };
     let restart_args: Vec<_> = args.collect();
-    wait_for_process(pid)?;
+    wait_for_process(pid, &current)?;
     install_update_checked(
         &current,
         &staged,
@@ -287,41 +251,69 @@ fn install_update_checked(
             );
         }
     }
-    // A successful spawn, a short-lived process, or an update on exit is not
-    // proof of application health. Keep a distinct old executable for every
-    // attempt until a future, verified recovery/retention policy can retire it.
-    let backup = current.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
-    move_without_replace(current, &backup)?;
-    if let Err(error) = move_without_replace(staged, current) {
-        restore_backup_if_absent(current, &backup, &error)?;
-        return Err(error.into());
-    }
+    // Keep enough evidence for recovery before starting the new version.
+    if !current.is_file() { return Err("Could not locate the portable executable to replace".into()); }
+    let installed_app = ReplacedFile::install(current, staged)?;
+    let sources: Vec<_> = staging.into_iter().flat_map(|staging| {
+        BRIDGES.map(|bridge| (staging.install_directory.join(bridge), staging.directory.join(bridge)))
+    }).collect();
+    let mut installed_bridges = Vec::new();
+    let outcome = (|| -> Result<bool, Box<dyn Error>> {
+        for (target, source) in &sources {
+            match fs::symlink_metadata(source) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            let installed = ReplacedFile::install(target, source)
+                .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
+            installed_bridges.push(installed);
+        }
 
-    if let Some(restart_args) = restart_args {
-        // Once the new program is published, a launch or another entry point
-        // may have written data. Keep both executables on ambiguous failure;
-        // an old binary must not be restarted without a migration decision.
-        let mut updated_app = Command::new(current).args(restart_args).spawn()?;
-
-        for _ in 0..30 {
+        let Some(restart_args) = restart_args else { return Ok(false); };
+        let mut command = Command::new(current);
+        command.args(restart_args).env_remove(STARTUP_STAGE_ENV);
+        let ready = staging.map(|staging| staging.directory.join(STARTUP_READY_FILE));
+        if let Some(name) = staging.and_then(|staging| staging.directory.file_name()) {
+            command.env(STARTUP_STAGE_ENV, name);
+        }
+        let mut updated_app = command.spawn()?;
+        for _ in 0..80 {
             if let Some(status) = updated_app.try_wait()? {
                 if !status.success() {
                     return Err(format!("Updated application exited with {status}").into());
                 }
-                break;
+                return Ok(false);
             }
-            thread::sleep(Duration::from_secs(1));
+            if ready.as_ref().is_some_and(|path| path.is_file()) {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-    }
+        // A running process may be displaying a startup error. Leave the
+        // backups available unless the application actually completed setup.
+        Ok(false)
+    })();
 
-    // Leave both old bridges available throughout restart and any rollback.
-    if let Some(staging) = staging {
-        staging.install_bridges();
+    let healthy = match outcome {
+        Ok(healthy) => healthy,
+        Err(error) => {
+            for file in installed_bridges.iter().rev().chain(std::iter::once(&installed_app)) {
+                if let Err(rollback) = file.rollback() {
+                    eprintln!("Could not roll back {}: {rollback}", file.target.display());
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = env::current_exe().and_then(|helper| fs::copy(helper, helper_target)) {
+        eprintln!("Could not refresh the portable helper: {error}");
     }
-
-    let _ = fs::copy(env::current_exe()?, helper_target);
-    if let Some(staging) = staging {
-        staging.cleanup_after_success();
+    if healthy {
+        if let Some(staging) = staging {
+            let _ = fs::remove_file(staging.directory.join(STARTUP_READY_FILE));
+        }
+        cleanup_while_locked(current, staging.map(|staging| staging.directory));
     }
     Ok(())
 }
@@ -332,12 +324,15 @@ fn main() {
         #[cfg(windows)]
         unsafe {
             use windows::{
-                core::w,
+                core::{w, PCWSTR},
                 Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
             };
+            let message: Vec<_> = format!(
+                "The portable update could not be completed.\n\n{error}\n\nThe update files were retained in the application folder."
+            ).encode_utf16().chain(Some(0)).collect();
             let _ = MessageBoxW(
                 None,
-                w!("The update could not be completed. In the application folder, keep any .exe.previous or .exe.previous-* backup and .quota-maestro-update-* folder. Do not overwrite your data. See the recovery instructions in README.md or README.en.md before restoring an older version."),
+                PCWSTR(message.as_ptr()),
                 w!("QuotaMaestro update"),
                 MB_OK | MB_ICONERROR,
             );
@@ -418,39 +413,78 @@ mod tests {
         assert_eq!(fs::read(fixture.0.join(BRIDGES[1])).unwrap(), b"old bridge");
         assert!(helper.is_file());
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
-        assert!(!staged.parent().unwrap().exists());
+        assert!(staged.parent().unwrap().is_dir());
     }
 
     #[test]
-    fn failed_restart_preserves_both_programs_and_bridge_versions() {
+    fn child_sees_updated_bridges_before_restart() {
+        let current = env::current_exe().unwrap();
+        if current.file_name().and_then(|name| name.to_str()) != Some("CustomOverlay.exe") {
+            return;
+        }
+        for bridge in BRIDGES {
+            assert_eq!(fs::read(current.parent().unwrap().join(bridge)).unwrap(), b"new bridge");
+        }
+        std::process::exit(59);
+    }
+
+    #[test]
+    fn replaces_bridges_before_restart_and_rolls_back_after_failed_health_check() {
         let (fixture, current, staged) = Fixture::new();
         let staging = StagedUpdate::new(&staged, &current).unwrap();
-        let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-        fs::copy(&cmd, &staged).unwrap();
+        let test_exe = env::current_exe().unwrap();
+        fs::copy(&test_exe, &staged).unwrap();
         let helper = fixture.0.join("CodexUsageUpdater.exe");
         fs::write(&helper, b"old updater").unwrap();
-        let args = ["/D".into(), "/C".into(), "exit 59".into()];
+        let args = ["--exact".into(), "tests::child_sees_updated_bridges_before_restart".into()];
+        let error = install_update(&current, &staged, &helper, Some(&args), Some(&staging)).unwrap_err();
 
-        let error =
-            install_update(&current, &staged, &helper, Some(&args), Some(&staging)).unwrap_err();
-
-        assert!(
-            error.to_string().contains("Updated application exited"),
-            "{error}"
-        );
-        assert_eq!(fs::read(&current).unwrap(), fs::read(&cmd).unwrap());
+        assert!(error.to_string().contains("exit code: 59"), "{error}");
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), fs::read(test_exe).unwrap());
+        assert_eq!(fs::read(helper).unwrap(), b"old updater");
+        assert!(retained_backups(&current).is_empty());
         for bridge in BRIDGES {
             assert_eq!(fs::read(fixture.0.join(bridge)).unwrap(), b"old bridge");
+            assert_eq!(fs::read(staging.directory.join(bridge)).unwrap(), b"new bridge");
         }
-        assert_eq!(fs::read(helper).unwrap(), b"old updater");
-        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
-        assert!(staged.parent().unwrap().exists());
-        for bridge in BRIDGES {
-            assert_eq!(
-                fs::read(staged.parent().unwrap().join(bridge)).unwrap(),
-                b"new bridge"
-            );
+    }
+
+    #[test]
+    fn invalid_parent_pid_does_not_abort_the_update() {
+        let (_fixture, current, _) = Fixture::new();
+        // Windows never allocates a process at this ID.
+        wait_for_process(u32::MAX, &current).unwrap();
+    }
+
+    #[test]
+    fn empty_lock_file_is_reinitialized() {
+        let (fixture, current, _) = Fixture::new();
+        let path = fixture.0.join(UPDATE_LOCK_NAME);
+        fs::write(&path, b"").unwrap();
+        drop(acquire_update_lock(&current).unwrap());
+        assert_eq!(fs::read(path).unwrap(), UPDATE_LOCK_MARKER);
+    }
+
+    #[test]
+    fn portable_startup_cleans_generated_artifacts_only_when_unlocked() {
+        let (fixture, current, staged) = Fixture::new();
+        let stage = staged.parent().unwrap();
+        let backup = current.with_extension("exe.previous");
+        let numbered = current.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
+        let other = fixture.0.join("unrelated.exe.previous");
+        for path in [&backup, &numbered, &other] {
+            fs::write(path, b"old file").unwrap();
         }
+
+        let lock = acquire_update_lock(&current).unwrap();
+        portable_update::cleanup_previous_updates(&current);
+        assert!(stage.is_dir() && backup.is_file() && numbered.is_file());
+
+        drop(lock);
+        portable_update::cleanup_previous_updates(&current);
+        assert!(!stage.exists() && !backup.exists() && !numbered.exists());
+        assert!(current.is_file() && other.is_file());
     }
 
     #[test]
@@ -466,8 +500,9 @@ mod tests {
             Some(&staging)
         )
         .is_err());
-        assert_eq!(fs::read(&current).unwrap(), b"not an executable");
-        assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+        assert_eq!(fs::read(&current).unwrap(), b"old executable");
+        assert_eq!(fs::read(&staged).unwrap(), b"not an executable");
+        assert!(retained_backups(&current).is_empty());
         for bridge in BRIDGES {
             assert_eq!(
                 fs::read(staging.directory.join(bridge)).unwrap(),

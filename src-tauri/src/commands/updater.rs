@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use portable_update_archive::{PORTABLE_APP, PORTABLE_HELPER};
+use legacy_msi_owner::PortableUpdateRisk;
 use tauri::{AppHandle, Emitter, State};
 
 use super::{AppState, AvailableUpdate, PreparedUpdate, UpdateProgress};
@@ -38,12 +39,12 @@ fn ensure_current_target(update: &tauri_plugin_updater::Update) -> Result<(), St
     ensure_target_matches(&update.target, crate::config::updater_target())
 }
 
-fn reject_detected_msi_portable_target(target: &str) -> Result<(), String> {
+fn reject_detected_msi_portable_target(target: &str) -> Result<(), PortableUpdateRisk> {
     if target != crate::config::updater_target_for(std::env::consts::ARCH, crate::config::PackageKind::Portable) {
         return Ok(());
     }
-    let executable = std::env::current_exe().map_err(|_| "Could not locate the program for MSI ownership checking".to_string())?;
-    legacy_msi_owner::reject_detected_msi_for_portable_update(&executable).map_err(|error| error.to_string())
+    let executable = std::env::current_exe().map_err(|_| PortableUpdateRisk::Unavailable)?;
+    legacy_msi_owner::reject_detected_msi_for_portable_update(&executable)
 }
 
 #[tauri::command]
@@ -97,8 +98,22 @@ pub(crate) async fn check_and_store_update(
     let _check_guard = state.update_check.lock().await;
     let include_prereleases = state.settings.lock().await.include_prerelease_updates;
     let target = crate::config::updater_target();
-    tauri::async_runtime::spawn_blocking(move || reject_detected_msi_portable_target(target))
-        .await.map_err(|_| "Could not complete MSI ownership checking".to_string())??;
+    let ownership = tokio::task::spawn_blocking(move || reject_detected_msi_portable_target(target))
+        .await.map_err(|_| "Could not complete MSI ownership checking".to_string())?;
+    if let Err(error) = ownership {
+        let message = error.to_string();
+        *state.update_error.lock().await = Some(message.clone());
+        if error == PortableUpdateRisk::DetectedMsi {
+            let _install_guard = state.update_install.lock().await;
+            *state.pending_update.lock().await = None;
+            if let Ok(mut prepared) = state.prepared_update.lock() {
+                *prepared = None;
+            }
+            *state.available_update.lock().await = None;
+        }
+        let _ = app.emit("update_check_failed", &message);
+        return Err(message);
+    }
     ensure_target_matches(target, crate::config::updater_target())?;
     let mut builder = app.updater_builder().target(target);
     if include_prereleases {
@@ -112,6 +127,9 @@ pub(crate) async fn check_and_store_update(
         current_version: update.current_version.clone(),
         notes: update.body.clone(),
     });
+    // Serialize replacing the checked package with an install that has
+    // already validated its identity and moved blocking work off-thread.
+    let _install_guard = state.update_install.lock().await;
     let mut pending = state.pending_update.lock().await;
     if let Ok(mut prepared) = state.prepared_update.lock() {
         if prepared.as_ref().zip(update.as_ref())
@@ -165,16 +183,23 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
     let auto_install = state.settings.lock().await.auto_install_updates;
     // Automatic installation downloads now and installs on quit; the
     // notification then says so instead of the download staying silent.
-    let ready = if auto_install && prepare_update(app, state).await.is_ok() {
-        let pending = state.pending_update.lock().await;
-        state.prepared_update.lock().is_ok_and(|prepared| {
-            prepared.as_ref().zip(pending.as_ref()).is_some_and(|(package, checked)| {
-                checked.version == update.version && update_identity(&package.update) == update_identity(checked)
-            })
-        })
-    } else {
-        false
-    };
+    let mut ready = false;
+    if auto_install {
+        match prepare_update(app, state).await {
+            Ok(()) => {
+                let pending = state.pending_update.lock().await;
+                ready = state.prepared_update.lock().is_ok_and(|prepared| {
+                    prepared.as_ref().zip(pending.as_ref()).is_some_and(|(package, checked)| {
+                        checked.version == update.version && update_identity(&package.update) == update_identity(checked)
+                    })
+                });
+            }
+            Err(error) => {
+                *state.update_error.lock().await = Some(error.clone());
+                let _ = app.emit("update_check_failed", &error);
+            }
+        }
+    }
     let should_notify = claim_update_notice(&mut *state.last_auto_notified_version.lock().await, &update.version, ready);
     if should_notify {
         if !auto_install {
@@ -216,23 +241,26 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
     let _install_guard = state.update_install.lock().await;
     let prepared = state.prepared_update.lock().map_err(|error| error.to_string())?.take();
     if let Some(package) = prepared {
-        let pending = state.pending_update.lock().await;
-        if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&package.update)) {
-            return Err("The prepared update no longer matches the checked update; check again".into());
+        verify_pending(state, &package.update).await?;
+        let app = app.clone();
+        let (package, result) = tokio::task::spawn_blocking(move || {
+            let result = install_verified_bytes(&app, &package.update, &package.bytes, false);
+            (package, result)
+        }).await.map_err(|error| error.to_string())?;
+        if let Err(error) = result {
+            if error.retryable {
+                let pending = state.pending_update.lock().await;
+                if pending.as_ref().is_some_and(|current| update_identity(current) == update_identity(&package.update)) {
+                    *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
+                }
+            }
+            return Err(error.message);
         }
-        let result = install_verified_bytes(app, &package.update, &package.bytes, false);
-        if result.is_err() {
-            *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
-        }
-        return result;
+        return Ok(());
     }
-    let update = state
-        .pending_update
-        .lock()
-        .await
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| "No checked update is available".to_string())?;
+
+    let update = state.pending_update.lock().await.as_ref().cloned()
+        .ok_or_else(|| "No pending update available".to_string())?;
     ensure_current_target(&update)?;
 
     let progress_app = app.clone();
@@ -251,11 +279,30 @@ async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(),
         .await
         .map_err(|error| error.to_string())?;
 
+    verify_pending(state, &update).await?;
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || install_verified_bytes(&app, &update, &bytes, false))
+        .await.map_err(|error| error.to_string())?
+        .map_err(|error| error.message)
+}
+
+async fn verify_pending(state: &AppState, update: &tauri_plugin_updater::Update) -> Result<(), String> {
     let pending = state.pending_update.lock().await;
-    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&update)) {
-        return Err("The checked update changed during download; check again".into());
+    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(update)) {
+        return Err("The checked update changed; check again before installing".into());
     }
-    install_verified_bytes(app, &update, &bytes, false)
+    Ok(())
+}
+
+struct InstallFailure {
+    message: String,
+    retryable: bool,
+}
+
+impl From<String> for InstallFailure {
+    fn from(message: String) -> Self {
+        Self { message, retryable: true }
+    }
 }
 
 fn install_verified_bytes(
@@ -263,16 +310,22 @@ fn install_verified_bytes(
     update: &tauri_plugin_updater::Update,
     bytes: &[u8],
     exiting: bool,
-) -> Result<(), String> {
-    ensure_current_target(update)?;
-    reject_detected_msi_portable_target(&update.target)?;
-    ensure_current_target(update)?;
+) -> Result<(), InstallFailure> {
+    let incompatible = |message| InstallFailure { message, retryable: false };
+    ensure_current_target(update).map_err(incompatible)?;
+    reject_detected_msi_portable_target(&update.target).map_err(|error| InstallFailure {
+        message: error.to_string(),
+        retryable: error != PortableUpdateRisk::DetectedMsi,
+    })?;
+    ensure_current_target(update).map_err(incompatible)?;
     if crate::config::is_installed_environment() {
         let update = update.clone().restart_after_install(!exiting);
-        return update.install(bytes).map_err(|error| error.to_string());
+        return update.install(bytes).map_err(|error| InstallFailure::from(error.to_string()));
     }
 
     let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let lock = crate::portable_update::acquire_update_lock(&current_exe)
+        .map_err(|error| format!("Could not lock the portable app directory for updating: {error}"))?;
     ensure_no_existing_portable_backup(&current_exe)?;
     let expected_base = portable_update_archive::executable_digest(&current_exe)
         .map_err(|error| format!("Could not fingerprint the current program: {error}"))?;
@@ -284,8 +337,9 @@ fn install_verified_bytes(
     if let Err(error) = start_portable_update(bytes, &current_exe, directory, &staging, exiting, expected_base) {
         // Keep the uniquely named staging directory for diagnosis. It may
         // contain a partial archive; never launch it after a staging failure.
-        return Err(format!("{error}; update staging was retained for recovery"));
+        return Err(format!("{error}; update staging was retained for recovery").into());
     }
+    drop(lock);
     if !exiting {
         app.exit(0);
     }
@@ -376,27 +430,19 @@ async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String>
 }
 
 pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState) {
-    if let Ok(mut prepared) = state.prepared_update.lock() {
-        if prepared.is_none() {
-            return;
-        }
-        let pending = match state.pending_update.try_lock() {
-            Ok(pending) => pending,
-            Err(_) => {
-                eprintln!("Could not verify the checked update on exit; installation skipped");
-                return;
-            }
-        };
+    let package = {
+        let Ok(pending) = state.pending_update.try_lock() else { return; };
+        let Ok(mut prepared) = state.prepared_update.lock() else { return; };
         if prepared.as_ref().zip(pending.as_ref())
             .is_none_or(|(package, checked)| update_identity(&package.update) != update_identity(checked))
         {
-            eprintln!("The prepared update no longer matches the checked update; installation skipped");
             return;
         }
-        if let Some(package) = prepared.take() {
-            if let Err(error) = install_verified_bytes(app, &package.update, &package.bytes, true) {
-                eprintln!("Could not install prepared update on exit: {error}");
-            }
+        prepared.take()
+    };
+    if let Some(package) = package {
+        if let Err(error) = install_verified_bytes(app, &package.update, &package.bytes, true) {
+            eprintln!("Could not install prepared update on exit: {}", error.message);
         }
     }
 }
