@@ -1,6 +1,6 @@
 # QuotaMaestro：品牌定位与改名步骤规划
 
-**状态：** 2026-11-29 选定 QuotaMaestro（额度指挥家）。公开版源码和 Git 标签已复制到 [SeptYagu/quota-maestro](https://github.com/SeptYagu/quota-maestro)。已选择方案 B。现行 Windows 安装包和自动更新继续由原仓库提供，桥接版待实现和验证。
+**状态：** 2026-11-29 选定 QuotaMaestro（额度指挥家），仓库已迁至 [SeptYagu/quota-maestro](https://github.com/SeptYagu/quota-maestro) 并完成旧仓库桥接版 `v1.11.2` 与新仓库 `v1.11.3` / `v1.12.0` 发布。2026-12-05 确认采用 Option A：永久保留 `%LOCALAPPDATA%\CodexUsageOverlay`、Tauri `identifier` 与 MSI `UpgradeCode`（见[数据目录与兼容身份决议](data-root-decision.md)）。下文保留原始规划记录。
 
 **基线：** 原规划基于 2026-11-24 的 `e2aa5c0`（1.10.0）。新仓库从公开版 `main` 的 `6fc21e8` 建立，建仓时最新正式版为 [v1.11.1](https://github.com/SeptYagu/codex-usage-overlay/releases/tag/v1.11.1)。
 

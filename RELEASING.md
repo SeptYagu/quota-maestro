@@ -25,7 +25,7 @@ When creating the draft, set its release body from `docs/releases/<tag>.md` when
 
 Before uploading assets, the publish job verifies all six updater packages against the public key in `tauri.conf.json`. Each package must match its manifest signature and sidecar, and its authenticated version must match the manifest and app version.
 
-The earlier repository migration published bridge `v1.11.2` and destination `v1.11.3`; the [migration acceptance matrix](docs/migration-acceptance.md) preserves the historical draft and verification record. Future M / M′ releases follow the separate gates in the full migration plan.
+The earlier repository migration published bridge `v1.11.2` (`SeptYagu/codex-usage-overlay`) and destination `v1.11.3` (`SeptYagu/quota-maestro`); the [migration acceptance matrix](docs/migration-acceptance.md) preserves the historical verification record, and [data-root-decision.md](docs/data-root-decision.md) records the decision to permanently retain `%LOCALAPPDATA%\CodexUsageOverlay` and legacy compatibility identifiers.
 
 `Build-TauriRelease.ps1` and `Merge-TauriRelease.ps1` use the publishing repository for asset URLs. GitHub Actions passes its own repository explicitly. For a local bridge packaging check, pass `-ReleaseRepository SeptYagu/codex-usage-overlay` to both scripts. The run-time stable and preview endpoints for the bridge are set to `SeptYagu/quota-maestro`.
 
@@ -42,14 +42,14 @@ Expected assets for `v1.6.0-preview.1`:
 Local packaging check:
 
 ```powershell
-cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin claude-usage-bridge
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin claude-usage-bridge --bin antigravity-usage-bridge
 npm run tauri -- build --ci --bundles nsis,msi
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin codex-usage-updater
 .\scripts\Build-TauriRelease.ps1 -Tag v1.6.0-preview.1
 ```
 
-The NSIS and MSI bundlers install every Cargo binary that exists at bundle time, including `claude-usage-bridge.exe`, so build the bridge before `tauri build`. Do not also list it as a bundle resource: the MSI would install the same file from two components and fail WiX validation (ICE30). The portable ZIP contains `CodexUsageOverlay.exe`, `CodexUsageUpdater.exe`, `claude-usage-bridge.exe`, and the Chinese/English README files. It does not include a PowerShell launcher.
+The NSIS and MSI bundlers install every Cargo binary that exists at bundle time, including `claude-usage-bridge.exe` and `antigravity-usage-bridge.exe`, so build both bridges before `tauri build`. Do not also list them as bundle resources: the MSI would install the same file from two components and fail WiX validation (ICE30). The portable ZIP contains `CodexUsageOverlay.exe`, `CodexUsageUpdater.exe`, `claude-usage-bridge.exe`, `antigravity-usage-bridge.exe`, and the Chinese/English README files. It does not include a PowerShell launcher.
 
 Preview releases are published as GitHub prereleases with `latest.json`. Installed copies only see them when "Include preview releases" is on, because the stable endpoint (`releases/latest`) never names a prerelease.
 
-The draft and immutable-upload checks are only part of the full migration release gate. Cross-repository source provenance and serialization, controlled cutover and real-client recovery rehearsals in [the migration plan](docs/full-product-migration-plan.md) remain required before publishing M or M′. A draft check and an upload are separate GitHub operations; do not publish or edit the draft concurrently with a workflow.
+A draft check and an upload are separate GitHub operations; do not publish or edit the draft concurrently with a workflow.
