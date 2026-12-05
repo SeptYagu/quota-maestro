@@ -9,7 +9,7 @@
 - [Option A 清理与稳定化计划](option-a-stabilization-plan.md)：针对 `v1.12.0` 评审发现的运行时、更新器、功能与发布卫生修复清单。
 - [产品征名与改名规划](product-renaming-plan.md)：候选名称、仓库迁移选择与旧版升级兼容要求。
 - 使用历史：[原始规划](usage-history-plan.md)、[剩余额度时间线](usage-history-remaining-chart-plan.md)、[显示模式选择](usage-history-display-mode-select-plan.md)、[统一实施方案](usage-history-unified-implementation-plan.md)。
-- [五小时重置通知规划](five-hour-reset-notification-plan.md)；[每周重置目标会话消息需求](weekly-reset-target-session-message-requirements.md)。
+- [五小时重置通知规划](five-hour-reset-notification-plan.md)；[Codex 周额度激活实施方案](codex-weekly-quota-activation-plan.md)；[原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)。
 - [Anthropic cache keeper 需求](anthropic-cache-keeper-requirements.md)；[DSH 订阅说明](dsh-subscription.md)；[悬浮窗可见性排查](overlay-visibility-diagnosis.md)。
 
 ## 历史设计与验证
