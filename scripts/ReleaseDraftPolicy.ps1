@@ -1,14 +1,18 @@
 # Shared policy for release preflight and asset uploads. Dot-source this file.
 function Assert-ReleaseDraft {
-    param($Release, [string]$Tag)
+    param($Release, [string]$Tag, [string]$ExpectedCommit)
     if (-not $Release -or $Release.tagName -cne $Tag -or $Release.isDraft -cne $true) {
         throw 'The matching GitHub Release must already exist as a draft.'
+    }
+    $target = [string]$Release.targetCommitish
+    if ($target -and $target -cnotin @('main', 'refs/heads/main', $ExpectedCommit)) {
+        throw 'The draft target is neither main nor the verified source commit.'
     }
 }
 
 function Get-DraftAssetsToUpload {
-    param($Release, [string]$Tag, [System.IO.FileInfo[]]$Files)
-    Assert-ReleaseDraft $Release $Tag
+    param($Release, [string]$Tag, [System.IO.FileInfo[]]$Files, [string]$ExpectedCommit)
+    Assert-ReleaseDraft $Release $Tag $ExpectedCommit
     if (-not $Files -or $Files.Count -lt 2) { throw 'Release assets are missing.' }
     # GitHub asset names and download URLs are case-sensitive. PowerShell's
     # default hashtable is not, and would treat FIRST.zip as first.zip even
@@ -36,14 +40,14 @@ function Get-DraftAssetsToUpload {
 }
 
 function Get-GitHubReleaseDraft {
-    param([string]$Repository, [string]$Tag)
-    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$') {
+    param([string]$Repository, [string]$Tag, [string]$ExpectedCommit)
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') {
         throw 'Invalid repository or tag.'
     }
-    $json = & gh release view $Tag --repo $Repository --json tagName,isDraft,assets
+    $json = & gh release view $Tag --repo $Repository --json tagName,isDraft,assets,targetCommitish
     if ($LASTEXITCODE -ne 0) { throw 'Unable to read the target GitHub Release.' }
     $release = $json | ConvertFrom-Json
-    Assert-ReleaseDraft $release $Tag
+    Assert-ReleaseDraft $release $Tag $ExpectedCommit
     return $release
 }
 
@@ -62,13 +66,18 @@ function Assert-ReleaseProvenance {
 function Assert-RemoteReleaseTag {
     param([string]$Repository, [string]$Tag, [string]$ExpectedCommit)
     if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
-        $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$' -or
+        $Tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$' -or
         $ExpectedCommit -cnotmatch '^[0-9a-f]{40}$') {
         throw 'Invalid repository, tag, or expected source commit.'
     }
     $json = & gh api --method GET "repos/$Repository/git/ref/tags/$Tag"
     if ($LASTEXITCODE -ne 0) { throw 'Unable to read the remote release tag.' }
-    $object = ($json | ConvertFrom-Json).object
+    # Preserve a one-element JSON array so a prefix match cannot pass as an exact ref.
+    $parsed = ($json -join "`n") | ConvertFrom-Json -NoEnumerate
+    if ($parsed -is [Array] -or $parsed.ref -cne "refs/tags/$Tag") {
+        throw 'GitHub did not return the exact release tag.'
+    }
+    $object = $parsed.object
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     for ($depth = 0; $depth -lt 8; $depth++) {
         if (-not $object -or $object.sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid remote tag object.' }
@@ -86,7 +95,7 @@ function Assert-RemoteReleaseTag {
 
 function Get-ReleaseSourceCommit {
     param([string]$Repository, [string]$Tag)
-    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z.+-]*$') {
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') {
         throw 'Invalid repository or tag.'
     }
     $commit = (& git rev-parse "refs/tags/$Tag^{commit}").Trim().ToLowerInvariant()

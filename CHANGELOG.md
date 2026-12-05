@@ -7,16 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the existing `%LOCALAPPDATA%\CodexUsageOverlay` directory consistently across the overlay, CLI hooks, and DSH. Defer startup writes until the single-instance check completes.
+- Recover settings and history after interrupted writes, including stale temporary files and truncated history records. Skip settings writes on unchanged startup.
+- Keep portable updates working on FAT32 and exFAT without a related MSI. Replace bridges before restarting, recover interrupted update locks, and clean up backups after a healthy startup.
+- Refresh Antigravity after CLI path changes, skip updating or incompatible CLI copies, and match Windows workspace paths for both Antigravity and Codex. Keep confirmed Codex pauses and try bridge pipes in turn.
+- Honor Claude's config directory, tolerate prompt cache and weekly reset timestamp jitter, and keep provider connection and resume status current.
+- Require an exact GitHub release tag and use ordinal asset keys when merging release manifests.
+
+## [1.12.0] - 2026-12-01
+
 ### Added
 
+- Antigravity CLI discovery, version display, and a custom executable path in Settings.
+- Read-only Codex and Antigravity session inspection for a selected workspace.
 - The Codex and Antigravity settings can show when fresh server readings confirm a weekly window rollover.
 - Claude settings can show opt-in, read-only prompt cache observations per recent terminal session, with estimated expiry and the latest response's cache token counts.
 
 ### Fixed
 
 - Codex manual resume stops after a possible submission without a matching delivery receipt and asks the user to check the chat before trying again.
+- MSI packages pin the published upgrade identity, and the portable updater checks MSI ownership before replacing an executable.
+- Release preflight verifies the draft and CI source commit, and checks the signatures and contents of the updater assets.
 
-## [1.11.3]
+## [1.11.3] - 2026-11-30
 
 ### Changed
 

@@ -54,6 +54,7 @@ try {
     $global:fixtureHead = $global:fixtureCommit
     $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
     $global:tagObjects = @{}
+    $global:remoteRefOverride = $null
     $global:switchAfterUpload = 0
     function git {
         if ($args[0] -cne 'rev-parse') { throw 'Unexpected git command.' }
@@ -66,7 +67,9 @@ try {
             $endpoint = [string]$args[3]
             if ($endpoint -cmatch '/git/ref/tags/') {
                 $global:LASTEXITCODE = 0
-                return (@{ object = $global:remoteObject } | ConvertTo-Json -Depth 5 -Compress)
+                if ($null -ne $global:remoteRefOverride) { return $global:remoteRefOverride }
+                $ref = $endpoint.Substring($endpoint.IndexOf('/git/ref/', [StringComparison]::Ordinal) + 9)
+                return (@{ ref = "refs/$ref"; object = $global:remoteObject } | ConvertTo-Json -Depth 5 -Compress)
             }
             if ($endpoint -cmatch '/git/tags/([0-9a-f]{40})$') {
                 $global:LASTEXITCODE = 0
@@ -101,6 +104,19 @@ try {
     $global:fixtureHead = 'b' * 40
     Must-Fail { Get-ReleaseSourceCommit -Repository 'test/repo' -Tag "v$version" } 'a checkout different from the tag'
     $global:fixtureHead = $global:fixtureCommit
+    $global:releaseFixture | Add-Member -NotePropertyName targetCommitish -NotePropertyValue $global:fixtureCommit
+    $null = Get-GitHubReleaseDraft 'test/repo' 'v1.2.3' $global:fixtureCommit
+    $global:releaseFixture.targetCommitish = 'other-branch'
+    Must-Fail { Get-GitHubReleaseDraft 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a different draft target'
+    $global:releaseFixture.targetCommitish = 'main'
+
+    $nearby = @{ ref = 'refs/tags/v1.2.3-preview.1'; object = $global:remoteObject }
+    $global:remoteRefOverride = ConvertTo-Json -InputObject @($nearby) -Depth 5 -Compress
+    Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a one-element prefix-match array pointing to the expected commit'
+    $global:remoteRefOverride = ConvertTo-Json -InputObject $nearby -Depth 5 -Compress
+    Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a different ref on the expected commit'
+    $global:remoteRefOverride = $null
+    Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3+build' $global:fixtureCommit } 'a tag rejected by the packaging script'
     Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit
     $global:remoteObject = @{ type = 'commit'; sha = ('b' * 40) }
     Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a moved remote tag'

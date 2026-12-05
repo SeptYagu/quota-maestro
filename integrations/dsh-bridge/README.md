@@ -64,11 +64,9 @@ POSIX:   $HOME/.local/state/CodexUsageOverlay/dsh-bridges/<instance UUID>.json
 
 native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin，并实际握手排除陈旧记录。只有唯一合格实例或已保存的稳定 `profileId` 精确匹配时自动选择；多实例有歧义时不按排序任取。`profileId` 来自公开、纯数据的 `ctx.get('profileContext').dir` 的哈希，只用于找回同一 profile；真正的数据隔离仍包含本次 `instanceId` 和账户。不要扫描 DSH Cookie/签名密钥，不要把桥数据和 Codex CLI 来源合并。`token` 不是 OAuth token 或 Host secret，不应出现在日志、UI、错误报告、导出配置、URL、命令行或 git 中。
 
-默认路径启动时，若旁边的 `QuotaMaestro` 数据根已存在或无法检查，适配层会暂停启动并提示需要恢复，不创建旧发现目录。该检查不验证 DSH 与主程序的用户或路径身份，也不会持续阻止其他进程写入；两个目录需要分别保留并排查，不能自动合并。
-
 每次启动都会产生新的 instanceId/token/端口。卸载前检查自己的记录，不主动清扫其他实例、已检测到的替换记录或整个发现目录；身份检查与删除之间仍有竞争窗口。进程崩溃可能留下过期记录，native 应把连接失败标记为不可用，不使用旧用量触发自动动作。
 
-发布先以私有临时文件写入并刷盘，再用同卷硬链接创建新名称；目标已存在或文件系统不支持该操作时停止，不覆盖原记录。Windows 对此操作的文件系统支持见 [CreateHardLinkW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createhardlinkw)。异常终止可能留下受限的 `.tmp` 文件，可能包含桥接令牌，不要上传或公开。路径和文件身份的检查仍存在并发窗口，不能作为数据迁移屏障或其他进程的身份凭据。
+发布先以私有临时文件写入并刷盘，再用同卷硬链接创建新名称；目标已存在或文件系统不支持该操作时停止，不覆盖原记录。Windows 对此操作的文件系统支持见 [CreateHardLinkW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createhardlinkw)。异常终止可能留下受限的 `.tmp` 文件，可能包含桥接令牌，不要上传或公开。发布和清理都检查发现目录和记录的文件身份。
 
 ## native HTTP 协议
 

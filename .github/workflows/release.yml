@@ -42,8 +42,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           . ./scripts/ReleaseDraftPolicy.ps1
-          $null = Get-GitHubReleaseDraft -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG
           $commit = Get-ReleaseSourceCommit -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG
+          $null = Get-GitHubReleaseDraft -Repository $env:GITHUB_REPOSITORY -Tag $env:RELEASE_TAG -ExpectedCommit $commit
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           ./scripts/Test-ReleaseDraftPolicy.ps1
 

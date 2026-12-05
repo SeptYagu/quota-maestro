@@ -17,8 +17,8 @@ New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 
 $version = $null
 $notes = $null
-$platforms = [ordered]@{}
-$checksums = [ordered]@{}
+$platforms = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+$checksums = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 foreach ($directory in $InputDirectory) {
     $inputPath = [IO.Path]::GetFullPath($directory)
     $manifestPath = Join-Path $inputPath 'latest.json'
@@ -26,12 +26,12 @@ foreach ($directory in $InputDirectory) {
     foreach ($required in @($manifestPath, $checksumPath)) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing release file: $required" }
     }
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
     if ("v$($manifest.version)" -cne $Tag) { throw "Manifest version $($manifest.version) does not match $Tag" }
     if ($null -eq $version) { $version = $manifest.version; $notes = $manifest.notes }
-    foreach ($platform in $manifest.platforms.PSObject.Properties) {
-        if ($platforms.Contains($platform.Name)) { throw "Duplicate updater platform: $($platform.Name)" }
-        $platforms[$platform.Name] = [ordered]@{ url = $platform.Value.url; signature = $platform.Value.signature }
+    foreach ($platform in $manifest.platforms.GetEnumerator()) {
+        if ($platforms.Contains($platform.Key)) { throw "Duplicate updater platform: $($platform.Key)" }
+        $platforms[$platform.Key] = [ordered]@{ url = $platform.Value.url; signature = $platform.Value.signature }
     }
     foreach ($line in Get-Content -LiteralPath $checksumPath) {
         if (-not $line) { continue }
@@ -41,7 +41,7 @@ foreach ($directory in $InputDirectory) {
         $checksums[$name] = $hash
     }
     foreach ($file in Get-ChildItem -LiteralPath $inputPath -File) {
-        if ($file.Name -in $generated) { continue }
+        if ($file.Name -cin $generated) { continue }
         $target = Join-Path $outputPath $file.Name
         if (Test-Path -LiteralPath $target) {
             $existing = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
