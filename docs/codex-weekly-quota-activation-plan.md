@@ -33,4 +33,4 @@
 
 先用换周样本回放覆盖触发与去重，再在 Windows 桌面验证真实创建、空闲会话复用和模型档位。最后用一次真实周额度刷新核对自动发送记录与专用对话的消息。通过后再在发布说明中标为可用。
 
-Codex 以本方案为实现依据。Antigravity 的会话投递仍沿用原专项需求。 [原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)
+本机 Codex 以本方案为实现依据。DeepSeek Harness 的 Codex 订阅来源沿用相同的用户流程。Antigravity 周额度刷新后的自动投递尚未实现。 [DSH 接入方案](dsh-weekly-quota-activation-plan.md) · [Antigravity 原需求](weekly-reset-target-session-message-requirements.md)

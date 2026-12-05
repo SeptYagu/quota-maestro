@@ -81,7 +81,9 @@ Codex 手动继续保留暂停请求获回执时的桥接和宿主信息。额�
 
 Codex 优先实现专用对话。额度指挥家在检测到每次周额度刷新时发送一条 `hi`，自动创建、复用或重建该对话。模型默认选择可识别的低成本选项，允许用户改选，发送时采用所选模型的最低思考档位。详细触发、去重与验收顺序见[Codex 周额度激活实施方案](codex-weekly-quota-activation-plan.md)。
 
-Antigravity 后续按原专项需求验证账号、有效配额池、原会话投递和实际模型档位。 [原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)
+DeepSeek Harness 的 Codex 订阅来源规划复用现有桥接，补上独立的换周事件读取与专用会话投递。 [DSH 周额度激活接入方案](dsh-weekly-quota-activation-plan.md)
+
+Antigravity 周额度刷新后的自动投递尚未实现。现有周窗口观测和工作区会话检查可用于后续验证账号、有效配额池、原会话投递与实际模型档位。 [原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)
 
 ## M5　Claude 缓存观测与保温
 
