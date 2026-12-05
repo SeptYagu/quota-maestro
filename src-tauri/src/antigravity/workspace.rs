@@ -58,9 +58,8 @@ pub(crate) async fn inspect_antigravity_workspace(
 
 async fn inspect_workspace(cli: &Path, path: &Path) -> Result<WorkspaceReport, &'static str> {
     let workspace = workspace_key(path).ok_or("workspaceUnavailable")?;
-    let display = workspace.to_str().ok_or("workspaceUnavailable")?;
-    let cli = std::path::absolute(cli).map_err(|_| UNAVAILABLE)?;
-    let mut child = live::local_cli_command(&cli)
+    let display = path.to_str().ok_or("workspaceUnavailable")?;
+    let mut child = live::local_cli_command(cli).map_err(|_| UNAVAILABLE)?
         .args(["acp", "--disable-telemetry"])
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
@@ -253,6 +252,15 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         (sessions, sent)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn mixed_case_and_verbatim_cwd_matches_the_selected_workspace() {
+        let (result, _) = replay(vec![supported(), response(2, json!({"sessions": [{
+            "sessionId": "mixed-case", "cwd": r"\\?\D:\SOURCE\Project"
+        }]}))]).await;
+        assert_eq!(result.unwrap()[0].thread_id, "mixed-case");
     }
 
     #[tokio::test]

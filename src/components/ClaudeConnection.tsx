@@ -51,7 +51,7 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
       renderLiveFailure={(status, formatReason) => {
         if (!live) return null;
         const signIn = status.signIn;
-        const at = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+        const at = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
         // A stored login that can no longer renew needs /login, not setup.
         if (signIn?.kind === 'expired') {
           return signIn.expiresAt ? t('claudeSignInExpired', { time: at(signIn.expiresAt) }) : t('claudeSignInRefused');

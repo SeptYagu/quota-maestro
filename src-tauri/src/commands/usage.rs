@@ -124,7 +124,7 @@ async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySetti
     let dir = state.config_manager.runtime_dir();
     let mut fresh_weekly = None;
     let result = if settings.antigravity_live_polling {
-        match read_antigravity_live(state, settings, now).await {
+        match read_antigravity_live(state, settings, now, generation).await {
             Ok(live) => {
                 fresh_weekly = live.weekly;
                 Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, now))
@@ -171,15 +171,20 @@ async fn read_antigravity_live(
     state: &ProviderRuntime,
     settings: &OverlaySettings,
     now: i64,
+    generation: u64,
 ) -> Result<AntigravityLiveRead, ReadFailure> {
     use crate::antigravity::live::{self, LiveStep};
     use crate::antigravity::shared;
     let dir = state.config_manager.runtime_dir();
-    let step = state
-        .antigravity_live
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .step(std::time::Instant::now());
+    let cancelled = || ReadFailure::new(ReadStage::Quota, FailureKind::Cancelled);
+    let step = {
+        let _commit = state.source_commit.lock().await;
+        if state.source_generation.load(Ordering::Acquire) != generation {
+            return Err(cancelled());
+        }
+        state.antigravity_live.lock().unwrap_or_else(|p| p.into_inner())
+            .step(std::time::Instant::now())
+    };
     match step {
         LiveStep::Answer(mut snapshot) => {
             // Merge active model updates written by PreInvocation hooks between 60s polls
@@ -202,6 +207,10 @@ async fn read_antigravity_live(
         LiveStep::Request => {}
     }
     let result = live::fetch(now, settings.show_credits, &settings.antigravity_cli_path).await;
+    let _commit = state.source_commit.lock().await;
+    if state.source_generation.load(Ordering::Acquire) != generation {
+        return Err(cancelled());
+    }
     state
         .antigravity_live
         .lock()

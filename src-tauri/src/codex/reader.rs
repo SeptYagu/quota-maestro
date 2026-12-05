@@ -33,6 +33,7 @@ pub enum FailureKind {
     InvalidResponse,
     InvalidQuota,
     MissingExecutable,
+    IncompatibleExecutable,
     Permission,
     Spawn,
     Cancelled,

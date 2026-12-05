@@ -14,20 +14,18 @@ import { useProviderMonitors } from './hooks/useProviderMonitors';
 import { mergeSettingsPatch, mergePendingPatches } from './providerSettings';
 
 function errorTargetsForPatch(patch: SettingsPatch): string[] {
-  const targets = Object.keys(patch.providerPreferences ?? {});
-  if (!targets.length) {
-    if (patch.antigravityPool !== undefined) {
-      targets.push('antigravity');
-    } else if (
-      patch.autoPauseFiveHourMessage !== undefined
-      || patch.autoPauseWeeklyMessage !== undefined
-    ) {
-      targets.push('codex');
-    } else {
-      targets.push('common');
-    }
+  const targets = new Set(Object.keys(patch.providerPreferences ?? {}));
+  if (patch.antigravityPool !== undefined || patch.antigravityCliPath !== undefined
+    || patch.antigravityLivePolling !== undefined) {
+    targets.add('antigravity');
   }
-  return targets;
+  if (patch.claudeLivePolling !== undefined || patch.claudeCacheObservation !== undefined) {
+    targets.add('claude');
+  }
+  if (patch.autoPauseFiveHourMessage !== undefined || patch.autoPauseWeeklyMessage !== undefined) {
+    targets.add('codex');
+  }
+  return targets.size ? [...targets] : ['common'];
 }
 
 export const App: React.FC = () => {

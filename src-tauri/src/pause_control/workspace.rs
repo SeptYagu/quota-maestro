@@ -29,7 +29,7 @@ pub(crate) async fn inspect_codex_workspace(
 
 async fn inspect_workspace(path: &Path) -> Result<WorkspaceReport, String> {
     let workspace = workspace_key(path).ok_or("workspaceUnavailable")?;
-    let display = workspace.to_str().ok_or("workspaceUnavailable")?.to_owned();
+    let display = path.to_str().ok_or("workspaceUnavailable")?.to_owned();
 
     let sessions = tokio::time::timeout(DELIVERY_DEADLINE, async {
         let discovery = discover_bridge().await;
@@ -171,6 +171,55 @@ mod tests {
         assert_eq!(sessions[1].host_id.as_deref(), Some("host-two"));
         assert_eq!(sessions[1].status, Some(SessionStatus::Active));
         assert!(sessions.iter().all(|session| session.thread_id == THREAD));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_case_and_verbatim_paths_match_the_selected_workspace() {
+        let listing = json!({
+            "pinnedThreads": [row(THREAD, "host-one", r"\\?\D:\SOURCE\Project", "idle")],
+            "threads": [row(THREAD, "host-one", r"d:\Source\project", "idle")],
+        });
+        let selected = workspace_key(Path::new(WORKSPACE)).unwrap();
+        assert_eq!(match_workspace(&listing.to_string(), &selected).unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_pipe_leaves_time_for_a_live_second_pipe() {
+        use crate::pause_control::transport::BridgeError;
+        use std::{future::Future, pin::Pin, time::Duration};
+
+        struct Transport(ScriptedTransport, String);
+        impl BridgeTransport for Transport {
+            fn call_tool<'a>(
+                &'a self, pipe: &'a str, caller: &'a str, tool: &'a str, arguments: Value,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolCallOutcome, BridgeError>> + Send + 'a>> {
+                if pipe == self.1 {
+                    return Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        Err(BridgeError::Unavailable("fixture pipe timed out".into()))
+                    });
+                }
+                self.0.call_tool(pipe, caller, tool, arguments)
+            }
+        }
+
+        let transport = ScriptedTransport::new();
+        transport.set_list_threads(ToolCallOutcome {
+            success: true,
+            text: Some(json!({"threads": [row(THREAD, "host-one", WORKSPACE, "idle")]}).to_string()),
+        });
+        let first = "codex-app-tools-123e4567-e89b-12d3-a456-426614174000".to_owned();
+        let second = "codex-app-tools-123e4567-e89b-12d3-a456-426614174001".to_owned();
+        let candidates = build_candidates(None, &[first, second], &vec![THREAD.to_owned(); 32]);
+        assert_eq!(candidates.len(), 64);
+        let first = candidates[0].pipe.clone();
+        let selected = workspace_key(Path::new(WORKSPACE)).unwrap();
+        let sessions = tokio::time::timeout(
+            DELIVERY_DEADLINE,
+            inspect_candidates(&Transport(transport, first), candidates, &selected),
+        ).await.unwrap().unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 
     #[test]

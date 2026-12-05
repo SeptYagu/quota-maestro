@@ -437,19 +437,22 @@ pub async fn cancel_resume_plans(provider: Option<Provider>, state: State<'_, Ar
 
 #[tauri::command]
 pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result<crate::claude::install::ClaudeConnectionStatus, String> {
-    let settings_path = crate::claude::install::claude_settings_path();
-    let bridge = crate::claude::install::bridge_path();
-    let mut status = crate::claude::install::status(settings_path.as_deref(), state.config_manager.runtime_dir(), bridge.as_deref());
     let runtime = state.monitors.get(Provider::Claude);
     let settings = runtime.settings.lock().await.clone();
-    if settings.claude_cache_observation && status.status_line && status.bridge_available {
-        let account_id = crate::claude::shared::account_identity();
-        status.cache_observations = crate::claude::shared::cache::recent(
-            state.config_manager.runtime_dir(),
-            account_id.as_deref(),
-            agent_bridge::unix_now(),
-        );
-    }
+    let runtime_dir = state.config_manager.runtime_dir().to_owned();
+    let observe_cache = settings.claude_cache_observation;
+    let mut status = tokio::task::spawn_blocking(move || {
+        let settings_path = crate::claude::install::claude_settings_path();
+        let bridge = crate::claude::install::bridge_path();
+        let mut status = crate::claude::install::status(settings_path.as_deref(), &runtime_dir, bridge.as_deref());
+        if observe_cache && status.status_line && status.bridge_available {
+            let account_id = crate::claude::shared::account_identity();
+            status.cache_observations = crate::claude::shared::cache::recent(
+                &runtime_dir, account_id.as_deref(), agent_bridge::unix_now(),
+            );
+        }
+        status
+    }).await.map_err(|error| error.to_string())?;
     // A failed live read falls back to the stored reading, which clears
     // the read failure; the live failure is what needs attention then.
     let live_failure = settings.claude_live_polling
@@ -1879,6 +1882,25 @@ mod auto_pause_tests {
         assert_eq!(transport.sent_prompts().len(), 1, "the accepted send must still de-duplicate");
         assert_eq!(state.auto_pause.lock().unwrap().sent_len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_pause_confirmed_after_invalidation_is_never_unknown() {
+        let (state, transport, dir) = armed_state("confirmed-after-generation-change").await;
+        let gate = transport.hold_sends();
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
+            .await.unwrap();
+        wait_for_prompts(&transport, 1).await;
+
+        state.auto_pause.lock().unwrap().invalidate_pending();
+        gate.notify_one();
+        wait_for_pause_worker(&state).await;
+
+        let status = crate::pause_control::status::snapshot(&state).await;
+        assert_eq!(status.accepted_request_count, 1);
+        assert!(!status.targets.is_empty());
+        assert!(status.targets.iter().all(|target| target.reason.as_deref() != Some("submissionUnknown")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

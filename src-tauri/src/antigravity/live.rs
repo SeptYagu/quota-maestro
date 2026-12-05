@@ -56,8 +56,8 @@ fn parse_json_output(bytes: &[u8]) -> Option<Value> {
         .find_map(|line| serde_json::from_str::<Value>(line).ok())
 }
 
-pub(super) fn local_cli_command(cli: &Path) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(cli);
+pub(super) fn local_cli_command(cli: &Path) -> std::io::Result<tokio::process::Command> {
+    let mut cmd = tokio::process::Command::new(std::path::absolute(cli)?);
     cmd.current_dir(std::env::temp_dir())
         // agy's self-updater re-launches itself with DETACHED_PROCESS and then
         // runs `agy --version` without hiding it, which escapes CREATE_NO_WINDOW
@@ -70,13 +70,13 @@ pub(super) fn local_cli_command(cli: &Path) -> tokio::process::Command {
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+    Ok(cmd)
 }
 
-fn cli_command(cli: &Path, prompt: &str) -> tokio::process::Command {
-    let mut cmd = local_cli_command(cli);
+fn cli_command(cli: &Path, prompt: &str) -> std::io::Result<tokio::process::Command> {
+    let mut cmd = local_cli_command(cli)?;
     cmd.args(["-p", prompt, "--output-format", "json"]);
-    cmd
+    Ok(cmd)
 }
 
 /// Terminates every process a CLI poll started when the poll times out or is
@@ -97,11 +97,14 @@ unsafe impl Send for ProcessTreeGuard {}
 #[cfg(windows)]
 impl ProcessTreeGuard {
     pub(super) fn attach(child: &tokio::process::Child) -> Option<Self> {
+        Self::attach_handle(child.raw_handle()?)
+    }
+
+    pub(super) fn attach_handle(process: std::os::windows::io::RawHandle) -> Option<Self> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
 
-        let process = child.raw_handle()?;
         let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok()?;
         let guard = Self { job, armed: true };
         // Best effort: a failed assignment leaves kill_on_drop as the fallback.
@@ -109,7 +112,7 @@ impl ProcessTreeGuard {
         Some(guard)
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -130,7 +133,7 @@ impl Drop for ProcessTreeGuard {
 
 async fn run_cli_command(cli: &Path, prompt: &str) -> Result<Value, ReadFailure> {
     let child = cli_command(cli, prompt)
-        .spawn()
+        .and_then(|mut command| command.spawn())
         .map_err(|error| ReadFailure::io(ReadStage::Spawn, &error))?;
     #[cfg(windows)]
     let mut tree = ProcessTreeGuard::attach(&child);
@@ -150,7 +153,7 @@ async fn run_cli_command(cli: &Path, prompt: &str) -> Result<Value, ReadFailure>
     // An old CLI (1.0.x) rejects `--output-format`; another copy may work.
     if rejects_probe_flags(&stderr) {
         super::discovery::mark_incompatible(cli);
-        return Err(ReadFailure::new(ReadStage::Spawn, FailureKind::MissingExecutable));
+        return Err(ReadFailure::new(ReadStage::Spawn, FailureKind::IncompatibleExecutable));
     }
 
     if looks_like_auth_error(&stderr) || looks_like_auth_error(&stdout_text) {
@@ -192,11 +195,18 @@ fn rejects_probe_flags(stderr: &str) -> bool {
 /// copies best first and moves past one that rejects the probe's flags.
 pub async fn fetch(now: i64, include_credits: bool, cli_setting: &str) -> Result<Snapshot, ReadFailure> {
     let setting = cli_setting.to_string();
-    let order = tokio::task::spawn_blocking(move || super::discovery::discover(&setting).order)
+    let discovered = tokio::task::spawn_blocking(move || super::discovery::discover(&setting))
         .await
         .unwrap_or_default();
-    let mut last = ReadFailure::new(ReadStage::Discovery, FailureKind::MissingExecutable);
-    for cli in order {
+    let kind = if discovered.installations.iter().any(|copy| copy.updating) {
+        FailureKind::Spawn
+    } else if discovered.installations.iter().any(|copy| copy.incompatible) {
+        FailureKind::IncompatibleExecutable
+    } else {
+        FailureKind::MissingExecutable
+    };
+    let mut last = ReadFailure::new(ReadStage::Discovery, kind);
+    for cli in discovered.order {
         let result = fetch_with(now, include_credits, |prompt| {
             let cli = cli.clone();
             async move { run_cli_command(&cli, prompt).await }
@@ -320,7 +330,8 @@ Usage of agy.exe:"));
 
     #[test]
     fn cli_command_disables_agy_self_update() {
-        let cmd = cli_command(Path::new("agy"), "/usage");
+        let cmd = cli_command(Path::new("agy"), "/usage").unwrap();
+        assert!(Path::new(cmd.as_std().get_program()).is_absolute());
         let disabled = cmd.as_std().get_envs().any(|(key, value)| {
             key == "AGY_CLI_DISABLE_AUTO_UPDATE" && value == Some(std::ffi::OsStr::new("true"))
         });

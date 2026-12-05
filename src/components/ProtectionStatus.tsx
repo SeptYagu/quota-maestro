@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { OverlaySettings, Provider } from '../types';
@@ -19,7 +19,8 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const status = observedStatus?.provider === targetProvider ? observedStatus : null;
   const dsh = targetProvider === 'dsh';
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  const [resumingThreadId, setResumingThreadId] = useState<string | null>(null);
+  const [resumingThreadIds, setResumingThreadIds] = useState<Set<string>>(() => new Set());
+  const generation = useRef(0);
   const [resumeError, setResumeError] = useState<
     'quotaStillLow' | 'protectionReasons.quotaStale' | 'resumeDeliveryUncertain' |
     'noResumePlanAvailable' | 'resumeInProgress' | 'resumeFailed' | null
@@ -28,6 +29,11 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(timer);
   }, []);
+  useEffect(() => {
+    setResumingThreadIds(new Set());
+    setResumeError(null);
+    return () => { generation.current++; };
+  }, [targetProvider]);
   const summary = !protectionEnabled ? 'off' : unavailable ? 'needsAttention' : status?.summary ?? 'checking';
   const label = t(`protectionSummaries.${summary}`);
   if (compact) {
@@ -39,23 +45,32 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const retrying = reader && (reader.phase === 'retrying' || (reading && reader.attempt > 1));
   const lastFailure = reader?.lastFailure;
   const cancel = async () => {
+    const requestGeneration = generation.current;
     setResumeError(null);
     try { await invoke('cancel_resume_plans', { provider: targetProvider }); }
-    catch { setResumeError('resumeFailed'); }
+    catch { if (requestGeneration === generation.current) setResumeError('resumeFailed'); }
   };
   const resume = async (threadId: string) => {
-    setResumingThreadId(threadId);
+    const requestGeneration = generation.current;
+    setResumingThreadIds(current => new Set(current).add(threadId));
     setResumeError(null);
     try {
       await invoke('resume_chat', { threadId, provider: targetProvider });
     } catch (err: unknown) {
+      if (requestGeneration !== generation.current) return;
       const errMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
       if (errMsg.includes('quotaStillLow')) setResumeError('quotaStillLow');
       else if (errMsg.includes('quotaStale')) setResumeError('protectionReasons.quotaStale');
       else if (errMsg === 'noResumePlanAvailable' || errMsg === 'resumeInProgress') setResumeError(errMsg);
       else setResumeError(errMsg.includes('resumeDeliveryUncertain') ? 'resumeDeliveryUncertain' : 'resumeFailed');
     } finally {
-      setResumingThreadId(null);
+      if (requestGeneration === generation.current) {
+        setResumingThreadIds(current => {
+          const next = new Set(current);
+          next.delete(threadId);
+          return next;
+        });
+      }
     }
   };
   return <div className="space-y-1 text-xs" data-protection-status>
@@ -88,14 +103,14 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
           {!target.active && <> · {t('protectionHistorical')}</>}
         </p>)}
         {!dsh && status?.pausedThreads.map(threadId => <div key={threadId} className="flex items-center justify-between gap-2 py-0.5">
-          <span>{t('protectionChat', { id: threadId })}</span>
+          <span title={threadId}>{t('protectionChat', { id: threadId.slice(0, 12) })}</span>
           <button
             type="button"
             onClick={() => resume(threadId)}
-            disabled={resumingThreadId === threadId}
+            disabled={resumingThreadIds.has(threadId)}
             className="px-2 py-0.5 text-[11px] font-medium bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded cursor-pointer transition-colors"
           >
-            {resumingThreadId === threadId ? t('resumingChat') : t('resumeChat')}
+            {resumingThreadIds.has(threadId) ? t('resumingChat') : t('resumeChat')}
           </button>
         </div>)}
         {!dsh && (status?.pausedThreads.length ?? 0) > 0

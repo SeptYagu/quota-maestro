@@ -154,7 +154,8 @@ impl Registry {
             let claude_live_changed = provider == Provider::Claude
                 && old.claude_live_polling != next.claude_live_polling;
             let antigravity_live_changed = provider == Provider::Antigravity
-                && old.antigravity_live_polling != next.antigravity_live_polling;
+                && (old.antigravity_live_polling != next.antigravity_live_polling
+                    || old.antigravity_cli_path != next.antigravity_cli_path);
             if matches!(provider, Provider::Codex | Provider::Antigravity)
                 && (binding_changed || antigravity_live_changed || old_pref.monitor_enabled != enabled)
             {

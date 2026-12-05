@@ -114,19 +114,20 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
           </p>
         ) : null
       }
-      renderLiveFailure={(status, formatReason) =>
-        live
-          ? !status.cliAvailable
-            ? t('antigravityCliMissing')
-            : status.readFailure && status.readFailure !== 'notConnected'
-              ? status.readFailure === 'authentication'
-                ? t('antigravityLiveSignIn')
-                : status.readFailure === 'missingExecutable'
-                  ? t('antigravityCliMissing')
-                  : t('antigravityLiveFailed', { reason: formatReason(status.readFailure) })
-              : null
-          : null
-      }
+      renderLiveFailure={(status, formatReason) => {
+        if (!live) return null;
+        if (!status.cliAvailable) {
+          if (status.cli?.installations.some(installation => installation.updating)) return null;
+          if (status.cli?.installations.some(installation => installation.incompatible)) {
+            return formatReason('incompatibleExecutable');
+          }
+          return t('antigravityCliMissing');
+        }
+        if (!status.readFailure || status.readFailure === 'notConnected') return null;
+        if (status.readFailure === 'authentication') return t('antigravityLiveSignIn');
+        if (status.readFailure === 'missingExecutable') return t('antigravityCliMissing');
+        return t('antigravityLiveFailed', { reason: formatReason(status.readFailure) });
+      }}
       renderSnapshotText={(status, formatTime) =>
         status.snapshotCapturedAt
           ? status.antigravityVersion
@@ -162,7 +163,7 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 })}
               </p>
             )}
-            {live && <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />}
+            <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
           </>
         );
       }}

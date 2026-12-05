@@ -64,7 +64,11 @@ pub fn parse_statusline(input: &Value, now: i64) -> Option<Snapshot> {
 
 /// Reads the non-secret account UUID from Claude Code's global metadata.
 pub fn account_identity() -> Option<String> {
-    let path = dirs::home_dir()?.join(".claude.json");
+    let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)?;
+    let path = root.join(".claude.json");
     let metadata = fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
         return None;

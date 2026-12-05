@@ -682,3 +682,25 @@ async fn source_specific_settings_only_reset_the_provider_that_owns_them() {
     assert!(generation(Provider::Antigravity) > before[Provider::Antigravity.index() as usize]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn changing_the_antigravity_cli_path_drops_cached_failure_and_wakes_polling() {
+    let dir = std::env::temp_dir().join(format!("agy-path-refresh-{}", uuid::Uuid::new_v4()));
+    let state = Arc::new(AppState::for_test(crate::config::ConfigManager::with_runtime_dir(dir.clone())));
+    let runtime = state.monitors.get(Provider::Antigravity);
+    let now = std::time::Instant::now();
+    {
+        let mut live = runtime.antigravity_live.lock().unwrap();
+        live.record(now, &Err(crate::codex::reader::ReadFailure::new(
+            crate::codex::reader::ReadStage::Discovery, crate::codex::reader::FailureKind::MissingExecutable,
+        )));
+        assert!(matches!(live.step(now), crate::antigravity::live::LiveStep::Failure(_)));
+    }
+    let mut next = state.settings.lock().await.clone();
+    next.antigravity_cli_path = "C:/fixture/agy.exe".into();
+    state.monitors.synchronize(&state, &next).await;
+
+    assert!(matches!(runtime.antigravity_live.lock().unwrap().step(now), crate::antigravity::live::LiveStep::Request));
+    tokio::time::timeout(std::time::Duration::from_secs(1), runtime.poll_wake.notified()).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

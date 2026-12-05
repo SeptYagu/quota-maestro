@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { OverlaySettings, Provider } from '../types';
@@ -70,7 +70,7 @@ export function BridgeConnectionCard<S extends BridgeStatusBase>({
   noSnapshotKey,
   children,
 }: BridgeConnectionCardProps<S>) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const pref = providerPreference(settings, provider);
   const protectionEnabled = pref.monitorEnabled && pref.protectionEnabled;
   const { status: protection } = useProtectionStatus(provider);
@@ -78,38 +78,75 @@ export function BridgeConnectionCard<S extends BridgeStatusBase>({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const request = useRef(0);
+  const mounted = useRef(false);
+  const activeAction = useRef<number | null>(null);
+  const refreshAfterAction = useRef(false);
+
   const refresh = useCallback(async () => {
+    if (!mounted.current || activeAction.current !== null) return;
+    const id = ++request.current;
     try {
-      setStatus(await invoke<S>(statusCommand));
+      const next = await invoke<S>(statusCommand);
+      if (!mounted.current || id !== request.current) return;
+      setStatus(next);
+      setActionError(null);
     } catch (error) {
-      setActionError(String(error));
+      if (mounted.current && id === request.current) setActionError(String(error));
     }
   }, [statusCommand]);
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
-      void refresh();
-    }, STATUS_POLL_MS);
-    return () => clearInterval(timer);
+    mounted.current = true;
+    setBusy(false);
+    const timer = setInterval(() => { void refresh(); }, STATUS_POLL_MS);
+    return () => {
+      mounted.current = false;
+      request.current++;
+      activeAction.current = null;
+      refreshAfterAction.current = false;
+      clearInterval(timer);
+    };
   }, [refresh]);
 
+  const cliPath = provider === 'antigravity' ? settings.antigravityCliPath : undefined;
+  const pool = provider === 'antigravity' ? settings.antigravityPool : undefined;
+  const observeCache = provider === 'claude' ? settings.claudeCacheObservation : undefined;
+  useEffect(() => {
+    if (activeAction.current !== null) {
+      refreshAfterAction.current = true;
+    } else {
+      void refresh();
+    }
+  }, [refresh, cliPath, pool, liveChecked, observeCache]);
+
   const run = async (command: string) => {
+    if (activeAction.current !== null) return;
+    const id = ++request.current;
+    activeAction.current = id;
     setBusy(true);
     setActionError(null);
     try {
-      setStatus(await invoke<S>(command));
+      const next = await invoke<S>(command);
+      if (mounted.current && id === request.current) setStatus(next);
     } catch (error) {
-      setActionError(String(error));
+      if (mounted.current && id === request.current) setActionError(String(error));
     } finally {
-      setBusy(false);
+      if (mounted.current && id === request.current) {
+        activeAction.current = null;
+        setBusy(false);
+        if (refreshAfterAction.current) {
+          refreshAfterAction.current = false;
+          void refresh();
+        }
+      }
     }
   };
 
   const connected = Boolean(status?.statusLine && status.hooks);
   const partly = Boolean(status && !connected && (status.statusLine || status.hooks));
   const stateLabel = connected ? t(connectedKey) : partly ? t(partlyConnectedKey) : t(notConnectedKey);
-  const formatTime = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+  const formatTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
   const guardSummary = !protectionEnabled ? 'off' : protection?.summary ?? 'checking';
   const liveFailure = status
     ? renderLiveFailure(status, (reason) =>

@@ -162,15 +162,12 @@ struct Ranked {
 }
 
 /// Indices of the copies to try, best first: newest version, then PATH order,
-/// then where it was found. Incompatible copies are left out; a copy being
-/// updated is tried only after every other.
+/// then where it was found. Skip copies that are incompatible or being updated.
 fn order(ranked: &[Ranked]) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..ranked.len()).filter(|&i| !ranked[i].incompatible).collect();
+    let mut indices: Vec<usize> = (0..ranked.len()).filter(|&i| !ranked[i].incompatible && !ranked[i].updating).collect();
     indices.sort_by(|&a, &b| {
         let (a, b) = (&ranked[a], &ranked[b]);
-        a.updating
-            .cmp(&b.updating)
-            .then(b.version.cmp(&a.version))
+        b.version.cmp(&a.version)
             .then(a.path_rank.unwrap_or(usize::MAX).cmp(&b.path_rank.unwrap_or(usize::MAX)))
             .then(a.origin.cmp(&b.origin))
     });
@@ -188,7 +185,7 @@ struct Facts {
 
 static FACTS: LazyLock<Mutex<HashMap<String, Facts>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn facts(path: &Path) -> Option<Facts> {
+fn facts(path: &Path, updating: bool) -> Option<Facts> {
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let (len, modified) = (meta.len(), meta.modified().ok());
     let key = path_key(path);
@@ -197,7 +194,11 @@ fn facts(path: &Path) -> Option<Facts> {
             return Some(known.clone());
         }
     }
-    let version = sidecar_version(path, len, modified).or_else(|| command_version(path));
+    let sidecar = sidecar_version(path, len, modified);
+    if updating {
+        return Some(Facts { len, modified, version: sidecar, incompatible: false });
+    }
+    let version = sidecar.or_else(|| command_version(path));
     let fresh = Facts { len, modified, version, incompatible: false };
     FACTS.lock().unwrap_or_else(|p| p.into_inner()).insert(key, fresh.clone());
     Some(fresh)
@@ -235,7 +236,7 @@ fn sidecar_matches(sidecar: &serde_json::Value, len: u64, modified: Option<Syste
 
 /// `agy --version`, bounded and without a console window or self-update.
 fn command_version(path: &Path) -> Option<Version> {
-    let mut command = std::process::Command::new(path);
+    let mut command = std::process::Command::new(std::path::absolute(path).ok()?);
     command
         .arg("--version")
         .current_dir(std::env::temp_dir())
@@ -250,9 +251,25 @@ fn command_version(path: &Path) -> Option<Version> {
     }
     let mut child = command.spawn().ok()?;
     let started = Instant::now();
+    #[cfg(windows)]
+    let mut tree = {
+        use std::os::windows::io::AsRawHandle;
+        super::live::ProcessTreeGuard::attach_handle(child.as_raw_handle())
+    };
+    let mut stdout = child.stdout.take()?;
+    let (sender, output) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let result = (&mut stdout).take(64 * 1024).read_to_end(&mut bytes)
+            .and_then(|_| std::io::copy(&mut stdout, &mut std::io::sink()))
+            .map(|_| bytes);
+        let _ = sender.send(result);
+    });
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
             Ok(None) if started.elapsed() < VERSION_TIMEOUT => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -261,17 +278,18 @@ fn command_version(path: &Path) -> Option<Version> {
             }
         }
     }
-    let mut output = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut output).ok()?;
-    Version::parse(&output)
+    let bytes = output.recv_timeout(VERSION_TIMEOUT.saturating_sub(started.elapsed())).ok()?.ok()?;
+    #[cfg(windows)]
+    if let Some(tree) = tree.as_mut() {
+        tree.disarm();
+    }
+    Version::parse(std::str::from_utf8(&bytes).ok()?)
 }
 
-fn updating(candidate: &Candidate) -> bool {
-    if candidate.origin != Origin::Ide {
-        return false;
-    }
-    let staged = PathBuf::from(format!("{}{IDE_STAGED_SUFFIX}", candidate.path.display()));
-    candidate.path.with_file_name(IDE_INSTALL_LOCK).exists() || staged.exists()
+fn updating(path: &Path) -> bool {
+    let mut staged = path.as_os_str().to_os_string();
+    staged.push(IDE_STAGED_SUFFIX);
+    path.with_file_name(IDE_INSTALL_LOCK).exists() || Path::new(&staged).exists()
 }
 
 /// Lists the installed copies and picks the one to run. A path set in
@@ -280,9 +298,11 @@ pub fn discover(setting: &str) -> Discovery {
     let setting = setting.trim();
     if !setting.is_empty() {
         let path = PathBuf::from(setting);
-        let Some(facts) = facts(&path) else {
+        let updating = updating(&path);
+        let Some(facts) = facts(&path, updating) else {
             return Discovery { setting_missing: true, ..Default::default() };
         };
+        let chosen = !facts.incompatible && !updating;
         let version = facts.version.map(|v| v.to_string());
         return Discovery {
             installations: vec![Installation {
@@ -290,14 +310,14 @@ pub fn discover(setting: &str) -> Discovery {
                 origin: Origin::Setting,
                 version: version.clone(),
                 incompatible: facts.incompatible,
-                updating: false,
-                chosen: true,
+                updating,
+                chosen,
             }],
-            chosen_path: Some(setting.to_string()),
-            supports_profiles: facts.version.is_some_and(|v| v >= PROFILES_MIN_VERSION),
-            chosen_version: version,
+            chosen_path: chosen.then(|| setting.to_string()),
+            supports_profiles: chosen && facts.version.is_some_and(|v| v >= PROFILES_MIN_VERSION),
+            chosen_version: if chosen { version } else { None },
             setting_missing: false,
-            order: vec![path],
+            order: if chosen { vec![path] } else { Vec::new() },
         };
     }
 
@@ -306,18 +326,21 @@ pub fn discover(setting: &str) -> Discovery {
         .unwrap_or_default();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let home = dirs::home_dir();
-    let present: Vec<(Candidate, Facts)> = candidates(&path_dirs, local.as_deref(), home.as_deref())
+    let present: Vec<_> = candidates(&path_dirs, local.as_deref(), home.as_deref())
         .into_iter()
-        .filter_map(|candidate| facts(&candidate.path).map(|facts| (candidate, facts)))
+        .filter_map(|candidate| {
+            let updating = updating(&candidate.path);
+            facts(&candidate.path, updating).map(|facts| (candidate, facts, updating))
+        })
         .collect();
     let ranked: Vec<Ranked> = present
         .iter()
-        .map(|(candidate, facts)| Ranked {
+        .map(|(candidate, facts, updating)| Ranked {
             origin: candidate.origin,
             path_rank: candidate.path_rank,
             version: facts.version,
             incompatible: facts.incompatible,
-            updating: updating(candidate),
+            updating: *updating,
         })
         .collect();
     let best_first = order(&ranked);
@@ -327,7 +350,7 @@ pub fn discover(setting: &str) -> Discovery {
             .iter()
             .zip(&ranked)
             .enumerate()
-            .map(|(i, ((candidate, _), ranked))| Installation {
+            .map(|(i, ((candidate, _, _), ranked))| Installation {
                 path: candidate.path.display().to_string(),
                 origin: candidate.origin,
                 version: ranked.version.map(|v| v.to_string()),
@@ -427,13 +450,34 @@ mod tests {
         // An unknown version ranks below any known one.
         assert_eq!(order(&[ranked(None, Some(0), Origin::Path), ranked(Some(Version(1, 0, 0)), None, Origin::Known)]), [1, 0]);
 
-        // A copy that rejected the probe is skipped; one being updated goes last.
+        // A copy that rejected the probe is skipped; one being updated is also skipped.
         let mut skipped = copies.clone();
         skipped[1].incompatible = true;
         assert_eq!(order(&skipped), [0, 2]);
         let mut busy = copies.clone();
         busy[1].updating = true;
-        assert_eq!(order(&busy), [0, 2, 1]);
+        assert_eq!(order(&busy), [0, 2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn version_probe_drains_stdout_and_requires_success() {
+        let dir = std::env::temp_dir().join(format!("agy-version-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("agy.cmd");
+        std::fs::write(&file, "@echo off\r\necho 1.5.20\r\nfor /L %%i in (1,1,800) do @echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n").unwrap();
+        assert_eq!(command_version(&file), Some(Version(1, 5, 20)));
+
+        let lock = dir.join(IDE_INSTALL_LOCK);
+        std::fs::write(&lock, b"updating").unwrap();
+        let discovery = discover(file.to_str().unwrap());
+        assert!(discovery.order.is_empty());
+        assert_eq!(discovery.installations[0].version, None);
+        std::fs::remove_file(lock).unwrap();
+
+        std::fs::write(&file, "@echo off\r\necho 1.5.20\r\nexit /b 1\r\n").unwrap();
+        assert_eq!(command_version(&file), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -462,12 +506,12 @@ mod tests {
         let file = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
         std::fs::write(&file, b"not a program").unwrap();
         std::fs::write(dir.join(IDE_SIDECAR), "{}").unwrap();
-        assert!(facts(&file).is_some());
+        assert!(facts(&file, false).is_some());
         mark_incompatible(&file);
         assert!(is_incompatible(&file));
         // A replaced file is judged afresh.
         std::fs::write(&file, b"a different program").unwrap();
-        assert!(facts(&file).is_some_and(|f| !f.incompatible));
+        assert!(facts(&file, false).is_some_and(|f| !f.incompatible));
         assert!(!is_incompatible(&file));
         let _ = std::fs::remove_dir_all(dir);
     }

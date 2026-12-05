@@ -939,8 +939,10 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
             });
             if controller.generation == sample.generation || carries_forward {
                 controller.confirm(&keys);
-                guard.mark_confirmed();
+            } else {
+                controller.release(&keys);
             }
+            guard.mark_confirmed();
             controller.confirmed_count += 1;
             controller.last_confirmed_at = Some(unix_now());
             if controller.generation == sample.generation || carries_forward {

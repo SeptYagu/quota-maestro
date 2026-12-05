@@ -71,9 +71,9 @@ fn parse(input: &Value, account_id: Option<String>, now: i64) -> Option<CacheObs
         Some("1h") => Some(CacheTtl::OneHour),
         _ => None,
     };
-    // Claude Code reports whole Unix seconds for this field.
+    // Allow a few seconds for rounding and clock skew between processes.
     let expires_at = cache["expires_at"].as_i64().filter(|expires| {
-        *expires > 0 && ttl.is_some_and(|ttl| *expires <= now.saturating_add(ttl.seconds()))
+        *expires > 0 && ttl.is_some_and(|ttl| *expires <= now.saturating_add(ttl.seconds() + 5))
     });
     let state = match (cache["caching_observed"].as_bool(), cache["warm"].as_bool()) {
         (Some(true), Some(true)) if expires_at.is_some() => CacheState::Warm,
@@ -244,6 +244,14 @@ mod tests {
                 .state,
             CacheState::Unknown
         );
+    }
+
+    #[test]
+    fn allows_small_expiry_rounding_or_clock_skew() {
+        for (ahead, expected) in [(301, CacheState::Warm), (305, CacheState::Warm), (306, CacheState::Unknown)] {
+            let entry = parse(&fixture(A, "5m", NOW + ahead), None, NOW).unwrap();
+            assert_eq!(entry.state, expected);
+        }
     }
 
     #[test]

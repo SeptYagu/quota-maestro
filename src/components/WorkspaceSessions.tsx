@@ -41,7 +41,7 @@ export function WorkspaceSessions({ provider }: { provider: 'codex' | 'antigravi
 
   return <div className="space-y-2 text-xs" role="group" aria-label={label}>
     <button type="button" disabled={busy} onClick={() => void inspect()}
-      className="rounded border px-2 py-1 disabled:opacity-50">
+      className="rounded border border-slate-300 dark:border-slate-600 px-2 py-1 disabled:opacity-50">
       {t(busy ? 'workspaceSessions.checking' : 'workspaceSessions.check')}
     </button>
     {error && <p role="alert">{t(`workspaceSessions.${error}`)}</p>}
@@ -49,7 +49,7 @@ export function WorkspaceSessions({ provider }: { provider: 'codex' | 'antigravi
       <p className="break-all font-mono" dir="auto">{report.workspace}</p>
       {report.sessions.length === 0
         ? <p>{t(codex ? 'workspaceSessions.emptyCodex' : 'workspaceSessions.emptyAntigravity')}</p>
-        : <ul className="space-y-1" aria-label={label}>
+        : <ul className="space-y-1">
           {report.sessions.map(({ threadId, hostId, title, status }) =>
             <li key={JSON.stringify([hostId, threadId])} className="break-all">
               <span dir="auto">{title ?? t('workspaceSessions.untitled')}</span>

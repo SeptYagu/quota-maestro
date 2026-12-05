@@ -42,6 +42,17 @@ pub(crate) async fn pick_directory(app: AppHandle) -> Result<Option<PathBuf>, St
 }
 
 pub(crate) fn workspace_key(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let normalized = {
+        let path = path.to_str()?.replace('/', "\\");
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}").to_lowercase()
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+        }
+    };
+    #[cfg(windows)]
+    let path = Path::new(&normalized);
     if !path.is_absolute() {
         return None;
     }

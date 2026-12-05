@@ -207,8 +207,9 @@ pub fn build_candidates(
     thread_ids: &[String],
 ) -> Vec<BridgeCandidate> {
     let mut candidates = Vec::new();
-    for pipe in ordered_candidate_pipe_paths(explicit, pipe_names) {
-        for thread_id in thread_ids {
+    let pipes = ordered_candidate_pipe_paths(explicit, pipe_names);
+    for thread_id in thread_ids {
+        for pipe in &pipes {
             candidates.push(BridgeCandidate {
                 pipe: pipe.clone(),
                 caller_thread_id: thread_id.clone(),
@@ -1036,8 +1037,10 @@ mod tests {
         assert_eq!(candidates.len(), 4);
         assert_eq!(candidates[0].pipe, first);
         assert_eq!(candidates[0].caller_thread_id, "a");
-        assert_eq!(candidates[1].caller_thread_id, "b");
-        assert_eq!(candidates[2].pipe, second);
+        assert_eq!(candidates[1].pipe, second);
+        assert_eq!(candidates[1].caller_thread_id, "a");
+        assert_eq!(candidates[2].pipe, first);
+        assert_eq!(candidates[2].caller_thread_id, "b");
     }
 
     #[test]

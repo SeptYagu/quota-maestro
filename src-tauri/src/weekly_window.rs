@@ -13,6 +13,7 @@ use crate::{
 const WEEK_MINUTES: u32 = 7 * 24 * 60;
 const WEEK_SECONDS: i64 = WEEK_MINUTES as i64 * 60;
 const MAX_SAMPLE_AGE: i64 = 30;
+const WINDOW_JITTER_SECS: i64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,7 +25,7 @@ struct Window {
 impl Window {
     fn observed(ends_at: i64, observed_at: i64) -> Option<Self> {
         let starts_at = ends_at.checked_sub(WEEK_SECONDS)?;
-        (starts_at > 0 && starts_at <= observed_at && observed_at < ends_at)
+        (starts_at > 0 && starts_at <= observed_at.saturating_add(WINDOW_JITTER_SECS) && observed_at < ends_at)
             .then_some(Self { starts_at, ends_at })
     }
 }
@@ -160,7 +161,7 @@ impl Tracker {
             || self
                 .saved
                 .observed_at
-                .is_some_and(|previous| at <= previous)
+                .is_some_and(|previous| at == previous || at < previous.saturating_sub(WINDOW_JITTER_SECS))
         {
             return Ok(());
         }
@@ -171,9 +172,11 @@ impl Tracker {
             Some(reading) if next.identity.as_ref() == Some(&reading.identity) => {
                 if let Some(window) = reading.window {
                     if let Some(previous) = next.window {
-                        // A correction to an overlapping window cannot establish
-                        // a new period, even after the prior deadline passes.
-                        let crossed = window.starts_at >= previous.ends_at;
+                        // Reported boundaries can overlap slightly when the
+                        // service rounds its time-to-reset.
+                        let boundary = previous.ends_at.saturating_sub(WINDOW_JITTER_SECS);
+                        let crossed = window.starts_at >= boundary && at >= boundary
+                            && window.ends_at > previous.ends_at.saturating_add(WINDOW_JITTER_SECS);
                         if crossed {
                             next.rollover = Some(Evidence {
                                 pool: reading.identity.pool,
@@ -299,6 +302,22 @@ mod tests {
         );
         assert_eq!(after_restart.evidence(), Some(event));
         fs::remove_dir_all(config.runtime_dir()).unwrap();
+    }
+
+    #[test]
+    fn rollover_accepts_small_reset_jitter_and_a_backward_clock_step() {
+        for jitter in [-30, -1, 1, 30] {
+            let config = config();
+            let mut tracker = Tracker::load(&config, Provider::Codex);
+            use_codex(&mut tracker, &config, codex(Some("account"), Some(END), END - 1), END - 1);
+            let at = END - 2;
+            let next_end = END + WEEK_SECONDS + jitter;
+            use_codex(&mut tracker, &config, codex(Some("account"), Some(next_end), at), at);
+            let evidence = tracker.evidence().expect("new weekly window");
+            assert_eq!(evidence.prior_ended_at, END);
+            assert_eq!(evidence.new_ends_at, next_end);
+            fs::remove_dir_all(config.runtime_dir()).unwrap();
+        }
     }
 
     #[test]

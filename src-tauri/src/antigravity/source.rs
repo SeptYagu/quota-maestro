@@ -31,6 +31,7 @@ pub fn read_usage(dir: &Path, pool: PoolKind, now: i64) -> Result<AntigravitySam
 pub fn describe(failure: &ReadFailure) -> String {
     match failure.kind {
         FailureKind::NotConnected => "尚未收到 Antigravity 额度 / No Antigravity limits received yet".into(),
+        FailureKind::IncompatibleExecutable => "Antigravity CLI is too old for live reading".into(),
         FailureKind::MissingExecutable => "未找到 Antigravity CLI (agy) / Antigravity CLI (agy) not found".into(),
         FailureKind::Authentication => "需要登录 Antigravity / Antigravity login required".into(),
         kind => format!(
