@@ -1,6 +1,6 @@
 # DeepSeek Harness 周额度激活接入方案
 
-**状态**　已接入应用及 DSH 伴随桥 0.1.5，已通过本机官方 CLI 的隔离安装。运行中 Host 的正式投递和订阅自然换周仍待验收。
+**状态**　已接入应用及 DSH 伴随桥 0.1.5，已通过本机官方 CLI 的隔离安装和隔离 Host 加载。正式 profile 的投递和订阅自然换周仍待验收。
 
 **范围**　额度指挥家的 DSH Codex 订阅来源
 
@@ -11,6 +11,8 @@
 2026-12-06 复测时，本机 Desktop 已运行 `0.2.2-rc.5`，默认 profile 选中 Codex 订阅插件 `3.2.36` 和伴随桥 `0.1.3`。该版本的会话控制器仍提供 `resolveAgent`、`modelCatalog` 和工作区归档名单。公开的 `session/selectModel` 仍会保存 profile 默认模型，因此伴随桥保持会话内模型选择。
 
 用 GitHub Actions 编译的验证程序调用 `0.2.2-rc.5` 的官方 CLI，在全新的临时 Desktop profile 中安装了内嵌伴随桥 `0.1.5`。验证了安装退出码、profile 已选中伴随桥及其入口文件均符合预期。现有 Desktop profile 保持原版本。正式 profile 的桥接加载、目标会话投递及订阅自然换周仍待验收。 [隔离安装检查](../src-tauri/src/dsh/setup.rs) · [实测所用构建](https://github.com/SeptYagu/quota-maestro/actions/runs/47691963555)
+
+另用同版官方 Host 启动独立的临时 profile。伴随桥使用 Host 内置连接服务，凭据服务使用内存测试件。它向临时应用数据目录发布了一条回环发现记录，profile 标识与启动目录匹配。Host 退出时正常删除了记录。测试 profile 未加载订阅插件。
 
 ## 接入步骤
 
