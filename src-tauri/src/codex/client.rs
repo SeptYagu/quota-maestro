@@ -579,8 +579,56 @@ async fn request_usage_observed<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     })
 }
 
-/// Read the supported models of the same local login that supplies quota.
-pub(crate) async fn weekly_activation_catalog(account: Option<&str>) -> Result<Vec<Value>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeeklyThreadMembership {
+    Unarchived,
+    Archived,
+    Missing,
+}
+
+async fn weekly_thread_membership(
+    writer: &mut (impl AsyncWrite + Unpin),
+    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    thread_id: &str,
+) -> Result<WeeklyThreadMembership> {
+    use serde_json::json;
+
+    for (request_id, archived, membership) in [
+        (13, false, WeeklyThreadMembership::Unarchived),
+        (14, true, WeeklyThreadMembership::Archived),
+    ] {
+        send_message(writer, json!({
+            "id": request_id,
+            "method": "thread/list",
+            "params": {
+                "archived": archived,
+                "currentAccountOnly": true,
+                "includedThreadIds": [thread_id],
+                "limit": 2
+            }
+        }))
+        .await?;
+        let result = read_response(reader, request_id, "thread/list").await?;
+        let data = result["data"]
+            .as_array()
+            .ok_or_else(|| anyhow!("invalid thread list data"))?;
+        if result.get("nextCursor").is_some_and(|cursor| !cursor.is_null()) {
+            return Err(anyhow!("unexpected pagination for a single bound Codex thread"));
+        }
+        match data.as_slice() {
+            [] => {}
+            [thread] if thread["id"].as_str() == Some(thread_id) => return Ok(membership),
+            _ => return Err(anyhow!("the Codex thread list did not match the bound thread")),
+        }
+    }
+    Ok(WeeklyThreadMembership::Missing)
+}
+
+/// Read models and resolve the saved thread under the local login supplying quota.
+pub(crate) async fn weekly_activation_catalog(
+    account: Option<&str>,
+    target_thread: Option<&str>,
+) -> Result<(Vec<Value>, Option<WeeklyThreadMembership>)> {
     use serde_json::json;
     let deadline = Instant::now() + Duration::from_secs(15);
     let exe = super::finder::find_codex_executable(deadline - reader::CLEANUP_BUDGET).await?
@@ -617,7 +665,15 @@ pub(crate) async fn weekly_activation_catalog(account: Option<&str>) -> Result<V
             data.extend(response["data"].as_array().ok_or_else(|| anyhow!("no model data"))?.iter().cloned());
             match response["nextCursor"].as_str() {
                 Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
-                None => return Ok(data),
+                None => {
+                    let membership = match target_thread {
+                        Some(thread) => {
+                            Some(weekly_thread_membership(&mut writer, &mut reader, thread).await?)
+                        }
+                        None => None,
+                    };
+                    return Ok((data, membership));
+                }
                 _ => break,
             }
         }
@@ -750,6 +806,40 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn weekly_thread_lookup_identifies_archived_exact_ids_and_rejects_unexpected_rows() {
+        let replies = concat!(
+            "{\"id\":13,\"result\":{\"data\":[],\"nextCursor\":null}}\n",
+            "{\"id\":14,\"result\":{\"data\":[{\"id\":\"saved-thread\"}],\"nextCursor\":null}}\n",
+        );
+        let mut reader = BufReader::new(replies.as_bytes()).lines();
+        let mut requests = Vec::new();
+        let membership = weekly_thread_membership(&mut requests, &mut reader, "saved-thread")
+            .await
+            .unwrap();
+        assert_eq!(membership, WeeklyThreadMembership::Archived);
+
+        let requests: Vec<_> = serde_json::Deserializer::from_slice(&requests)
+            .into_iter::<Value>()
+            .map(|request| request.unwrap())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        for (request, archived) in requests.iter().zip([false, true]) {
+            assert_eq!(request["method"], "thread/list");
+            assert_eq!(request["params"], json!({
+                "archived": archived,
+                "currentAccountOnly": true,
+                "includedThreadIds": ["saved-thread"],
+                "limit": 2
+            }));
+        }
+
+        let unrelated = b"{\"id\":13,\"result\":{\"data\":[{\"id\":\"other-thread\"}]}}\n";
+        let mut reader = BufReader::new(unrelated.as_slice()).lines();
+        assert!(weekly_thread_membership(&mut Vec::new(), &mut reader, "saved-thread")
+            .await
+            .is_err());
+    }
     #[test]
     fn parsing_preserves_raw_precision_metadata_and_account_identity() {
         let mock_result = json!({

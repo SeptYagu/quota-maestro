@@ -8,6 +8,7 @@ use std::{
 
 use serde_json::{json, Value};
 
+use crate::codex::client::{weekly_activation_catalog, WeeklyThreadMembership};
 use crate::pause_control::transport::{
     build_candidates, default_transport, discover_bridge, looks_like_thread_id,
     parse_thread_listing, request_thread_listing, thread_groups, BridgeCandidate, BridgeTransport,
@@ -22,10 +23,14 @@ const LOCAL_HOST: &str = "local";
 const TITLE: &str = "Codex 周额度激活";
 
 pub(super) async fn models(account: Option<&str>) -> Result<Vec<Model>, ResultState> {
-    let values = crate::codex::client::weekly_activation_catalog(account)
+    let (values, _) = weekly_activation_catalog(account, None)
         .await
         .map_err(|_| ResultState::Unavailable)?;
-    Ok(values
+    Ok(parse_models(&values))
+}
+
+fn parse_models(values: &[Value]) -> Vec<Model> {
+    values
         .iter()
         .filter_map(|item| {
             let id = item.get("model")?.as_str()?;
@@ -59,7 +64,7 @@ pub(super) async fn models(account: Option<&str>) -> Result<Vec<Model>, ResultSt
                     .or(known_rank),
             })
         })
-        .collect())
+        .collect()
 }
 
 pub(super) struct Prepared {
@@ -74,7 +79,18 @@ pub(super) async fn prepare(
     rule: &Rule,
     binding: Option<&Binding>,
 ) -> Result<Prepared, ResultState> {
-    let models = models(Some(account)).await?;
+    if binding.is_some_and(|binding| {
+        binding.host != LOCAL_HOST || !looks_like_thread_id(&binding.session)
+    }) {
+        return Err(ResultState::TargetUnavailable);
+    }
+    let (values, membership) = weekly_activation_catalog(
+        Some(account),
+        binding.map(|binding| binding.session.as_str()),
+    )
+    .await
+    .map_err(|_| ResultState::Unavailable)?;
+    let models = parse_models(&values);
     let selection = choose_model(&models, &rule.preferences.model, None)?;
     let discovery = discover_bridge().await;
     let transport = default_transport();
@@ -113,24 +129,21 @@ pub(super) async fn prepare(
             if !local {
                 continue;
             }
-            let session = match binding {
-                Some(binding) if binding.host == LOCAL_HOST => {
-                    if let Some(item) = observed {
-                        match thread_state(item) {
-                            ThreadState::Idle => Some(binding.session.clone()),
-                            ThreadState::Gone => None,
-                            ThreadState::Unavailable => return Err(ResultState::Unavailable),
-                        }
-                    } else {
-                        match detail(transport.as_ref(), &bridge, &binding.session).await {
-                            ThreadState::Idle => Some(binding.session.clone()),
-                            ThreadState::Gone => None,
-                            ThreadState::Unavailable => continue,
-                        }
-                    }
+            let session = if let Some(binding) = binding {
+                let membership = membership.ok_or(ResultState::Unavailable)?;
+                let desktop_state = match observed {
+                    Some(item) => Some(thread_state(item)),
+                    None if membership == WeeklyThreadMembership::Archived => None,
+                    None => Some(detail(transport.as_ref(), &bridge, &binding.session).await),
+                };
+                match reuse_bound_thread(membership, desktop_state) {
+                    Some(true) => Some(binding.session.clone()),
+                    Some(false) => None,
+                    None if observed.is_none() => continue,
+                    None => return Err(ResultState::Unavailable),
                 }
-                Some(_) => return Err(ResultState::TargetUnavailable),
-                None => None,
+            } else {
+                None
             };
             return Ok(Prepared {
                 selection,
@@ -145,7 +158,7 @@ pub(super) async fn prepare(
     .unwrap_or(Err(ResultState::Unavailable))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ThreadState {
     Idle,
     Gone,
@@ -153,14 +166,29 @@ enum ThreadState {
 }
 
 fn thread_state(value: &Value) -> ThreadState {
-    if value["isArchived"].as_bool() == Some(true)
-        || matches!(value["status"].as_str(), Some("archived" | "deleted"))
+    // The sidebar lists string statuses. The detail RPC wraps status in an object.
+    let status = value["status"]
+        .as_str()
+        .or_else(|| value["status"]["type"].as_str());
+    if value["isArchived"].as_bool() == Some(true) || matches!(status, Some("archived" | "deleted"))
     {
         ThreadState::Gone
-    } else if matches!(value["status"].as_str(), Some("idle" | "notLoaded")) {
+    } else if matches!(status, Some("idle" | "notLoaded")) {
         ThreadState::Idle
     } else {
         ThreadState::Unavailable
+    }
+}
+
+fn reuse_bound_thread(
+    membership: WeeklyThreadMembership,
+    desktop: Option<ThreadState>,
+) -> Option<bool> {
+    match (membership, desktop) {
+        (WeeklyThreadMembership::Unarchived, Some(ThreadState::Idle)) => Some(true),
+        (WeeklyThreadMembership::Archived, None) | (_, Some(ThreadState::Gone)) => Some(false),
+        // A missing account-scoped entry could still exist under another login.
+        _ => None,
     }
 }
 
@@ -203,7 +231,10 @@ async fn detail(
         return ThreadState::Unavailable;
     };
     let thread = &value["thread"];
-    if thread["id"].as_str() != Some(session) || thread["hostId"] != LOCAL_HOST {
+    if thread["id"].as_str() != Some(session)
+        || thread["kind"] != "codex"
+        || thread["hostId"] != LOCAL_HOST
+    {
         return ThreadState::Unavailable;
     }
     thread_state(thread)
@@ -275,4 +306,45 @@ fn parse_creation(text: &str) -> Option<String> {
         .or_else(|| value.pointer("/thread/hostId"))?
         .as_str()?;
     (host == LOCAL_HOST && looks_like_thread_id(id)).then(|| id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unloaded_thread_requires_an_unarchived_record_for_the_current_account() {
+        let detail = json!({"status":{"type":"notLoaded"}});
+        assert_eq!(thread_state(&detail), ThreadState::Idle);
+        assert_eq!(
+            reuse_bound_thread(
+                WeeklyThreadMembership::Unarchived,
+                Some(thread_state(&detail))
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            reuse_bound_thread(WeeklyThreadMembership::Archived, None),
+            Some(false)
+        );
+        assert_eq!(
+            reuse_bound_thread(
+                WeeklyThreadMembership::Archived,
+                Some(thread_state(&detail))
+            ),
+            None
+        );
+        assert_eq!(
+            reuse_bound_thread(WeeklyThreadMembership::Missing, Some(thread_state(&detail))),
+            None
+        );
+        assert_eq!(
+            reuse_bound_thread(WeeklyThreadMembership::Missing, Some(ThreadState::Gone)),
+            Some(false)
+        );
+        assert_eq!(
+            thread_state(&json!({"status":{"type":"active","activeFlags":["waitingOnApproval"]}})),
+            ThreadState::Unavailable
+        );
+    }
 }
