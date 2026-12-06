@@ -142,6 +142,88 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires switching between Photos and Discord on an interactive Windows desktop"]
+    fn native_photos_discord_probe() {
+        use crate::config::{ConfigManager, OverlaySettings, Provider};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+        let dir = std::env::temp_dir().join(format!("quota-z-order-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings::default();
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        config.save_settings_checked(&settings).unwrap();
+        let state = Arc::new(AppState::for_test(config));
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.z-order-probe".into();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let window = WebviewWindowBuilder::new(
+            &app,
+            "main",
+            WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .title("QuotaMaestro Z-order probe")
+        .inner_size(380., 90.)
+        .center()
+        .focused(false)
+        .decorations(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .data_directory(dir.join("webview"))
+        .build()
+        .unwrap();
+        println!("READY: switch between Photos and Discord during the next 90 seconds");
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            let previous_foreground = Arc::new(AtomicU32::new(0));
+            while Instant::now() < deadline {
+                let app = handle.clone();
+                let state = state.clone();
+                let previous_foreground = previous_foreground.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let Some(overlay) = candidate_window(&app, &state) else {
+                        return;
+                    };
+                    let current = unsafe { GetForegroundWindow() };
+                    let mut process = 0;
+                    if !current.is_invalid() {
+                        unsafe { GetWindowThreadProcessId(current, Some(&mut process)) };
+                    }
+                    if process != previous_foreground.swap(process, Ordering::Relaxed) {
+                        let overlay_above = precedes(current, overlay, |window| unsafe {
+                            GetWindow(window, GW_HWNDPREV).ok()
+                        });
+                        println!("foreground pid={process} overlay_above={overlay_above}");
+                    }
+                    if let Some(covering) = covering_foreground(overlay) {
+                        let started = Instant::now();
+                        println!("COVERED: overlay={overlay:?} foreground={covering:?} pid={process}");
+                        check(&app, &state);
+                        let focus_preserved = unsafe { GetForegroundWindow() } == covering;
+                        let recovered = precedes(covering, overlay, |window| unsafe {
+                            GetWindow(window, GW_HWNDPREV).ok()
+                        });
+                        println!(
+                            "RECOVERY: recovered={recovered} focus_preserved={focus_preserved} elapsed_ms={}",
+                            started.elapsed().as_millis(),
+                        );
+                    }
+                });
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            handle.exit(0);
+        });
+        assert_eq!(app.run_return(|_, _| {}), 0);
+        drop(window);
+    }
+
+    #[test]
     fn isolated_screens_and_touching_edges_do_not_overlap() {
         let a = RECT {
             left: -150,

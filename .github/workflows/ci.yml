@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -97,6 +98,29 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib commands::settings::settings_patch_tests::native_window_settings_and_recovery -- --ignored --exact
+
+      - name: Prepare Windows Z-order Probe
+        if: matrix.arch == 'x64' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '<!-- windows-z-order-probe -->'))
+        shell: pwsh
+        run: |
+          $messages = cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to build the native probe.' }
+          $testExecutable = $messages | ConvertFrom-Json | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'codex_usage_overlay_lib' -and $_.profile.test -and $_.executable
+          } | Select-Object -ExpandProperty executable
+          if (@($testExecutable).Count -ne 1) { throw 'Expected exactly one native test executable.' }
+          $output = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-z-order-probe')
+          Copy-Item -LiteralPath $testExecutable -Destination (Join-Path $output 'quota-windows-z-order-probe.exe')
+          $loader = Join-Path (Split-Path -Parent $testExecutable) '..\WebView2Loader.dll'
+          if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destination $output }
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'x64' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '<!-- windows-z-order-probe -->'))
+        with:
+          name: windows-z-order-probe
+          path: ${{ runner.temp }}/windows-z-order-probe
+          retention-days: 3
+          if-no-files-found: error
 
       - name: Build Regression Binaries
         shell: pwsh
