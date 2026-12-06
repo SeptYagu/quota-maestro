@@ -8,6 +8,10 @@ const resources = {
   'en-US': {
     translation: {
       weeklyActivation: weeklyActivation['en-US'],
+      overlayManuallyHidden: "Overlay is hidden by the tray toggle.",
+      overlayShown: "Overlay is shown.",
+      showHiddenOverlay: "Show overlay",
+      showHiddenOverlayFailed: "Could not show the overlay.",
       quotaCarouselEnabled: "Automatically rotate quotas",
       quotaCarouselInterval: "Rotation interval",
       seconds: "sec",
@@ -445,6 +449,10 @@ const resources = {
   'zh-CN': {
     translation: {
       weeklyActivation: weeklyActivation['zh-CN'],
+      overlayManuallyHidden: "悬浮窗已手动隐藏。",
+      overlayShown: "悬浮窗已显示。",
+      showHiddenOverlay: "显示悬浮窗",
+      showHiddenOverlayFailed: "无法显示悬浮窗。",
       quotaCarouselEnabled: "自动轮播额度",
       quotaCarouselInterval: "轮播间隔",
       seconds: "秒",
@@ -880,6 +888,10 @@ const resources = {
   'zh-Hant': {
     translation: {
       weeklyActivation: weeklyActivation['zh-Hant'],
+      overlayManuallyHidden: "浮動視窗已手動隱藏。",
+      overlayShown: "浮動視窗已顯示。",
+      showHiddenOverlay: "顯示浮動視窗",
+      showHiddenOverlayFailed: "無法顯示浮動視窗。",
       quotaCarouselEnabled: "自動輪播額度",
       quotaCarouselInterval: "輪播間隔",
       seconds: "秒",

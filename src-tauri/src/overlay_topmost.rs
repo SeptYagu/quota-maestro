@@ -1,0 +1,183 @@
+//! Repair the overlay's actual Z order when a normal foreground window
+//! covers it despite the overlay retaining its Win32 topmost flag.
+
+use std::sync::Arc;
+
+use tauri::{AppHandle, Manager};
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+    UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    },
+};
+
+use crate::commands::AppState;
+
+const MAX_PRECEDING_WINDOWS: usize = 32;
+
+pub(crate) fn check(app: &AppHandle, state: &Arc<AppState>) {
+    let Some(overlay) = candidate_window(app, state) else {
+        return;
+    };
+    let Some(foreground) = covering_foreground(overlay) else {
+        return;
+    };
+    let expected_foreground = foreground.0 as usize;
+    let expected_overlay = overlay.0 as usize;
+    let app = app.clone();
+    let state = Arc::downgrade(state);
+    let _ = app.clone().run_on_main_thread(move || {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let Some(overlay) = candidate_window(&app, &state) else {
+            return;
+        };
+        if overlay.0 as usize == expected_overlay
+            && covering_foreground(overlay)
+                .is_some_and(|window| window.0 as usize == expected_foreground)
+        {
+            // SAFETY: The handles and foreground relationship were checked on
+            // this window thread. Preserve geometry, focus and activation.
+            let _ = unsafe {
+                SetWindowPos(
+                    overlay,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                )
+            };
+        }
+    });
+}
+
+fn candidate_window(app: &AppHandle, state: &AppState) -> Option<HWND> {
+    if state.dock.info().hidden
+        || state.dock.is_interacting()
+        || state.dock.is_awaiting_resize()
+        || app
+            .get_webview_window("tray-menu")
+            .is_some_and(|menu| menu.is_visible().unwrap_or(false))
+    {
+        return None;
+    }
+    let hwnd = app.get_webview_window("main")?.hwnd().ok()?;
+    visible(hwnd).then_some(hwnd)
+}
+
+fn visible(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    // SAFETY: All calls only read window state and the output has the API's DWORD size.
+    unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+                .is_ok()
+            && cloaked == 0
+    }
+}
+
+fn covering_foreground(overlay: HWND) -> Option<HWND> {
+    // SAFETY: The results are treated as snapshots. No handle is retained or
+    // dereferenced. A missing or invalid native window ends the check.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == overlay || !visible(foreground) {
+            return None;
+        }
+        let mut process = 0;
+        if GetWindowThreadProcessId(foreground, Some(&mut process)) == 0
+            || process == 0
+            || process == std::process::id()
+            || GetWindowLongPtrW(foreground, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+            || GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+        {
+            return None;
+        }
+        let (mut overlay_rect, mut foreground_rect) = (RECT::default(), RECT::default());
+        GetWindowRect(overlay, &mut overlay_rect).ok()?;
+        GetWindowRect(foreground, &mut foreground_rect).ok()?;
+        if !intersects(overlay_rect, foreground_rect) {
+            return None;
+        }
+        precedes(overlay, foreground, |window| {
+            GetWindow(window, GW_HWNDPREV).ok()
+        })
+        .then_some(foreground)
+    }
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn precedes<T: Copy + Eq>(
+    mut window: T,
+    target: T,
+    mut previous: impl FnMut(T) -> Option<T>,
+) -> bool {
+    for _ in 0..MAX_PRECEDING_WINDOWS {
+        let Some(next) = previous(window) else {
+            return false;
+        };
+        if next == target {
+            return true;
+        }
+        window = next;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_screens_and_touching_edges_do_not_overlap() {
+        let a = RECT {
+            left: -150,
+            top: 0,
+            right: -40,
+            bottom: 20,
+        };
+        assert!(!intersects(
+            a,
+            RECT {
+                left: -40,
+                top: 0,
+                right: 10,
+                bottom: 20
+            }
+        ));
+        assert!(intersects(
+            a,
+            RECT {
+                left: -41,
+                top: -100,
+                right: 10,
+                bottom: 90
+            }
+        ));
+    }
+
+    #[test]
+    fn find_the_foreground_above_within_a_fixed_budget() {
+        assert!(precedes(3i32, 1, |window| window.checked_sub(1)));
+        assert!(!precedes(3i32, 4, |window| (window > 0).then_some(window - 1)));
+        let mut steps = 0;
+        assert!(!precedes(0, 50, |window| {
+            steps += 1;
+            Some(window + 1)
+        }));
+        assert_eq!(steps, MAX_PRECEDING_WINDOWS);
+    }
+}

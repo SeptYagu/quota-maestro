@@ -394,6 +394,8 @@ pub fn start(app: &tauri::AppHandle, owner: &Arc<AppState>) {
     let app = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut previous = Instant::now();
+        #[cfg(windows)]
+        let mut next_topmost_check = previous;
         loop {
             let Some(owner) = weak.upgrade() else {
                 return;
@@ -402,6 +404,11 @@ pub fn start(app: &tauri::AppHandle, owner: &Arc<AppState>) {
             let now = Instant::now();
             let resumed = now.saturating_duration_since(previous) > Duration::from_secs(2);
             previous = now;
+            #[cfg(windows)]
+            if now >= next_topmost_check {
+                next_topmost_check = now + Duration::from_secs(1);
+                crate::overlay_topmost::check(&app, &owner);
+            }
             tick(&app, &owner, now, resumed).await;
         }
     });

@@ -184,7 +184,7 @@ impl DockManager {
     /// its way. Background repositioning must stand down for that window: it
     /// would otherwise pull the window back to the static anchor and undo the
     /// coverage the transition just wrote (spec §3.4).
-    fn is_awaiting_resize(&self) -> bool {
+    pub(crate) fn is_awaiting_resize(&self) -> bool {
         lock(&self.runtime).hover.is_some_and(|hover| {
             hover
                 .resize_deadline
@@ -860,35 +860,49 @@ pub async fn toggle_overlay_window(app: &AppHandle, state: &Arc<AppState>) {
     if window.is_visible().unwrap_or(false) {
         state.dock.set_manual_hidden(true);
         let _ = window.hide();
-    } else {
-        let settings = state.settings.lock().await.clone();
-        let edge = state.dock.set_manual_hidden(false);
-        if let Some(edge) = edge.filter(|_| settings.auto_edge_hide) {
-            let center = state
-                .dock
-                .anchor_center()
-                .unwrap_or_else(|| window_center(&window));
-            if let Err(error) = apply_pill(&window, edge, &settings, center) {
-                eprintln!("Could not restore docked overlay: {error}");
-                state.dock.set_free();
-                state.dock.save_docked(None);
-                if let Err(fallback_error) = set_full_size(&window, &settings)
-                    .and_then(|_| place_full_at_anchor(&window, &state.dock))
-                {
-                    eprintln!("Could not restore overlay window: {fallback_error}");
-                }
-            }
-        } else {
-            if let Err(error) = set_full_size(&window, &settings)
+        emit_state(app, &state.dock);
+    } else if let Err(error) = show_overlay_window(app, state).await {
+        eprintln!("Could not show overlay: {error}");
+    }
+}
+
+pub async fn show_overlay_window(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("overlay window unavailable")?;
+    let settings = state.settings.lock().await.clone();
+    if window.is_visible().unwrap_or(false) && !state.dock.info().hidden {
+        return Ok(());
+    }
+    let edge = state.dock.set_manual_hidden(false);
+    if let Some(edge) = edge.filter(|_| settings.auto_edge_hide) {
+        let center = state
+            .dock
+            .anchor_center()
+            .unwrap_or_else(|| window_center(&window));
+        if let Err(error) = apply_pill(&window, edge, &settings, center) {
+            eprintln!("Could not restore docked overlay: {error}");
+            state.dock.set_free();
+            state.dock.save_docked(None);
+            if let Err(fallback_error) = set_full_size(&window, &settings)
                 .and_then(|_| place_full_at_anchor(&window, &state.dock))
             {
-                eprintln!("Could not restore overlay window: {error}");
+                eprintln!("Could not restore overlay window: {fallback_error}");
             }
         }
-        let _ = window.show();
-        let _ = window.set_focus();
+    } else {
+        if let Err(error) = set_full_size(&window, &settings)
+            .and_then(|_| place_full_at_anchor(&window, &state.dock))
+        {
+            eprintln!("Could not restore overlay window: {error}");
+        }
     }
+    if let Err(error) = window.show() {
+        state.dock.set_manual_hidden(true);
+        emit_state(app, &state.dock);
+        return Err(error.to_string());
+    }
+    let _ = window.set_focus();
     emit_state(app, &state.dock);
+    Ok(())
 }
 
 /// Keeps the overlay inside the work area of its screen, docked or free. It runs

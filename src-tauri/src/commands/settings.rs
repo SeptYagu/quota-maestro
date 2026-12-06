@@ -884,6 +884,11 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
     envelope.source_generation = state.monitors.get(envelope.settings.provider).source_generation.load(Ordering::Acquire);
 
     if let Some(app) = sink.app_handle() {
+        // Only the window option that fails is rolled back. Apply the already
+        // persisted theme before those partial rollback paths can return.
+        if changes.theme.is_some() {
+            app.set_theme(envelope.settings.theme.window_theme());
+        }
         if auto_edge_hide_changed {
             if let Err(error) = crate::dock::auto_hide_changed(
                 app,
@@ -935,9 +940,6 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         }
         if geometry_changed {
             crate::dock::keep_in_work_area(app, state).await;
-        }
-        if changes.theme.is_some() {
-            app.set_theme(envelope.settings.theme.window_theme());
         }
     }
     let new_settings = &envelope.settings;

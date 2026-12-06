@@ -96,16 +96,20 @@ export const App: React.FC = () => {
     // before this page has loaded (right at launch) is never lost.
 
     const unlistenDockState = listen<DockStateInfo>('dock_state_changed', (event) => {
+      if (!active) return;
       dockStateRevision.current++;
       setDockState(event.payload);
     });
-    if (windowLabel === 'main') {
+    if (windowLabel === 'main' || windowLabel === 'settings' || window.location.hash === '#settings') {
       const revision = dockStateRevision.current;
       invoke<DockStateInfo>('get_dock_state').then((initial) => {
-        if (dockStateRevision.current === revision) setDockState(initial);
+        if (active && dockStateRevision.current === revision && initial) setDockState(initial);
       }).catch((error) => {
+        if (!active || dockStateRevision.current !== revision) return;
         console.error('Failed to get dock state:', error);
-        setDockState({ docked: false, edge: null, expanded: true, hidden: false });
+        if (windowLabel === 'main') {
+          setDockState({ docked: false, edge: null, expanded: true, hidden: false });
+        }
       });
     }
 
@@ -199,6 +203,7 @@ export const App: React.FC = () => {
         onPatchSettings={handlePatchSettings}
         saveErrors={Object.values(saveErrors)}
         display={display ?? undefined}
+        overlayHidden={dockState?.hidden}
       />
     );
   }

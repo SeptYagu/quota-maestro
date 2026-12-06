@@ -22,6 +22,8 @@ mod tray;
 mod update_channel;
 mod portable_update;
 mod webview_recovery;
+#[cfg(windows)]
+mod overlay_topmost;
 mod weekly_activation;
 mod weekly_window;
 mod workspace;
@@ -215,6 +217,7 @@ pub fn run() {
             commands::exit_app,
             commands::show_overlay_menu,
             commands::toggle_overlay_window,
+            commands::show_overlay_window,
             commands::check_for_updates,
             commands::get_available_update,
             commands::get_update_error,

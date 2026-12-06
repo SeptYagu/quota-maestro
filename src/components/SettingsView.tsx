@@ -20,6 +20,7 @@ import { DshConnectionView } from './DshConnection';
 interface SettingsViewProps {
   settings: OverlaySettings;
   display?: DisplayState;
+  overlayHidden?: boolean;
   saveErrors?: string[];
   onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
 }
@@ -84,7 +85,7 @@ function Slider({ label, value, unit = '%', min, max, step, onChange, marks, hin
   </div>;
 }
 
-export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], display }: SettingsViewProps) => {
+export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], display, overlayHidden }: SettingsViewProps) => {
   const { t } = useTranslation();
   const monitors = useProviderMonitors();
   const [isInstalled, setIsInstalled] = useState(false);
@@ -135,7 +136,7 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
           : <div className="space-y-5 p-4" data-app-settings={page.id}>
             <h3 className="text-sm font-semibold">{t(page.label)}</h3>
             {page.id === 'general' && <GeneralPage settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
-            {page.id === 'overlay' && <OverlayPage settings={settings} savePatch={onPatchSettings} />}
+            {page.id === 'overlay' && <OverlayPage settings={settings} savePatch={onPatchSettings} overlayHidden={overlayHidden} />}
             {page.id === 'rotation' && <RotationPage settings={settings} savePatch={onPatchSettings} display={display} />}
             {page.id === 'history' && <HistoryPage settings={settings} savePatch={onPatchSettings} />}
           </div>}
@@ -174,8 +175,15 @@ function GeneralPage({ settings, savePatch, isInstalled, notificationStatus }: {
   </>;
 }
 
-function OverlayPage({ settings, savePatch }: { settings: OverlaySettings; savePatch: SavePatch }) {
+function OverlayPage({ settings, savePatch, overlayHidden }: {
+  settings: OverlaySettings; savePatch: SavePatch; overlayHidden?: boolean;
+}) {
   const { t } = useTranslation();
+  const [showFailed, setShowFailed] = useState(false);
+  const showOverlay = () => {
+    setShowFailed(false);
+    invoke('show_overlay_window').catch(() => setShowFailed(true));
+  };
   const update = <K extends keyof OverlaySettings>(key: K, value: OverlaySettings[K]) =>
     savePatch({ [key]: value }, key === 'scalePercent' || key === 'backgroundTransparencyPercent');
   return <>
@@ -212,6 +220,13 @@ function OverlayPage({ settings, savePatch }: { settings: OverlaySettings; saveP
       <Toggle label={t('showBurnRate')} checked={settings.showBurnRate} hintText={t('showBurnRateHint')} hintId="burn-rate-hint" onChange={v => update('showBurnRate', v)} />
     </Section>
     <Section id="settings-behavior" title={t('sectionBehavior')}>
+      {overlayHidden !== undefined && <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status" className={hint}>{t(overlayHidden ? 'overlayManuallyHidden' : 'overlayShown')}</p>
+        {overlayHidden && <button type="button" className="rounded border px-2 py-1 text-xs" onClick={showOverlay}>
+          {t('showHiddenOverlay')}
+        </button>}
+      </div>}
+      {overlayHidden && showFailed && <p role="alert" className={hint}>{t('showHiddenOverlayFailed')}</p>}
       <Toggle label={t('autoEdgeHide')} checked={settings.autoEdgeHide} hintText={t('autoEdgeHideHint')} hintId="edge-hide-hint" onChange={v => update('autoEdgeHide', v)} />
       {/* The grid applies only to the collapsed edge bars. */}
       {settings.autoEdgeHide && <Toggle label={t('showPercentageGrid')} checked={settings.showPercentageGrid} hintText={t('showPercentageGridHint')} hintId="percentage-grid-hint" onChange={v => update('showPercentageGrid', v)} />}

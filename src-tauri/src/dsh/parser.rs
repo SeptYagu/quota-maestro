@@ -195,13 +195,19 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
                 return Err("Inconsistent DSH quota percentages".into());
             }
         }
-        let reset = window["resetsAt"]
-            .as_i64()
-            .filter(|v| *v > fetched_at && *v <= fetched_at.saturating_add(seconds as i64 * 2))
-            .ok_or("Invalid DSH quota reset timestamp")?;
+        let reset = match window.get("resetsAt") {
+            // The subscription bridge omits a reset time when the source
+            // supplies none. An explicit zero-usage 5H row is distinct from
+            // an absent row or an invalid timestamp.
+            None | Some(Value::Null) if seconds == 18_000 && used == 0.0 => None,
+            Some(value) => Some(value.as_i64()
+                .filter(|v| *v > fetched_at && *v <= fetched_at.saturating_add(seconds as i64 * 2))
+                .ok_or("Invalid DSH quota reset timestamp")?),
+            None => return Err("Missing DSH quota reset timestamp".into()),
+        };
         *target = Some(QuotaSnapshot {
             used_percent: Some(used),
-            resets_at: Some(reset),
+            resets_at: reset,
             window_duration_mins: Some((seconds / 60) as u32),
         });
     }
@@ -360,6 +366,27 @@ mod tests {
         assert_eq!(result.fetched_at, (NOW - 1000) / 1000);
         assert_eq!(result.account_id.as_deref(), Some("active-a"));
     }
+    #[test]
+    fn only_an_explicit_zero_five_hour_row_can_omit_the_reset_time() {
+        let mut value = reading();
+        let row = &mut value["accounts"][0]["usage"]["rateLimits"][0]["windows"][1];
+        *row = json!({"windowSeconds":18000,"usedPercent":0,"remainingPercent":100});
+        let idle = usage(&value, "active-a", NOW).unwrap();
+        assert_eq!(idle.five_hour.used_percent, Some(0.0));
+        assert_eq!(idle.five_hour.resets_at, None);
+        assert_eq!(idle.weekly.used_percent, Some(71.5));
+
+        value["accounts"][0]["usage"]["rateLimits"][0]["windows"][1]["resetsAt"] = json!(0);
+        assert!(usage(&value, "active-a", NOW).is_err());
+        value["accounts"][0]["usage"]["rateLimits"][0]["windows"][1] =
+            json!({"windowSeconds":18000,"usedPercent":1,"remainingPercent":99});
+        assert!(usage(&value, "active-a", NOW).is_err());
+        let mut missing_weekly = reading();
+        missing_weekly["accounts"][0]["usage"]["rateLimits"][0]["windows"][0] =
+            json!({"windowSeconds":604800,"usedPercent":0,"remainingPercent":100});
+        assert!(usage(&missing_weekly, "active-a", NOW).is_err());
+    }
+
     #[test]
     fn rejects_wrong_account_duplicates_invalid_times_and_numbers() {
         assert!(usage(&reading(), "b", NOW).is_err());

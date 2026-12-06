@@ -208,9 +208,6 @@ async fn read_antigravity_live(
                 if snapshot.cli_version.is_none() {
                     snapshot.cli_version = stored.cli_version;
                 }
-                if snapshot.account_id.is_none() {
-                    snapshot.account_id = stored.account_id;
-                }
             }
             return Ok(AntigravityLiveRead { snapshot, weekly: None });
         }
@@ -238,9 +235,6 @@ async fn read_antigravity_live(
         }
         if stored.cli_version.is_none() {
             stored.cli_version = previous.cli_version;
-        }
-        if stored.account_id.is_none() {
-            stored.account_id = previous.account_id;
         }
         if !stored.has_credits && previous.has_credits {
             stored.has_credits = true;

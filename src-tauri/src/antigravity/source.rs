@@ -44,6 +44,17 @@ pub fn describe(failure: &ReadFailure) -> String {
 pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> AntigravitySample {
     let effective_pool = snapshot.resolve_pool(pool);
     let windows = snapshot.windows_for(effective_pool);
+    // Notification decisions use the original reading, including an
+    // explicit absence of a reset time. WindowSnapshot::at is display-only.
+    let notification_five_hour = snapshot.account_id.as_deref()
+        .filter(|account| !account.trim().is_empty())
+        .filter(|_| pool != PoolKind::Auto || snapshot.detected_pool().is_some())
+        .and_then(|_| windows.five_hour)
+        .map(|window| QuotaSnapshot {
+            used_percent: Some(window.used_percent),
+            resets_at: window.resets_at,
+            window_duration_mins: Some(FIVE_HOUR_MINS),
+        });
     let map_window = |window: Option<shared::WindowSnapshot>, minutes: u32| {
         window.map(|w| w.at(now)).map_or_else(QuotaSnapshot::default, |w| QuotaSnapshot {
             used_percent: Some(w.used_percent),
@@ -74,7 +85,7 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             has_credits: snapshot.has_credits,
             fetched_at: snapshot.captured_at,
             antigravity_weekly: antigravity_weeklies(snapshot, effective_pool, &map_window),
-            quota_pool: Some(effective_pool.key()), notification_five_hour: None,
+            quota_pool: Some(effective_pool.key()), notification_five_hour,
         },
         stale: snapshot.age(now) > shared::SNAPSHOT_FRESH_SECS,
         effective_pool,
@@ -164,6 +175,26 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_projected_zero_is_never_an_idle_notification_sample() {
+        let now = 1_793_000_000;
+        let input = json!({
+            "account_id": "verified-account",
+            "active_model_id": "gemini-4-hydrogen-low",
+            "rate_limits": {
+                "gemini-5h": { "used_percentage": 20.0, "resets_at": now + 5 }
+            }
+        });
+        let mut snapshot = shared::parse_statusline(&input, now).unwrap();
+        let projected = sample(&snapshot, PoolKind::Auto, now + 6);
+        assert_eq!(projected.usage.five_hour.used_percent, Some(0.0));
+        let original = projected.usage.notification_five_hour.unwrap();
+        assert_eq!(original.used_percent, Some(20.0));
+        assert_eq!(original.resets_at, Some(now + 5));
+        snapshot.account_id = None;
+        assert!(sample(&snapshot, PoolKind::Auto, now + 6).usage.notification_five_hour.is_none());
     }
 
     #[test]

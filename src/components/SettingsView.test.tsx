@@ -98,6 +98,19 @@ describe('settings tabs', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  it('shows the manual hide state and offers a recovery action only while hidden', async () => {
+    const props = { settings: DEFAULT_SETTINGS, onPatchSettings: vi.fn() };
+    const view = render(<SettingsView {...props} overlayHidden />);
+    await act(async () => {});
+    fireEvent.click(view.getByRole('tab', { name: 'Overlay' }));
+    expect(view.getByRole('status').textContent).toBe('Overlay is hidden by the tray toggle.');
+    await act(async () => fireEvent.click(view.getByRole('button', { name: 'Show overlay' })));
+    expect(tauri.invoke).toHaveBeenCalledWith('show_overlay_window');
+    view.rerender(<SettingsView {...props} overlayHidden={false} />);
+    expect(view.getByRole('status').textContent).toBe('Overlay is shown.');
+    expect(view.queryByRole('button', { name: 'Show overlay' })).toBeNull();
+  });
+
   it('moves between pages with the arrow keys and groups each page into headed sections', async () => {
     const view = await mount();
     const general = view.getByRole('tab', { name: 'General' });

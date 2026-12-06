@@ -543,6 +543,11 @@ pub fn toggle_overlay_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
 }
 
 
+#[tauri::command]
+pub async fn show_overlay_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    crate::dock::show_overlay_window(&app, state.inner()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

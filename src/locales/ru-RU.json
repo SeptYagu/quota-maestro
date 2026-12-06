@@ -1,4 +1,8 @@
 {
+  "overlayManuallyHidden": "Окно скрыто вручную.",
+  "overlayShown": "Окно отображается.",
+  "showHiddenOverlay": "Показать окно",
+  "showHiddenOverlayFailed": "Не удалось показать окно.",
   "quotaCarouselEnabled": "Автоматически переключать лимиты",
   "quotaCarouselInterval": "Интервал переключения",
   "seconds": "с",

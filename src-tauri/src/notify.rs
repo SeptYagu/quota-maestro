@@ -30,6 +30,8 @@ pub struct QuotaCycleState {
     pub had_usage: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_pool: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,7 +172,8 @@ fn advance_five_hour(
     let window = raw.notification_five_hour.as_ref().unwrap_or(&raw.five_hour);
     let at = raw.fetched_at;
     let identity_changed = matches!((&cycle.account_id, &raw.account_id), (Some(old), Some(new)) if old != new)
-        || (cycle.account_id.is_none() && raw.account_id.is_some() && cycle.last_seen_resets_at.is_some());
+        || (cycle.account_id.is_none() && raw.account_id.is_some() && cycle.last_seen_resets_at.is_some())
+        || (raw.quota_pool.is_some() && raw.quota_pool != cycle.quota_pool.as_deref());
     if display_only || at <= 0 || at > now.saturating_add(5) || now.saturating_sub(at) > max_age
         || (!identity_changed && cycle.last_observed_at.is_some_and(|previous| at <= previous)) {
         return skipped;
@@ -180,7 +183,12 @@ fn advance_five_hour(
     }
     let Some(used) = window.used_percent.filter(|used| used.is_finite() && (0.0..=100.0).contains(used)) else {
         if identity_changed {
-            *cycle = QuotaCycleState { account_id: raw.account_id.clone(), last_observed_at: Some(at), ..Default::default() };
+            *cycle = QuotaCycleState {
+                account_id: raw.account_id.clone(),
+                quota_pool: raw.quota_pool.map(str::to_owned),
+                last_observed_at: Some(at),
+                ..Default::default()
+            };
             return FiveHourTransition { changed: true, notify_boundary: None, cancel_timer: true };
         }
         return skipped;
@@ -191,6 +199,9 @@ fn advance_five_hour(
     }
     if let Some(account) = &raw.account_id {
         cycle.account_id = Some(account.clone());
+    }
+    if let Some(pool) = raw.quota_pool {
+        cycle.quota_pool = Some(pool.into());
     }
     cycle.last_observed_at = Some(at);
 
@@ -295,17 +306,25 @@ async fn maybe_notify_cycle(
     sound_path: Option<String>,
     language: &str,
 ) -> Result<(), String> {
-    if (kind == QuotaKind::Week || state.provider == Provider::Antigravity)
-        && new_resets_at.is_none_or(|boundary| boundary <= 0) {
+    if kind == QuotaKind::Week && new_resets_at.is_none_or(|boundary| boundary <= 0) {
+        return Ok(());
+    }
+    if kind == QuotaKind::FiveHour && state.provider == Provider::Antigravity
+        && raw.notification_five_hour.is_none()
+    {
         return Ok(());
     }
     let now = unix_now();
     let mut current = state.reset_state.lock().await;
     let mut next = current.clone();
-    let (changed, notify_boundary, cancel_timer) = if kind == QuotaKind::FiveHour && state.provider != Provider::Antigravity {
+    let (changed, notify_boundary, cancel_timer) = if kind == QuotaKind::FiveHour {
         let display_only = state.provider == Provider::Codex
             && state.reader.lock().unwrap_or_else(|p| p.into_inner()).display_only();
-        let max_age = if state.provider == Provider::Claude { agent_bridge::SNAPSHOT_FRESH_SECS } else if state.provider == Provider::Dsh { 300 } else { 30 };
+        let max_age = match state.provider {
+            Provider::Claude => agent_bridge::SNAPSHOT_FRESH_SECS,
+            Provider::Dsh => 300,
+            Provider::Codex | Provider::Antigravity => 30,
+        };
         let transition = advance_five_hour(next.slot_mut(kind), raw, now, max_age, display_only);
         (transition.changed, transition.notify_boundary, transition.cancel_timer)
     } else {
@@ -322,7 +341,7 @@ async fn maybe_notify_cycle(
     let accepted_boundary = current.slot(kind).last_seen_resets_at;
     drop(current);
 
-    if kind == QuotaKind::FiveHour && state.provider != Provider::Antigravity && !changed {
+    if kind == QuotaKind::FiveHour && !changed {
         return Ok(());
     }
     if cancel_timer {
@@ -799,6 +818,20 @@ mod tests {
                 assert_eq!(cycle.last_seen_resets_at, Some(3_000));
             }
         }
+    }
+
+    #[test]
+    fn an_antigravity_pool_change_builds_a_fresh_baseline_without_a_reset_alert() {
+        let mut cycle = QuotaCycleState::default();
+        let mut prior = five_hour_sample(905, Some(28.0), Some(1_000), "a");
+        prior.quota_pool = Some("gemini");
+        advance_five_hour(&mut cycle, &prior, 905, 30, false);
+        let mut idle = five_hour_sample(1_030, Some(0.0), None, "a");
+        idle.quota_pool = Some("argon");
+        let switched = advance_five_hour(&mut cycle, &idle, 1_030, 30, false);
+        assert_eq!(switched.notify_boundary, None);
+        assert!(switched.cancel_timer);
+        assert_eq!(cycle.quota_pool.as_deref(), Some("argon"));
     }
 
     #[test]
