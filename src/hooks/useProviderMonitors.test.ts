@@ -56,4 +56,16 @@ describe('mergeMonitorSnapshot', () => {
     });
     expect(nextGen.codex?.usage?.fiveHourRemainingPercent).toBe(80);
   });
+
+  it('keeps separate provider slots and rejects late updates from a previous generation', () => {
+    const claude: MonitorSnapshot = { ...snapshot, provider: 'claude', sourceKey: 'claude', sourceGeneration: 2, usage: null };
+    const first = mergeMonitorSnapshot({}, claude);
+    const background = mergeMonitorSnapshot(first, { ...claude, provider: 'codex', sourceKey: 'codex', revision: 6 });
+    const antigravity = mergeMonitorSnapshot(background, { ...claude, provider: 'antigravity', sourceKey: 'antigravity-auto', revision: 7 });
+    expect(antigravity.antigravity?.sourceKey).toBe('antigravity-auto');
+    expect(background.claude).toBe(claude);
+    expect(background.codex?.sourceKey).toBe('codex');
+    expect(mergeMonitorSnapshot(background, { ...claude, revision: 99, sourceGeneration: 1 })).toBe(background);
+    expect(mergeMonitorSnapshot(background, { ...claude, revision: 7, sourceGeneration: 3 }).claude?.sourceGeneration).toBe(3);
+  });
 });

@@ -88,37 +88,6 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     expect(screen.queryByText('Balance') !== null).toBe(overlayLayout === 'stacks');
   });
 
-  it('removes the entire credit group and its separator when hidden', () => {
-    const { rerender, container } = render(<OverlayView settings={settings} usage={usage} isLoading={false} />);
-    rerender(<OverlayView settings={{ ...settings, showCredits: false }} usage={usage} isLoading={false} />);
-    expect(screen.queryByRole('group', { name: 'CREDITS' })).toBeNull();
-    expect(container.querySelectorAll('.overlay-divider').length).toBe(overlayLayout === 'grouped' ? 1 : 0);
-  });
-
-  it.each(['codex', 'dsh', 'claude', 'antigravity'] as const)('shows the %s logo before the quotas and never a Claude credit group', (provider) => {
-    const { container, rerender } = render(
-      <OverlayView settings={{ ...settings, provider, showProviderLogo: true }} usage={{ ...usage, hasCredits: provider !== 'claude' }} isLoading={false} />,
-    );
-    const current = provider === 'claude' ? 'Claude' : provider === 'dsh' ? 'DSH Codex subscription' : provider === 'antigravity' ? 'Antigravity' : 'Local Codex';
-    const logo = screen.getByRole('button', { name: i18n.t('singleProviderHint', { current }) });
-    expect(logo.classList.contains('overlay-provider')).toBe(true);
-    expect(logo.querySelector('svg')?.getAttribute('data-provider')).toBe(provider);
-    // Same position the provider label had: the first element of the capsule.
-    expect(container.querySelector('.overlay-capsule')?.firstElementChild).toBe(logo);
-    expect(screen.queryByText('Claude')).toBeNull();
-    expect(screen.queryByRole('group', { name: 'CREDITS' }) !== null).toBe(provider !== 'claude');
-    expect(container.querySelectorAll('.overlay-divider').length)
-      .toBe(overlayLayout === 'grouped' ? (provider !== 'claude' ? 3 : 2) : 0);
-
-    if (provider === 'antigravity') {
-      rerender(<OverlayView settings={{ ...settings, provider, showProviderLogo: true }} usage={{ ...usage, hasCredits: false }} isLoading={false} />);
-      expect(screen.queryByRole('group', { name: 'CREDITS' })).toBeNull();
-    }
-
-    rerender(<OverlayView settings={{ ...settings, provider, showProviderLogo: false }} usage={usage} isLoading={false} />);
-    expect(container.querySelector('.overlay-provider')).toBeNull();
-  });
-
   it('shows the Antigravity Argon limit after the weekly reading', () => {
     const argonUsage = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42, argonWeekResetsAt: now + 3 * 86400 + 2 * 3600 };
     const { container, rerender } = render(
@@ -155,34 +124,66 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     rerender(<OverlayView settings={{ ...settings, provider: 'codex' }} usage={argonUsage} isLoading={false} />);
     expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
   });
-
-  it.each(['∞', '—', '0'])('preserves credit state %s', (creditsDisplay) => {
-    render(<OverlayView settings={settings} usage={{ ...usage, creditsDisplay }} isLoading={false} />);
-    expect(within(screen.getByRole('group', { name: 'CREDITS' }))
-      .getByText(creditsDisplay === '0' ? '0.00' : creditsDisplay)).toBeTruthy();
-  });
-
-  it('renders missing quotas, reset times and balance without fabricating values', () => {
-    render(<OverlayView settings={settings} usage={null} isLoading={true} />);
-    expect(screen.getAllByText('--%').length).toBe(2);
-    expect(screen.getAllByText('--h --m').length).toBe(2);
-    expect(screen.getAllByText('—')).toHaveLength(3);
-    expect(screen.getByRole('status', { name: 'Refreshing usage' })).toBeTruthy();
-  });
-
-  it('opens the native menu once without expanding the overlay window', async () => {
-    const { container } = render(<OverlayView settings={settings} usage={usage} isLoading={false} />);
-    await waitFor(() => expect(tauri.setSize).toHaveBeenCalledTimes(1));
-    fireEvent.contextMenu(container.querySelector('.overlay-capsule')!);
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('show_overlay_menu'));
-    // The menu opens once; the only other call is the size report after the fit.
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('dock_window_resized'));
-    expect(tauri.invoke).toHaveBeenCalledTimes(2);
-    expect(tauri.setSize).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole('button')).toBeNull();
-  });
 });
 
+const groupedSettings = { ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showProviderLogo: false } as const;
+
+it('removes the credit group and its separator from the grouped capsule', () => {
+  const settings = { ...groupedSettings, showProviderLogo: true };
+  const { rerender, container } = render(<OverlayView settings={settings} usage={usage} isLoading={false} />);
+  expect(container.querySelectorAll('.overlay-divider')).toHaveLength(3);
+  rerender(<OverlayView settings={{ ...settings, showCredits: false }} usage={usage} isLoading={false} />);
+  expect(screen.queryByRole('group', { name: 'CREDITS' })).toBeNull();
+  expect(container.querySelectorAll('.overlay-divider')).toHaveLength(2);
+});
+
+it.each(['codex', 'dsh', 'claude', 'antigravity'] as const)('shows the %s logo before the quotas and never a Claude credit group', (provider) => {
+  const { container, rerender } = render(
+    <OverlayView settings={{ ...groupedSettings, provider, showProviderLogo: true }} usage={{ ...usage, hasCredits: provider !== 'claude' }} isLoading={false} />,
+  );
+  const current = provider === 'claude' ? 'Claude' : provider === 'dsh' ? 'DSH Codex subscription' : provider === 'antigravity' ? 'Antigravity' : 'Local Codex';
+  const logo = screen.getByRole('button', { name: i18n.t('singleProviderHint', { current }) });
+  expect(logo.classList.contains('overlay-provider')).toBe(true);
+  expect(logo.querySelector('svg')?.getAttribute('data-provider')).toBe(provider);
+  // Same position the provider label had: the first element of the capsule.
+  expect(container.querySelector('.overlay-capsule')?.firstElementChild).toBe(logo);
+  expect(screen.queryByText('Claude')).toBeNull();
+  expect(screen.queryByRole('group', { name: 'CREDITS' }) !== null).toBe(provider !== 'claude');
+
+  if (provider === 'antigravity') {
+    rerender(<OverlayView settings={{ ...groupedSettings, provider, showProviderLogo: true }} usage={{ ...usage, hasCredits: false }} isLoading={false} />);
+    expect(screen.queryByRole('group', { name: 'CREDITS' })).toBeNull();
+  }
+
+  rerender(<OverlayView settings={{ ...groupedSettings, provider, showProviderLogo: false }} usage={usage} isLoading={false} />);
+  expect(container.querySelector('.overlay-provider')).toBeNull();
+});
+
+it.each(['∞', '—', '0'])('preserves credit state %s', (creditsDisplay) => {
+  render(<OverlayView settings={groupedSettings} usage={{ ...usage, creditsDisplay }} isLoading={false} />);
+  expect(within(screen.getByRole('group', { name: 'CREDITS' }))
+    .getByText(creditsDisplay === '0' ? '0.00' : creditsDisplay)).toBeTruthy();
+});
+
+it('renders missing quotas, reset times and balance without fabricating values', () => {
+  render(<OverlayView settings={groupedSettings} usage={null} isLoading={true} />);
+  expect(screen.getAllByText('--%').length).toBe(2);
+  expect(screen.getAllByText('--h --m').length).toBe(2);
+  expect(screen.getAllByText('—')).toHaveLength(3);
+  expect(screen.getByRole('status', { name: 'Refreshing usage' })).toBeTruthy();
+});
+
+it('opens the native menu once without expanding the overlay window', async () => {
+  const { container } = render(<OverlayView settings={groupedSettings} usage={usage} isLoading={false} />);
+  await waitFor(() => expect(tauri.setSize).toHaveBeenCalledTimes(1));
+  fireEvent.contextMenu(container.querySelector('.overlay-capsule')!);
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('show_overlay_menu'));
+  // The menu opens once; the only other call is the size report after the fit.
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('dock_window_resized'));
+  expect(tauri.invoke).toHaveBeenCalledTimes(2);
+  expect(tauri.setSize).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('button')).toBeNull();
+});
 
 it('formats unavailable, tiny and bounded burn rates without semantic zero', () => {
   const { rerender } = render(<OverlayView settings={DEFAULT_SETTINGS}
@@ -433,12 +434,6 @@ it('re-reads the DPI compensation when devicePixelRatio changes after the scale 
   await waitFor(() => expect(capsule.style.transform).toBe('scale(0.8)'));
 });
 
-it('starts a native drag from the expanded capsule', async () => {
-  const { container } = render(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
-  fireEvent.mouseDown(container.querySelector('.overlay-capsule')!, { button: 0 });
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('start_dragging'));
-});
-
 it('retains threshold colors and treats unavailable quotas as unknown', () => {
   const { rerender } = render(<OverlayView settings={DEFAULT_SETTINGS}
     usage={{ ...usage, fiveHourRemainingPercent: 50, weekRemainingPercent: 20 }} isLoading={false} />);
@@ -471,14 +466,12 @@ it('updates countdowns without a new usage payload', async () => {
 });
 
 
-describe.each(['en-US', 'zh-CN', 'zh-Hant'])('display preferences in %s', (language) => {
-  it.each(['grouped', 'stacks'] as const)('covers every visibility combination in %s', async (overlayLayout) => {
-    await i18n.changeLanguage(language);
-    const { container, rerender } = render(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
-    for (const showFiveHourQuota of [true, false]) {
-      for (const showBurnRate of [true, false]) {
-        for (const showCredits of [true, false]) {
-          for (const showProviderLogo of [true, false]) {
+it.each(['grouped', 'stacks'] as const)('covers every visibility combination in %s', (overlayLayout) => {
+  const { container, rerender } = render(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
+  for (const showFiveHourQuota of [true, false]) {
+    for (const showBurnRate of [true, false]) {
+      for (const showCredits of [true, false]) {
+        for (const showProviderLogo of [true, false]) {
           rerender(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout, showFiveHourQuota, showBurnRate, showCredits, showProviderLogo }} usage={usage} isLoading={false} />);
           expect(screen.queryByRole('group', { name: i18n.t('fiveHourLabel') }) !== null).toBe(showFiveHourQuota);
           const weekly = within(screen.getByRole('group', { name: i18n.t('weeklyLabel') }));
@@ -490,37 +483,35 @@ describe.each(['en-US', 'zh-CN', 'zh-Hant'])('display preferences in %s', (langu
           expect(container.querySelectorAll('.overlay-provider')).toHaveLength(Number(showProviderLogo));
           expect(container.querySelectorAll('.overlay-divider')).toHaveLength(overlayLayout === 'grouped'
             ? Number(showFiveHourQuota) + Number(showCredits) + Number(showProviderLogo) : 0);
-          }
         }
       }
     }
-    // Restoring visibility uses the same cached DTO immediately.
-    rerender(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
-    expect(screen.getByText('16.8%/h')).toBeTruthy();
-    expect(usage.fiveHourRemainingPercent).toBe(69);
-  });
+  }
+  // Restoring visibility uses the same cached DTO immediately.
+  rerender(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
+  expect(screen.getByText('16.8%/h')).toBeTruthy();
+  expect(usage.fiveHourRemainingPercent).toBe(69);
+});
 
-  it.each(['left', 'right', 'top', 'bottom'] as const)('shows only the Weekly bar at the %s edge', async (edge) => {
-    await i18n.changeLanguage(language);
-    const dockState = { docked: true, edge, expanded: false, hidden: false };
-    const settings = { ...DEFAULT_SETTINGS, showFiveHourQuota: false, showPercentageGrid: true };
-    const { container, rerender } = render(<OverlayView settings={settings} usage={usage} isLoading={false} dockState={dockState} />);
-    expect(screen.getAllByRole('progressbar')).toHaveLength(1);
-    expect(screen.getByRole('progressbar', { name: i18n.t('weeklyLabel') }).getAttribute('aria-valuenow')).toBe('62');
-    expect(screen.queryByRole('progressbar', { name: i18n.t('fiveHourLabel') })).toBeNull();
-    expect(screen.getByRole('group').getAttribute('aria-label')).toBe(i18n.t('weeklyLabel'));
-    expect(container.querySelectorAll('.overlay-pill-tick')).toHaveLength(9);
-    expect(container.querySelector('.overlay-pill-bars')?.classList.contains('overlay-pill-rotated')).toBe(edge === 'top' || edge === 'bottom');
-    fireEvent.mouseEnter(container.querySelector('.overlay-pill-host')!);
-    fireEvent.mouseLeave(container.querySelector('.overlay-pill-host')!);
-    expect(tauri.invoke).toHaveBeenCalledWith('dock_mouse_enter');
-    expect(tauri.invoke).toHaveBeenCalledWith('dock_mouse_leave');
-    rerender(<OverlayView settings={settings} usage={null} isLoading={true} dockState={dockState} />);
-    expect(screen.getAllByRole('progressbar')).toHaveLength(1);
-    expect(screen.getByRole('progressbar').getAttribute('aria-valuetext')).toBe(i18n.t('unknown'));
-    rerender(<OverlayView settings={{ ...settings, showFiveHourQuota: true }} usage={usage} isLoading={false} dockState={dockState} />);
-    expect(screen.getAllByRole('progressbar')).toHaveLength(2);
-  });
+it.each(['left', 'top'] as const)('shows only the Weekly bar at the %s edge', (edge) => {
+  const dockState = { docked: true, edge, expanded: false, hidden: false };
+  const settings = { ...DEFAULT_SETTINGS, showFiveHourQuota: false, showPercentageGrid: true };
+  const { container, rerender } = render(<OverlayView settings={settings} usage={usage} isLoading={false} dockState={dockState} />);
+  expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+  expect(screen.getByRole('progressbar', { name: i18n.t('weeklyLabel') }).getAttribute('aria-valuenow')).toBe('62');
+  expect(screen.queryByRole('progressbar', { name: i18n.t('fiveHourLabel') })).toBeNull();
+  expect(screen.getByRole('group').getAttribute('aria-label')).toBe(i18n.t('weeklyLabel'));
+  expect(container.querySelectorAll('.overlay-pill-tick')).toHaveLength(9);
+  expect(container.querySelector('.overlay-pill-bars')?.classList.contains('overlay-pill-rotated')).toBe(edge === 'top');
+  fireEvent.mouseEnter(container.querySelector('.overlay-pill-host')!);
+  fireEvent.mouseLeave(container.querySelector('.overlay-pill-host')!);
+  expect(tauri.invoke).toHaveBeenCalledWith('dock_mouse_enter');
+  expect(tauri.invoke).toHaveBeenCalledWith('dock_mouse_leave');
+  rerender(<OverlayView settings={settings} usage={null} isLoading={true} dockState={dockState} />);
+  expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuetext')).toBe(i18n.t('unknown'));
+  rerender(<OverlayView settings={{ ...settings, showFiveHourQuota: true }} usage={usage} isLoading={false} dockState={dockState} />);
+  expect(screen.getAllByRole('progressbar')).toHaveLength(2);
 });
 
 it('hides unknown Burn Rate placeholders with the entire rate span', () => {

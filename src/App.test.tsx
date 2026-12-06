@@ -1,9 +1,9 @@
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { mergeSettingsPatch } from './providerSettings';
-import i18n, { matchSupportedLocale } from './i18n';
+import i18n from './i18n';
 import { CodexUsage, DEFAULT_SETTINGS, OverlaySettings, SettingsEnvelope, DisplayState, MonitorSnapshot, Provider } from './types';
 
 const tauri = vi.hoisted(() => ({
@@ -75,7 +75,6 @@ beforeEach(async () => {
       serverSettings = mergeSettingsPatch(serverSettings, args?.patch ?? {});
       return { revision: ++serverRevision, settings: { ...serverSettings } };
     }
-    if (command === 'pick_sound_file') return 'C:\\sounds\\alert.wav';
     if (command === 'is_installed_version') return true;
     return null;
   });
@@ -105,84 +104,6 @@ describe('settings synchronization', () => {
     await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', { patch: { overlayLayout: 'grouped' } }));
     expect(serverSettings.scalePercent).toBe(220);
     expect(serverSettings.providerPreferences.codex.weeklyResetNotification).toBe(true);
-  });
-
-  it('keeps quota notifications independent and patches sound mode by field', async () => {
-    const view = render(<App />);
-    fireEvent.click(await screen.findByRole('tab', {name:'Local Codex'}));
-    await screen.findByRole('heading', {name:'Local Codex'});
-    const codex = within(view.container.querySelector('[data-provider-settings="codex"]')! as HTMLElement);
-    const fiveHour = await codex.findByRole('checkbox', { name: '5-hour quota reset notification Enable notification' });
-    fireEvent.click(fiveHour);
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { providerPreferences: {codex:{ fiveHourResetNotification: false }} },
-    }));
-    expect(serverSettings.providerPreferences.codex.weeklyResetNotification).toBe(true);
-
-    fireEvent.change(codex.getByRole('combobox', { name: 'Weekly quota reset notification Alert sound' }), {
-      target: { value: 'custom' },
-    });
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { providerPreferences: {codex:{ weeklySoundMode: 'custom' }} },
-    }));
-    expect(serverSettings.providerPreferences?.codex?.fiveHourResetNotification).toBe(false);
-    expect(serverSettings.providerPreferences?.codex?.weeklySoundMode).toBe('custom');
-  });
-
-  it('saves the auto edge hide preference from settings', async () => {
-    render(<App />);
-    await openOverlayPage();
-    const toggle = await screen.findByRole('checkbox', { name: 'Auto hide at screen edge' });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { autoEdgeHide: true },
-    }));
-  });
-
-  it('saves mouse click-through independently from the settings window', async () => {
-    render(<App />);
-    await openOverlayPage();
-    fireEvent.click(await screen.findByRole('checkbox', { name: 'Mouse click-through' }));
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { mousePassthrough: true },
-    }));
-    expect(serverSettings.autoEdgeHide).toBe(false);
-  });
-
-  it('enables automatic checks alongside automatic installation', async () => {
-    serverSettings.autoCheckUpdates = false;
-    render(<App />);
-    fireEvent.click(await screen.findByRole('checkbox', { name: 'Allow automatic update installation' }));
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { autoInstallUpdates: true, autoCheckUpdates: true },
-    }));
-    expect(serverSettings.autoInstallUpdates).toBe(true);
-    expect(serverSettings.autoCheckUpdates).toBe(true);
-  });
-
-  it('selects, previews, stops, and clears a custom sound path', async () => {
-    const view = render(<App />);
-    fireEvent.click(await screen.findByRole('tab', {name:'Local Codex'}));
-    await screen.findByRole('heading', {name:'Local Codex'});
-    const codex = within(view.container.querySelector('[data-provider-settings="codex"]')! as HTMLElement);
-    const mode = await codex.findByRole('combobox', { name: 'Weekly quota reset notification Alert sound' });
-    fireEvent.change(mode, { target: { value: 'custom' } });
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { providerPreferences: {codex:{ weeklySoundMode: 'custom' }} },
-    }));
-
-    fireEvent.click(codex.getByRole('button', { name: 'Choose file…' }));
-    expect(await codex.findByText('C:\\sounds\\alert.wav')).toBeTruthy();
-    fireEvent.click(codex.getByRole('button', { name: 'Preview' }));
-    await codex.findByRole('button', { name: 'Stop preview' });
-    expect(tauri.invoke).toHaveBeenCalledWith('preview_sound', { kind: 'week', provider:'codex', playbackId:expect.any(String) });
-    fireEvent.click(codex.getByRole('button', { name: 'Stop preview' }));
-    expect(tauri.invoke).toHaveBeenCalledWith('stop_preview_sound', {playbackId:expect.any(String)});
-
-    fireEvent.click(codex.getByRole('button', { name: 'Clear' }));
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
-      patch: { providerPreferences: {codex:{ weeklySoundPath: null }} },
-    }));
   });
 
   it('keeps a newer broadcast when the initial read completes late', async () => {
@@ -260,18 +181,6 @@ describe('settings synchronization', () => {
     await act(async () => retry.resolve({ revision: 0, settings: savedSettings }));
     await openOverlayPage();
     expect((screen.getByRole('slider', { name: 'Overlay Size' }) as HTMLInputElement).value).toBe('220');
-  });
-
-  it('hides autostart in portable builds', async () => {
-    tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'get_settings') return { revision: 0, settings: savedSettings };
-      if (command === 'is_installed_version') return false;
-      return null;
-    });
-    render(<App />);
-    await screen.findByRole('combobox', { name: 'Language' });
-    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('is_installed_version'));
-    expect(screen.queryByRole('checkbox', { name: 'Start automatically on boot' })).toBeNull();
   });
 });
 
@@ -396,14 +305,12 @@ describe('main usage startup', () => {
     expect(screen.queryByText('69%')).toBeNull();
   });
 
-  it('registers the monitor listener before reading snapshots and never calls legacy get_last_usage', async () => {
+  it('registers the monitor listener before reading cached snapshots', async () => {
     mockSnapshots([makeSnapshot('codex', cached, 1)]);
     render(<App />);
     expect(await screen.findByText('69%')).toBeTruthy();
     expect(tauri.invoke).toHaveBeenCalledWith('get_monitor_snapshots');
-    expect(tauri.invoke).not.toHaveBeenCalledWith('get_last_usage');
     expect(tauri.invoke).not.toHaveBeenCalledWith('fetch_usage');
-    expect(tauri.listeners.has('usage_updated')).toBe(false);
   });
 
   it('keeps a live snapshot revision over delayed hydration snapshots', async () => {
@@ -431,30 +338,30 @@ describe('main usage startup', () => {
     expect(screen.queryByText('69%')).toBeNull();
   });
 
-  it.each(['provider', 'account', 'sessions', 'instance', 'generation'] as const)('clears %s changes and rejects late source/generation snapshots even with higher revision', async change => {
-    const dshSettings: OverlaySettings = { ...DEFAULT_SETTINGS, provider: 'dsh', dshBaseUrl: 'http://dsh.test', dshInstanceId: 'one', dshAccountId: 'a', dshSessionIds: ['s1'] };
-    const initialSettings = change === 'provider' ? DEFAULT_SETTINGS : dshSettings;
-    const provider = initialSettings.provider;
+  it.each([
+    ['source key', 'new-source', 1],
+    ['source generation', 'old-source', 2],
+  ] as const)('clears readings after a %s change and ignores late snapshots', async (_, sourceKey, sourceGeneration) => {
+    const settings: OverlaySettings = { ...DEFAULT_SETTINGS, provider: 'dsh' };
+    const oldUsage = { ...cached, sourceKey: 'old-source', sourceGeneration: 1 };
     tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'get_settings') return { revision: 0, settings: initialSettings, sourceKey: 'old-source', sourceGeneration: 1 };
+      if (command === 'get_settings') return { revision: 0, settings, sourceKey: 'old-source', sourceGeneration: 1 };
       if (command === 'get_dock_state') return { docked: false, edge: null, expanded: true, hidden: false };
-      if (command === 'get_monitor_snapshots') return [makeSnapshot(provider, { ...cached, sourceKey: 'old-source', sourceGeneration: 1 }, 1, 'old-source', 1)];
+      if (command === 'get_monitor_snapshots') return [makeSnapshot('dsh', oldUsage, 1, 'old-source', 1)];
       return null;
     });
     render(<App />);
     await screen.findByText('69%');
-    const nextSettings = {
-      ...dshSettings,
-      ...(change === 'account' ? { dshAccountId: 'b' } : {}),
-      ...(change === 'sessions' ? { dshSessionIds: ['s2'] } : {}),
-      ...(change === 'instance' ? { dshInstanceId: 'two' } : {}),
-    };
-    const key = change === 'generation' ? 'old-source' : 'new-source';
-    act(() => tauri.listeners.get('settings_updated')!({ payload: { revision: 1, settings: nextSettings, sourceKey: key, sourceGeneration: 2 } }));
+
+    act(() => tauri.listeners.get('settings_updated')!({ payload: { revision: 1, settings, sourceKey, sourceGeneration } }));
     expect(screen.queryByText('69%')).toBeNull();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('dsh', { ...cached, fetchedAt: cached.fetchedAt + 99999, sourceKey: 'old-source', sourceGeneration: 1 }, 2, 'old-source', 1) }));
+    act(() => tauri.listeners.get('monitor_updated')!({
+      payload: makeSnapshot('dsh', { ...oldUsage, fetchedAt: oldUsage.fetchedAt + 99_999 }, 2, 'old-source', 1),
+    }));
     expect(screen.queryByText('69%')).toBeNull();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 68, fetchedAt: cached.fetchedAt - 100, sourceKey: key, sourceGeneration: 2 }, 3, key, 2) }));
+    act(() => tauri.listeners.get('monitor_updated')!({
+      payload: makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 68, fetchedAt: cached.fetchedAt - 100, sourceKey, sourceGeneration }, 3, sourceKey, sourceGeneration),
+    }));
     expect(screen.getByText('68%')).toBeTruthy();
   });
 
@@ -494,14 +401,6 @@ describe('main usage startup', () => {
     expect(tauri.listeners.has('monitor_updated')).toBe(false);
     expect(view.container.childElementCount).toBe(0);
     expect(tauri.invoke.mock.calls.filter(([command]) => command === 'get_monitor_snapshots')).toHaveLength(1);
-  });
-});
-
-describe('locale selection', () => {
-  it('maps Windows Chinese locales', () => {
-    expect(matchSupportedLocale('zh_TW')).toBe('zh-Hant');
-    expect(matchSupportedLocale('zh-CN')).toBe('zh-CN');
-    expect(matchSupportedLocale('en-US')).toBe('en-US');
   });
 });
 

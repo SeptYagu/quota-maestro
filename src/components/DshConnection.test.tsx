@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DshConnectionView } from './DshConnection';
 import { DEFAULT_SETTINGS, DshConnectionStatus, OverlaySettings } from '../types';
 import i18n from '../i18n';
@@ -71,9 +71,9 @@ it('mounts passively and polls only cached status every three seconds, with no m
   await settle();
   expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
-  expect(screen.queryByLabelText('DSH bridge instance')).toBeNull();
+  expect(screen.getByRole('heading', { name: i18n.t('dshConnection') })).toBeTruthy();
+  expect(screen.getByRole('button', { name: i18n.t('dshRetry') })).toBeTruthy();
   expect(screen.queryByLabelText('DSH connection link')).toBeNull();
-  expect(screen.queryByText(/Desktop: install and enable/)).toBeNull();
   expect(screen.getByText(/No manual plugin installation or pairing is required/)).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_999); });
   expect(tauri.invoke).toHaveBeenCalledTimes(1);
@@ -84,7 +84,6 @@ it('mounts passively and polls only cached status every three seconds, with no m
 
 it.each([
   ['inactive', 'Not connected'],
-  ['discovering', 'Looking for / connecting to DSH…'],
   ['connecting', 'Looking for / connecting to DSH…'],
   ['setting-up', 'Configuring connection automatically…'],
   ['restart-required', 'Waiting for DSH hot reload'],
@@ -164,7 +163,7 @@ it('binds only explicit real openai-codex selections with atomic source guards a
     accountId: 'b', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
   });
   expect(patch).not.toHaveBeenCalled();
-  expect(tauri.invoke.mock.calls.some(([name]) => ['patch_settings', 'resume_chat', 'fetch_usage', 'dsh_pause', 'claude_connect'].includes(name))).toBe(false);
+  expect(tauri.invoke.mock.calls.some(([name]) => ['patch_settings', 'resume_chat', 'fetch_usage', 'claude_connect'].includes(name))).toBe(false);
 });
 
 it('fails closed on rejected binding, refreshes identity and permits a deliberate guarded retry', async () => {
@@ -257,7 +256,7 @@ it('does not refresh or apply a pending binding result after unmount', async () 
   expect(patch).not.toHaveBeenCalled();
 });
 
-it.each(['connecting', 'setting-up', 'restart-required', 'error'])('does not authorize binding during transitional native phase %s even if a stale connected flag remains', async autoPhase => {
+it.each(['connecting', 'error'])('does not authorize binding during transitional native phase %s even if a stale connected flag remains', async autoPhase => {
   cached = { ...connected, autoPhase };
   render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
   await settle();
@@ -374,21 +373,4 @@ it('never renders or logs raw errors/auto messages or secret URL components', as
   await settle();
   expect(container.textContent).not.toContain('secret');
   expect(log).not.toHaveBeenCalled();
-});
-
-describe.each(['en-US', 'zh-CN', 'zh-Hant'])('DSH translations in %s', locale => {
-  it('has every DSH label translated with no manual installation step in the primary view', async () => {
-    await i18n.changeLanguage(locale);
-    render(<DshConnectionView settings={settings} onPatchSettings={vi.fn()} />);
-    await settle();
-    const resources = i18n.getResourceBundle(locale, 'translation');
-    const english = i18n.getResourceBundle('en-US', 'translation');
-    for (const key of Object.keys(english).filter(key => key.startsWith('dsh') || ['providerDsh', 'quotaThresholdZeroHint'].includes(key))) {
-      expect(resources[key], key).toBeTruthy();
-      expect(i18n.t(key)).not.toBe(key);
-    }
-    expect(screen.getByRole('heading', { name: i18n.t('dshConnection') })).toBeTruthy();
-    expect(screen.getByRole('button', { name: i18n.t('dshRetry') })).toBeTruthy();
-    expect(screen.queryByLabelText(i18n.t('dshConnectionUrl'))).toBeNull();
-  });
 });

@@ -129,6 +129,28 @@ describe('settings tabs', () => {
     fireEvent.click(panel('dsh').getByRole('checkbox', {name:'Weekly quota reset notification Enable notification'}));
     expect(onPatchSettings).toHaveBeenCalledWith({providerPreferences:{dsh:{weeklyResetNotification:false}}}, false);
   });
+  it('patches each Codex notification field independently and clears a custom path explicitly', async () => {
+    const path = 'C:\\sounds\\alert.wav';
+    const view = await mount();
+    const codex = view.panel('codex');
+    fireEvent.click(codex.getByRole('checkbox', { name: '5-hour quota reset notification Enable notification' }));
+    expect(view.onPatchSettings).toHaveBeenLastCalledWith({ providerPreferences: { codex: { fiveHourResetNotification: false } } }, false);
+    expect((codex.getByRole('checkbox', { name: 'Weekly quota reset notification Enable notification' }) as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.change(codex.getByRole('combobox', { name: 'Weekly quota reset notification Alert sound' }), { target: { value: 'custom' } });
+    expect(view.onPatchSettings).toHaveBeenLastCalledWith({ providerPreferences: { codex: { weeklySoundMode: 'custom' } } }, false);
+    view.rerender(<SettingsView settings={{
+      ...DEFAULT_SETTINGS,
+      providerPreferences: {
+        ...DEFAULT_SETTINGS.providerPreferences,
+        codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, fiveHourResetNotification: false, weeklySoundMode: 'custom', weeklySoundPath: path },
+      },
+    }} onPatchSettings={view.onPatchSettings} />);
+    expect(codex.getByText(path)).toBeTruthy();
+    fireEvent.click(codex.getByRole('button', { name: 'Clear' }));
+    expect(view.onPatchSettings).toHaveBeenLastCalledWith({ providerPreferences: { codex: { weeklySoundPath: null } } }, false);
+  });
+
   it('keeps protection thresholds and zero-capable DSH ranges independent', async () => {
     const { panel, onPatchSettings } = await mount({ providerPreferences: { ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true } } });
     const threshold = panel('codex').getByRole('slider', {name:'5-hour quota threshold'}) as HTMLInputElement;
@@ -151,11 +173,28 @@ describe('settings tabs', () => {
     expect(tauri.invoke.mock.calls.filter(([name])=>name==='get_notification_status')).toHaveLength(1);
     expect(tauri.invoke.mock.calls.filter(([name])=>name==='is_installed_version')).toHaveLength(1);
   });
-  it.each(['en-US','zh-CN','zh-Hant'])('keeps all provider tabs in %s', async locale => {
-    await i18n.changeLanguage(locale);
+  it('patches auto-hide and click-through independently', async () => {
     const view = await mount();
-    for (const key of ['settingsPageGeneral','settingsPageOverlay','settingsPageRotation','settingsPageHistory','providerCodex','providerClaude','providerDsh','providerAntigravity']) expect(view.getByRole('tab',{name:i18n.t(key)})).toBeTruthy();
+    view.page('settingsPageOverlay');
+    fireEvent.click(view.getByRole('checkbox', { name: 'Auto hide at screen edge' }));
+    expect(view.onPatchSettings).toHaveBeenLastCalledWith({ autoEdgeHide: true }, false);
+    fireEvent.click(view.getByRole('checkbox', { name: 'Mouse click-through' }));
+    expect(view.onPatchSettings).toHaveBeenLastCalledWith({ mousePassthrough: true }, false);
   });
+
+  it('enables automatic checks when enabling automatic installation', async () => {
+    const view = await mount({ autoCheckUpdates: false, autoInstallUpdates: false });
+    fireEvent.click(view.getByRole('checkbox', { name: 'Allow automatic update installation' }));
+    expect(view.onPatchSettings).toHaveBeenCalledWith({ autoInstallUpdates: true, autoCheckUpdates: true }, false);
+  });
+
+  it('hides autostart in portable builds', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'is_installed_version' ? false : null);
+    const view = await mount();
+    expect(tauri.invoke).toHaveBeenCalledWith('is_installed_version');
+    expect(view.queryByRole('checkbox', { name: 'Start automatically on boot' })).toBeNull();
+  });
+
   it('updates Antigravity quota pool selection and live polling from the Antigravity settings tab', async () => {
     const { panel, onPatchSettings } = await mount({ antigravityPool: 'auto', antigravityLivePolling: true });
     const antigravity = panel('antigravity');
@@ -424,11 +463,8 @@ describe('theme', () => {
     expect(view.getByText(/Applies to the overlay, Settings, Usage history and the tray menu/)).toBeTruthy();
     fireEvent.change(theme, { target: { value: 'dark' } });
     expect(view.onPatchSettings).toHaveBeenCalledWith({ theme: 'dark' }, false);
-  });
 
-  it('shows the saved choice', async () => {
-    const view = await mount({ theme: 'light' });
-    view.page('settingsPageOverlay');
-    expect((view.getByRole('combobox', { name: 'Theme' }) as HTMLSelectElement).value).toBe('light');
+    view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, theme: 'dark' }} onPatchSettings={view.onPatchSettings} />);
+    expect(theme.value).toBe('dark');
   });
 });

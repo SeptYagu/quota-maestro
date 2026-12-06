@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SETTINGS, MonitorSnapshot } from './types';
+import { DEFAULT_SETTINGS } from './types';
 import { mergeSettingsPatch, mergePendingPatches, providerPreference } from './providerSettings';
-import { mergeMonitorSnapshot } from './hooks/useProviderMonitors';
 
 describe('independent provider settings', () => {
   it('keeps each provider burn-rate algorithm isolated in providerPreferences', () => {
@@ -43,21 +42,5 @@ describe('independent provider settings', () => {
     const pending = mergePendingPatches({ providerPreferences: { codex: { fiveHourThresholdPercent: 6 } } },
       { providerPreferences: { claude: { weeklyThresholdPercent: 3 }, codex: { weeklyThresholdPercent: 4 } } });
     expect(pending.providerPreferences).toEqual({ codex: { fiveHourThresholdPercent: 6, weeklyThresholdPercent: 4 }, claude: { weeklyThresholdPercent: 3 } });
-  });
-});
-
-describe('provider snapshot ordering', () => {
-  const snapshot: MonitorSnapshot = { provider: 'claude', sourceKey: 'claude', sourceGeneration: 2,
-    revision: 5, monitorEnabled: true, available: true, health: 'current', error: null, usage: null };
-  it('retains background caches and rejects late bootstrap or invalidated-source updates', () => {
-    const first = mergeMonitorSnapshot({}, snapshot);
-    const background = mergeMonitorSnapshot(first, { ...snapshot, provider: 'codex', sourceKey: 'codex', revision: 6 });
-    const antigravity = mergeMonitorSnapshot(background, { ...snapshot, provider: 'antigravity', sourceKey: 'antigravity-auto', revision: 7 });
-    expect(antigravity.antigravity?.sourceKey).toBe('antigravity-auto');
-    expect(background.claude).toBe(snapshot);
-    expect(background.codex?.sourceKey).toBe('codex');
-    expect(mergeMonitorSnapshot(background, { ...snapshot, revision: 4 })).toBe(background);
-    expect(mergeMonitorSnapshot(background, { ...snapshot, revision: 99, sourceGeneration: 1 })).toBe(background);
-    expect(mergeMonitorSnapshot(background, { ...snapshot, revision: 7, sourceGeneration: 3 }).claude?.sourceGeneration).toBe(3);
   });
 });

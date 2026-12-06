@@ -41,6 +41,7 @@ describe('protection status', () => {
     ['resumeDeliveryUncertain', 'Check the chat before trying again.'],
     ['noResumePlanAvailable', 'Could not confirm the original chat to resume.'],
     ['resumeInProgress', 'A resume request is already in progress for this chat.'],
+    ['quotaStillLow', 'Quota is still below the pause threshold.'],
   ])('explains the resume error %s', async (error, message) => {
     tauri.invoke.mockImplementation(async (cmd) => {
       if (cmd === 'get_auto_pause_status') return snapshot({ pausedThreads: ['chat-abc'] });
@@ -52,16 +53,11 @@ describe('protection status', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(message);
     expect(tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'resume_chat')).toHaveLength(1);
   });
-  it.each([
-    ['en-US', 'Retrying quota read…'],
-    ['zh-CN', '正在重试读取额度…'],
-    ['zh-Hant', '正在重試讀取額度…'],
-  ])('shows localized quota recovery in %s', async (locale, label) => {
-    await i18n.changeLanguage(locale);
+  it('shows quota recovery in progress', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ summary: 'needsAttention', reason: 'quotaReadRetrying', quotaHealth: 'error',
       reader: { phase: 'retrying', attempt: 1, lastSuccess: null, lastFailure: null } }));
-    render(<ProtectionStatusView settings={{ ...settings, language: locale }} />);
-    await screen.findByText(label);
+    render(<ProtectionStatusView settings={settings} />);
+    await screen.findByText('Retrying quota read…');
     expect(screen.queryByText('Protection armed')).toBeNull();
   });
   it('shows the next recovery and keeps failure details after successful recovery', async () => {
@@ -92,8 +88,7 @@ describe('protection status', () => {
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(tauri.invoke.mock.calls.every(([name]) => name === 'get_auto_pause_status')).toBe(true);
   });
-  it.each(['en-US', 'zh-CN', 'zh-Hant'])('keeps DSH cooperative-only and cannot offer local resume in %s even with stale pausedThreads', async locale => {
-    await i18n.changeLanguage(locale);
+  it('keeps DSH cooperative-only even when stale paused chats are present', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ provider: 'dsh',
       confirmedInterruptionCount: 9,
       targets: [{ periodId: 'period', active: true, threadId: 'dsh-session', hostId: null, turnId: null, phase: 'interrupted', reason: null, requestedAt: 100, acceptedAt: 101, interruptedAt: 102 }],
@@ -109,18 +104,12 @@ describe('protection status', () => {
     expect(tauri.invoke.mock.calls.every(([command]) => command === 'get_auto_pause_status')).toBe(true);
   });
 
-  it.each([
-    ['en-US', 'Connect the DSH bridge and explicitly select the active subscription account and target sessions.'],
-    ['zh-CN', '请连接 DSH 桥，并显式选择活动订阅账户及目标会话。'],
-    ['zh-Hant', '請連線 DSH 橋接，並明確選擇啟用中的訂閱帳戶及目標工作階段。'],
-  ])('renders the DSH binding requirement without a fallback in %s', async (locale, message) => {
-    await i18n.changeLanguage(locale);
+  it('shows the DSH binding requirement without a fallback', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ provider: 'dsh', summary: 'needsAttention', reason: 'dshBindingRequired',
       confirmedCount: 0, acceptedRequestCount: 0, confirmedInterruptionCount: 0, targets: [], pausedThreads: [] }));
     render(<ProtectionStatusView settings={{ ...settings, provider: 'dsh' }} />);
-    await screen.findByText(message);
+    await screen.findByText('Connect the DSH bridge and explicitly select the active subscription account and target sessions.');
     expect(screen.queryByText(i18n.t('protectionReasons.statusUnavailable'))).toBeNull();
-    expect(i18n.getResource(locale, 'translation', 'protectionReasons.dshBindingRequired')).toBe(message);
   });
 
   it('drops old-provider status and resume actions immediately when selecting DSH', async () => {
@@ -196,36 +185,13 @@ describe('protection status', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Resume chat' }));
     await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('resume_chat', { threadId: 'chat-abc', provider: 'codex' }));
   });
-  it('displays error when resume fails because quota is still low', async () => {
-    tauri.invoke.mockImplementation(async (cmd) => {
-      if (cmd === 'get_auto_pause_status') {
-        return snapshot({ pausedThreads: ['chat-abc'] });
-      }
-      if (cmd === 'resume_chat') {
-        throw 'quotaStillLow';
-      }
-      return null;
-    });
-    render(<ProtectionStatusView settings={settings} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Resume chat' }));
-    await screen.findByText('Quota is still below the pause threshold.');
-  });
-  it.each([
-    ['en-US', 'Pause requested — stopping unconfirmed'],
-    ['zh-CN', '已请求暂停，尚未确认停止'],
-    ['zh-Hant', '已請求暫停，尚未確認停止'],
-  ])('renders localized status in %s', async (locale, label) => {
-    await i18n.changeLanguage(locale);
-    render(<ProtectionStatusView settings={{ ...settings, language: locale }} compact />);
-    await screen.findByText(label);
-  });
+
 });
 
-it.each(['en-US','zh-CN','zh-Hant'])('explains unknown submissions in %s without claiming accepted or stopped',async locale=>{
-  await i18n.changeLanguage(locale);
+it('explains unknown submissions without claiming acceptance or stopping', async () => {
   tauri.invoke.mockResolvedValue(snapshot({summary:'needsAttention',reason:'submissionUnknown',acceptedRequestCount:0,confirmedInterruptionCount:0,
     targets:[{periodId:'p',active:true,threadId:'chat',hostId:null,turnId:null,phase:'unknown',reason:'submissionUnknown',requestedAt:Math.floor(Date.now()/1000),acceptedAt:null,interruptedAt:null}]}));
-  const view=render(<ProtectionStatusView settings={{...settings,language:locale}}/>);
+  const view = render(<ProtectionStatusView settings={settings} />);
   await screen.findByText(i18n.t('protectionReasons.submissionUnknown'));
   fireEvent.click(view.getByText(i18n.t('protectionDetails')));
   expect(view.getByText(i18n.t('protectionCounts',{accepted:0,stopped:0}))).toBeTruthy();

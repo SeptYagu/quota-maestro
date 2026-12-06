@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import i18n from './i18n';
+import i18n, { matchSupportedLocale } from './i18n';
 
 const keys = (node: object, prefix = ''): string[] =>
   Object.entries(node).flatMap(([key, value]) =>
@@ -11,4 +11,11 @@ describe('locale key parity', () => {
   it.each(['zh-CN', 'zh-Hant', 'ru-RU'])('%s defines exactly the en-US keys', (locale) => {
     expect(bundle(locale)).toEqual(bundle('en-US'));
   });
+});
+
+it('maps Windows locale tags to supported languages', () => {
+  expect(matchSupportedLocale('zh_TW')).toBe('zh-Hant');
+  expect(matchSupportedLocale('zh-CN')).toBe('zh-CN');
+  expect(matchSupportedLocale('en-US')).toBe('en-US');
+  expect(matchSupportedLocale('ru-RU')).toBe('ru-RU');
 });

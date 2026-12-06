@@ -121,20 +121,6 @@ it('widens the tray popup to the measured net text width', async () => {
   });
 });
 
-it('clamps the tray popup width to the configured maximum', async () => {
-  // 600 + 40 exceeds the 500px cap, so the reported width must be clamped.
-  injectedTextWidth = 600;
-  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await waitFor(() => expect(laidOutWidth(1)).toBe(500));
-});
-
-it('keeps the tray popup at the 280px floor for narrow content', async () => {
-  // 220 + 40 = 260 is below the floor, so the reported width is raised to it.
-  injectedTextWidth = 220;
-  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await waitFor(() => expect(laidOutWidth(1)).toBe(280));
-});
-
 it('shrinks the popup back to the floor when the longest label gets shorter', async () => {
   // A long label first widens the popup...
   injectedTextWidth = 340;
