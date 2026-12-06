@@ -1,6 +1,6 @@
 # Windows 悬浮窗置顶恢复方案
 
-**状态**　代码已实现。Windows 原场景和全屏切换实机验收待补。
+**状态**　代码已实现。在 Windows 10 21H2 上，隔离探针已验证新开照片窗口后的真实遮挡恢复，以及退出照片全屏后切回 Discord 时的置顶状态。安装版的完整交互验收待补。
 
 ## 故障与复现
 
@@ -18,3 +18,15 @@
 - 在 Discord 和其他普通窗口之间正常切换时，原生置顶调用次数为零。BongoCat 等置顶窗口位于上方时同样保持零次。前台窗口与悬浮窗不相交时，跳过 Z 序查找。
 - 验证手动隐藏、最小化、鼠标穿透、贴边折叠、拖动、托盘菜单和全屏切换。确认退出全屏并切回普通窗口后，检查可以正常恢复。
 - 实现完成后，通过本机复现验收和 Windows CI，再按[发布流程](../RELEASING.md)发补丁版。
+
+## Windows 实测记录
+
+2026-12-06，在 Windows 10 21H2（19044）上，用新窗口打开仓库图标，在照片应用中进入和退出全屏。探针检测到置顶标记仍在，但前台照片窗口挡住了探针。调用恢复逻辑后，探针重新排在照片窗口上方，键盘焦点仍由照片窗口持有。检测后的恢复和复核耗时约 2 毫秒。退出全屏再切回 Discord 后，探针仍在 Discord 上方。
+
+此前从已打开的照片窗口切回最大化 Discord 四次，每次两个窗口都相交，探针始终在前，因此没有触发恢复。恢复成功的记录来自新打开的照片窗口。
+
+在 GitHub 手动运行 CI，可从 x64 作业下载 `windows-z-order-probe`。解压后在 Windows PowerShell 运行以下命令，探针会记录 90 秒的窗口顺序、相交状态，以及发生遮挡时的恢复结果。探针使用独立的 WebView 和临时配置。 [实测所用构建](https://github.com/SeptYagu/quota-maestro/actions/runs/47687660165)
+
+```powershell
+.\quota-windows-z-order-probe.exe --ignored --exact overlay_topmost::tests::native_photos_discord_probe --nocapture
+```
