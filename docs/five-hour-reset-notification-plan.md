@@ -45,3 +45,5 @@ Codex Usage Overlay 应在确认已消耗的五小时额度恢复时提醒一次
 Windows CI 用隔离配置和合成 DSH 样本走应用的通知入口，检查首条消息保持静默、明确的空闲恢复只发出一次应用事件，以及从磁盘重新加载后保持去重。回放还检查周额度按独立开关记录。系统弹窗和声音仍以安装版实测为准。
 
 2026-12-06，在 Windows 10 21H2 用 GitHub Actions 编译的 x64 程序运行同一回放。Windows 通知历史在测试专用应用标识下登记了一条 DSH 重置通知。该记录验证了系统接收通知，安装版的横幅显示和实际提示音仍待验收。 [实测所用构建](https://github.com/SeptYagu/quota-maestro/actions/runs/47691963555)
+
+同日检查系统通知历史，确认旧版发送的三条隔离测试通知都带有 `audio silent="true"`。修复后再次运行同一回放，Windows 只新增一条五小时重置通知，使用系统默认音，且未请求隐藏横幅。桌面观察未捕获横幅或系统音频峰值，安装版仍待实测。 [修复后实测所用构建](https://github.com/SeptYagu/quota-maestro/actions/runs/47697982616)
