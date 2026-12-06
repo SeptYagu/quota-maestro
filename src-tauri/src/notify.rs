@@ -938,13 +938,35 @@ mod tests {
     }
 
     #[test]
+    fn update_notifications_are_localized_and_say_when_a_download_installs() {
+        let (title, body) = update_notification_copy("en-US", "1.8.6", true);
+        assert_eq!(title, "QuotaMaestro update");
+        assert_eq!(body, "Version 1.8.6 has been downloaded and installs when you quit.");
+        assert_eq!(update_notification_copy("en-US", "1.8.6", false).1, "Version 1.8.6 is available.");
+        assert_eq!(update_notification_copy("zh-CN", "1.8.6", false),
+            ("QuotaMaestro（额度指挥家）更新", "发现新版本 1.8.6。".into()));
+        assert_eq!(update_notification_copy("zh-Hant", "1.8.6", true),
+            ("QuotaMaestro（額度指揮家）更新", "1.8.6 版已下載，將在退出時安裝。".into()));
+        assert_eq!(update_notification_copy("ru-RU", "1.8.6", false),
+            ("Обновление QuotaMaestro", "Доступна версия 1.8.6.".into()));
+    }
+
+    #[test]
     fn persisted_state_keeps_quota_slots_separate() {
         let mut state = ResetStateFile::default();
         state.five_hour.last_seen_resets_at = Some(1_000);
         state.weekly.last_seen_resets_at = Some(8_000);
-        let restored: ResetStateFile =
-            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert_eq!(restored.five_hour.last_seen_resets_at, Some(1_000));
-        assert_eq!(restored.weekly.last_seen_resets_at, Some(8_000));
+        let dir = std::env::temp_dir().join(format!("quota-reset-state-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        save_reset_state(&config, &state).unwrap();
+
+        let wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(config.reset_state_path()).unwrap()).unwrap();
+        assert_eq!(wire["fiveHour"]["lastSeenResetsAt"], 1_000);
+        assert_eq!(wire["weekly"]["lastSeenResetsAt"], 8_000);
+        assert_eq!(load_reset_state(&config), state);
+
+        fs::remove_file(config.reset_state_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

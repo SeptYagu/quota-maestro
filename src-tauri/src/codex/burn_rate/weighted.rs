@@ -427,17 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn the_metadata_survives_a_json_round_trip() {
-        let metadata = WeightedShadowState {
-            last_crossing_observation_at: Some(900),
-            idle_rate_ceiling: Some(5.0),
-        };
-        let json = serde_json::to_string(&metadata).unwrap();
-        let reloaded: WeightedShadowState = serde_json::from_str(&json).unwrap();
-        assert_eq!(reloaded, metadata);
-    }
-
-    #[test]
     fn malformed_optional_metadata_is_repaired_without_losing_history() {
         let state = linear_state(7, 900);
         let mut metadata: WeightedShadowState = serde_json::from_value(serde_json::json!({

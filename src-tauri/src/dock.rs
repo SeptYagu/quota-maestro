@@ -2015,21 +2015,29 @@ mod tests {
     fn docked_expanded_final_rect_keeps_the_cursor_inside_on_every_edge() {
         let wa = physical_work_area();
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-            // Offsets span the middle of the edge and both sides of it, i.e.
-            // every snap position a user can legitimately release at.
-            for offset in [-400, -120, -28, 0, 28, 120, 400] {
-                let anchor = match edge {
+            let mut anchors: Vec<_> = [-400, -120, -28, 0, 28, 120, 400]
+                .into_iter()
+                .map(|offset| match edge {
                     Edge::Left | Edge::Right => (1280, 720 + offset),
                     Edge::Top | Edge::Bottom => (1280 + offset, 720),
-                };
+                })
+                .collect();
+            if edge == Edge::Right {
+                // The cursor can enter either outer band of this pill.
+                anchors.push((2124, 505));
+            }
+            for anchor in anchors {
                 let pill = pill_on(edge, anchor);
+                if anchor == (2124, 505) {
+                    assert_eq!(pill, PhysicalRect { x: 2415, y: 352, width: 141, height: 306 });
+                }
                 // Any point of the pill can hold the cursor at write-back time.
                 for x in pill.x..=pill.x + pill.width as i32 {
                     for y in pill.y..=pill.y + pill.height as i32 {
                         let rect = docked_expanded_final_rect(edge, wa, capsule(), anchor, Some((x, y)));
                         assert!(
                             contains_point(rect, x, y),
-                            "{edge:?} at offset {offset}: final {rect:?} must contain cursor ({x}, {y}) of pill {pill:?}"
+                            "{edge:?} at anchor {anchor:?}: final {rect:?} must contain cursor ({x}, {y}) of pill {pill:?}"
                         );
                         let flush = match edge {
                             Edge::Left => rect.x == wa.x,
@@ -2039,36 +2047,12 @@ mod tests {
                         };
                         assert!(
                             flush && contains(wa, rect),
-                            "{edge:?} at offset {offset}: final {rect:?} must hug the edge inside {wa:?}"
+                            "{edge:?} at anchor {anchor:?}: final {rect:?} must hug the edge inside {wa:?}"
                         );
                     }
                 }
             }
         }
-    }
-
-    /// The exact geometry of round 3's counterexample: the cursor rests in the
-    /// pill's outer bands, which the anchor-centred rectangle misses.
-    #[test]
-    fn docked_expanded_final_rect_covers_round_three_counterexample() {
-        let wa = physical_work_area();
-        let anchor_center = (2124, 505);
-        let pill = pill_on(Edge::Right, anchor_center);
-        assert_eq!(
-            pill,
-            PhysicalRect {
-                x: 2415,
-                y: 352,
-                width: 141,
-                height: 306
-            }
-        );
-        // The pre-fix placement centred the capsule on the anchor, i.e. y in
-        // [400, 611]; y = 360 (pill y in [352, 658]) fell outside.
-        let top_band = docked_expanded_final_rect(Edge::Right, wa, capsule(), anchor_center, Some((2480, 360)));
-        assert!(contains_point(top_band, 2480, 360), "{top_band:?}");
-        let bottom_band = docked_expanded_final_rect(Edge::Right, wa, capsule(), anchor_center, Some((2480, 650)));
-        assert!(contains_point(bottom_band, 2480, 650), "{bottom_band:?}");
     }
 
     #[test]

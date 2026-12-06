@@ -583,20 +583,6 @@ mod settings_patch_tests {
     }
 
     #[test]
-    fn update_notifications_are_localized_and_say_when_a_download_installs() {
-        let (title, body) = crate::notify::update_notification_copy("en-US", "1.8.6", true);
-        assert_eq!(title, "QuotaMaestro update");
-        assert_eq!(body, "Version 1.8.6 has been downloaded and installs when you quit.");
-        assert_eq!(crate::notify::update_notification_copy("en-US", "1.8.6", false).1, "Version 1.8.6 is available.");
-        assert_eq!(crate::notify::update_notification_copy("zh-CN", "1.8.6", false),
-            ("QuotaMaestro（额度指挥家）更新", "发现新版本 1.8.6。".into()));
-        assert_eq!(crate::notify::update_notification_copy("zh-Hant", "1.8.6", true),
-            ("QuotaMaestro（額度指揮家）更新", "1.8.6 版已下載，將在退出時安裝。".into()));
-        assert_eq!(crate::notify::update_notification_copy("ru-RU", "1.8.6", false),
-            ("Обновление QuotaMaestro", "Доступна версия 1.8.6.".into()));
-    }
-
-    #[test]
     fn automatic_installation_keeps_update_checks_enabled() {
         let mut settings = OverlaySettings::default();
         settings.auto_check_updates = false;
@@ -652,36 +638,6 @@ mod settings_patch_tests {
         std::fs::remove_dir_all(resolved).unwrap();
     }
 
-    /// P2-1: the closed allowlist is the toggle's only user entry point. Without the
-    /// key registered here the whole patch is rejected and the switch can never
-    /// persist, while a frontend-only assertion stays green.
-    #[test]
-    fn show_percentage_grid_is_on_the_boolean_allowlist() {
-        let patch = serde_json::json!({"showPercentageGrid": true});
-        let changes = validate_settings_patch(&patch, false).unwrap();
-        assert_eq!(changes.show_percentage_grid, Some(true));
-        assert!(validate_settings_patch(&serde_json::json!({"showPercentageGrid": false}), false).is_ok());
-        // The boolean branch stays strict, and unknown fields stay rejected.
-        assert!(validate_settings_patch(&serde_json::json!({"showPercentageGrid": "yes"}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"showPercentageGrid": 1}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"showPercentageGrid": null}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"futureField": true}), false).is_err());
-    }
-
-    #[test]
-    fn record_usage_history_defaults_on_and_patches_strictly() {
-        let absent: crate::config::OverlaySettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(absent.record_usage_history, "an upgraded profile records history");
-        assert!(crate::config::OverlaySettings::default().record_usage_history);
-        let changes = validate_settings_patch(&serde_json::json!({"recordUsageHistory": false}), false).unwrap();
-        assert_eq!(changes.record_usage_history, Some(false));
-        let mut settings = crate::config::OverlaySettings::default();
-        changes.apply_to(&mut settings);
-        assert!(!settings.record_usage_history);
-        assert!(validate_settings_patch(&serde_json::json!({"recordUsageHistory": "no"}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"recordUsageHistory": null}), false).is_err());
-    }
-
     #[test]
     fn theme_follows_windows_by_default_and_patches_strictly() {
         use crate::config::ThemePreference;
@@ -732,22 +688,6 @@ mod settings_patch_tests {
     }
 
     #[test]
-    fn history_show_used_defaults_off_and_patches_strictly() {
-        let absent: crate::config::OverlaySettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!absent.history_show_used, "an upgraded profile shows remaining quota");
-        assert!(!crate::config::OverlaySettings::default().history_show_used);
-        let changes = validate_settings_patch(&serde_json::json!({"historyShowUsed": true}), false).unwrap();
-        assert_eq!(changes.history_show_used, Some(true));
-        let mut settings = crate::config::OverlaySettings::default();
-        changes.apply_to(&mut settings);
-        assert!(settings.history_show_used);
-        let wire = serde_json::to_value(&settings).unwrap();
-        assert_eq!(wire.get("historyShowUsed"), Some(&serde_json::json!(true)));
-        assert!(validate_settings_patch(&serde_json::json!({"historyShowUsed": "yes"}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"historyShowUsed": null}), false).is_err());
-    }
-
-    #[test]
     fn history_retention_defaults_to_all_and_rejects_invalid_patches() {
         assert_eq!(crate::config::OverlaySettings::default().history_retention, crate::config::HistoryRetention::All);
         let upgraded: crate::config::OverlaySettings = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -764,67 +704,53 @@ mod settings_patch_tests {
         }
     }
 
-    /// The offline half of P3-4: the same `validate -> merge -> save` chain the
-    /// command runs, minus the `&AppHandle`-only side effects. The reload asserts the
-    /// *value*, so a key that silently fails to map onto `OverlaySettings` (or a
-    /// renamed field whose serde name no longer matches the camelCase wire key) makes
-    /// this fail rather than pass with the toggle simply doing nothing.
     #[test]
-    fn a_show_percentage_grid_patch_survives_the_persistence_chain() {
-        let dir = std::env::temp_dir().join(format!(
-            "codex-usage-overlay-grid-patch-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = AppState::for_test(ConfigManager::with_runtime_dir(dir.clone()));
-
-        let patch = serde_json::json!({"showPercentageGrid": true});
-        assert_eq!(validate_settings_patch(&patch, false).unwrap().show_percentage_grid, Some(true));
-
-        // `apply_settings_patch` (which needs an `&AppHandle`) is replaced here by its
-        // window-free core plus the same `ConfigManager` it writes through.
-        let mut settings = state.config_manager.load_settings();
-        assert!(!settings.show_percentage_grid, "the default must be off");
-        merge_settings_patch(&mut settings, &patch).expect("the patch must merge");
-        assert!(settings.show_percentage_grid, "the key must map onto the field");
-        state.config_manager.save_settings_checked(&settings).expect("the write must succeed");
-
-        // Read back through a fresh manager, i.e. from the file on disk.
-        let reloaded = ConfigManager::with_runtime_dir(dir.clone()).load_settings();
-        assert!(reloaded.show_percentage_grid);
-        let raw = std::fs::read_to_string(state.config_manager.settings_path()).unwrap();
-        assert!(raw.contains("\"showPercentageGrid\": true"), "wire key missing from {raw}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_update_channel_is_a_boolean_setting_that_defaults_to_stable() {
-        assert!(!OverlaySettings::default().include_prerelease_updates);
-        assert!(validate_settings_patch(&serde_json::json!({"includePrereleaseUpdates": true}), false).is_ok());
-        assert!(validate_settings_patch(&serde_json::json!({"includePrereleaseUpdates": "yes"}), false).is_err());
-        let mut settings = OverlaySettings::default();
-        merge_settings_patch(&mut settings, &serde_json::json!({"includePrereleaseUpdates": true})).unwrap();
-        assert!(settings.include_prerelease_updates);
-    }
-
-    #[test]
-    fn live_claude_reading_is_opt_in_and_the_logo_is_shown_by_default() {
+    fn boolean_preferences_accept_only_booleans_and_survive_the_persistence_chain() {
+        let cases: [(&str, bool, fn(&OverlaySettings) -> bool); 8] = [
+            ("showPercentageGrid", false, |s| s.show_percentage_grid),
+            ("recordUsageHistory", true, |s| s.record_usage_history),
+            ("historyShowUsed", false, |s| s.history_show_used),
+            ("claudeLivePolling", false, |s| s.claude_live_polling),
+            ("claudeCacheObservation", false, |s| s.claude_cache_observation),
+            ("antigravityLivePolling", true, |s| s.antigravity_live_polling),
+            ("showProviderLogo", true, |s| s.show_provider_logo),
+            ("includePrereleaseUpdates", false, |s| s.include_prerelease_updates),
+        ];
+        let dir = std::env::temp_dir().join(format!("quota-boolean-patch-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
         let defaults = OverlaySettings::default();
-        assert!(!defaults.claude_live_polling && defaults.antigravity_live_polling && defaults.show_provider_logo);
-        // An older settings file has none of these keys.
         let upgraded: OverlaySettings = serde_json::from_str("{}").unwrap();
-        assert!(!upgraded.claude_live_polling && upgraded.antigravity_live_polling && upgraded.show_provider_logo);
-        assert!(!defaults.claude_cache_observation && !upgraded.claude_cache_observation);
-        let patch = serde_json::json!({"claudeLivePolling": true, "antigravityLivePolling": false, "showProviderLogo": false});
-        assert!(validate_settings_patch(&patch, false).is_ok());
-        assert!(validate_settings_patch(&serde_json::json!({"claudeLivePolling": 1}), false).is_err());
-        assert!(validate_settings_patch(&serde_json::json!({"claudeCacheObservation": 1}), false).is_err());
-        let mut otherwise_unchanged = upgraded;
-        merge_settings_patch(&mut otherwise_unchanged, &serde_json::json!({"claudeCacheObservation": true})).unwrap();
-        assert!(otherwise_unchanged.claude_cache_observation);
-        assert!(!otherwise_unchanged.claude_live_polling);
-        assert!(validate_settings_patch(&serde_json::json!({"antigravityLivePolling": "yes"}), false).is_err());
+        let mut settings = manager.load_settings();
+
+        for (key, default, field) in cases {
+            assert_eq!(field(&defaults), default, "{key}");
+            assert_eq!(field(&upgraded), default, "{key}");
+            assert_eq!(field(&settings), default, "{key}");
+            for value in [serde_json::json!("yes"), serde_json::json!(1), Value::Null] {
+                assert!(validate_settings_patch(&serde_json::json!({(key): value}), false).is_err(), "{key}");
+            }
+
+            let mut edited = defaults.clone();
+            let patch = serde_json::json!({(key): !default});
+            validate_settings_patch(&patch, false).unwrap().apply_to(&mut edited);
+            assert_eq!(field(&edited), !default, "{key}");
+            if key == "claudeCacheObservation" {
+                assert!(!edited.claude_live_polling);
+            }
+            merge_settings_patch(&mut edited, &serde_json::json!({(key): default})).unwrap();
+            assert_eq!(field(&edited), default, "{key}");
+            merge_settings_patch(&mut settings, &patch).unwrap();
+        }
+
+        manager.save_settings_checked(&settings).unwrap();
+        let reloaded = ConfigManager::with_runtime_dir(dir.clone()).load_settings_checked().unwrap();
+        let wire: Value = serde_json::from_slice(&std::fs::read(manager.settings_path()).unwrap()).unwrap();
+        for (key, default, field) in cases {
+            assert_eq!(field(&reloaded), !default, "{key}");
+            assert_eq!(wire[key], serde_json::json!(!default), "{key}");
+        }
+        std::fs::remove_file(manager.settings_path()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Negative control: a patch that is not an object, or that carries an unknown or legacy key,

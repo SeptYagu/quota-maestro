@@ -374,38 +374,6 @@ mod tests {
         assert!(server.transient() && server.retry_after_seconds.is_none());
     }
 
-    fn snapshot(used: f64) -> Snapshot {
-        Snapshot {
-            schema_version: shared::SCHEMA_VERSION,
-            five_hour: Some(WindowSnapshot { used_percent: used, resets_at: None }),
-            seven_day: None,
-            captured_at: NOW,
-            account_id: None,
-            claude_version: None,
-        }
-    }
-
-    #[test]
-    fn answers_are_reused_and_refusals_wait_for_their_retry_time() {
-        let start = Instant::now();
-        let mut state = LiveState::default();
-        assert_eq!(state.step(start), LiveStep::Request);
-
-        state.record(start, &Ok(snapshot(10.0)));
-        assert_eq!(state.step(start + Duration::from_secs(59)), LiveStep::Answer(snapshot(10.0)));
-        assert_eq!(state.step(start + MIN_INTERVAL), LiveStep::Request);
-
-        let refused = status_failure(429, Some(300));
-        let later = start + MIN_INTERVAL;
-        state.record(later, &Err(refused.clone()));
-        assert_eq!(state.step(later + Duration::from_secs(299)), LiveStep::Failure(refused));
-        assert_eq!(state.step(later + Duration::from_secs(300)), LiveStep::Request);
-        // The failure stays until a request succeeds.
-        assert!(state.failure.is_some());
-        state.record(later + Duration::from_secs(300), &Ok(snapshot(12.0)));
-        assert!(state.failure.is_none());
-    }
-
     #[test]
     fn the_stored_login_reports_when_it_stops_renewing() {
         let ms = credentials("login-ms", &format!(r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"r","refreshTokenExpiresAt":{}}}}}"#, (NOW + 60) * 1000));

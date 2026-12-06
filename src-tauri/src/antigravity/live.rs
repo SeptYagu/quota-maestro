@@ -8,13 +8,9 @@ use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
 
 use super::shared::{self, Snapshot};
 use crate::codex::reader::{FailureKind, ReadFailure, ReadStage};
-#[cfg(test)]
-pub use crate::live_poll::MIN_INTERVAL;
 
 pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(windows)]
@@ -223,7 +219,6 @@ pub async fn fetch(now: i64, include_credits: bool, cli_setting: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::antigravity::shared::{PoolWindows, WindowSnapshot};
     use serde_json::json;
 
     /// Probes this machine's quota through discovery, printing only which
@@ -293,39 +288,6 @@ Usage of agy.exe:"));
         .unwrap();
         assert!(!degraded.has_credits);
         assert!((degraded.gemini.five_hour.unwrap().used_percent - 10.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn live_state_throttles_successes_and_failures() {
-        let t0 = Instant::now();
-        let mut state = LiveState::default();
-        assert_eq!(state.step(t0), LiveStep::Request);
-
-        let snap = Snapshot {
-            schema_version: shared::SCHEMA_VERSION,
-            gemini: PoolWindows {
-                five_hour: Some(WindowSnapshot { used_percent: 12.0, resets_at: None }),
-                weekly: None,
-            },
-            argon: PoolWindows::default(),
-            third_party: PoolWindows::default(),
-            active_model_id: None,
-            active_model_name: None,
-            credits_display: None,
-            credits_balance: None,
-            has_credits: false,
-            captured_at: 100,
-            account_id: None,
-            cli_version: None,
-        };
-        state.record(t0, &Ok(snap.clone()));
-        assert_eq!(state.step(t0 + Duration::from_secs(30)), LiveStep::Answer(snap));
-        assert_eq!(state.step(t0 + MIN_INTERVAL), LiveStep::Request);
-
-        let fail = ReadFailure::new(ReadStage::Quota, FailureKind::Authentication);
-        state.record(t0 + MIN_INTERVAL, &Err(fail.clone()));
-        assert_eq!(state.step(t0 + MIN_INTERVAL + Duration::from_secs(10)), LiveStep::Failure(fail));
-        assert_eq!(state.step(t0 + MIN_INTERVAL + MIN_INTERVAL), LiveStep::Request);
     }
 
     #[test]

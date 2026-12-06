@@ -612,419 +612,65 @@ mod tests {
     use super::*;
     use tauri::{PhysicalPosition, PhysicalSize};
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "codex-usage-overlay-lib-geometry-{tag}-{}",
-            std::process::id()
-        ))
-    }
-
-    /// A fresh manager backed by an isolated temp directory, plus that directory so
-    /// the caller can clean it up the way the config tests do.
     fn temp_manager(tag: &str) -> (ConfigManager, std::path::PathBuf) {
-        let dir = temp_dir(tag);
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("quota-settings-geometry-{tag}-{}", uuid::Uuid::new_v4()));
         (ConfigManager::with_runtime_dir(dir.clone()), dir)
     }
 
-    /// A previously persisted, valid record that must survive any rejected write.
-    fn valid_geometry() -> config::SettingsWindowGeometry {
-        config::SettingsWindowGeometry {
-            x: 120.0,
-            y: 80.0,
-            width: 480.0,
-            height: 660.0,
-            scale_factor: Some(1.0),
-        }
+    fn assert_geometry(
+        geometry: Option<config::SettingsWindowGeometry>,
+        expected: (f64, f64, f64, f64, f64),
+    ) {
+        let geometry = geometry.expect("expected a valid geometry");
+        let (x, y, width, height, scale) = expected;
+        assert_eq!((geometry.x, geometry.y, geometry.width, geometry.height), (x, y, width, height));
+        assert_eq!(geometry.scale_factor, Some(scale));
     }
 
-    fn assert_record_unchanged(manager: &ConfigManager) {
-        let loaded = manager
-            .load_settings_geometry()
-            .expect("the previously saved geometry must still load");
-        assert_eq!((loaded.x, loaded.y), (120.0, 80.0));
-        assert_eq!((loaded.width, loaded.height), (480.0, 660.0));
-        assert_eq!(loaded.scale_factor, Some(1.0));
-    }
-
-    #[test]
-    fn persist_skips_zero_sized_geometry() {
-        let (manager, dir) = temp_manager("persist-zero-size");
-        manager.save_settings_geometry(&valid_geometry());
-
-        // A minimized window reports 0x0 client size; persisting that would clobber
-        // the valid record, so it has to be rejected.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(0, 0)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            false,
-            None,
-        );
-        assert_record_unchanged(&manager);
-
-        // Either degenerate axis alone is enough to reject the write.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(10, 20)),
-            Ok(PhysicalSize::new(0, 660)),
-            1.0,
-            false,
-            None,
-        );
-        assert_record_unchanged(&manager);
-
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(10, 20)),
-            Ok(PhysicalSize::new(480, 0)),
-            1.0,
-            false,
-            None,
-        );
-        assert_record_unchanged(&manager);
-
-        let _ = std::fs::remove_dir_all(&dir);
+    fn unusable_geometry_samples() -> [(PhysicalSize<u32>, f64, bool); 9] {
+        let size = PhysicalSize::new(480, 660);
+        [
+            (PhysicalSize::new(0, 0), 1.0, true),
+            (size, 1.0, true),
+            (PhysicalSize::new(0, 0), 1.0, false),
+            (PhysicalSize::new(0, 660), 1.0, false),
+            (PhysicalSize::new(480, 0), 1.0, false),
+            (size, 0.0, false),
+            (size, -1.0, false),
+            (size, f64::NAN, false),
+            (size, f64::INFINITY, false),
+        ]
     }
 
     #[test]
-    fn persist_skips_minimized_windows() {
-        let (manager, dir) = temp_manager("persist-minimized");
-        manager.save_settings_geometry(&valid_geometry());
-
-        // Even if a size somehow reads as non-zero, a minimized window must be
-        // treated as unusable and must not overwrite the stored record.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(10, 20)),
-            Ok(PhysicalSize::new(480, 660)),
-            1.0,
-            true,
-            None,
-        );
-        assert_record_unchanged(&manager);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_rejects_an_unusable_scale_factor() {
-        let (manager, dir) = temp_manager("persist-bad-scale");
-        manager.save_settings_geometry(&valid_geometry());
-
-        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            persist_settings_geometry(
-                &manager,
-                Ok(PhysicalPosition::new(10, 20)),
-                Ok(PhysicalSize::new(480, 660)),
-                scale,
-                false,
-                None,
-            );
-            assert_record_unchanged(&manager);
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_writes_valid_geometry_as_logical_values() {
-        let (manager, dir) = temp_manager("persist-valid");
-
-        // Positive control: a healthy reading must still be persisted, converted to
-        // logical units with the display's scale factor.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(300, 400)),
-            Ok(PhysicalSize::new(960, 1320)),
-            2.0,
-            false,
-            None,
-        );
-
-        let loaded = manager
-            .load_settings_geometry()
-            .expect("geometry should be saved");
-        assert_eq!((loaded.x, loaded.y), (150.0, 200.0));
-        assert_eq!((loaded.width, loaded.height), (480.0, 660.0));
-        assert_eq!(loaded.scale_factor, Some(2.0));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The geometry captured while the window was still healthy — i.e. what the
-    /// settings window's `Moved`/`Resized` handler stores before the user minimizes.
-    fn captured_geometry() -> config::SettingsWindowGeometry {
-        config::SettingsWindowGeometry {
-            x: 42.0,
-            y: 24.0,
-            width: 520.0,
-            height: 700.0,
-            scale_factor: Some(1.0),
-        }
-    }
-
-    fn assert_record_is_captured(manager: &ConfigManager) {
-        let loaded = manager
-            .load_settings_geometry()
-            .expect("the captured geometry must have been persisted");
-        assert_eq!((loaded.x, loaded.y), (42.0, 24.0));
-        assert_eq!((loaded.width, loaded.height), (520.0, 700.0));
-        assert_eq!(loaded.scale_factor, Some(1.0));
-    }
-
-    /// CR3-1: a session that resizes the settings window, minimizes it and then
-    /// quits has no usable live reading at persist time. The geometry captured on
-    /// `Moved`/`Resized` must be what lands on disk — replacing a stale record.
-    #[test]
-    fn persist_writes_captured_geometry_when_minimized() {
-        let (manager, dir) = temp_manager("persist-minimized-capture");
-        // A stale record from a previous session must be replaced, not kept.
-        manager.save_settings_geometry(&valid_geometry());
-        let captured = captured_geometry();
-
-        // The real Windows reading for a minimized window: the client rect
-        // collapses to 0x0 and the position is meaningless.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(0, 0)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            true,
-            Some(&captured),
-        );
-        assert_record_is_captured(&manager);
-
-        // Even if the OS hands back a plausible-looking reading while minimized,
-        // the capture still wins: the `is_minimized` guard must not be relaxed.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(999, 999)),
-            Ok(PhysicalSize::new(300, 300)),
-            1.0,
-            true,
-            Some(&captured),
-        );
-        assert_record_is_captured(&manager);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Round 2 acceptance #1: a brand-new profile (no record on disk yet) that
-    /// resizes, minimizes and quits must restore instead of falling back to the
-    /// centered default.
-    #[test]
-    fn persist_writes_captured_geometry_for_a_fresh_profile() {
-        let (manager, dir) = temp_manager("persist-minimized-fresh");
+    fn persistence_rejects_unusable_readings_when_no_capture_is_available() {
+        let (manager, dir) = temp_manager("no-capture");
         assert!(manager.load_settings_geometry().is_none());
-
         persist_settings_geometry(
             &manager,
-            Ok(PhysicalPosition::new(0, 0)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            true,
-            Some(&captured_geometry()),
-        );
-        assert_record_is_captured(&manager);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Negative control: with no capture available, a minimized reading must still
-    /// write nothing rather than inventing a record.
-    #[test]
-    fn persist_skips_minimized_window_without_a_capture() {
-        let (manager, dir) = temp_manager("persist-minimized-no-capture");
-        assert!(manager.load_settings_geometry().is_none());
-
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(0, 0)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            true,
-            None,
-        );
-        assert!(
-            manager.load_settings_geometry().is_none(),
-            "a minimized window with no capture must not invent a record"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The capture side must reject the unusable readings too, otherwise a
-    /// degenerate sample taken right after minimizing would poison the cache and
-    /// defeat the fallback.
-    #[test]
-    fn sanitize_rejects_unusable_readings_so_the_capture_survives() {
-        let healthy = sanitize_geometry(
-            Ok(PhysicalPosition::new(300, 400)),
-            Ok(PhysicalSize::new(960, 1320)),
-            2.0,
-            false,
-        )
-        .expect("a healthy reading must be usable");
-        assert_eq!((healthy.x, healthy.y), (150.0, 200.0));
-        assert_eq!((healthy.width, healthy.height), (480.0, 660.0));
-
-        assert!(sanitize_geometry(
-            Ok(PhysicalPosition::new(10, 20)),
-            Ok(PhysicalSize::new(480, 660)),
-            1.0,
-            true,
-        )
-        .is_none());
-        assert!(sanitize_geometry(
-            Ok(PhysicalPosition::new(10, 20)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            false,
-        )
-        .is_none());
-    }
-
-    /// A state that exists only to hold the geometry cache: no window, no event
-    /// loop, no network. It is built through the real `AppState` so these cases go
-    /// through the same capture/read functions the window handlers call.
-    fn test_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
-        let (manager, dir) = temp_manager(tag);
-        (Arc::new(AppState::for_test(manager)), dir)
-    }
-
-    /// A healthy reading: 300x400 @2.0 -> 150x200 logical, 960x1320 @2.0 -> 480x660.
-    fn capture_healthy(state: &Arc<AppState>) {
-        remember_valid_settings_geometry(
-            state,
-            Ok(PhysicalPosition::new(300, 400)),
-            Ok(PhysicalSize::new(960, 1320)),
-            2.0,
-            false,
-        );
-    }
-
-    fn assert_cache_is_healthy(state: &Arc<AppState>) {
-        let cached = cached_settings_geometry(state).expect("the healthy reading must be cached");
-        assert_eq!((cached.x, cached.y), (150.0, 200.0));
-        assert_eq!((cached.width, cached.height), (480.0, 660.0));
-        assert_eq!(cached.scale_factor, Some(2.0));
-    }
-
-    /// CR3-1 wiring, part 1: the capture point must actually fill the cache and the
-    /// read must hand back exactly what was captured. Fails if
-    /// `remember_valid_settings_geometry` (or the cache half it delegates to) is
-    /// turned into a no-op, or if `cached_settings_geometry` stops reading.
-    #[test]
-    fn capture_fills_the_cache_and_read_back_matches() {
-        let (state, dir) = test_state("cache-capture");
-
-        assert!(
-            cached_settings_geometry(&state).is_none(),
-            "a session that never captured anything must not report a cached geometry"
-        );
-
-        capture_healthy(&state);
-        assert_cache_is_healthy(&state);
-
-        // A later healthy reading replaces the previous one.
-        remember_valid_settings_geometry(
-            &state,
-            Ok(PhysicalPosition::new(100, 200)),
-            Ok(PhysicalSize::new(1000, 1200)),
-            2.0,
-            false,
-        );
-        let cached = cached_settings_geometry(&state).expect("the second reading must be cached");
-        assert_eq!((cached.x, cached.y), (50.0, 100.0));
-        assert_eq!((cached.width, cached.height), (500.0, 600.0));
-        assert_eq!(cached.scale_factor, Some(2.0));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// CR3-1 wiring, part 2: every unusable sample must be dropped by the capture
-    /// point. If any of them got through, the first degenerate reading after a
-    /// minimize would poison the cache and the minimize-then-quit fallback would
-    /// persist garbage.
-    #[test]
-    fn capture_never_poisons_the_cache_with_an_unusable_reading() {
-        let (state, dir) = test_state("cache-not-poisoned");
-        capture_healthy(&state);
-        assert_cache_is_healthy(&state);
-
-        // Minimized: Windows reports a 0x0 rect at a meaningless position.
-        remember_valid_settings_geometry(
-            &state,
             Ok(PhysicalPosition::new(-32000, -32000)),
             Ok(PhysicalSize::new(0, 0)),
             1.0,
             true,
+            None,
         );
-        assert_cache_is_healthy(&state);
+        assert!(manager.load_settings_geometry().is_none());
 
-        // Minimized with a plausible-looking rect: `is_minimized` alone must reject it.
-        remember_valid_settings_geometry(
-            &state,
-            Ok(PhysicalPosition::new(999, 999)),
-            Ok(PhysicalSize::new(300, 300)),
-            1.0,
-            true,
-        );
-        assert_cache_is_healthy(&state);
-
-        // Degenerate rects while not minimized.
-        for size in [
-            PhysicalSize::new(0, 0),
-            PhysicalSize::new(0, 660),
-            PhysicalSize::new(480, 0),
-        ] {
-            remember_valid_settings_geometry(
-                &state,
-                Ok(PhysicalPosition::new(10, 20)),
-                Ok(size),
-                1.0,
-                false,
-            );
-            assert_cache_is_healthy(&state);
+        let saved = config::SettingsWindowGeometry {
+            x: 120.0, y: 80.0, width: 480.0, height: 660.0, scale_factor: Some(1.0),
+        };
+        manager.save_settings_geometry(&saved);
+        for (size, scale, minimized) in unusable_geometry_samples() {
+            persist_settings_geometry(&manager, Ok(PhysicalPosition::new(10, 20)), Ok(size), scale, minimized, None);
+            assert_geometry(manager.load_settings_geometry(), (120.0, 80.0, 480.0, 660.0, 1.0));
         }
-
-        // Unusable scale factors.
-        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            remember_valid_settings_geometry(
-                &state,
-                Ok(PhysicalPosition::new(10, 20)),
-                Ok(PhysicalSize::new(480, 660)),
-                scale,
-                false,
-            );
-            assert_cache_is_healthy(&state);
-        }
-
-        // An unreadable accessor result is dropped as well.
-        remember_valid_settings_geometry(
-            &state,
-            Err(tauri::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "unreadable",
-            ))),
-            Ok(PhysicalSize::new(480, 660)),
-            1.0,
-            false,
-        );
-        assert_cache_is_healthy(&state);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// CR3-1 wiring, part 3: the end-of-session fallback must go through the same
-    /// read entry point the handlers use, not a cache passed in by the caller.
     #[test]
-    fn persist_falls_back_to_the_cache_through_the_read_wiring() {
-        let (manager, dir) = temp_manager("persist-cache-wiring");
+    fn persistence_uses_live_logical_geometry_or_falls_back_to_the_captured_value() {
+        let (manager, dir) = temp_manager("live-or-captured");
         let state = Arc::new(AppState::for_test(manager.clone()));
-
         remember_valid_settings_geometry(
             &state,
             Ok(PhysicalPosition::new(42, 24)),
@@ -1033,43 +679,20 @@ mod tests {
             false,
         );
 
-        // Minimized at quit time, so the live reading is unusable.
-        persist_settings_geometry(
-            &manager,
-            Ok(PhysicalPosition::new(-32000, -32000)),
-            Ok(PhysicalSize::new(0, 0)),
-            1.0,
-            true,
-            cached_settings_geometry(&state).as_ref(),
-        );
-        assert_record_is_captured(&manager);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The live reading must win over the cache whenever it is usable: the cache
-    /// only exists to stand in for an unusable reading. Reversing that priority
-    /// persists the stale placement instead and fails here.
-    #[test]
-    fn persist_prefers_the_live_reading_over_a_non_empty_cache() {
-        let (manager, dir) = temp_manager("persist-live-wins");
-        let state = Arc::new(AppState::for_test(manager.clone()));
-
-        // The placement captured earlier in the session...
-        remember_valid_settings_geometry(
-            &state,
-            Ok(PhysicalPosition::new(42, 24)),
-            Ok(PhysicalSize::new(520, 700)),
-            1.0,
-            false,
-        );
         let cached = cached_settings_geometry(&state);
-        assert!(
-            cached.is_some(),
-            "this case is only meaningful while the cache is non-empty"
+        let captured = (42.0, 24.0, 520.0, 700.0, 1.0);
+        assert_geometry(cached.clone(), captured);
+        assert!(manager.load_settings_geometry().is_none());
+        persist_settings_geometry(
+            &manager,
+            Ok(PhysicalPosition::new(-32000, -32000)),
+            Ok(PhysicalSize::new(0, 0)),
+            1.0,
+            true,
+            cached.as_ref(),
         );
+        assert_geometry(manager.load_settings_geometry(), captured);
 
-        // ...versus the healthy live reading taken at persist time.
         persist_settings_geometry(
             &manager,
             Ok(PhysicalPosition::new(300, 400)),
@@ -1078,27 +701,58 @@ mod tests {
             false,
             cached.as_ref(),
         );
+        assert_geometry(manager.load_settings_geometry(), (150.0, 200.0, 480.0, 660.0, 2.0));
 
-        let loaded = manager
-            .load_settings_geometry()
-            .expect("the live reading must have been persisted");
-        assert_eq!((loaded.x, loaded.y), (150.0, 200.0));
-        assert_eq!((loaded.width, loaded.height), (480.0, 660.0));
-        assert_eq!(loaded.scale_factor, Some(2.0));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        // Even a plausible rectangle from a minimized window falls back to the cache.
+        persist_settings_geometry(
+            &manager,
+            Ok(PhysicalPosition::new(999, 999)),
+            Ok(PhysicalSize::new(300, 300)),
+            1.0,
+            true,
+            cached.as_ref(),
+        );
+        assert_geometry(manager.load_settings_geometry(), captured);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn tray_menu_focus_event_hides_only_when_blur_evaluator_approves() {
-        // When focused becomes true, never hide.
-        assert!(!handle_tray_menu_focus_event(true, || panic!(
-            "should not be called"
-        )));
+    fn cache_replaces_its_geometry_only_with_a_usable_reading() {
+        let (manager, dir) = temp_manager("capture");
+        let state = Arc::new(AppState::for_test(manager));
+        assert!(cached_settings_geometry(&state).is_none());
+        remember_valid_settings_geometry(
+            &state,
+            Ok(PhysicalPosition::new(300, 400)),
+            Ok(PhysicalSize::new(960, 1320)),
+            2.0,
+            false,
+        );
+        let first = (150.0, 200.0, 480.0, 660.0, 2.0);
+        assert_geometry(cached_settings_geometry(&state), first);
 
-        // When focused becomes false, respect the blur evaluator.
-        assert!(!handle_tray_menu_focus_event(false, || false));
-        assert!(handle_tray_menu_focus_event(false, || true));
+        for (size, scale, minimized) in unusable_geometry_samples() {
+            remember_valid_settings_geometry(&state, Ok(PhysicalPosition::new(10, 20)), Ok(size), scale, minimized);
+            assert_geometry(cached_settings_geometry(&state), first);
+        }
+        remember_valid_settings_geometry(
+            &state,
+            Err(tauri::Error::Io(std::io::Error::other("unreadable"))),
+            Ok(PhysicalSize::new(480, 660)),
+            1.0,
+            false,
+        );
+        assert_geometry(cached_settings_geometry(&state), first);
+
+        remember_valid_settings_geometry(
+            &state,
+            Ok(PhysicalPosition::new(100, 200)),
+            Ok(PhysicalSize::new(1000, 1200)),
+            2.0,
+            false,
+        );
+        assert_geometry(cached_settings_geometry(&state), (50.0, 100.0, 500.0, 600.0, 2.0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

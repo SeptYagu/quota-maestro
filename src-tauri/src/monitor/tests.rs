@@ -492,26 +492,7 @@ async fn disabling_during_a_read_discards_the_result_and_does_not_train_or_repai
 }
 
 #[test]
-fn migration_preserves_only_the_previously_enabled_protection_and_source_store_paths() {
-    for provider in Provider::ALL {
-        let mut legacy = crate::config::OverlaySettings::from_json_migrated(&serde_json::json!({
-            "provider": provider, "scalePercent": 175, "backgroundTransparencyPercent":23,
-            "showCredits":true,"refreshIntervalSeconds":60,"language":"en-US","autoStart":false,
-            "autoCheckUpdates":true,"fiveHourResetNotification":true,"weeklyResetNotification":true,
-            "autoEdgeHide":false,"mousePassthrough":false,"autoPauseOnLowQuota":true
-        }))
-        .unwrap();
-        legacy.migrate();
-        let first = serde_json::to_value(&legacy).unwrap();
-        legacy.migrate();
-        assert_eq!(serde_json::to_value(&legacy).unwrap(), first);
-        for target in Provider::ALL {
-            assert_eq!(
-                legacy.preference(target).protection_enabled,
-                provider == target
-            );
-        }
-    }
+fn provider_runtimes_use_separate_stores_and_do_not_retain_the_owner() {
     let (owner, dir) = owner();
     let weak = Arc::downgrade(&owner);
     let registry = &owner.monitors;

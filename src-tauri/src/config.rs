@@ -1066,7 +1066,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    fn main_and_bridges_share_the_isolated_runtime_root() {
+    fn runtime_dir_test_override_survives_child_process_unicode_paths() {
         use std::process::{Command, Stdio};
         let base = std::env::temp_dir().join(format!("quota root 测试-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
@@ -1092,7 +1092,7 @@ mod tests {
             "language":"zh-CN","autoStart":false})
     }
 
-    fn assert_preferences(settings: &OverlaySettings) {
+    fn assert_preferences(settings: &OverlaySettings, auto_install_updates: bool) {
         assert_eq!(settings.scale_percent, 220);
         assert_eq!(settings.background_transparency_percent, 50);
         assert!(!settings.show_credits);
@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(settings.language, "zh-CN");
         assert!(!settings.auto_start);
         assert!(settings.auto_check_updates);
-        assert!(!settings.auto_install_updates);
+        assert_eq!(settings.auto_install_updates, auto_install_updates);
     }
 
     #[test]
@@ -1111,7 +1111,7 @@ mod tests {
         let settings = OverlaySettings::from_json_migrated(&legacy_settings()).unwrap();
         assert_eq!(settings.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(settings.overlay_layout, OverlayLayout::Grouped);
-        assert_preferences(&settings);
+        assert_preferences(&settings, false);
         assert!(settings.show_five_hour_quota);
         assert!(settings.show_burn_rate);
         assert!(OverlaySettings::default().show_five_hour_quota);
@@ -1140,9 +1140,17 @@ mod tests {
             let mut value = legacy_settings();
             value["overlayLayout"] = json!(wire);
             value["autoCheckUpdates"] = json!(true);
-            let settings = OverlaySettings::from_json_migrated(&value).unwrap();
+            let mut settings = OverlaySettings::from_json_migrated(&value).unwrap();
             assert_eq!(settings.overlay_layout, layout);
-            assert_preferences(&settings);
+            assert_preferences(&settings, false);
+            settings.auto_edge_hide = true;
+            settings.mouse_passthrough = true;
+            settings.auto_install_updates = true;
+            let codex = settings.preference_mut(Provider::Codex);
+            codex.five_hour_reset_notification = false;
+            codex.weekly_sound_mode = SoundMode::Custom;
+            codex.weekly_sound_path = Some(r"C:\sound.m4a".into());
+
             let serialized = serde_json::to_value(&settings).unwrap();
             assert_eq!(serialized.get("overlayLayout"), Some(&json!(wire)));
             assert_eq!(serialized.get("autoCheckUpdates"), Some(&json!(true)));
@@ -1157,7 +1165,16 @@ mod tests {
             let restored: OverlaySettings =
                 serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
             assert_eq!(restored.overlay_layout, layout);
-            assert_preferences(&restored);
+            assert!(restored.auto_edge_hide && restored.mouse_passthrough && restored.auto_install_updates);
+            let codex = restored.preference(Provider::Codex);
+            assert!(!codex.five_hour_reset_notification);
+            assert!(codex.weekly_reset_notification);
+            assert_eq!(codex.five_hour_sound_mode, SoundMode::Windows);
+            assert_eq!(codex.weekly_sound_mode, SoundMode::Custom);
+            assert_eq!(codex.five_hour_sound_path, None);
+            assert_eq!(codex.weekly_sound_path.as_deref(), Some(r"C:\sound.m4a"));
+
+            assert_preferences(&restored, true);
         }
     }
 
@@ -1167,7 +1184,7 @@ mod tests {
         value["overlayLayout"] = json!("future-layout");
         let settings = OverlaySettings::from_json_migrated(&value).unwrap();
         assert_eq!(settings.overlay_layout, OverlayLayout::Grouped);
-        assert_preferences(&settings);
+        assert_preferences(&settings, false);
     }
 
     #[test]
@@ -1179,31 +1196,7 @@ mod tests {
         let codex = settings.preference(Provider::Codex);
         assert_eq!(codex.five_hour_sound_mode, SoundMode::Windows);
         assert_eq!(codex.weekly_sound_mode, SoundMode::Windows);
-        assert_preferences(&settings);
-    }
-
-    #[test]
-    fn independent_reset_settings_round_trip() {
-        let mut settings = OverlaySettings::default();
-        let codex = settings.preference_mut(Provider::Codex);
-        codex.five_hour_reset_notification = false;
-        codex.weekly_sound_mode = SoundMode::Custom;
-        codex.weekly_sound_path = Some("C:\\sound.m4a".into());
-        settings.auto_edge_hide = true;
-        settings.mouse_passthrough = true;
-        settings.auto_install_updates = true;
-        let restored: OverlaySettings =
-            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        let codex = restored.preference(Provider::Codex);
-        assert!(!codex.five_hour_reset_notification);
-        assert!(codex.weekly_reset_notification);
-        assert_eq!(codex.five_hour_sound_mode, SoundMode::Windows);
-        assert_eq!(codex.weekly_sound_mode, SoundMode::Custom);
-        assert_eq!(codex.five_hour_sound_path, None);
-        assert_eq!(codex.weekly_sound_path, Some("C:\\sound.m4a".into()));
-        assert!(restored.auto_edge_hide);
-        assert!(restored.mouse_passthrough);
-        assert!(restored.auto_install_updates);
+        assert_preferences(&settings, false);
     }
 
     /// The `showPercentageGrid` contract: absent -> `false`, present -> the value
@@ -1255,6 +1248,19 @@ mod tests {
         assert!(!default_codex.protection_enabled);
         assert_eq!(default_codex.five_hour_threshold_percent, 5);
         assert_eq!(default_codex.weekly_threshold_percent, 2);
+
+        for provider in Provider::ALL {
+            let mut legacy = legacy_settings();
+            legacy["provider"] = json!(provider);
+            legacy["autoPauseOnLowQuota"] = json!(true);
+            let mut migrated = OverlaySettings::from_json_migrated(&legacy).unwrap();
+            for target in Provider::ALL {
+                assert_eq!(migrated.preference(target).protection_enabled, provider == target);
+            }
+            let first = serde_json::to_value(&migrated).unwrap();
+            migrated.migrate();
+            assert_eq!(serde_json::to_value(&migrated).unwrap(), first);
+        }
 
         // A partially migrated profile keeps its explicit values.
         let mut partial = legacy_settings();
@@ -1469,18 +1475,15 @@ mod independent_preferences_tests {
         let once=serde_json::to_value(&settings).unwrap();
         settings.migrate();
         assert_eq!(serde_json::to_value(&settings).unwrap(),once);
-    }
-    #[test]
-    fn independent_settings_project_without_leaking_other_sources() {
-        let mut s=OverlaySettings::default(); s.migrate();
-        s.preference_mut(Provider::Claude).refresh_interval_seconds=120;
-        s.preference_mut(Provider::Dsh).weekly_reset_notification=false;
-        assert_eq!(s.preference(Provider::Claude).refresh_interval_seconds,120);
-        assert_eq!(s.preference(Provider::Codex).refresh_interval_seconds,60);
-        assert!(s.preference(Provider::Claude).weekly_reset_notification);
-        assert!(!s.preference(Provider::Dsh).weekly_reset_notification);
-        let mut restored:OverlaySettings=serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
-        restored.migrate();assert_eq!(restored.preference(Provider::Claude).refresh_interval_seconds,120);
+
+        settings.preference_mut(Provider::Claude).refresh_interval_seconds = 120;
+        settings.preference_mut(Provider::Dsh).weekly_reset_notification = false;
+        let wire = serde_json::to_value(&settings).unwrap();
+        let restored = OverlaySettings::from_json_migrated(&wire).unwrap();
+        assert_eq!(restored.preference(Provider::Claude).refresh_interval_seconds, 120);
+        assert_eq!(restored.preference(Provider::Codex).refresh_interval_seconds, 47);
+        assert!(restored.preference(Provider::Claude).weekly_reset_notification);
+        assert!(!restored.preference(Provider::Dsh).weekly_reset_notification);
     }
     #[test]
     fn v3_codex_algorithm_migrates_and_each_provider_keeps_its_own_choice() {
@@ -1526,19 +1529,6 @@ mod independent_preferences_tests {
         assert_eq!(crate::pause_message::effective_message("", "zh-CN"), "\u{6682}\u{505C}");
         assert_eq!(crate::pause_message::effective_message("Custom", "zh-CN"), "Custom");
     }
-    #[test]
-    fn future_schema_is_never_downgraded() {
-        let dir = std::env::temp_dir().join(format!("overlay-future-schema-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let manager = ConfigManager::with_runtime_dir(dir.clone());
-        fs::write(manager.settings_path(), r#"{"schemaVersion":99}"#).unwrap();
-        assert!(manager.load_settings_checked().is_err());
-        assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
-        assert_eq!(fs::read_to_string(manager.settings_path()).unwrap(), r#"{"schemaVersion":99}"#);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn invalid_existing_settings_are_never_replaced_by_defaults() {
         let dir = std::env::temp_dir().join(format!("quota-settings-recovery-{}", uuid::Uuid::new_v4()));

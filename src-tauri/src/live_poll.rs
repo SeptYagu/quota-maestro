@@ -62,3 +62,42 @@ impl<T: Clone> LiveState<T> {
         self.next_request = Some(now + wait);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex::reader::{FailureKind, ReadStage};
+
+    #[test]
+    fn live_polls_reuse_answers_and_wait_to_retry_failures() {
+        let start = Instant::now();
+        let mut state = LiveState::default();
+        assert_eq!(state.step(start), LiveStep::Request);
+
+        state.record(start, &Ok("first reading"));
+        let due = start + MIN_INTERVAL;
+        assert_eq!(state.step(due - Duration::from_secs(1)), LiveStep::Answer("first reading"));
+        assert_eq!(state.step(due), LiveStep::Request);
+
+        let denied = ReadFailure::new(ReadStage::Quota, FailureKind::Authentication);
+        state.record(due, &Err(denied.clone()));
+        assert_eq!(state.step(due + Duration::from_secs(10)), LiveStep::Failure(denied));
+        let retry = due + MIN_INTERVAL;
+        assert_eq!(state.step(retry), LiveStep::Request);
+
+        let limited = ReadFailure {
+            http_status: Some(429),
+            retry_after_seconds: Some(300),
+            ..ReadFailure::new(ReadStage::Quota, FailureKind::Rpc)
+        };
+        state.record(retry, &Err(limited.clone()));
+        let due = retry + Duration::from_secs(300);
+        assert_eq!(state.step(due - Duration::from_secs(1)), LiveStep::Failure(limited.clone()));
+        assert_eq!(state.step(due), LiveStep::Request);
+        assert_eq!(state.failure, Some(limited));
+
+        state.record(due, &Ok("recovered reading"));
+        assert_eq!(state.failure, None);
+        assert_eq!(state.step(due), LiveStep::Answer("recovered reading"));
+    }
+}

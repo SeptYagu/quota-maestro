@@ -1513,7 +1513,7 @@ mod tests {
         // ① Blur inside the grace window and still unfocused on expiry -> hide.
         let mut focus = TrayMenuFocusState::default();
         focus.on_shown(shown);
-        assert_eq!(focus.on_blur(shown + Duration::from_millis(30)), TrayMenuFocusAction::Keep);
+        assert!(!should_hide_on_tray_menu_blur(&mut focus, shown + Duration::from_millis(100)));
         assert!(focus.pending_blur);
         assert_eq!(focus.on_grace_expired(false), TrayMenuFocusAction::Hide);
         // The expiry clears the timing state either way.
@@ -1538,7 +1538,7 @@ mod tests {
         // ④ A blur after the window has closed is an ordinary dismissal.
         let mut focus = TrayMenuFocusState::default();
         focus.on_shown(shown);
-        assert_eq!(focus.on_blur(shown + TRAY_MENU_FOCUS_GRACE), TrayMenuFocusAction::Hide);
+        assert!(should_hide_on_tray_menu_blur(&mut focus, shown + TRAY_MENU_FOCUS_GRACE));
 
         // ⑤ A popup that was never shown has no grace window to protect.
         let mut focus = TrayMenuFocusState::default();
@@ -1777,21 +1777,6 @@ mod tests {
         assert_eq!(plan_tray_menu_layout_mode(3, 3, false), TrayMenuLayoutMode::Skip);
         // Only the next click, generation 4, shows it again.
         assert_eq!(plan_tray_menu_layout_mode(4, 3, false), TrayMenuLayoutMode::Open);
-    }
-
-    #[test]
-    fn blur_decision_inside_grace_period_defers_and_outside_hides() {
-        let mut focus = TrayMenuFocusState::default();
-        let shown_at = Instant::now();
-        focus.on_shown(shown_at);
-
-        // Inside grace window (100ms < 180ms): MUST defer, should_hide == false
-        let inside = shown_at + Duration::from_millis(100);
-        assert!(!should_hide_on_tray_menu_blur(&mut focus, inside));
-
-        // Outside grace window (250ms > 180ms): MUST hide immediately
-        let outside = shown_at + Duration::from_millis(250);
-        assert!(should_hide_on_tray_menu_blur(&mut focus, outside));
     }
 
     fn tray_menu_event(click: (f64, f64), rect: (i32, i32, u32, u32)) -> TrayMenuAnchor {

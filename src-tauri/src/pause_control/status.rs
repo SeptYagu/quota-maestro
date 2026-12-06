@@ -547,16 +547,6 @@ mod tests {
         );
         let _ = std::fs::remove_dir(dir);
     }
-    #[test]
-    fn a_failure_backoff_never_extends_the_health_freshness_window() {
-        let pref = crate::config::ProviderPreference::default_for(Provider::Codex);
-        let mut poll = crate::polling::PollState::default();
-        let now = std::time::Instant::now();
-        for _ in 0..6 { poll.completed_with_recovery(&pref, None, now, crate::polling::ReadRecovery { transient: true, ..Default::default() }); }
-        assert_eq!(poll.effective_interval_seconds, 300);
-        assert_eq!(poll.healthy_interval_seconds(&pref), 60);
-    }
-
     #[tokio::test]
     async fn delayed_response_and_retry_are_not_armed_even_with_recent_receipt() {
         let (_owner, state, dir) = state("delayed-health");

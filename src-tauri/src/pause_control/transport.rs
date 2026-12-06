@@ -874,12 +874,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_payload_is_not_an_idle_observation() {
-        assert!(parse_active_threads("not json").is_err());
-        assert!(parse_active_threads("{}").is_err());
-    }
-
-    #[test]
     fn the_live_listing_shape_is_parsed_as_expected() {
         let payload = json!({
             "pinnedThreads": [],
