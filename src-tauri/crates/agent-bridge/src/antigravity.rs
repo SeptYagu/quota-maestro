@@ -95,6 +95,40 @@ pub struct Snapshot {
     pub cli_version: Option<String>,
 }
 
+pub const WEEKLY_PROOF_PATH_ENV: &str = "QUOTA_MAESTRO_AGY_WEEKLY_PROOF";
+
+#[derive(Deserialize, Serialize)]
+pub struct WeeklyStatusLine {
+    pub session: String,
+    pub workspace: PathBuf,
+    pub quota: Snapshot,
+}
+
+impl WeeklyStatusLine {
+    pub fn parse(input: &Value, now: i64) -> Option<Self> {
+        if input["product"] != "antigravity"
+            || input["tool_confirmation_pending"].as_bool() == Some(true)
+        {
+            return None;
+        }
+        let session = input["conversation_id"].as_str()?;
+        let workspace = PathBuf::from(input["cwd"].as_str()?);
+        let email = input["email"].as_str()?.trim();
+        if session.is_empty() || !workspace.is_absolute() || email.is_empty() {
+            return None;
+        }
+        let mut quota = parse_statusline(input, now)?;
+        quota.account_id = Some(email.to_owned());
+        if [&quota.gemini, &quota.argon, &quota.third_party]
+            .iter()
+            .all(|pool| pool.weekly.is_none())
+        {
+            return None;
+        }
+        Some(Self { session: session.into(), workspace, quota })
+    }
+}
+
 impl Snapshot {
     pub fn age(&self, now: i64) -> i64 {
         now.saturating_sub(self.captured_at).max(0)

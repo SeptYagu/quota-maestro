@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::{
+    antigravity::shared::PoolKind,
     codex::reader::unix_now,
     commands::{AppState, ProviderRuntime},
     config::Provider,
@@ -47,6 +48,8 @@ struct Rule {
     preferences: Preferences,
     enabled_at: i64,
     target_account: Option<String>,
+    #[serde(default)]
+    verified_target: Option<VerifiedTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -94,6 +97,7 @@ pub(crate) struct View {
     preferences: Preferences,
     session: Option<String>,
     last: Option<Attempt>,
+    verified_target: Option<VerifiedTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -105,10 +109,17 @@ pub(crate) struct Model {
     pub cost_rank: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Selection {
     model: String,
     effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct VerifiedTarget {
+    pool: PoolKind,
+    #[serde(flatten)]
+    selection: Selection,
 }
 
 fn choose_model(
@@ -226,6 +237,10 @@ impl Service {
                 .bindings
                 .get(key)
                 .map(|binding| binding.session.clone()),
+            verified_target: saved
+                .rules
+                .get(key)
+                .and_then(|rule| rule.verified_target.clone()),
             last: saved.last.get(key).cloned().map(|mut attempt| {
                 if attempt.status == ResultState::Submitted {
                     attempt.status = ResultState::Unknown;
@@ -245,13 +260,19 @@ impl Service {
         &self,
         provider: Provider,
         preferences: Preferences,
-        target_account: Option<String>,
+        target_binding: Option<(String, VerifiedTarget)>,
     ) -> Result<View, String> {
         let key = provider.key();
+        let (target_account, verified_target) = match target_binding {
+            Some((account, verified)) => (Some(account), Some(verified)),
+            None => (None, None),
+        };
         self.update(|saved| {
             let previous = saved.rules.get(key);
             if previous.is_some_and(|rule| {
-                rule.preferences == preferences && rule.target_account == target_account
+                rule.preferences == preferences
+                    && rule.target_account == target_account
+                    && rule.verified_target == verified_target
             }) {
                 return Ok(None);
             }
@@ -271,6 +292,7 @@ impl Service {
                     preferences,
                     enabled_at: unix_now().saturating_add(1),
                     target_account,
+                    verified_target,
                 },
             );
             Ok(Some(()))
@@ -444,7 +466,7 @@ pub(crate) async fn configure_weekly_activation(
     if !preferences.model.is_empty() && !valid_text(&preferences.model, 256) {
         return Err("modelUnavailable".into());
     }
-    let target_account = match (provider, preferences.enabled, preferences.target.as_ref()) {
+    let target_binding = match (provider, preferences.enabled, preferences.target.as_ref()) {
         (Provider::Antigravity, true, Some(target)) => {
             if crate::workspace::workspace_key(&target.workspace).is_none()
                 || !valid_text(&target.session, 256)
@@ -455,9 +477,13 @@ pub(crate) async fn configure_weekly_activation(
             {
                 return Err("invalidTarget".into());
             }
-            Some(account_key(
-                &antigravity::verify_target(&state.monitors.get(provider), target).await?,
-            ))
+            let (account, verified) = antigravity::verify_target(
+                &state.monitors.get(provider),
+                target,
+                &preferences.model,
+            )
+            .await?;
+            Some((account_key(&account), verified))
         }
         (Provider::Antigravity, true, None) | (Provider::Codex | Provider::Dsh, _, Some(_)) => {
             return Err("invalidTarget".into());
@@ -467,7 +493,61 @@ pub(crate) async fn configure_weekly_activation(
     state
         .services
         .weekly_activation
-        .set_rule(provider, preferences, target_account)
+        .set_rule(provider, preferences, target_binding)
+}
+
+pub(crate) fn observe_antigravity_target(
+    app: &AppHandle,
+    source: &ProviderRuntime,
+    generation: u64,
+    pool: PoolKind,
+) -> bool {
+    let Some(rule) = source
+        .services
+        .weekly_activation
+        .rule(Provider::Antigravity)
+    else {
+        return false;
+    };
+    let Some(target) = rule
+        .preferences
+        .target
+        .as_ref()
+        .filter(|_| rule.preferences.enabled)
+    else {
+        return false;
+    };
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return false;
+    };
+    let current = state.monitors.get(Provider::Antigravity);
+    if !std::ptr::eq(source, current.as_ref()) {
+        return false;
+    }
+    let app = app.clone();
+    let target = target.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some((at, reading)) = antigravity::observe_target(&current, &target, pool).await else {
+            return;
+        };
+        let _commit = current.source_commit.lock().await;
+        let settings = current.settings.lock().await;
+        if current.is_current()
+            && current.source_generation.load(Ordering::Acquire) == generation
+            && current.monitor_enabled.load(Ordering::Acquire)
+            && settings.antigravity_live_polling
+            && settings.antigravity_pool == pool
+            && current
+                .services
+                .weekly_activation
+                .rule(Provider::Antigravity)
+                .as_ref()
+                == Some(&rule)
+        {
+            current.record_weekly_read(&app, Some(reading), at);
+        }
+    });
+    true
 }
 
 #[tauri::command]

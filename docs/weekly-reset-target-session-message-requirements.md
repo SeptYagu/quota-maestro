@@ -88,7 +88,7 @@ Windows CLI 路径修复 `5246a34` 通过本机构建、240 个前端测试、48
 
 ## 周窗口观测实现
 
-- Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应中的账号与额度池。自动选池只接受新样本中可辨识的模型归属。缓存、状态栏回退和展示层补齐的数据继续供额度显示。
+- Codex 使用及时的 App Server 响应及报告为 7 天的周窗口。Antigravity 使用新完成的 `agy /usage` 响应。已启用的原 CLI 会话可通过一次临时状态栏回调补足身份校验，回调须同时报告账号、匹配的会话 ID 与工作目录，以及与实时读数匹配的周额度和截止时间。自动选池使用新样本中可辨识的模型归属。常规额度展示继续使用既有缓存和状态栏集成。 [Antigravity 状态栏协议](https://antigravity.google/docs/cli/statusline/)
 - 每个来源独立持久化最近一次已确认的换周证据及比较所需的窗口。重启后先用同账号、同额度池的新样本恢复观测。账号或有效池切换时建立新基线，暂停监控或改变 Antigravity 读取模式时清除基线。时钟到点和边界重叠的读数不足以确认换周。
 - 设置页显示观测时间、旧窗口结束时间和新窗口结束时间。这项信息表示在服务端读数中看到了新的周窗口。原会话投递及由消息产生的额度激活有单独的验收条件。 [周窗口比较](../src-tauri/src/weekly_window.rs) · [来源读取](../src-tauri/src/commands/usage.rs)
 - Windows x64 本机通过了重启、重复及过期样本、重叠边界、换号及 Antigravity 换池回放。前端、Rust 工作区和发布夹具均通过。真实使用 GPT 或 Gemini 后的窗口读数仍待采集。
@@ -110,6 +110,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_codex_worksp
 ## Antigravity 工作区会话检查
 
 Antigravity 设置里的「检查工作区会话」按所选绝对路径调用 ACP v1 的 `session/list`。程序先核对列表能力，再按游标读取各页，逐条核对回执 ID 和工作目录。同一 ID 的工作目录冲突时排除该项，重复游标视为查询失败。界面显示已保存会话的标题和 ID 后八位。要开放原会话投递，仍需实测授权账号、原会话和实际执行结果。 [ACP 实现](../src-tauri/src/antigravity/workspace.rs) · [ACP 会话列表规范](https://agentclientprotocol.com/protocol/v1/session-list)
+
+Windows 上的 agy 1.5.25 会为部分原 CLI 会话返回 `/D:/…` 格式的工作目录。程序将该格式规范化，再按绝对盘符路径校验会话归属。
 
 本机用经过签名验证的官方 `agy 1.5.20` 跑通应用的读取路径，测试目录返回空列表。自动回放覆盖翻页、同名目录、重复游标、账号错误和缺少列表能力。本机通过构建、发布夹具、241 个前端测试和 492 个 Rust 自动测试。
 

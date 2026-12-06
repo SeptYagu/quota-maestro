@@ -154,7 +154,13 @@ async fn read_antigravity_usage(app: &AppHandle, state: &ProviderRuntime, settin
         if current.antigravity_live_polling && current.antigravity_pool == settings.antigravity_pool
             && state.is_current() && state.monitor_enabled.load(Ordering::Acquire)
         {
-            state.record_weekly_read(app, reading, at);
+            if reading.is_some()
+                || !crate::weekly_activation::observe_antigravity_target(
+                    app, state, generation, settings.antigravity_pool,
+                )
+            {
+                state.record_weekly_read(app, reading, at);
+            }
         }
     }
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());

@@ -28,6 +28,7 @@ interface State {
   preferences: Preferences;
   session: string | null;
   last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
+  verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
 }
 
 interface WorkspaceReport {
@@ -174,6 +175,9 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
     </button>
     {error && <p role="alert">{t('weeklyActivation.' + error)}</p>}
     {status?.session && <p>{t('weeklyActivation.bound', { id: status.session.slice(-8) })}</p>}
+    {!dirty && status?.verifiedTarget && <p>
+      {t('antigravityPoolLabel')} · {t('antigravityPool_' + status.verifiedTarget.pool)} · {status.verifiedTarget.model} / {status.verifiedTarget.effort}
+    </p>}
     {status?.last && <p role="status">
       {t('weeklyActivation.' + status.last.status)}
       {status.last.recordedAt > 0 && ' · ' + new Date(status.last.recordedAt * 1000).toLocaleString()}

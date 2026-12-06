@@ -26,4 +26,4 @@
 
 ## Antigravity 状态
 
-Antigravity 已接入原 CLI 会话投递。启用及自动提交均要求可核验的活动账号。当前本机 CLI 的额度回执缺少该字段。 [Antigravity 原需求与已有验证](weekly-reset-target-session-message-requirements.md#antigravity-工作区会话检查)
+Antigravity 已接入原 CLI 会话投递。启用及自动提交均要求可核验的活动账号。额度回执缺少账号字段时，使用同一次原会话状态栏回调中的账号和周窗口，并用实时额度读数交叉核对。 [Antigravity 原需求与已有验证](weekly-reset-target-session-message-requirements.md#周窗口观测实现)

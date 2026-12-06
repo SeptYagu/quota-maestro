@@ -33,6 +33,18 @@ struct SessionInfo {
     title: Option<String>,
 }
 
+fn reported_workspace_key(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let text = path.to_str()?;
+        // agy may report a Windows drive in the path form of a file URI.
+        if matches!(text.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+            return workspace_key(Path::new(&text[1..]));
+        }
+    }
+    workspace_key(path)
+}
+
 #[tauri::command]
 pub(crate) async fn inspect_antigravity_workspace(
     app: AppHandle,
@@ -115,7 +127,7 @@ async fn list_sessions(
             {
                 continue;
             }
-            let path = workspace_key(&session.cwd);
+            let path = reported_workspace_key(&session.cwd);
             match observed.entry(session.session_id) {
                 Entry::Vacant(entry) => {
                     entry.insert(path.map(|path| (path, session.title)));
@@ -256,11 +268,17 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn mixed_case_and_verbatim_cwd_matches_the_selected_workspace() {
+    async fn windows_drive_cwd_formats_match_the_selected_workspace() {
         let (result, _) = replay(vec![supported(), response(2, json!({"sessions": [{
             "sessionId": "mixed-case", "cwd": r"\\?\D:\SOURCE\Project"
+        }, {
+            "sessionId": "uri-path", "cwd": "/d:/Source/Project"
+        }, {
+            "sessionId": "unrelated", "cwd": "/d:/Different/Project"
         }]}))]).await;
-        assert_eq!(result.unwrap()[0].thread_id, "mixed-case");
+        let rows = result.unwrap();
+        assert_eq!(rows.iter().map(|row| row.thread_id.as_str()).collect::<Vec<_>>(),
+            ["mixed-case", "uri-path"]);
     }
 
     #[tokio::test]

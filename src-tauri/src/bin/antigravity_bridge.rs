@@ -11,11 +11,22 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["statusline"] => statusline(),
+        ["weekly-sample"] => weekly_sample(),
         ["hook", "invocation"] => hook_invocation(),
         _ => {
             eprintln!("usage: antigravity-usage-bridge statusline | hook invocation");
             std::process::exit(1);
         }
+    }
+}
+
+fn weekly_sample() {
+    let Some(path) = std::env::var_os(shared::WEEKLY_PROOF_PATH_ENV) else {
+        return;
+    };
+    let input: Value = serde_json::from_str(&read_stdin()).unwrap_or(Value::Null);
+    if let Some(proof) = shared::WeeklyStatusLine::parse(&input, unix_now()) {
+        let _ = agent_bridge::write_json_atomic(std::path::Path::new(&path), &proof);
     }
 }
 

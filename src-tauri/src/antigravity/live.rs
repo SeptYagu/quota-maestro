@@ -69,8 +69,11 @@ pub(crate) fn local_cli_command(cli: &Path) -> std::io::Result<tokio::process::C
     Ok(cmd)
 }
 
-fn cli_command(cli: &Path, prompt: &str) -> std::io::Result<tokio::process::Command> {
+fn cli_command(cli: &Path, prompt: &str, workspace: Option<&Path>) -> std::io::Result<tokio::process::Command> {
     let mut cmd = local_cli_command(cli)?;
+    if let Some(workspace) = workspace {
+        cmd.current_dir(workspace);
+    }
     cmd.args(["-p", prompt, "--output-format", "json"]);
     Ok(cmd)
 }
@@ -127,8 +130,8 @@ impl Drop for ProcessTreeGuard {
     }
 }
 
-async fn run_cli_command(cli: &Path, prompt: &str) -> Result<Value, ReadFailure> {
-    let child = cli_command(cli, prompt)
+async fn run_cli_command(cli: &Path, prompt: &str, workspace: Option<&Path>) -> Result<Value, ReadFailure> {
+    let child = cli_command(cli, prompt, workspace)
         .and_then(|mut command| command.spawn())
         .map_err(|error| ReadFailure::io(ReadStage::Spawn, &error))?;
     #[cfg(windows)]
@@ -183,8 +186,8 @@ where
 }
 
 /// Read the same quota endpoint through the exact executable selected for delivery.
-pub(crate) async fn weekly_activation_quota(cli: &Path, now: i64) -> Result<Snapshot, ReadFailure> {
-    fetch_with(now, false, |prompt| run_cli_command(cli, prompt)).await
+pub(crate) async fn weekly_activation_quota(cli: &Path, workspace: &Path, now: i64) -> Result<Snapshot, ReadFailure> {
+    fetch_with(now, false, |prompt| run_cli_command(cli, prompt, Some(workspace))).await
 }
 
 fn rejects_probe_flags(stderr: &str) -> bool {
@@ -210,7 +213,7 @@ pub async fn fetch(now: i64, include_credits: bool, cli_setting: &str) -> Result
     for cli in discovered.order {
         let result = fetch_with(now, include_credits, |prompt| {
             let cli = cli.clone();
-            async move { run_cli_command(&cli, prompt).await }
+            async move { run_cli_command(&cli, prompt, None).await }
         })
         .await;
         match result {
@@ -297,7 +300,7 @@ Usage of agy.exe:"));
 
     #[test]
     fn cli_command_disables_agy_self_update() {
-        let cmd = cli_command(Path::new("agy"), "/usage").unwrap();
+        let cmd = cli_command(Path::new("agy"), "/usage", None).unwrap();
         assert!(Path::new(cmd.as_std().get_program()).is_absolute());
         let disabled = cmd.as_std().get_envs().any(|(key, value)| {
             key == "AGY_CLI_DISABLE_AUTO_UPDATE" && value == Some(std::ffi::OsStr::new("true"))
