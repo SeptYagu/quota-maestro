@@ -1,6 +1,6 @@
 # DeepSeek Harness 周额度激活接入方案
 
-**状态**　已接入应用及 DSH 伴随桥 0.1.4。真实 DSH Host 与订阅换周仍待验收。
+**状态**　已接入应用及 DSH 伴随桥 0.1.5。真实 DSH Host 与订阅换周仍待验收。
 
 **范围**　额度指挥家的 DSH Codex 订阅来源
 
@@ -19,6 +19,8 @@
 4. **模型选择只作用于专用会话。** 通过 DSH 的 `session/modelCatalog` 读取 `openai-codex` 提供方的可用模型和思考档位。沿用低成本优先、成本未知时选目录第一项、用户可用下拉框改选的规则。每次用所选模型支持的最低档位。`0.2.2-rc.1` 的公开 `session/selectModel` 会同时保存 profile 默认模型。优先在 Host 插件中验证 `SessionController.resolveAgent` 加 `agent.model.select` 这条会话内路径，再开放自动投递。实测须核对目标轮次的模型和档位，以及 DSH 的全局默认模型与其他会话仍使用原设置。 [模型目录及会话接口](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/api/session-controller/src/index.ts#L263-L343) · [默认模型写入行为](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/api/session-controller/src/commands.ts#L144-L168)
 
 ## 验收
+
+伴随桥用 Host 工作区注册表的归档名单核对专用会话，并在提交前再查一次。现有专用会话已归档时重建，准备期间刚归档时等待下一次尝试。 [DSH Host 归档判定](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/api/session-controller/src/archived-session-gate.ts#L39-L51)
 
 - 先从本机已安装的 DSH 桌面取得当前账号的真实七天额度读数，并核对模型目录只列该 Codex 订阅的候选。
 - 用授权测试确认首次创建、空闲专用会话复用、失效后重建，核对 `hi` 到达原目标及实际模型、最低档位。对比投递前后的 DSH 全局默认模型。

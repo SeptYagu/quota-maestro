@@ -54,7 +54,7 @@ async function writeBinding(filename, sessionId, secure, signal) {
   }
 }
 
-export function createWeeklyActivation({ root, profileId, getController, call, secure }) {
+export function createWeeklyActivation({ root, profileId, getController, getArchivedSessionIds, call, secure }) {
   const running = new Set();
   async function catalog(accountId, signal) {
     const controller = getController?.();
@@ -85,8 +85,12 @@ export function createWeeklyActivation({ root, profileId, getController, call, s
       await assertSafeDirectory(root);
       const key = createHash('sha256').update(accountId).digest('hex');
       const file = path.join(root, 'weekly-' + profileId + '-' + key + '.json');
+      const archivedSessionIds = getArchivedSessionIds?.();
+      if (!Array.isArray(archivedSessionIds)) return incomplete();
       let sessionId = await readBinding(file);
-      if (sessionId !== undefined) {
+      if (sessionId !== undefined && archivedSessionIds.includes(sessionId)) {
+        sessionId = undefined;
+      } else if (sessionId !== undefined) {
         const listed = await call('session/list', { args: { _request: {} } }, signal);
         if (!Array.isArray(listed?.items)) return incomplete();
         const existing = listed.items.filter(item => item.sessionId === sessionId);
@@ -112,6 +116,8 @@ export function createWeeklyActivation({ root, profileId, getController, call, s
       const selected = { provider: PROVIDER, model, reasoningEffort: effort };
       const status = await call('codex-subscription/status', {}, signal);
       if (!activeAccount(status, accountId)) return incomplete();
+      const currentArchives = getArchivedSessionIds?.();
+      if (!Array.isArray(currentArchives) || currentArchives.includes(sessionId)) return incomplete();
       signal.throwIfAborted();
       resolved.agent.model.select(selected);
       const actual = resolved.agent.model.current();

@@ -174,8 +174,11 @@ fn advance_five_hour(
     let identity_changed = matches!((&cycle.account_id, &raw.account_id), (Some(old), Some(new)) if old != new)
         || (cycle.account_id.is_none() && raw.account_id.is_some() && cycle.last_seen_resets_at.is_some())
         || (raw.quota_pool.is_some() && raw.quota_pool != cycle.quota_pool.as_deref());
+    let identity_incomplete = (cycle.account_id.is_some() && raw.account_id.is_none())
+        || (cycle.quota_pool.is_some() && raw.quota_pool.is_none());
+    let superseded = cycle.last_observed_at.is_some_and(|previous| at <= previous);
     if display_only || at <= 0 || at > now.saturating_add(5) || now.saturating_sub(at) > max_age
-        || (!identity_changed && cycle.last_observed_at.is_some_and(|previous| at <= previous)) {
+        || identity_incomplete || superseded {
         return skipped;
     }
     if window.resets_at.is_some_and(|boundary| boundary <= 0) {
@@ -857,6 +860,40 @@ mod tests {
         assert!(!advance_five_hour(&mut cycle, &five_hour_sample(1_100, Some(0.0), None, "a"), 1_200, 300, false).changed);
         assert_eq!(cycle, before);
         assert_eq!(post_reset_fetch_target(None, cycle.last_seen_resets_at, 1_200), Some(3_000));
+    }
+
+    #[test]
+    fn late_or_anonymous_five_hour_samples_keep_the_verified_identity_and_timer() {
+        let mut cycle = QuotaCycleState::default();
+        let mut current = five_hour_sample(1_200, Some(12.0), Some(3_000), "active");
+        current.quota_pool = Some("argon");
+        advance_five_hour(&mut cycle, &current, 1_200, 30, false);
+        let before = cycle.clone();
+
+        for (at, account, pool) in [
+            (1_197, Some("previous"), Some("argon")),
+            (1_198, Some("active"), Some("gemini")),
+            (1_200, Some("previous"), Some("gemini")),
+            (1_201, None, Some("argon")),
+            (1_202, Some("active"), None),
+        ] {
+            let mut sample = five_hour_sample(at, Some(0.0), None, "active");
+            sample.account_id = account.map(str::to_owned);
+            sample.quota_pool = pool;
+            let transition = advance_five_hour(&mut cycle, &sample, 1_202, 30, false);
+            assert!(!transition.changed);
+            assert!(!transition.cancel_timer);
+            assert_eq!(transition.notify_boundary, None);
+            assert_eq!(cycle, before);
+        }
+        assert_eq!(post_reset_fetch_target(None, cycle.last_seen_resets_at, 1_202), Some(3_000));
+
+        let mut recovered = five_hour_sample(3_001, Some(0.0), None, "active");
+        recovered.quota_pool = Some("argon");
+        assert_eq!(
+            advance_five_hour(&mut cycle, &recovered, 3_001, 30, false).notify_boundary,
+            Some(3_000)
+        );
     }
 
     #[test]

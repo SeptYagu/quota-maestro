@@ -178,7 +178,8 @@ export function deriveProfileId(directory) {
 
 /** Public only for embedding/tests. Production plugin never accepts filesystem or security overrides. */
 export async function startBridge({ connection, discoveryDirectory, profileLabel, profileDirectory,
-  signal, requestTimeoutMs = 15_000, securePath = restrictPath, getSessionController } = {}) {
+  signal, requestTimeoutMs = 15_000, securePath = restrictPath, getSessionController,
+  getArchivedSessionIds } = {}) {
   discoveryDirectory ??= defaultDiscoveryDirectory();
   if (!connection || typeof connection.createPeer !== 'function' || typeof connection.createSharedFetchHandler !== 'function') {
     throw new Error('DSH connection service is unavailable');
@@ -228,7 +229,9 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
       }
       return response.result.value;
     };
-    const weekly = createWeeklyActivation({ root, profileId, getController: getSessionController, call: callHost, secure: securePath });
+    const weekly = createWeeklyActivation({
+      root, profileId, getController: getSessionController, getArchivedSessionIds, call: callHost, secure: securePath,
+    });
     server = createServer({ maxHeaderSize: 8 * 1024, requireHostHeader: true }, (request, response) => {
       void handle(request, response).catch(() => send(response, 500, errorEnvelope('bridge-error', 'internal', 'Bridge request failed')));
     });
@@ -333,7 +336,8 @@ export function apply(ctx, config = {}) {
     // Public, data-only launch context; never inspect credentials or Host internals.
     const profileDirectory = ctx.get?.('profileContext')?.dir;
     ready = startBridge({ connection: ctx.connection, profileLabel: config.profileLabel, profileDirectory,
-      signal: lifecycle.signal, getSessionController: () => ctx.get?.('sessionController') });
+      signal: lifecycle.signal, getSessionController: () => ctx.get?.('sessionController'),
+      getArchivedSessionIds: () => ctx.get?.('workspaceRegistry')?.archivedSessionIds });
     ready.catch(() => {});
     return async () => {
       lifecycle.abort();
