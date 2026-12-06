@@ -25,8 +25,19 @@ impl UsageSource for AppHandle {
                 crate::notify::announce_claude_sign_in(self, state).await;
                 return result;
             }
-            Provider::Antigravity => return read_antigravity_usage(state, &settings, generation).await,
-            Provider::Dsh => return read_dsh_usage(state, &settings, generation).await,
+            Provider::Antigravity => return read_antigravity_usage(self, state, &settings, generation).await,
+            Provider::Dsh => {
+                let result = read_dsh_usage(state, &settings, generation).await;
+                if let Ok(usage) = &result {
+                    let _commit = state.source_commit.lock().await;
+                    if state.source_generation.load(Ordering::Acquire) == generation
+                        && state.is_current() && state.monitor_enabled.load(Ordering::Acquire)
+                    {
+                        state.record_weekly_read(self, crate::weekly_window::Reading::codex(usage), usage.fetched_at);
+                    }
+                }
+                return result;
+            }
             Provider::Codex => {}
         }
         let mut client = state.client.lock().await;
@@ -55,7 +66,7 @@ impl UsageSource for AppHandle {
             if value.timing.action_eligible() && state.is_current()
                 && state.monitor_enabled.load(Ordering::Acquire)
             {
-                state.record_weekly_read(crate::weekly_window::Reading::codex(&value.usage), value.usage.fetched_at);
+                state.record_weekly_read(self, crate::weekly_window::Reading::codex(&value.usage), value.usage.fetched_at);
             }
         }
         let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
@@ -119,7 +130,7 @@ async fn read_claude_usage(state: &ProviderRuntime, generation: u64) -> Result<R
     }
 }
 
-async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
+async fn read_antigravity_usage(app: &AppHandle, state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
     let now = reader::unix_now();
     let dir = state.config_manager.runtime_dir();
     let mut fresh_weekly = None;
@@ -143,7 +154,7 @@ async fn read_antigravity_usage(state: &ProviderRuntime, settings: &OverlaySetti
         if current.antigravity_live_polling && current.antigravity_pool == settings.antigravity_pool
             && state.is_current() && state.monitor_enabled.load(Ordering::Acquire)
         {
-            state.record_weekly_read(reading, at);
+            state.record_weekly_read(app, reading, at);
         }
     }
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());

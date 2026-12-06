@@ -1,11 +1,13 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import russian from './locales/ru-RU.json';
+import weeklyActivation from './locales/weekly-activation';
 
 const resources = {
-  'ru-RU': { translation: russian },
+  'ru-RU': { translation: { ...russian, weeklyActivation: weeklyActivation['ru-RU'] } },
   'en-US': {
     translation: {
+      weeklyActivation: weeklyActivation['en-US'],
       quotaCarouselEnabled: "Automatically rotate quotas",
       quotaCarouselInterval: "Rotation interval",
       seconds: "sec",
@@ -442,6 +444,7 @@ const resources = {
   },
   'zh-CN': {
     translation: {
+      weeklyActivation: weeklyActivation['zh-CN'],
       quotaCarouselEnabled: "自动轮播额度",
       quotaCarouselInterval: "轮播间隔",
       seconds: "秒",
@@ -876,6 +879,7 @@ const resources = {
   },
   'zh-Hant': {
     translation: {
+      weeklyActivation: weeklyActivation['zh-Hant'],
       quotaCarouselEnabled: "自動輪播額度",
       quotaCarouselInterval: "輪播間隔",
       seconds: "秒",

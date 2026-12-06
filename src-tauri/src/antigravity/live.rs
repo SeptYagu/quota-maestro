@@ -52,7 +52,7 @@ fn parse_json_output(bytes: &[u8]) -> Option<Value> {
         .find_map(|line| serde_json::from_str::<Value>(line).ok())
 }
 
-pub(super) fn local_cli_command(cli: &Path) -> std::io::Result<tokio::process::Command> {
+pub(crate) fn local_cli_command(cli: &Path) -> std::io::Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new(std::path::absolute(cli)?);
     cmd.current_dir(std::env::temp_dir())
         // agy's self-updater re-launches itself with DETACHED_PROCESS and then
@@ -80,7 +80,7 @@ fn cli_command(cli: &Path, prompt: &str) -> std::io::Result<tokio::process::Comm
 /// `agy.cmd` shim is `cmd.exe` rather than `agy.exe`. A poll that finishes
 /// normally disarms the guard, leaving any descendants alone.
 #[cfg(windows)]
-pub(super) struct ProcessTreeGuard {
+pub(crate) struct ProcessTreeGuard {
     job: windows::Win32::Foundation::HANDLE,
     armed: bool,
 }
@@ -92,7 +92,7 @@ unsafe impl Send for ProcessTreeGuard {}
 
 #[cfg(windows)]
 impl ProcessTreeGuard {
-    pub(super) fn attach(child: &tokio::process::Child) -> Option<Self> {
+    pub(crate) fn attach(child: &tokio::process::Child) -> Option<Self> {
         Self::attach_handle(child.raw_handle()?)
     }
 
@@ -108,7 +108,7 @@ impl ProcessTreeGuard {
         Some(guard)
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -180,6 +180,11 @@ where
         }
     }
     Ok(snapshot)
+}
+
+/// Read the same quota endpoint through the exact executable selected for delivery.
+pub(crate) async fn weekly_activation_quota(cli: &Path, now: i64) -> Result<Snapshot, ReadFailure> {
+    fetch_with(now, false, |prompt| run_cli_command(cli, prompt)).await
 }
 
 fn rejects_probe_flags(stderr: &str) -> bool {

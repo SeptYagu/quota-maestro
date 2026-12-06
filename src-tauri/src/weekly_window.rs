@@ -103,6 +103,16 @@ pub(crate) struct Evidence {
     prior_ended_at: i64,
     new_ends_at: i64,
     observed_at: i64,
+    #[serde(default)]
+    prior_observed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActivationWindow {
+    pub account: String,
+    pub pool: String,
+    pub ends_at: i64,
+    pub prior_observed_at: i64,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -111,6 +121,8 @@ struct Saved {
     observed_at: Option<i64>,
     identity: Option<Identity>,
     window: Option<Window>,
+    #[serde(default)]
+    window_observed_at: Option<i64>,
     rollover: Option<Evidence>,
 }
 
@@ -155,7 +167,7 @@ impl Tracker {
         reading: Option<Reading>,
         at: i64,
         now: i64,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<ActivationWindow>> {
         if at <= 0
             || !(0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at))
             || self
@@ -163,11 +175,12 @@ impl Tracker {
                 .observed_at
                 .is_some_and(|previous| at == previous || at < previous.saturating_sub(WINDOW_JITTER_SECS))
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut next = self.saved.clone();
         next.observed_at = Some(at);
         let identity_seen = reading.is_some();
+        let sample_window = reading.as_ref().and_then(|sample| sample.window);
         match reading {
             Some(reading) if next.identity.as_ref() == Some(&reading.identity) => {
                 if let Some(window) = reading.window {
@@ -183,20 +196,28 @@ impl Tracker {
                                 prior_ended_at: previous.ends_at,
                                 new_ends_at: window.ends_at,
                                 observed_at: at,
+                                prior_observed_at: next.window_observed_at,
                             });
                         }
                         if crossed || (at < previous.ends_at && window.ends_at >= previous.ends_at)
                         {
                             next.window = Some(window);
+                            next.window_observed_at = Some(at);
+                        } else if at < previous.ends_at
+                            && window.ends_at.abs_diff(previous.ends_at) <= WINDOW_JITTER_SECS as u64
+                        {
+                            next.window_observed_at = Some(at);
                         }
                     } else {
                         next.window = Some(window);
+                        next.window_observed_at = Some(at);
                     }
                 }
             }
             other => {
                 next.identity = other.as_ref().map(|reading| reading.identity.clone());
                 next.window = other.and_then(|reading| reading.window);
+                next.window_observed_at = next.window.map(|_| at);
                 next.rollover = None;
             }
         }
@@ -206,7 +227,38 @@ impl Tracker {
         }
         self.saved = next;
         self.checked_identity = identity_seen;
-        Ok(())
+        Ok(self.activation_window(sample_window, at))
+    }
+
+    pub(crate) fn still_current(&self, window: &ActivationWindow, now: i64) -> bool {
+        self.checked_identity
+            && self.saved.window_observed_at.is_some_and(|at| (0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at)))
+            && self.saved.identity.as_ref().is_some_and(|identity| {
+                identity.account == window.account && identity.pool == window.pool
+            })
+            && self.saved.rollover.as_ref().is_some_and(|rollover| rollover.new_ends_at == window.ends_at)
+    }
+
+    pub(crate) fn current_activation(&self, now: i64) -> Option<ActivationWindow> {
+        let at = self.saved.window_observed_at?;
+        let window = self.activation_window(self.saved.window, at)?;
+        self.still_current(&window, now).then_some(window)
+    }
+
+    fn activation_window(&self, sample: Option<Window>, at: i64) -> Option<ActivationWindow> {
+        let sample = sample?;
+        let rollover = self.saved.rollover.as_ref()?;
+        let identity = self.saved.identity.as_ref()?;
+        let prior_observed_at = rollover.prior_observed_at?;
+        // A locally elapsed timer and a prematurely reported rollover never submit a prompt.
+        (at >= rollover.prior_ended_at
+            && sample.ends_at.abs_diff(rollover.new_ends_at) <= WINDOW_JITTER_SECS as u64)
+            .then(|| ActivationWindow {
+                account: identity.account.clone(),
+                pool: identity.pool.clone(),
+                ends_at: rollover.new_ends_at,
+                prior_observed_at,
+            })
     }
 }
 
@@ -416,4 +468,25 @@ mod tests {
         );
         fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
+    #[test]
+    fn activation_requires_a_current_new_window_and_never_uses_an_early_sample() {
+        let mut tracker = Tracker::default();
+        let config = config();
+        let provider = Provider::Codex;
+        let record = |tracker: &mut Tracker, sample_at, end| {
+            tracker.record(&config, provider, Reading::codex(&codex(Some("acct"), Some(end), sample_at)),
+                sample_at, sample_at).unwrap()
+        };
+        assert!(record(&mut tracker, END - 60, END).is_none());
+        assert!(record(&mut tracker, END - 3, END + WEEK_SECONDS).is_none());
+        let delivered = record(&mut tracker, END + 1, END + WEEK_SECONDS).unwrap();
+        assert_eq!(delivered.prior_observed_at, END - 60);
+        assert!(tracker.still_current(&delivered, END + 1));
+        assert!(!tracker.still_current(&delivered, END + MAX_SAMPLE_AGE + 2));
+        assert!(tracker.record(&config, provider,
+            Reading::codex(&codex(Some("different"), Some(END + WEEK_SECONDS), END + 3)),
+            END + 3, END + 3).unwrap().is_none());
+        assert!(!tracker.still_current(&delivered, END + 4));
+    }
+
 }

@@ -100,7 +100,7 @@ pub fn parse_active_threads(text: &str) -> Result<Vec<ActiveThread>, BridgeError
     Ok(threads)
 }
 
-pub(super) fn parse_thread_listing(text: &str) -> Result<Value, BridgeError> {
+pub(crate) fn parse_thread_listing(text: &str) -> Result<Value, BridgeError> {
     match serde_json::from_str::<Value>(text) {
         Ok(Value::String(inner)) => serde_json::from_str::<Value>(&inner)
             .map_err(|_| BridgeError::Protocol("invalid thread listing JSON".into())),
@@ -109,7 +109,7 @@ pub(super) fn parse_thread_listing(text: &str) -> Result<Value, BridgeError> {
     }
 }
 
-pub(super) fn thread_groups(value: &Value) -> Result<Vec<&[Value]>, BridgeError> {
+pub(crate) fn thread_groups(value: &Value) -> Result<Vec<&[Value]>, BridgeError> {
     match value {
         Value::Array(items) => Ok(vec![items.as_slice()]),
         Value::Object(_) => {
@@ -372,7 +372,7 @@ impl BridgeDiscovery {
 }
 
 /// Discovers the bridge on a blocking thread.
-pub(super) async fn discover_bridge() -> BridgeDiscovery {
+pub(crate) async fn discover_bridge() -> BridgeDiscovery {
     tokio::task::spawn_blocking(BridgeDiscovery::discover).await.unwrap_or_default()
 }
 
@@ -499,7 +499,7 @@ impl BridgeTransport for UnsupportedTransport {
 }
 
 /// The default transport for the current platform.
-pub(super) fn default_transport() -> std::sync::Arc<dyn BridgeTransport> {
+pub(crate) fn default_transport() -> std::sync::Arc<dyn BridgeTransport> {
     #[cfg(windows)]
     {
         std::sync::Arc::new(NamedPipeTransport)
@@ -696,7 +696,7 @@ pub(super) async fn handshake(
     Ok(Handshake::Targets(threads))
 }
 
-pub(super) async fn request_thread_listing(
+pub(crate) async fn request_thread_listing(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
 ) -> Result<String, BridgeError> {

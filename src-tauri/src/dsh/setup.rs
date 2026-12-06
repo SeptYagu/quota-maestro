@@ -23,7 +23,7 @@ const MAX_MANIFEST: u64 = 1024 * 1024;
 const MAX_DISCOVERY: usize = 64 * 1024;
 pub(super) const ROOT_MISMATCH: &str = "DSH setup is paused because the app data directory does not match this process's LOCALAPPDATA; restart the app with the normal user environment";
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 6] = [
     (
         "package.json",
         include_str!("../../../integrations/dsh-bridge/package.json"),
@@ -31,6 +31,10 @@ const FILES: [(&str, &str); 5] = [
     (
         "index.js",
         include_str!("../../../integrations/dsh-bridge/index.js"),
+    ),
+    (
+        "weekly-activation.js",
+        include_str!("../../../integrations/dsh-bridge/weekly-activation.js"),
     ),
     (
         "file-security.js",

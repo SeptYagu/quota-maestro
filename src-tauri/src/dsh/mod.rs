@@ -346,6 +346,20 @@ impl Manager {
         Ok(raw)
     }
 
+    /// Activation operations are confined to the native, paired profile bridge.
+    pub(crate) async fn weekly_rpc(
+        &self, instance: &str, method: &str, payload: Value,
+        may_submit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, bool> {
+        let state = timeout(Duration::from_secs(5), self.inner.lock()).await.map_err(|_| false)?;
+        let connection = live_connection(&state).map_err(|_| false)?;
+        if connection.instance_id != instance || !matches!(connection.auth, Auth::Bridge { .. }) || !may_submit() {
+            return Err(false);
+        }
+        timeout(Duration::from_secs(17), connection.rpc(method, payload)).await
+            .map_err(|_| true)?.map_err(|_| true)
+    }
+
     /// Sends a normal public session collaboration request only. Acceptance is
     /// not proof that the model obeyed the request or that execution stopped.
     pub async fn pause(
@@ -588,6 +602,8 @@ impl Connection {
                 | "codex-subscription/usage/accounts"
                 | "session/list"
                 | "session/prompt"
+                | "quota-maestro/weekly/models"
+                | "quota-maestro/weekly/activate"
         ) {
             return Err("DSH RPC method is outside the integration allowlist".into());
         }

@@ -579,6 +579,52 @@ async fn request_usage_observed<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     })
 }
 
+/// Read the supported models of the same local login that supplies quota.
+pub(crate) async fn weekly_activation_catalog(account: Option<&str>) -> Result<Vec<Value>> {
+    use serde_json::json;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exe = super::finder::find_codex_executable(deadline - reader::CLEANUP_BUDGET).await?
+        .ok_or_else(|| anyhow!("Codex executable not found"))?;
+    let mut child = usage_command(&exe).arg("app-server").stderr(Stdio::null()).spawn()?;
+    let mut writer = child.stdin.take().ok_or_else(|| anyhow!("no App Server input"))?;
+    let mut reader = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("no App Server output"))?).lines();
+    timeout_at(deadline, async {
+        send_message(&mut writer, json!({
+            "id":1, "method":"initialize",
+            "params":{"clientInfo":{"name":"codex-usage-overlay","version":env!("CARGO_PKG_VERSION")}}
+        })).await?;
+        read_response(&mut reader, 1, "initialize").await?;
+        send_message(&mut writer, json!({"method":"initialized","params":{}})).await?;
+        if let Some(account) = account {
+            send_message(&mut writer, json!({
+                "id":2, "method":"account/rateLimits/read",
+                "params":{"excludeResetCreditDetails":true,"supportsLunaReserveFallback":false}
+            })).await?;
+            let quota = read_response(&mut reader, 2, "account/rateLimits/read").await?;
+            if parse_usage_result(&quota)?.account_id.as_deref() != Some(account) {
+                return Err(anyhow!("the Codex login changed"));
+            }
+        }
+        let mut data = Vec::new();
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        for id in 3..=12 {
+            send_message(&mut writer, json!({
+                "id":id, "method":"model/list",
+                "params":{"includeHidden":false,"limit":100,"cursor":cursor}
+            })).await?;
+            let response = read_response(&mut reader, id, "model/list").await?;
+            data.extend(response["data"].as_array().ok_or_else(|| anyhow!("no model data"))?.iter().cloned());
+            match response["nextCursor"].as_str() {
+                Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
+                None => return Ok(data),
+                _ => break,
+            }
+        }
+        Err(anyhow!("the Codex model catalog did not terminate"))
+    }).await?
+}
+
 fn parse_quota(value: Option<&Value>) -> QuotaSnapshot {
     let Some(value) = value else {
         return QuotaSnapshot::default();

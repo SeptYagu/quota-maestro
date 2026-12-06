@@ -22,6 +22,7 @@ mod tray;
 mod update_channel;
 mod portable_update;
 mod webview_recovery;
+mod weekly_activation;
 mod weekly_window;
 mod workspace;
 
@@ -168,6 +169,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            weekly_activation::weekly_activation_status,
+            weekly_activation::weekly_activation_models,
+            weekly_activation::configure_weekly_activation,
+            weekly_activation::retry_antigravity_weekly_activation,
             commands::fetch_usage,
             commands::get_settings,
             pause_message::get_pause_templates,

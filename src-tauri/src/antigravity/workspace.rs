@@ -56,7 +56,7 @@ pub(crate) async fn inspect_antigravity_workspace(
         .map_err(str::to_owned)
 }
 
-async fn inspect_workspace(cli: &Path, path: &Path) -> Result<WorkspaceReport, &'static str> {
+pub(crate) async fn inspect_workspace(cli: &Path, path: &Path) -> Result<WorkspaceReport, &'static str> {
     let workspace = workspace_key(path).ok_or("workspaceUnavailable")?;
     let display = path.to_str().ok_or("workspaceUnavailable")?;
     let mut child = live::local_cli_command(cli).map_err(|_| UNAVAILABLE)?

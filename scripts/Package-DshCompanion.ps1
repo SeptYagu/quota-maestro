@@ -20,7 +20,7 @@ if ($packages.Count -ne 1 -or $packages[0].filename -cne $expectedName) {
     throw 'Unexpected DSH companion tarball name.'
 }
 $tarball = Join-Path $outputPath $expectedName
-$expectedEntries = @('package/README.md', 'package/cordis.patch.yml', 'package/file-security.js', 'package/index.js', 'package/package.json')
+$expectedEntries = @('package/README.md', 'package/cordis.patch.yml', 'package/file-security.js', 'package/index.js', 'package/package.json', 'package/weekly-activation.js')
 $entries = @(& tar -tzf $tarball)
 if ($LASTEXITCODE -ne 0) { throw 'DSH companion archive cannot be inspected.' }
 if (@(Compare-Object ($expectedEntries | Sort-Object) ($entries | Sort-Object) -CaseSensitive).Count -ne 0) {

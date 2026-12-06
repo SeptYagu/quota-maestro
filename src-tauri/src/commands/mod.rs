@@ -53,6 +53,7 @@ pub struct AppServices {
     pub snapshot_gate: Mutex<()>,
     /// Local quota usage history shared by every provider runtime.
     pub history: crate::history::Store,
+    pub(crate) weekly_activation: crate::weekly_activation::Service,
 }
 
 /// One independent quota/protection pipeline owned by `monitor::Registry`.
@@ -114,7 +115,7 @@ impl ProviderRuntime {
         let scoped_config = config_manager.for_source(&settings);
         let monitor_enabled = settings.preference(provider).monitor_enabled;
         let weekly_window = if generation == 0 && monitor_enabled
-            && (provider == Provider::Codex
+            && (matches!(provider, Provider::Codex | Provider::Dsh)
                 || (provider == Provider::Antigravity && settings.antigravity_live_polling))
         {
             crate::weekly_window::Tracker::load(&scoped_config, provider)
@@ -159,12 +160,14 @@ impl ProviderRuntime {
     }
 
     pub(crate) fn record_weekly_read(
-        &self, reading: Option<crate::weekly_window::Reading>, at: i64,
+        &self, app: &tauri::AppHandle, reading: Option<crate::weekly_window::Reading>, at: i64,
     ) {
-        if let Err(error) = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
-            .record(&self.config_manager, self.provider, reading, at, crate::codex::reader::unix_now())
-        {
-            eprintln!("Could not store weekly window evidence: {error}");
+        let observed = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
+            .record(&self.config_manager, self.provider, reading, at, crate::codex::reader::unix_now());
+        match observed {
+            Ok(Some(window)) => crate::weekly_activation::queue(app, self, window),
+            Ok(None) => {}
+            Err(error) => eprintln!("Could not store weekly window evidence: {error}"),
         }
     }
 
@@ -196,6 +199,7 @@ impl AppState {
             eprintln!("Could not apply usage history retention at startup: {error}");
         }
         let services = Arc::new(AppServices {
+            weekly_activation: crate::weekly_activation::Service::new(config_manager.runtime_dir()),
             tray_gate: StdMutex::new(()),
             dsh: Default::default(),
             dsh_auto: Default::default(),

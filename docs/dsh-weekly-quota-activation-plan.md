@@ -1,6 +1,6 @@
 # DeepSeek Harness 周额度激活接入方案
 
-**状态**　待实现
+**状态**　已接入应用及 DSH 伴随桥 0.1.4。真实 DSH Host 与订阅换周仍待验收。
 
 **范围**　额度指挥家的 DSH Codex 订阅来源
 
@@ -26,4 +26,4 @@
 
 ## Antigravity 状态
 
-**Antigravity 周额度刷新后的自动投递尚未实现。** 目前已有周窗口观测和工作区会话检查。后续仍需验证有效配额池、向目标原会话投递，以及实际模型和思考档位。 [Antigravity 原需求与已有验证](weekly-reset-target-session-message-requirements.md#antigravity-工作区会话检查)
+Antigravity 已接入原 CLI 会话投递。启用及自动提交均要求可核验的活动账号。当前本机 CLI 的额度回执缺少该字段。 [Antigravity 原需求与已有验证](weekly-reset-target-session-message-requirements.md#antigravity-工作区会话检查)

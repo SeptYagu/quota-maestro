@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-usage-overlay-bridge",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Restricted loopback companion for QuotaMaestro and DSH",
   "type": "module",
   "main": "./index.js",
@@ -9,7 +9,7 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "file-security.js", "cordis.patch.yml", "README.md"],
+  "files": ["index.js", "weekly-activation.js", "file-security.js", "cordis.patch.yml", "README.md"],
   "engines": { "node": ">=20.11" },
   "scripts": { "test": "node --test test/*.test.js" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },

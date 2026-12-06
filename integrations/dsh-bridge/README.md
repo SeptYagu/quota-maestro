@@ -4,6 +4,10 @@
 
 > **权限和边界**：桥拥有一个 DSH owner Peer，但只公开下列四个固定 RPC。持有配对 token 的当前用户进程可以查询账户/会话，并向合法会话提交固定的暂停文本。暂停是 `steer` 消息，**不保证立即停止、不等于取消当前运行**。本包不开放 `session/cancel`、任意 prompt、账户切换、退出登录、工具调用或通用 RPC 代理。请只把 token 交给可信的本机 overlay；同一 Windows 用户本身不属于隔离对手。
 
+## Weekly activation
+
+The paired application can query `quota-maestro/weekly/models` and call `quota-maestro/weekly/activate`. Both operations check the active Codex subscription account. The bridge queues only `hi` in a dedicated conversation for that profile and account, and applies the model and effort inside that session. The application owns rollover detection and durable submission deduplication.
+
 ## 安装前检查
 
 - DSH 已启用 `dsh-codex-subscription` 3.2.3 或兼容版本；需要公开服务 `connection.createPeer()`、`connection.createSharedFetchHandler('/api')`。

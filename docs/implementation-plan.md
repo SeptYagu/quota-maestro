@@ -79,7 +79,7 @@ Codex 优先实现专用对话。额度指挥家在检测到每次周额度刷�
 
 DeepSeek Harness 的 Codex 订阅来源规划复用现有桥接，补上独立的换周事件读取与专用会话投递。 [DSH 周额度激活接入方案](dsh-weekly-quota-activation-plan.md)
 
-Antigravity 周额度刷新后的自动投递尚未实现。现有周窗口观测和工作区会话检查可用于后续验证账号、有效配额池、原会话投递与实际模型档位。 [原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)
+Antigravity 已接入原 CLI 会话投递。Windows 上已用 agy 1.5.25 验证同一 CLI 会话与低档模型回执。该版本的本机额度回执缺少活动账号字段，无法开启自动投递。真实换周、账号及有效配额池仍需验收。 [原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)
 
 ## M5　Claude 缓存观测与保温
 

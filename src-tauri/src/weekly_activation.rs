@@ -1,0 +1,714 @@
+//! Opt-in delivery after a verified rollover. The claim survives a crash between
+//! submitting a prompt and receiving its reply.
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Manager};
+use uuid::Uuid;
+
+use crate::{
+    codex::reader::unix_now,
+    commands::{AppState, ProviderRuntime},
+    config::Provider,
+    weekly_window::ActivationWindow,
+};
+
+mod antigravity;
+mod codex;
+mod dsh;
+
+const KEEP_SECONDS: i64 = 8 * 24 * 60 * 60;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Preferences {
+    enabled: bool,
+    model: String,
+    target: Option<Target>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Target {
+    workspace: PathBuf,
+    session: String,
+    message: String,
+    effort: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct Rule {
+    preferences: Preferences,
+    enabled_at: i64,
+    target_account: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct Binding {
+    scope: String,
+    host: String,
+    session: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ResultState {
+    Submitted,
+    Sent,
+    Unknown,
+    Unavailable,
+    TargetUnavailable,
+    ModelUnavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Attempt {
+    request_id: Uuid,
+    ends_at: i64,
+    #[serde(default)]
+    recorded_at: i64,
+    status: ResultState,
+    model: String,
+    effort: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Saved {
+    rules: BTreeMap<String, Rule>,
+    bindings: BTreeMap<String, Binding>,
+    attempts: BTreeMap<String, Attempt>,
+    last: BTreeMap<String, Attempt>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct View {
+    preferences: Preferences,
+    session: Option<String>,
+    last: Option<Attempt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Model {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub cost_rank: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selection {
+    model: String,
+    effort: String,
+}
+
+fn choose_model(
+    models: &[Model],
+    preference: &str,
+    effort: Option<&str>,
+) -> Result<Selection, ResultState> {
+    let model = if preference.is_empty() {
+        models
+            .iter()
+            .min_by_key(|model| model.cost_rank.unwrap_or(u32::MAX))
+    } else {
+        models.iter().find(|model| model.id == preference)
+    }
+    .ok_or(ResultState::ModelUnavailable)?;
+    let selected_effort = match effort.filter(|value| !value.is_empty()) {
+        Some(value) => model.efforts.iter().find(|item| item.as_str() == value),
+        None => model.efforts.first(),
+    }
+    .ok_or(ResultState::ModelUnavailable)?;
+    Ok(Selection {
+        model: model.id.clone(),
+        effort: selected_effort.clone(),
+    })
+}
+
+pub(crate) fn effort_rank(effort: &str) -> Option<u8> {
+    Some(match effort {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        "ultra" => 7,
+        _ => return None,
+    })
+}
+
+fn normalized_efforts(mut efforts: Vec<String>) -> Vec<String> {
+    efforts.retain(|effort| effort_rank(effort).is_some());
+    efforts.sort_by_key(|effort| effort_rank(effort));
+    efforts.dedup();
+    efforts
+}
+
+fn valid_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+}
+
+fn scope_key(provider: Provider, window: &ActivationWindow) -> String {
+    let account_pool =
+        Sha256::digest([window.account.as_bytes(), &[0], window.pool.as_bytes()].concat());
+    format!("{}:{account_pool:x}", provider.key())
+}
+
+fn account_key(account: &str) -> String {
+    format!("{:x}", Sha256::digest(account.as_bytes()))
+}
+
+pub(crate) struct Service {
+    path: PathBuf,
+    saved: Mutex<Option<Saved>>,
+    gates: [tokio::sync::Mutex<()>; 4],
+}
+
+impl Service {
+    pub(crate) fn new(dir: &Path) -> Self {
+        let path = dir.join("weekly-activation.json");
+        let saved = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Saved::default()),
+            Err(_) => None,
+        };
+        Self {
+            path,
+            saved: Mutex::new(saved),
+            gates: Default::default(),
+        }
+    }
+
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Saved) -> Result<Option<T>, &'static str>,
+    ) -> Result<Option<T>, String> {
+        let mut guard = self.saved.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.as_ref().ok_or("storageUnavailable")?.clone();
+        let Some(value) = change(&mut next)? else {
+            return Ok(None);
+        };
+        agent_bridge::write_json_atomic(&self.path, &next).map_err(|_| "storageUnavailable")?;
+        *guard = Some(next);
+        Ok(Some(value))
+    }
+
+    fn inspect<T>(&self, read: impl FnOnce(&Saved) -> T) -> Result<T, String> {
+        self.saved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(read)
+            .ok_or_else(|| "storageUnavailable".into())
+    }
+
+    fn view(&self, provider: Provider) -> Result<View, String> {
+        let key = provider.key();
+        self.inspect(|saved| View {
+            preferences: saved
+                .rules
+                .get(key)
+                .map(|rule| rule.preferences.clone())
+                .unwrap_or_default(),
+            session: saved
+                .bindings
+                .get(key)
+                .map(|binding| binding.session.clone()),
+            last: saved.last.get(key).cloned().map(|mut attempt| {
+                if attempt.status == ResultState::Submitted {
+                    attempt.status = ResultState::Unknown;
+                }
+                attempt
+            }),
+        })
+    }
+
+    fn rule(&self, provider: Provider) -> Option<Rule> {
+        self.inspect(|saved| saved.rules.get(provider.key()).cloned())
+            .ok()
+            .flatten()
+    }
+
+    fn set_rule(
+        &self,
+        provider: Provider,
+        preferences: Preferences,
+        target_account: Option<String>,
+    ) -> Result<View, String> {
+        let key = provider.key();
+        self.update(|saved| {
+            let previous = saved.rules.get(key);
+            if previous.is_some_and(|rule| {
+                rule.preferences == preferences && rule.target_account == target_account
+            }) {
+                return Ok(None);
+            }
+            if preferences.enabled {
+                let other = match provider {
+                    Provider::Codex => Some(Provider::Dsh),
+                    Provider::Dsh => Some(Provider::Codex),
+                    _ => None,
+                };
+                if let Some(previous) = other.and_then(|other| saved.rules.get_mut(other.key())) {
+                    previous.preferences.enabled = false;
+                }
+            }
+            saved.rules.insert(
+                key.into(),
+                Rule {
+                    preferences,
+                    enabled_at: unix_now().saturating_add(1),
+                    target_account,
+                },
+            );
+            Ok(Some(()))
+        })?;
+        self.view(provider)
+    }
+
+    fn claim(
+        &self,
+        provider: Provider,
+        scope: &str,
+        window: &ActivationWindow,
+        rule: &Rule,
+        selection: &Selection,
+        repeat: Option<Uuid>,
+    ) -> Result<Option<Uuid>, String> {
+        self.update(|saved| {
+            let key = provider.key();
+            if saved.rules.get(key) != Some(rule)
+                || !can_claim(saved.attempts.get(scope), window.ends_at, repeat)
+            {
+                return Ok(None);
+            }
+            let request_id = Uuid::new_v4();
+            let attempt = Attempt {
+                request_id,
+                ends_at: window.ends_at,
+                recorded_at: unix_now(),
+                status: ResultState::Submitted,
+                model: selection.model.clone(),
+                effort: selection.effort.clone(),
+            };
+            saved
+                .attempts
+                .retain(|_, attempt| attempt.ends_at >= unix_now().saturating_sub(KEEP_SECONDS));
+            saved.attempts.insert(scope.into(), attempt.clone());
+            saved.last.insert(key.into(), attempt);
+            Ok(Some(request_id))
+        })
+    }
+
+    fn finish(
+        &self,
+        provider: Provider,
+        scope: &str,
+        request_id: Uuid,
+        delivery: Delivery,
+    ) -> Result<(), String> {
+        self.update(|saved| {
+            let key = provider.key();
+            let Some(attempt) = saved
+                .attempts
+                .get_mut(scope)
+                .filter(|entry| entry.request_id == request_id)
+            else {
+                return Ok(None);
+            };
+            let retryable = delivery.status == ResultState::Unavailable;
+            attempt.status = delivery.status;
+            attempt.recorded_at = unix_now();
+            saved.last.insert(key.into(), attempt.clone());
+            if retryable {
+                // Only outcomes known to precede prompt submission permit another try.
+                saved.attempts.remove(scope);
+            }
+            if let Some((host, session)) = delivery.binding {
+                saved.bindings.insert(
+                    key.into(),
+                    Binding {
+                        scope: scope.into(),
+                        host,
+                        session,
+                    },
+                );
+            }
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    fn report(
+        &self,
+        provider: Provider,
+        window: &ActivationWindow,
+        rule: &Rule,
+        status: ResultState,
+    ) {
+        let result = self.update(|saved| {
+            let key = provider.key();
+            if saved.rules.get(key) != Some(rule)
+                || saved.last.get(key).is_some_and(|attempt| {
+                    attempt.status == status && attempt.ends_at == window.ends_at
+                })
+            {
+                return Ok(None);
+            }
+            saved.last.insert(
+                key.into(),
+                Attempt {
+                    request_id: Uuid::nil(),
+                    ends_at: window.ends_at,
+                    recorded_at: unix_now(),
+                    status,
+                    model: rule.preferences.model.clone(),
+                    effort: String::new(),
+                },
+            );
+            Ok(Some(()))
+        });
+        if result.is_err() {
+            eprintln!("Could not save weekly activation status");
+        }
+    }
+}
+
+struct Delivery {
+    status: ResultState,
+    binding: Option<(String, String)>,
+}
+
+impl Delivery {
+    fn new(status: ResultState) -> Self {
+        Self {
+            status,
+            binding: None,
+        }
+    }
+}
+
+fn supported(provider: Provider) -> Result<(), String> {
+    match provider {
+        Provider::Codex | Provider::Antigravity | Provider::Dsh => Ok(()),
+        Provider::Claude => Err("sourceUnsupported".into()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn weekly_activation_status(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Provider,
+) -> Result<View, String> {
+    supported(provider)?;
+    state.services.weekly_activation.view(provider)
+}
+
+#[tauri::command]
+pub(crate) async fn weekly_activation_models(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Provider,
+) -> Result<Vec<Model>, String> {
+    let state = state.inner().clone();
+    supported(provider)?;
+    let monitor = state.monitors.get(provider);
+    let models = match provider {
+        Provider::Codex => codex::models(None).await,
+        Provider::Dsh => dsh::models(&monitor, None).await,
+        Provider::Antigravity => antigravity::models(&monitor).await,
+        Provider::Claude => unreachable!(),
+    };
+    models.map_err(|_| "catalogUnavailable".into())
+}
+
+#[tauri::command]
+pub(crate) async fn configure_weekly_activation(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Provider,
+    preferences: Preferences,
+) -> Result<View, String> {
+    let state = state.inner().clone();
+    supported(provider)?;
+    if !preferences.model.is_empty() && !valid_text(&preferences.model, 256) {
+        return Err("modelUnavailable".into());
+    }
+    let target_account = match (provider, preferences.enabled, preferences.target.as_ref()) {
+        (Provider::Antigravity, true, Some(target)) => {
+            if crate::workspace::workspace_key(&target.workspace).is_none()
+                || !valid_text(&target.session, 256)
+                || target.message.trim().is_empty()
+                || target.message.encode_utf16().count() > 2000
+                || target.message.contains('\0')
+                || (!target.effort.is_empty() && effort_rank(&target.effort).is_none())
+            {
+                return Err("invalidTarget".into());
+            }
+            Some(account_key(
+                &antigravity::verify_target(&state.monitors.get(provider), target).await?,
+            ))
+        }
+        (Provider::Antigravity, true, None) | (Provider::Codex | Provider::Dsh, _, Some(_)) => {
+            return Err("invalidTarget".into());
+        }
+        _ => None,
+    };
+    state
+        .services
+        .weekly_activation
+        .set_rule(provider, preferences, target_account)
+}
+
+#[tauri::command]
+pub(crate) async fn retry_antigravity_weekly_activation(
+    state: tauri::State<'_, Arc<AppState>>,
+    request_id: Uuid,
+) -> Result<View, String> {
+    let state = state.inner().clone();
+    let source = state.monitors.get(Provider::Antigravity);
+    let window = source
+        .weekly_window
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .current_activation(unix_now())
+        .ok_or("unavailable")?;
+    let generation = source.source_generation.load(Ordering::Acquire);
+    if !run(&source, generation, window, Some(request_id)).await {
+        return Err("unavailable".into());
+    }
+    state.services.weekly_activation.view(Provider::Antigravity)
+}
+
+fn can_claim(previous: Option<&Attempt>, ends_at: i64, repeat: Option<Uuid>) -> bool {
+    match repeat {
+        None => previous.is_none_or(|attempt| attempt.ends_at < ends_at),
+        Some(request) => previous.is_some_and(|attempt| {
+            attempt.ends_at == ends_at
+                && attempt.request_id == request
+                && matches!(
+                    attempt.status,
+                    ResultState::Unknown | ResultState::Submitted
+                )
+        }),
+    }
+}
+
+pub(crate) fn queue(app: &AppHandle, source: &ProviderRuntime, window: ActivationWindow) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let owner = state.inner().clone();
+    let current = owner.monitors.get(source.provider);
+    if !std::ptr::eq(source, current.as_ref()) {
+        return;
+    }
+    let generation = source.source_generation.load(Ordering::Acquire);
+    tauri::async_runtime::spawn(async move {
+        let _ = run(&current, generation, window, None).await;
+    });
+}
+
+async fn run(
+    source: &ProviderRuntime,
+    generation: u64,
+    window: ActivationWindow,
+    repeat: Option<Uuid>,
+) -> bool {
+    let provider = source.provider;
+    let service = &source.services.weekly_activation;
+    let Ok(_gate) = service.gates[usize::from(provider.index())].try_lock() else {
+        return false;
+    };
+    let Some(rule) = service
+        .rule(provider)
+        .filter(|rule| rule.preferences.enabled && rule.enabled_at <= window.prior_observed_at)
+    else {
+        return false;
+    };
+    let may_submit = || {
+        source.is_current()
+            && source.source_generation.load(Ordering::Acquire) == generation
+            && source.monitor_enabled.load(Ordering::Acquire)
+            && service.rule(provider).as_ref() == Some(&rule)
+            && unix_now() < window.ends_at
+            && source
+                .weekly_window
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .still_current(&window, unix_now())
+    };
+    if !may_submit() {
+        return false;
+    }
+    let scope = scope_key(provider, &window);
+    let Ok((binding, claimable)) = service.inspect(|saved| {
+        let binding = saved
+            .bindings
+            .get(provider.key())
+            .filter(|value| value.scope == scope)
+            .cloned();
+        let claimable = can_claim(saved.attempts.get(&scope), window.ends_at, repeat);
+        (binding, claimable)
+    }) else {
+        return false;
+    };
+    if !claimable {
+        return false;
+    }
+
+    let prepared = match provider {
+        Provider::Codex => codex::prepare(&window.account, &rule, binding.as_ref())
+            .await
+            .map(Prepared::Codex),
+        Provider::Dsh => dsh::prepare(source, &window.account, &rule, binding.as_ref())
+            .await
+            .map(Prepared::Dsh),
+        Provider::Antigravity => antigravity::prepare(source, &window, &rule)
+            .await
+            .map(Prepared::Antigravity),
+        Provider::Claude => return false,
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(status) => {
+            if repeat.is_none() && may_submit() {
+                service.report(provider, &window, &rule, status);
+            }
+            return false;
+        }
+    };
+    if !may_submit() {
+        return false;
+    }
+    let selection = match &prepared {
+        Prepared::Codex(value) => &value.selection,
+        Prepared::Dsh(value) => &value.selection,
+        Prepared::Antigravity(value) => &value.selection,
+    };
+    let Ok(Some(request_id)) = service.claim(provider, &scope, &window, &rule, selection, repeat)
+    else {
+        return false;
+    };
+    let mut delivery = match prepared {
+        Prepared::Codex(value) => value.deliver(&may_submit).await,
+        Prepared::Dsh(value) => value.deliver(source, request_id, &may_submit).await,
+        Prepared::Antigravity(value) => value.deliver(&may_submit).await,
+    };
+    if repeat.is_some() && delivery.status == ResultState::Unavailable {
+        // A failed manual retry cannot erase uncertainty about the first submission.
+        delivery.status = ResultState::Unknown;
+    }
+    if service
+        .finish(provider, &scope, request_id, delivery)
+        .is_err()
+    {
+        eprintln!("Could not save weekly activation receipt");
+        return false;
+    }
+    true
+}
+
+enum Prepared {
+    Codex(codex::Prepared),
+    Dsh(dsh::Prepared),
+    Antigravity(antigravity::Prepared),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("quota-maestro-activation-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn claim_survives_restart_and_only_explicit_non_delivery_can_retry() {
+        let dir = temp();
+        let selection = Selection {
+            model: "test-model".into(),
+            effort: "low".into(),
+        };
+        let enabled = Preferences {
+            enabled: true,
+            ..Preferences::default()
+        };
+        let service = Service::new(&dir);
+        service.set_rule(Provider::Codex, enabled, None).unwrap();
+        let rule = service.rule(Provider::Codex).unwrap();
+        let window = ActivationWindow {
+            account: "acct".into(),
+            pool: "codex".into(),
+            ends_at: unix_now() + 86400,
+            prior_observed_at: unix_now(),
+        };
+        let scope = scope_key(Provider::Codex, &window);
+        let claim = service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .unwrap();
+        drop(service);
+
+        let service = Service::new(&dir);
+        assert_eq!(
+            service.view(Provider::Codex).unwrap().last.unwrap().status,
+            ResultState::Unknown
+        );
+        assert!(service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .is_none());
+        service
+            .finish(
+                Provider::Codex,
+                &scope,
+                claim,
+                Delivery::new(ResultState::Unavailable),
+            )
+            .unwrap();
+        let retry = service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .unwrap();
+        service
+            .finish(
+                Provider::Codex,
+                &scope,
+                retry,
+                Delivery::new(ResultState::Unknown),
+            )
+            .unwrap();
+        assert!(service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn selecting_dsh_invalidates_an_outstanding_local_configuration() {
+        let service = Service::new(&temp());
+        let prefs = Preferences {
+            enabled: true,
+            ..Preferences::default()
+        };
+        service
+            .set_rule(Provider::Codex, prefs.clone(), None)
+            .unwrap();
+        service.set_rule(Provider::Dsh, prefs, None).unwrap();
+        assert!(service.rule(Provider::Dsh).unwrap().preferences.enabled);
+        assert!(!service.rule(Provider::Codex).unwrap().preferences.enabled);
+    }
+}

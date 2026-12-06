@@ -1,6 +1,6 @@
 # Codex 周额度激活实施方案
 
-**状态**　待实现
+**状态**　已接入换周投递及去重。真实桌面周额度刷新及投递仍待验收。
 
 **日期**　2026-12-05
 
@@ -33,4 +33,4 @@
 
 先用换周样本回放覆盖触发与去重，再在 Windows 桌面验证真实创建、空闲会话复用和模型档位。最后用一次真实周额度刷新核对自动发送记录与专用对话的消息。通过后再在发布说明中标为可用。
 
-本机 Codex 以本方案为实现依据。DeepSeek Harness 的 Codex 订阅来源沿用相同的用户流程。Antigravity 周额度刷新后的自动投递尚未实现。 [DSH 接入方案](dsh-weekly-quota-activation-plan.md) · [Antigravity 原需求](weekly-reset-target-session-message-requirements.md)
+本机 Codex 以本方案为实现依据。DeepSeek Harness 的 Codex 订阅来源沿用相同的用户流程。Antigravity 提供原 CLI 会话投递路径，并要求新鲜读数可核验账号。 [DSH 接入方案](dsh-weekly-quota-activation-plan.md) · [Antigravity 原需求](weekly-reset-target-session-message-requirements.md)

@@ -3,6 +3,7 @@ import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { assertSafeDirectory, prepareDirectory, publishDiscovery, removeOwnedDiscovery, restrictPath } from './file-security.js';
+import { createWeeklyActivation, weeklyPayload } from './weekly-activation.js';
 
 export const name = 'codex-usage-overlay-bridge';
 export const inject = ['connection'];
@@ -21,6 +22,8 @@ const routes = new Map([
   ['/api/codex-subscription/usage/accounts', { method: 'codex-subscription/usage/accounts', payload: subscriptionPayload }],
   ['/api/session/list', { method: 'session/list', payload: listPayload }],
   ['/api/session/prompt', { method: 'session/prompt', payload: pausePayload }],
+  ['/api/quota-maestro/weekly/models', { method: 'quota-maestro/weekly/models', payload: payload => weeklyPayload(payload, false) }],
+  ['/api/quota-maestro/weekly/activate', { method: 'quota-maestro/weekly/activate', payload: payload => weeklyPayload(payload, true) }],
 ]);
 
 function subscriptionPayload(payload) {
@@ -175,7 +178,7 @@ export function deriveProfileId(directory) {
 
 /** Public only for embedding/tests. Production plugin never accepts filesystem or security overrides. */
 export async function startBridge({ connection, discoveryDirectory, profileLabel, profileDirectory,
-  signal, requestTimeoutMs = 15_000, securePath = restrictPath } = {}) {
+  signal, requestTimeoutMs = 15_000, securePath = restrictPath, getSessionController } = {}) {
   discoveryDirectory ??= defaultDiscoveryDirectory();
   if (!connection || typeof connection.createPeer !== 'function' || typeof connection.createSharedFetchHandler !== 'function') {
     throw new Error('DSH connection service is unavailable');
@@ -214,6 +217,18 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
     if (!peer || typeof peer.dispose !== 'function') throw new Error('DSH owner Peer is unavailable');
     const shared = connection.createSharedFetchHandler('/api');
     if (!shared || typeof shared.fetch !== 'function') throw new Error('DSH shared Fetch handler is unavailable');
+    const callHost = async (method, payload, callSignal) => {
+      const rpcId = randomUUID();
+      const request = new Request('http://dsh.internal/api/' + method, { method: 'POST',
+        headers: { 'content-type': 'application/json' }, signal: callSignal,
+        body: JSON.stringify({ type: 'client-request', rpcId, method, payload }) });
+      const response = await boundedJson(await abortable(shared.fetch(request, peer), callSignal), callSignal);
+      if (response?.rpcId !== rpcId || response.type !== 'server-response' || response.result?.ok !== true) {
+        throw new Error('DSH Host rejected the operation');
+      }
+      return response.result.value;
+    };
+    const weekly = createWeeklyActivation({ root, profileId, getController: getSessionController, call: callHost, secure: securePath });
     server = createServer({ maxHeaderSize: 8 * 1024, requireHostHeader: true }, (request, response) => {
       void handle(request, response).catch(() => send(response, 500, errorEnvelope('bridge-error', 'internal', 'Bridge request failed')));
     });
@@ -267,6 +282,14 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
         const valid = validateRpc(request.url, envelope);
         if (!valid) throw failure(400, 'invalid-request', 'Invalid bridge RPC');
         externalRpcId = valid.externalRpcId;
+        if (valid.method.startsWith('quota-maestro/weekly/')) {
+          const value = valid.method.endsWith('/models')
+            ? await weekly.catalog(valid.payload.accountId, local.signal)
+            : await weekly.activate(valid.payload, local.signal);
+          if (value === undefined) throw failure(503, 'unavailable', 'Weekly activation support is unavailable');
+          send(response, 200, { type: 'server-response', rpcId: externalRpcId, result: { ok: true, value } });
+          return;
+        }
         const internalRpcId = randomUUID();
         const upstream = new Request(`http://dsh.internal${request.url}`, { method: 'POST',
           headers: { 'content-type': 'application/json' }, signal: local.signal,
@@ -309,7 +332,8 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     // Public, data-only launch context; never inspect credentials or Host internals.
     const profileDirectory = ctx.get?.('profileContext')?.dir;
-    ready = startBridge({ connection: ctx.connection, profileLabel: config.profileLabel, profileDirectory, signal: lifecycle.signal });
+    ready = startBridge({ connection: ctx.connection, profileLabel: config.profileLabel, profileDirectory,
+      signal: lifecycle.signal, getSessionController: () => ctx.get?.('sessionController') });
     ready.catch(() => {});
     return async () => {
       lifecycle.abort();
