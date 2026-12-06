@@ -2,11 +2,9 @@
 members = [".", "crates/agent-bridge", "crates/release-verifier", "crates/legacy-msi-owner", "crates/portable-update-archive"]
 
 [profile.dev]
-# The test profile inherits these settings. Avoid retaining per-target object caches.
+# The test profile inherits these settings. Avoid retaining per-target object caches,
+# and keep line tables for backtraces without paying for full CodeView/PDB symbols.
 incremental = false
-
-[profile.dev.package."*"]
-# Keep dependency backtrace locations and full debug symbols for workspace crates.
 debug = "line-tables-only"
 
 [package]
@@ -19,7 +17,7 @@ edition = "2021"
 
 [lib]
 name = "codex_usage_overlay_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

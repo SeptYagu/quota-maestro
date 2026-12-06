@@ -93,24 +93,19 @@ jobs:
         shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
 
+      - name: Build Regression Binaries
+        shell: pwsh
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-updater --bin claude-usage-bridge --bin codex-usage-overlay
+
       - name: Portable Update Retention Regression
         shell: pwsh
-        run: |
-          cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-updater
-          if ($LASTEXITCODE -ne 0) { throw 'Portable updater build failed.' }
-          ./scripts/Test-PortableUpdateRetention.ps1 -HelperPath 'src-tauri/target/debug/codex-usage-updater.exe'
+        run: ./scripts/Test-PortableUpdateRetention.ps1 -HelperPath 'src-tauri/target/debug/codex-usage-updater.exe'
 
       - name: Claude Renewal Process Tree Regression
         shell: pwsh
-        run: |
-          cargo build --manifest-path src-tauri/Cargo.toml --locked --bin claude-usage-bridge
-          if ($LASTEXITCODE -ne 0) { throw 'Claude bridge build failed.' }
-          ./scripts/Test-ClaudeRenewProcessTree.ps1 -BridgePath src-tauri/target/debug/claude-usage-bridge.exe
+        run: ./scripts/Test-ClaudeRenewProcessTree.ps1 -BridgePath src-tauri/target/debug/claude-usage-bridge.exe
 
       - name: Startup Single Instance Regression
         shell: pwsh
         timeout-minutes: 10
-        run: |
-          cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-overlay
-          if ($LASTEXITCODE -ne 0) { throw 'Overlay debug build failed.' }
-          ./scripts/Test-StartupSingleInstance.ps1 -AppPath src-tauri/target/debug/codex-usage-overlay.exe
+        run: ./scripts/Test-StartupSingleInstance.ps1 -AppPath src-tauri/target/debug/codex-usage-overlay.exe

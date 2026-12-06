@@ -24,7 +24,7 @@ foreach ($mode in @('--no-restart', '--no-restart-staged', '--no-restart-staged-
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination $staged
     $expectedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
     $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 10') -WindowStyle Hidden -PassThru
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 2') -WindowStyle Hidden -PassThru
     $arguments = @($sleeper.Id.ToString(), ('"' + $current + '"'), ('"' + $staged + '"'), ('"' + $helperTarget + '"'), $mode)
     if ($mode -ceq '--no-restart-staged-bound') { $arguments += $baseHash }
     $updater = Start-Process -FilePath $stagedHelper -ArgumentList $arguments -WindowStyle Hidden -PassThru
