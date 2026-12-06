@@ -93,6 +93,11 @@ jobs:
         shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
 
+      - name: Native Windows Settings and Overlay Recovery Regression
+        shell: pwsh
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib commands::settings::settings_patch_tests::native_window_settings_and_recovery -- --ignored --exact
+
       - name: Build Regression Binaries
         shell: pwsh
         run: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-updater --bin claude-usage-bridge --bin codex-usage-overlay

@@ -1,4 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(all(test, windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,8 @@ pub struct DockManager {
     config: ConfigManager,
     persisted: Arc<Mutex<DockPersistence>>,
     runtime: Arc<Mutex<Runtime>>,
+    #[cfg(all(test, windows))]
+    auto_hide_resize_error: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,7 +130,14 @@ impl DockManager {
                 anchor_center: None,
                 hover: None,
             })),
+            #[cfg(all(test, windows))]
+            auto_hide_resize_error: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn fail_next_auto_hide_resize(&self) {
+        self.auto_hide_resize_error.store(true, Ordering::Relaxed);
     }
 
     pub fn info(&self) -> DockStateInfo {
@@ -835,6 +846,10 @@ pub async fn auto_hide_changed(
     if let Some(window) = app.get_webview_window("main") {
         let settings = state.settings.lock().await.clone();
         if !state.dock.info().hidden {
+            #[cfg(all(test, windows))]
+            if state.dock.auto_hide_resize_error.swap(false, Ordering::Relaxed) {
+                return Err("Injected overlay resize error".into());
+            }
             set_full_size(&window, &settings)?;
             if let Err(error) = place_full_at_anchor(&window, &state.dock) {
                 if let Some(edge) = previous.edge.filter(|_| previous.docked) {

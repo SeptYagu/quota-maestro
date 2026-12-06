@@ -641,14 +641,16 @@ mod settings_patch_tests {
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "uses an isolated native Windows webview"]
-    async fn native_theme_applies_when_combined_mouse_passthrough_fails() {
+    async fn native_window_settings_and_recovery() {
         use crate::config::ThemePreference;
 
-        let dir = std::env::temp_dir().join(format!("quota-native-theme-{}", uuid::Uuid::new_v4()));
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("quota-native-window-{}", uuid::Uuid::new_v4()));
         let config = ConfigManager::with_runtime_dir(dir.clone());
         let mut settings = OverlaySettings {
             theme: ThemePreference::Light,
             mouse_passthrough: false,
+            auto_edge_hide: true,
             ..OverlaySettings::default()
         };
         for provider in Provider::ALL {
@@ -659,31 +661,72 @@ mod settings_patch_tests {
 
         let mut context = tauri::generate_context!();
         context.config_mut().app.windows.clear();
-        context.config_mut().identifier = "com.quotamaestro.partial-theme-test".into();
+        context.config_mut().identifier = "com.quotamaestro.native-window-test".into();
         let app = tauri::Builder::default().any_thread().build(context).unwrap();
         app.set_theme(Some(tauri::Theme::Light));
         let window = tauri::WebviewWindowBuilder::new(
-            &app, "theme-probe", tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+            &app,
+            "main",
+            tauri::WebviewUrl::External("about:blank".parse().unwrap()),
         )
         .visible(false)
+        .skip_taskbar(true)
         .data_directory(dir.join("webview"))
         .build()
         .unwrap();
         assert_eq!(window.theme().unwrap(), tauri::Theme::Light);
 
         let failed = apply_settings_patch(
-            app.handle(), &state, serde_json::json!({"theme":"dark","mousePassthrough":true}), false,
+            app.handle(),
+            &state,
+            serde_json::json!({"theme": "dark", "mousePassthrough": true}),
+            false,
         )
         .await;
-        assert!(matches!(failed, Err(error) if error.starts_with("Could not change mouse passthrough")));
+        let Err(error) = failed else {
+            panic!("Mouse passthrough requires a tray icon");
+        };
+        assert!(error.contains("System tray is unavailable"), "{error}");
         assert_eq!(window.theme().unwrap(), tauri::Theme::Dark);
         let saved = state.config_manager.load_settings();
         assert_eq!(saved.theme, ThemePreference::Dark);
         assert!(!saved.mouse_passthrough);
 
+        state.dock.fail_next_auto_hide_resize();
+        let failed = apply_settings_patch(
+            app.handle(),
+            &state,
+            serde_json::json!({"theme": "light", "autoEdgeHide": false}),
+            false,
+        )
+        .await;
+        let Err(error) = failed else {
+            panic!("Disabling auto hide should report the injected resize error");
+        };
+        assert_eq!(error, "Could not update docked overlay: Injected overlay resize error");
+        assert_eq!(window.theme().unwrap(), tauri::Theme::Light);
+        let saved = state.config_manager.load_settings();
+        assert_eq!(saved.theme, ThemePreference::Light);
+        assert!(saved.auto_edge_hide);
+
+        window.show().unwrap();
+        assert!(window.is_visible().unwrap());
+        crate::dock::toggle_overlay_window(app.handle(), &state).await;
+        assert!(!window.is_visible().unwrap());
+        assert!(state.config_manager.load_dock_state().unwrap().hidden);
+
+        crate::dock::show_overlay_window(app.handle(), &state).await.unwrap();
+        assert!(window.is_visible().unwrap());
+        assert!(!state.config_manager.load_dock_state().unwrap().hidden);
+        crate::dock::show_overlay_window(app.handle(), &state).await.unwrap();
+        assert!(window.is_visible().unwrap());
+        assert!(!state.config_manager.load_dock_state().unwrap().hidden);
+
         drop(window);
         drop(app);
-        let _ = std::fs::remove_dir_all(dir);
+        let resolved = dir.canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(temp.as_path()));
+        let _ = std::fs::remove_dir_all(resolved);
     }
 
     #[test]
