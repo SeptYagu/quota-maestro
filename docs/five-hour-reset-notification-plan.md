@@ -43,3 +43,5 @@ Codex Usage Overlay 应在确认已消耗的五小时额度恢复时提醒一次
 - 用实际 Windows 安装版确认 Codex、Claude 和 DSH 的首条消息没有弹窗或提示音，并验证能够确认恢复的路径确实提醒。Antigravity 按配额池验证真实输入，再增加对应的回归用例。发布前以 Windows CI 和安装版烟测记录为准。 [发布流程](../RELEASING.md)
 
 Windows CI 用隔离配置和合成 DSH 样本走应用的通知入口，检查首条消息保持静默、明确的空闲恢复只发出一次应用事件，以及从磁盘重新加载后保持去重。回放还检查周额度按独立开关记录。系统弹窗和声音仍以安装版实测为准。
+
+2026-12-06，在 Windows 10 21H2 用 GitHub Actions 编译的 x64 程序运行同一回放。Windows 通知历史在测试专用应用标识下登记了一条 DSH 重置通知。该记录验证了系统接收通知，安装版的横幅显示和实际提示音仍待验收。 [实测所用构建](https://github.com/SeptYagu/quota-maestro/actions/runs/47691963555)
