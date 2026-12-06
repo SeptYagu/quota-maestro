@@ -110,9 +110,22 @@ jobs:
           } | Select-Object -ExpandProperty executable
           if (@($testExecutable).Count -ne 1) { throw 'Expected exactly one native test executable.' }
           $output = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-z-order-probe')
-          Copy-Item -LiteralPath $testExecutable -Destination (Join-Path $output 'quota-windows-z-order-probe.exe')
+          $probe = Join-Path $output 'quota-windows-z-order-probe.exe'
+          Copy-Item -LiteralPath $testExecutable -Destination $probe
+          # The older Windows Common Controls DLL lacks TaskDialogIndirect.
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $manifestTool = Get-ChildItem -Path (Join-Path $sdk '*\x64\mt.exe') |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $manifestTool) { throw 'The Windows SDK manifest tool was not found.' }
+          & $manifestTool.FullName -nologo -manifest .github/windows-z-order-probe.manifest "-outputresource:$probe;#1"
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to embed the Common Controls manifest.' }
           $loader = Join-Path (Split-Path -Parent $testExecutable) '..\WebView2Loader.dll'
           if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destination $output }
+          $probeList = & $probe --list --ignored --exact overlay_topmost::tests::native_photos_discord_probe
+          if ($LASTEXITCODE -ne 0 -or $probeList -notcontains 'overlay_topmost::tests::native_photos_discord_probe: test') {
+            throw 'The downloaded probe would not enumerate its intended test.'
+          }
 
       - uses: actions/upload-artifact@v4
         if: matrix.arch == 'x64' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '<!-- windows-z-order-probe -->'))

@@ -147,7 +147,22 @@ mod tests {
         use crate::config::{ConfigManager, OverlaySettings, Provider};
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::{Duration, Instant};
-        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        use tauri::{PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+        use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+        fn window_rect(hwnd: HWND) -> Option<RECT> {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+            Some(rect)
+        }
+
+        fn order_index(window: HWND) -> usize {
+            std::iter::successors(Some(window), |window| unsafe {
+                GetWindow(*window, GW_HWNDPREV).ok()
+            })
+            .take(257)
+            .count() - 1
+        }
 
         let dir = std::env::temp_dir().join(format!("quota-z-order-{}", uuid::Uuid::new_v4()));
         let config = ConfigManager::with_runtime_dir(dir.clone());
@@ -171,12 +186,23 @@ mod tests {
         .inner_size(380., 90.)
         .center()
         .focused(false)
+        .visible(false)
         .decorations(false)
         .skip_taskbar(true)
         .always_on_top(true)
         .data_directory(dir.join("webview"))
         .build()
         .unwrap();
+        if let Some(rect) = window_rect(unsafe { GetForegroundWindow() }) {
+            let size = window.outer_size().unwrap();
+            window
+                .set_position(PhysicalPosition::new(
+                    rect.left + (rect.right - rect.left - size.width as i32) / 2,
+                    rect.top + (rect.bottom - rect.top - size.height as i32) / 2,
+                ))
+                .unwrap();
+        }
+        window.show().unwrap();
         println!("READY: switch between Photos and Discord during the next 90 seconds");
         let handle = app.handle().clone();
         tauri::async_runtime::spawn(async move {
@@ -196,19 +222,30 @@ mod tests {
                         unsafe { GetWindowThreadProcessId(current, Some(&mut process)) };
                     }
                     if process != previous_foreground.swap(process, Ordering::Relaxed) {
-                        let overlay_above = precedes(current, overlay, |window| unsafe {
-                            GetWindow(window, GW_HWNDPREV).ok()
+                        let overlay_rect = window_rect(overlay);
+                        let foreground_rect = window_rect(current);
+                        let overlap = overlay_rect.zip(foreground_rect).is_some_and(|(overlay, foreground)| {
+                            intersects(overlay, foreground)
                         });
-                        println!("foreground pid={process} overlay_above={overlay_above}");
+                        let (foreground_topmost, overlay_topmost, maximized) = unsafe {
+                            (
+                                GetWindowLongPtrW(current, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0,
+                                GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0,
+                                IsZoomed(current).as_bool(),
+                            )
+                        };
+                        println!(
+                            "foreground pid={process} maximized={maximized} topmost={foreground_topmost} z={} overlay_topmost={overlay_topmost} overlay_z={} overlap={overlap}",
+                            order_index(current),
+                            order_index(overlay),
+                        );
                     }
                     if let Some(covering) = covering_foreground(overlay) {
                         let started = Instant::now();
                         println!("COVERED: overlay={overlay:?} foreground={covering:?} pid={process}");
                         check(&app, &state);
                         let focus_preserved = unsafe { GetForegroundWindow() } == covering;
-                        let recovered = precedes(covering, overlay, |window| unsafe {
-                            GetWindow(window, GW_HWNDPREV).ok()
-                        });
+                        let recovered = order_index(overlay) < order_index(covering);
                         println!(
                             "RECOVERY: recovered={recovered} focus_preserved={focus_preserved} elapsed_ms={}",
                             started.elapsed().as_millis(),
