@@ -648,19 +648,24 @@ fn schedule_tray_menu_grace_check(app: &AppHandle) {
     });
 }
 
-/// The overflow flyout can report a rectangle that does not contain the click.
-fn tray_icon_anchor(
-    click: PhysicalPosition<i32>,
-    icon_position: PhysicalPosition<i32>,
-    icon_size: PhysicalSize<i32>,
-) -> (i32, i32, i32, i32) {
-    let right = icon_position.x.saturating_add(icon_size.width);
-    let bottom = icon_position.y.saturating_add(icon_size.height);
-    if (icon_position.x..right).contains(&click.x) && (icon_position.y..bottom).contains(&click.y) {
-        (icon_position.x, icon_position.y, icon_size.width, icon_size.height)
-    } else {
-        (click.x, click.y, 0, 0)
+/// The event's cursor sample can already be on another screen when the callback runs.
+fn resolve_tray_menu_anchor<M>(
+    anchor: &TrayMenuAnchor,
+    monitor_at: impl Fn(f64, f64) -> Option<M>,
+) -> (Option<M>, (i32, i32, i32, i32)) {
+    if let (Position::Physical(position), Size::Physical(size)) = (anchor.icon.position, anchor.icon.size) {
+        let size = size.cast::<i32>();
+        if size.width > 0 && size.height > 0 {
+            let x = f64::from(position.x) + f64::from(size.width) / 2.0;
+            let y = f64::from(position.y) + f64::from(size.height) / 2.0;
+            if let Some(monitor) = monitor_at(x, y) {
+                return (Some(monitor), (position.x, position.y, size.width, size.height));
+            }
+        }
     }
+
+    let click = anchor.click.cast::<i32>();
+    (monitor_at(anchor.click.x, anchor.click.y), (click.x, click.y, 0, 0))
 }
 
 /// The physical rectangle the tray popup is placed at, plus the logical height it
@@ -766,19 +771,12 @@ pub fn layout_tray_menu(
     // Every resize belongs to the original click, even after the shell closes
     // the overflow flyout and the icon rectangle is no longer available.
     let anchor = layout_anchor.as_ref().ok_or("Tray click anchor unavailable")?;
-    let monitor = app
-        .monitor_from_point(anchor.click.x, anchor.click.y)
-        .ok()
-        .flatten()
+    let (monitor, icon) = resolve_tray_menu_anchor(anchor, |x, y| app.monitor_from_point(x, y).ok().flatten());
+    let monitor = monitor
         .or_else(|| app.primary_monitor().ok().flatten())
         .ok_or("Tray monitor unavailable")?;
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
-    let icon = tray_icon_anchor(
-        anchor.click.cast(),
-        anchor.icon.position.to_physical(scale),
-        anchor.icon.size.to_physical(scale),
-    );
     let placement = plan_tray_menu_placement(
         icon,
         (work.position.x, work.position.y, work.size.width as i32, work.size.height as i32),
@@ -786,6 +784,11 @@ pub fn layout_tray_menu(
         height_logical,
         width_logical,
     );
+    // Move inside the target monitor before sizing for its DPI. Moving directly
+    // to the final edge position can leave the old, wider popup on the source monitor.
+    if window.scale_factor().is_ok_and(|current| current != scale) {
+        let _ = window.set_position(Position::Physical(work.position));
+    }
     let _ = window.set_size(Size::Physical(PhysicalSize::new(placement.width, placement.height)));
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(placement.x, placement.y)));
     if mode == TrayMenuLayoutMode::Open {
@@ -1575,8 +1578,12 @@ mod tests {
     #[test]
     fn a_popup_without_a_tray_icon_rect_still_lands_inside_the_work_area() {
         let work = (0, 0, 1920, 1040);
-        let click = PhysicalPosition::new(1870, 1060);
-        let anchor = tray_icon_anchor(click, PhysicalPosition::new(0, 0), PhysicalSize::new(0, 0));
+        let event = tray_menu_event((1870.0, 1060.0), (0, 0, 0, 0));
+        let (monitor, anchor) = resolve_tray_menu_anchor(&event, |x, y| {
+            assert_eq!((x, y), (1870.0, 1060.0));
+            Some(work)
+        });
+        assert_eq!(monitor, Some(work));
         assert_eq!(anchor, (1870, 1060, 0, 0));
         let placement = plan_tray_menu_placement(anchor, work, 1.0, 300.0, 380.0);
         assert_eq!(placement.width, 380, "the requested width must survive the fallback");
@@ -1760,13 +1767,6 @@ mod tests {
     }
 
     #[test]
-    fn tray_anchor_keeps_the_icon_when_it_contains_the_click() {
-        let click = PhysicalPosition::new(2198, 1412);
-        let icon = PhysicalPosition::new(2188, 1398);
-        assert_eq!(tray_icon_anchor(click, icon, PhysicalSize::new(30, 32)), (2188, 1398, 30, 32));
-    }
-
-    #[test]
     fn a_closed_menu_never_reopens_itself_when_its_content_changes_size() {
         // A tray click starts generation 3: its first layout shows the popup.
         assert_eq!(plan_tray_menu_layout_mode(3, 2, false), TrayMenuLayoutMode::Open);
@@ -1794,25 +1794,47 @@ mod tests {
         assert!(should_hide_on_tray_menu_blur(&mut focus, outside));
     }
 
-    #[test]
-    fn overflow_click_keeps_the_menu_on_the_clicked_monitor() {
-        let click = PhysicalPosition::new(2460, 1320);
-        let chevron = PhysicalPosition::new(2298, 1390);
-        let icon_size = PhysicalSize::new(30, 50);
-        let anchor = tray_icon_anchor(click, chevron, icon_size);
-        let placement = plan_tray_menu_placement(anchor, (0, 0, 2560, 1390), 1.25, 500.0, 380.0);
+    fn tray_menu_event(click: (f64, f64), rect: (i32, i32, u32, u32)) -> TrayMenuAnchor {
+        TrayMenuAnchor {
+            click: PhysicalPosition::new(click.0, click.1),
+            icon: tauri::Rect {
+                position: Position::Physical(PhysicalPosition::new(rect.0, rect.1)),
+                size: Size::Physical(PhysicalSize::new(rect.2, rect.3)),
+            },
+        }
+    }
 
-        assert_eq!(anchor, (2460, 1320, 0, 0));
-        assert_eq!((placement.x, placement.y), (1985, 685));
+    #[test]
+    fn tray_menu_uses_the_icon_monitor_after_the_cursor_crosses_the_seam() {
+        let main = (0, 0, 2560, 1390);
+        let right = (2560, -128, 3200, 1740);
+        let event = tray_menu_event((2650.0, 1390.0), (2298, 1390, 30, 50));
+        let (monitor, anchor) = resolve_tray_menu_anchor(&event, |x, _| {
+            if (0.0..2560.0).contains(&x) {
+                Some(main)
+            } else if (2560.0..5760.0).contains(&x) {
+                Some(right)
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(monitor, Some(main));
+        assert_eq!(anchor, (2298, 1390, 30, 50));
+        let placement = plan_tray_menu_placement(anchor, monitor.unwrap(), 1.25, 500.0, 380.0);
+        assert_eq!((placement.x, placement.y), (1853, 755));
         assert!(placement.x + placement.width as i32 <= 2560);
         assert!(placement.y + placement.height as i32 <= 1390);
     }
 
     #[test]
-    fn stale_rect_does_not_override_a_click_on_a_negative_coordinate_monitor() {
-        let click = PhysicalPosition::new(-120, 950);
-        let stale = PhysicalPosition::new(2320, 1400);
+    fn an_offscreen_icon_rect_falls_back_to_the_cursor_on_a_negative_coordinate_monitor() {
+        let event = tray_menu_event((-120.0, 950.0), (7000, 1400, 32, 32));
+        let (monitor, anchor) = resolve_tray_menu_anchor(&event, |x, _| {
+            (-1920.0..0.0).contains(&x).then_some("left")
+        });
 
-        assert_eq!(tray_icon_anchor(click, stale, PhysicalSize::new(32, 32)), (-120, 950, 0, 0));
+        assert_eq!(monitor, Some("left"));
+        assert_eq!(anchor, (-120, 950, 0, 0));
     }
 }
