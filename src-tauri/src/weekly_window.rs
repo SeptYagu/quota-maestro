@@ -130,6 +130,7 @@ struct Saved {
 pub(crate) struct Tracker {
     saved: Saved,
     checked_identity: bool,
+    latest_activation: Option<(i64, ActivationWindow)>,
 }
 
 fn path(config: &ConfigManager, provider: Provider) -> PathBuf {
@@ -143,6 +144,7 @@ impl Tracker {
         Self {
             saved: agent_bridge::read_json(&path(config, provider)).unwrap_or_default(),
             checked_identity: false,
+            latest_activation: None,
         }
     }
 
@@ -168,17 +170,17 @@ impl Tracker {
         at: i64,
         now: i64,
     ) -> io::Result<Option<ActivationWindow>> {
+        let previous_at = self.saved.observed_at;
         if at <= 0
             || !(0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at))
-            || self
-                .saved
-                .observed_at
-                .is_some_and(|previous| at == previous || at < previous.saturating_sub(WINDOW_JITTER_SECS))
+            || previous_at.is_some_and(|previous| {
+                at == previous || at < previous.saturating_sub(WINDOW_JITTER_SECS)
+            })
         {
             return Ok(None);
         }
         let mut next = self.saved.clone();
-        next.observed_at = Some(at);
+        next.observed_at = Some(previous_at.map_or(at, |previous| previous.max(at)));
         let identity_seen = reading.is_some();
         let sample_window = reading.as_ref().and_then(|sample| sample.window);
         match reading {
@@ -227,22 +229,24 @@ impl Tracker {
         }
         self.saved = next;
         self.checked_identity = identity_seen;
-        Ok(self.activation_window(sample_window, at))
+        // History tolerates small clock corrections. Delivery requires a new
+        // observation so an older reply cannot restore a withdrawn window.
+        self.latest_activation = if previous_at.is_none_or(|previous| at > previous) {
+            self.activation_window(sample_window, at).map(|window| (at, window))
+        } else {
+            None
+        };
+        Ok(self.current_activation(now))
     }
 
     pub(crate) fn still_current(&self, window: &ActivationWindow, now: i64) -> bool {
-        self.checked_identity
-            && self.saved.window_observed_at.is_some_and(|at| (0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at)))
-            && self.saved.identity.as_ref().is_some_and(|identity| {
-                identity.account == window.account && identity.pool == window.pool
-            })
-            && self.saved.rollover.as_ref().is_some_and(|rollover| rollover.new_ends_at == window.ends_at)
+        self.current_activation(now).as_ref() == Some(window)
     }
 
     pub(crate) fn current_activation(&self, now: i64) -> Option<ActivationWindow> {
-        let at = self.saved.window_observed_at?;
-        let window = self.activation_window(self.saved.window, at)?;
-        self.still_current(&window, now).then_some(window)
+        let (at, window) = self.latest_activation.as_ref()?;
+        ((0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(*at)) && now < window.ends_at)
+            .then(|| window.clone())
     }
 
     fn activation_window(&self, sample: Option<Window>, at: i64) -> Option<ActivationWindow> {
@@ -487,6 +491,41 @@ mod tests {
             Reading::codex(&codex(Some("different"), Some(END + WEEK_SECONDS), END + 3)),
             END + 3, END + 3).unwrap().is_none());
         assert!(!tracker.still_current(&delivered, END + 4));
+    }
+
+    #[test]
+    fn a_newer_incomplete_or_conflicting_weekly_sample_withdraws_delivery() {
+        let config = config();
+        let provider = Provider::Dsh;
+        let mut tracker = Tracker::load(&config, provider);
+        let observe = |tracker: &mut Tracker, sample_at, end, now| {
+            tracker
+                .record(
+                    &config,
+                    provider,
+                    Reading::codex(&codex(Some("same-account"), end, sample_at)),
+                    sample_at,
+                    now,
+                )
+                .unwrap()
+        };
+        let end = END + WEEK_SECONDS;
+        assert!(observe(&mut tracker, END - 60, Some(END), END - 60).is_none());
+        let ready = observe(&mut tracker, END + 1, Some(end), END + 1).unwrap();
+
+        assert!(observe(&mut tracker, END + 3, None, END + 3).is_none());
+        assert!(tracker.evidence().is_some());
+        assert!(!tracker.still_current(&ready, END + 3));
+        assert!(observe(&mut tracker, END + 2, Some(end), END + 3).is_none());
+        assert!(tracker.current_activation(END + 3).is_none());
+        assert_eq!(observe(&mut tracker, END + 4, Some(end), END + 4), Some(ready.clone()));
+
+        assert!(observe(&mut tracker, END + 5, Some(end - 600), END + 5).is_none());
+        assert!(!tracker.still_current(&ready, END + 5));
+        let mut tracker = Tracker::load(&config, provider);
+        assert!(tracker.current_activation(END + 6).is_none());
+        assert_eq!(observe(&mut tracker, END + 6, Some(end), END + 6), Some(ready));
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
 
 }

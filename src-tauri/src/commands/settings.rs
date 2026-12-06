@@ -638,6 +638,54 @@ mod settings_patch_tests {
         std::fs::remove_dir_all(resolved).unwrap();
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "uses an isolated native Windows webview"]
+    async fn native_theme_applies_when_combined_mouse_passthrough_fails() {
+        use crate::config::ThemePreference;
+
+        let dir = std::env::temp_dir().join(format!("quota-native-theme-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings {
+            theme: ThemePreference::Light,
+            mouse_passthrough: false,
+            ..OverlaySettings::default()
+        };
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        config.save_settings_checked(&settings).unwrap();
+        let state = Arc::new(AppState::for_test(config));
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.partial-theme-test".into();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        app.set_theme(Some(tauri::Theme::Light));
+        let window = tauri::WebviewWindowBuilder::new(
+            &app, "theme-probe", tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .visible(false)
+        .data_directory(dir.join("webview"))
+        .build()
+        .unwrap();
+        assert_eq!(window.theme().unwrap(), tauri::Theme::Light);
+
+        let failed = apply_settings_patch(
+            app.handle(), &state, serde_json::json!({"theme":"dark","mousePassthrough":true}), false,
+        )
+        .await;
+        assert!(matches!(failed, Err(error) if error.starts_with("Could not change mouse passthrough")));
+        assert_eq!(window.theme().unwrap(), tauri::Theme::Dark);
+        let saved = state.config_manager.load_settings();
+        assert_eq!(saved.theme, ThemePreference::Dark);
+        assert!(!saved.mouse_passthrough);
+
+        drop(window);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn theme_follows_windows_by_default_and_patches_strictly() {
         use crate::config::ThemePreference;

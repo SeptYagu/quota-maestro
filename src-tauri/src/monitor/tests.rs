@@ -636,13 +636,28 @@ async fn manual_next_starts_from_effective_page_and_disabling_freezes_it_in_one_
     crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"quotaCarouselEnabled":true}),false).await.unwrap();
     let now=std::time::Instant::now();crate::display::tick(&source,&owner,now+std::time::Duration::from_secs(9),false).await;
     assert_eq!(crate::display::effective(&owner),Provider::Claude);
-    let saved=crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"cycleProvider":true}),false).await.unwrap();assert_eq!(saved.settings.provider,Provider::Dsh);
-    let held=crate::display::tick(&source,&owner,now+std::time::Duration::from_secs(29),false).await;assert_eq!(held.effective_provider,Provider::Dsh);assert_eq!(held.status,"manualHold");
-    crate::display::tick(&source,&owner,now+std::time::Duration::from_secs(31),false).await;assert_eq!(crate::display::effective(&owner),Provider::Antigravity);
+    let before_manual_selection = std::time::Instant::now();
+    let saved = crate::commands::apply_settings_patch(
+        &source, &owner, serde_json::json!({"cycleProvider": true}), false,
+    ).await.unwrap();
+    let after_manual_selection = std::time::Instant::now();
+    assert_eq!(saved.settings.provider, Provider::Dsh);
+    let held = crate::display::tick(
+        &source, &owner, before_manual_selection + std::time::Duration::from_secs(29), false,
+    ).await;
+    assert_eq!(held.effective_provider, Provider::Dsh);
+    assert_eq!(held.status, "manualHold");
+    let resumed = crate::display::tick(
+        &source, &owner, after_manual_selection + std::time::Duration::from_secs(31), false,
+    ).await;
+    assert_eq!(resumed.effective_provider, Provider::Antigravity);
     let before=owner.settings_revision.load(Ordering::Acquire);
     let frozen=crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"quotaCarouselEnabled":false}),false).await.unwrap();assert_eq!(frozen.settings.provider,Provider::Antigravity);assert_eq!(frozen.revision,before+1);
     assert_eq!(owner.config_manager.load_settings().provider,Provider::Antigravity);
-    assert_eq!(crate::display::tick(&source,&owner,now+std::time::Duration::from_secs(60),false).await.effective_provider,Provider::Antigravity);
+    let stopped = crate::display::tick(
+        &source, &owner, after_manual_selection + std::time::Duration::from_secs(60), false,
+    ).await;
+    assert_eq!(stopped.effective_provider, Provider::Antigravity);
     let unchanged=std::fs::read(owner.config_manager.runtime_dir().join("settings.json")).unwrap();
     assert!(crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"quotaCarouselIntervalSeconds":2}),false).await.is_err());assert_eq!(std::fs::read(owner.config_manager.runtime_dir().join("settings.json")).unwrap(),unchanged);
     let _=std::fs::remove_dir_all(dir);
