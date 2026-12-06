@@ -1,6 +1,6 @@
-use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(all(test, windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -2244,6 +2244,8 @@ mod tests {
                 anchor_center: None,
                 hover: None,
             })),
+            #[cfg(windows)]
+            auto_hide_resize_error: Arc::new(AtomicBool::new(false)),
         }
     }
 
