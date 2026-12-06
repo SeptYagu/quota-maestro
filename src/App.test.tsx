@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { mergeSettingsPatch } from './providerSettings';
 import i18n from './i18n';
-import { CodexUsage, DEFAULT_SETTINGS, OverlaySettings, SettingsEnvelope, DisplayState, MonitorSnapshot, Provider } from './types';
+import { CodexUsage, DEFAULT_SETTINGS, DockStateInfo, OverlaySettings, SettingsEnvelope, DisplayState, MonitorSnapshot, Provider } from './types';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -13,6 +13,7 @@ const tauri = vi.hoisted(() => ({
   setSize: vi.fn(async () => {}),
   windowLabel: 'settings',
   monitorRegistration: null as Promise<void> | null,
+  dockRegistration: null as Promise<void> | null,
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
@@ -28,6 +29,7 @@ vi.mock('@tauri-apps/api/window', () => ({
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
+    if (name === 'dock_state_changed' && tauri.dockRegistration) await tauri.dockRegistration;
     tauri.listeners.set(name, callback);
     if (name === 'monitor_updated' && tauri.monitorRegistration) await tauri.monitorRegistration;
     return () => { if(tauri.listeners.get(name)===callback)tauri.listeners.delete(name); };
@@ -65,6 +67,7 @@ let serverRevision: number;
 beforeEach(async () => {
   tauri.windowLabel = 'settings';
   tauri.monitorRegistration = null;
+  tauri.dockRegistration = null;
   tauri.invoke.mockReset();
   tauri.listeners.clear();
   serverSettings = { ...savedSettings };
@@ -94,6 +97,32 @@ async function openOverlayPage() {
 }
 
 describe('settings synchronization', () => {
+  it('offers recovery when the tray hides the overlay during dock listener registration', async () => {
+    const registration = deferred<void>();
+    tauri.dockRegistration = registration.promise;
+    let dockState: DockStateInfo = { docked: false, edge: null, expanded: true, hidden: false };
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') return { revision: 0, settings: savedSettings };
+      if (command === 'get_dock_state') return dockState;
+      if (command === 'show_overlay_window') {
+        dockState = { ...dockState, hidden: false };
+        tauri.listeners.get('dock_state_changed')?.({ payload: dockState });
+      }
+      return null;
+    });
+
+    render(<App />);
+    await openOverlayPage();
+    expect(tauri.invoke).not.toHaveBeenCalledWith('get_dock_state');
+    // The tray updates native state before this window can receive its event.
+    dockState = { ...dockState, hidden: true };
+    await act(async () => registration.resolve());
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Show overlay' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Show overlay' })).toBeNull());
+    expect(screen.getByText('Overlay is shown.')).toBeTruthy();
+  });
+
   it('loads preferences and saves only the changed field', async () => {
     render(<App />);
     await openOverlayPage();

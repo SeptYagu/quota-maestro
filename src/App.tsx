@@ -92,23 +92,27 @@ export const App: React.FC = () => {
       if (active) applySavedSettings(event.payload);
     });
 
-    // Update notifications come from the backend, so a check that finishes
-    // before this page has loaded (right at launch) is never lost.
-
+    // A tray toggle can land while the native listener is being registered.
     const unlistenDockState = listen<DockStateInfo>('dock_state_changed', (event) => {
       if (!active) return;
       dockStateRevision.current++;
       setDockState(event.payload);
+    }).catch((error) => {
+      if (active) console.error('Failed to listen for dock state:', error);
     });
     if (windowLabel === 'main' || windowLabel === 'settings' || window.location.hash === '#settings') {
-      const revision = dockStateRevision.current;
-      invoke<DockStateInfo>('get_dock_state').then((initial) => {
-        if (active && dockStateRevision.current === revision && initial) setDockState(initial);
-      }).catch((error) => {
-        if (!active || dockStateRevision.current !== revision) return;
-        console.error('Failed to get dock state:', error);
-        if (windowLabel === 'main') {
-          setDockState({ docked: false, edge: null, expanded: true, hidden: false });
+      void unlistenDockState.then(async () => {
+        if (!active) return;
+        const revision = dockStateRevision.current;
+        try {
+          const initial = await invoke<DockStateInfo>('get_dock_state');
+          if (active && dockStateRevision.current === revision && initial) setDockState(initial);
+        } catch (error) {
+          if (!active || dockStateRevision.current !== revision) return;
+          console.error('Failed to get dock state:', error);
+          if (windowLabel === 'main') {
+            setDockState({ docked: false, edge: null, expanded: true, hidden: false });
+          }
         }
       });
     }
@@ -117,7 +121,7 @@ export const App: React.FC = () => {
       active = false;
       settingsLoadToken.current++;
       unlistenSettings.then((f) => f());
-      unlistenDockState.then((f) => f());
+      void unlistenDockState.then((f) => f?.());
     };
   }, [applySavedSettings, loadSettings, windowLabel]);
 
