@@ -403,8 +403,10 @@ fn show_quota_reset(
     };
     let title = format!("{provider} — {base_title}");
     let title = title.as_str();
+    // notify-rust treats an omitted Windows sound as an explicitly silent toast.
+    let system_sound = cfg!(windows).then_some("Default");
     match sound_mode {
-        SoundMode::Windows => show_default_notification(app, title, body),
+        SoundMode::Windows => show_notification(app, title, body, system_sound),
         SoundMode::Custom => {
             #[cfg(windows)]
             if let (Some(path), Some(audio)) = (sound_path.filter(|path| !path.is_empty()), state.audio.get()) {
@@ -416,19 +418,27 @@ fn show_quota_reset(
             let _ = (state, sound_path);
             // No selected file or an unavailable worker: keep an audible Windows
             // notification instead of silently suppressing every sound.
-            show_default_notification(app, title, body)
+            show_notification(app, title, body, system_sound)
         }
     }
 }
 
 fn show_default_notification(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
+    show_notification(app, title, body, None)
+}
+
+fn show_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    sound: Option<&str>,
+) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|error| error.to_string())
+    let mut notification = app.notification().builder().title(title).body(body);
+    if let Some(sound) = sound {
+        notification = notification.sound(sound);
+    }
+    notification.show().map_err(|error| error.to_string())
 }
 
 /// Which Claude sign-in alerts were already announced, kept across restarts so
