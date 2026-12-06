@@ -169,16 +169,18 @@ fn advance_five_hour(
     display_only: bool,
 ) -> FiveHourTransition {
     let skipped = FiveHourTransition { changed: false, notify_boundary: None, cancel_timer: false };
+    let Some(account) = raw.account_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return skipped;
+    };
     let window = raw.notification_five_hour.as_ref().unwrap_or(&raw.five_hour);
     let at = raw.fetched_at;
-    let identity_changed = matches!((&cycle.account_id, &raw.account_id), (Some(old), Some(new)) if old != new)
-        || (cycle.account_id.is_none() && raw.account_id.is_some() && cycle.last_seen_resets_at.is_some())
+    let identity_changed = cycle.account_id.as_deref()
+        .map_or(cycle.last_seen_resets_at.is_some(), |old| old != account)
         || (raw.quota_pool.is_some() && raw.quota_pool != cycle.quota_pool.as_deref());
-    let identity_incomplete = (cycle.account_id.is_some() && raw.account_id.is_none())
-        || (cycle.quota_pool.is_some() && raw.quota_pool.is_none());
+    let pool_missing = cycle.quota_pool.is_some() && raw.quota_pool.is_none();
     let superseded = cycle.last_observed_at.is_some_and(|previous| at <= previous);
     if display_only || at <= 0 || at > now.saturating_add(5) || now.saturating_sub(at) > max_age
-        || identity_incomplete || superseded {
+        || pool_missing || superseded {
         return skipped;
     }
     if window.resets_at.is_some_and(|boundary| boundary <= 0) {
@@ -187,7 +189,7 @@ fn advance_five_hour(
     let Some(used) = window.used_percent.filter(|used| used.is_finite() && (0.0..=100.0).contains(used)) else {
         if identity_changed {
             *cycle = QuotaCycleState {
-                account_id: raw.account_id.clone(),
+                account_id: Some(account.into()),
                 quota_pool: raw.quota_pool.map(str::to_owned),
                 last_observed_at: Some(at),
                 ..Default::default()
@@ -200,9 +202,7 @@ fn advance_five_hour(
     if identity_changed {
         *cycle = QuotaCycleState::default();
     }
-    if let Some(account) = &raw.account_id {
-        cycle.account_id = Some(account.clone());
-    }
+    cycle.account_id = Some(account.into());
     if let Some(pool) = raw.quota_pool {
         cycle.quota_pool = Some(pool.into());
     }
@@ -894,6 +894,36 @@ mod tests {
             advance_five_hour(&mut cycle, &recovered, 3_001, 30, false).notify_boundary,
             Some(3_000)
         );
+    }
+
+    #[test]
+    fn anonymous_five_hour_readings_cannot_establish_or_recover_a_window() {
+        for account in [None, Some("   ".to_owned())] {
+            let mut cycle = QuotaCycleState::default();
+            let mut active = five_hour_sample(900, Some(20.0), Some(1_000), "verified");
+            active.account_id = account.clone();
+            let mut idle = five_hour_sample(1_031, Some(0.0), None, "verified");
+            idle.account_id = account;
+
+            for sample in [active, idle] {
+                let transition = advance_five_hour(&mut cycle, &sample, sample.fetched_at, 30, false);
+                assert!(!transition.changed);
+                assert!(!transition.cancel_timer);
+                assert_eq!(transition.notify_boundary, None);
+                assert_eq!(cycle, QuotaCycleState::default());
+            }
+        }
+
+        let mut legacy: QuotaCycleState = serde_json::from_str(
+            r#"{"lastSeenResetsAt":1000,"hadUsage":true,"lastObservedAt":900}"#,
+        )
+        .unwrap();
+        let verified_idle = five_hour_sample(1_031, Some(0.0), None, "verified");
+        let transition = advance_five_hour(&mut legacy, &verified_idle, 1_031, 30, false);
+        assert!(transition.cancel_timer);
+        assert_eq!(transition.notify_boundary, None);
+        assert_eq!(legacy.account_id.as_deref(), Some("verified"));
+        assert_eq!(legacy.last_seen_resets_at, None);
     }
 
     #[test]
