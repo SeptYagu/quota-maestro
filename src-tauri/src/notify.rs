@@ -760,6 +760,114 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "uses the Windows notification plugin with isolated offline readings"]
+    async fn native_five_hour_replay_persists_and_emits_only_confirmed_recovery() {
+        use crate::config::OverlaySettings;
+        use serde_json::{json, Value};
+        use std::sync::Mutex;
+        use tauri::Listener;
+
+        async fn replay(app: &AppHandle, runtime: &Arc<ProviderRuntime>, sample: &RawCodexUsage) {
+            let usage = sample.to_ui(None, None);
+            process_usage_success(app, runtime, &usage, sample).await;
+        }
+
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("quota-native-reset-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings::default();
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        let pref = settings.preference_mut(Provider::Dsh);
+        pref.five_hour_reset_notification = true;
+        pref.five_hour_sound_mode = SoundMode::Windows;
+        pref.weekly_reset_notification = false;
+        config.save_settings_checked(&settings).unwrap();
+        let state = AppState::for_test(config.clone());
+        let runtime = state.monitors.get(Provider::Dsh);
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.native-reset-test".into();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .plugin(tauri_plugin_notification::init())
+            .build(context)
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = events.clone();
+        app.listen("quota_reset", move |event| {
+            captured
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        let now = unix_now();
+        let old_end = now - 10;
+        let first_at = now - 8;
+        let new_end = first_at + 5 * 60 * 60;
+        let weekly = |resets_at| QuotaSnapshot {
+            used_percent: Some(12.0),
+            resets_at: Some(resets_at),
+            window_duration_mins: Some(7 * 24 * 60),
+        };
+        let mut old = five_hour_sample(now - 15, Some(25.0), Some(old_end), "fixture-account");
+        old.weekly = weekly(old_end);
+        let mut first = five_hour_sample(first_at, Some(4.0), Some(new_end), "fixture-account");
+        first.weekly = weekly(first_at + 7 * 24 * 60 * 60);
+
+        replay(app.handle(), &runtime, &old).await;
+        replay(app.handle(), &runtime, &first).await;
+        assert!(events.lock().unwrap().is_empty(), "the first message must stay silent");
+        let saved = load_reset_state(&runtime.config_manager);
+        assert_eq!(saved.five_hour.last_seen_resets_at, Some(new_end));
+        assert_eq!(saved.five_hour.last_handled_boundary, Some(old_end));
+        assert_eq!(saved.weekly.last_handled_boundary, Some(old_end));
+        assert!(saved.last_notify_error.is_none());
+
+        let recovery_end = now - 5;
+        let used = five_hour_sample(
+            now - 7,
+            Some(32.0),
+            Some(recovery_end),
+            "fixture-recovery-account",
+        );
+        replay(app.handle(), &runtime, &used).await;
+        assert!(events.lock().unwrap().is_empty(), "an account switch must stay silent");
+        let idle = five_hour_sample(now - 3, Some(0.0), None, "fixture-recovery-account");
+        replay(app.handle(), &runtime, &idle).await;
+        let expected = json!({"kind": "fiveHour", "boundary": recovery_end});
+        assert_eq!(*events.lock().unwrap(), vec![expected.clone()]);
+        let saved = load_reset_state(&runtime.config_manager);
+        assert_eq!(saved.five_hour.last_handled_boundary, Some(recovery_end));
+        assert_eq!(saved.weekly.last_handled_boundary, Some(old_end));
+        assert!(saved.last_notify_error.is_none());
+        runtime.pending_reset_fetches.lock().await.cancel_all();
+        drop(runtime);
+        drop(state);
+
+        let restarted = AppState::for_test(config);
+        let runtime = restarted.monitors.get(Provider::Dsh);
+        replay(app.handle(), &runtime, &idle).await;
+        let still_idle = five_hour_sample(now - 2, Some(0.0), None, "fixture-recovery-account");
+        replay(app.handle(), &runtime, &still_idle).await;
+        assert_eq!(*events.lock().unwrap(), vec![expected]);
+        assert_eq!(
+            load_reset_state(&runtime.config_manager).five_hour.last_handled_boundary,
+            Some(recovery_end)
+        );
+        runtime.pending_reset_fetches.lock().await.cancel_all();
+
+        drop(app);
+        let resolved = dir.canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(temp.as_path()));
+        fs::remove_dir_all(resolved).unwrap();
+    }
+
     #[test]
     fn each_sign_in_alert_is_announced_once_per_sign_in() {
         use crate::claude::live::{SignInAlert, SignInKind};

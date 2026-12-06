@@ -99,6 +99,11 @@ jobs:
         timeout-minutes: 5
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib commands::settings::settings_patch_tests::native_window_settings_and_recovery -- --ignored --exact
 
+      - name: Native Windows Five-Hour Notification Replay
+        shell: pwsh
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib notify::tests::native_five_hour_replay_persists_and_emits_only_confirmed_recovery -- --ignored --exact
+
       - name: Prepare Windows Z-order Probe
         if: matrix.arch == 'x64' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '<!-- windows-z-order-probe -->'))
         shell: pwsh
