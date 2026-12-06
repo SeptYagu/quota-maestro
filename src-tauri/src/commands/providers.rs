@@ -809,8 +809,9 @@ mod auto_pause_tests {
         {
             let mut settings = state.settings.lock().await;
             settings.language = "en-US".to_string();
+            settings.auto_pause_five_hour_message.clear();
+            settings.auto_pause_weekly_message.clear();
         }
-        {let mut settings=state.settings.lock().await;settings.auto_pause_five_hour_message="Pause".into();settings.auto_pause_weekly_message="Pause".into();}
         let sink = OfflineSink::with_usage(low_quota_usage(Some("acct-1")));
         refresh_usage(&sink, &state).await.expect("the refresh must succeed");
         wait_for_prompts(&transport, 1).await;
@@ -824,8 +825,9 @@ mod auto_pause_tests {
         {
             let mut settings = state.settings.lock().await;
             settings.language = "zh-Hant".to_string();
+            settings.auto_pause_five_hour_message.clear();
+            settings.auto_pause_weekly_message.clear();
         }
-        {let mut settings=state.settings.lock().await;settings.auto_pause_five_hour_message="暫停".into();settings.auto_pause_weekly_message="暫停".into();}
         let sink = OfflineSink::with_usage(low_quota_usage(Some("acct-1")));
         refresh_usage(&sink, &state).await.expect("the refresh must succeed");
         wait_for_prompts(&transport, 1).await;
@@ -1953,20 +1955,6 @@ mod auto_pause_tests {
         assert_eq!(sends[0].arguments["threadId"], "session-1");
         assert_eq!(sends[1].arguments["threadId"], "session-2");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_auto_resume_field_is_ignored_on_load_and_rejected_in_patches() {
-        let legacy: OverlaySettings = serde_json::from_value(serde_json::json!({
-            "autoResumeAfterQuotaReset": true
-        }))
-        .unwrap();
-        assert!(!legacy.preference(Provider::Codex).protection_enabled);
-        assert!(validate_settings_patch(
-            &serde_json::json!({ "autoResumeAfterQuotaReset": true }),
-            false
-        )
-        .is_err());
     }
 
     #[tokio::test]

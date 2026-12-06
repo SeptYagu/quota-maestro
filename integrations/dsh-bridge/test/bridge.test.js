@@ -189,7 +189,8 @@ test('allowlist is exact and reconstructs internal envelopes and response rpcId'
   const { record, connection } = await fixture(t);
   const requests = [
     [statusPath, {}], [usagePath, { force: true }], [listPath, { args: { _request: {} } }],
-    [promptPath, prompt('Pause')], [promptPath, prompt('暂停')], [promptPath, prompt('暫停', randomUUID())],
+    [promptPath, prompt('Pause')], [promptPath, prompt('暂停')],
+    [promptPath, prompt('暫停', randomUUID())], [promptPath, prompt('Пауза')],
   ];
   for (const [route, payload] of requests) {
     const body = envelope(route, payload);

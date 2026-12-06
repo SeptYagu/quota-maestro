@@ -119,7 +119,7 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
       requestId: string; // 标准 UUID；用于 DSH 幂等
       sessionId: string; // 正常 GUI 的 session-UUID，或兼容旧纯 UUID
       mode: 'steer';
-      content: [{ type: 'text'; text: 'Pause' | '暂停' | '暫停' }];
+      content: [{ type: 'text'; text: 'Pause' | '暂停' | '暫停' | 'Пауза' }];
     };
   };
 }

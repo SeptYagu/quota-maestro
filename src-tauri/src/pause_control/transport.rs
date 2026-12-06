@@ -219,16 +219,19 @@ pub fn build_candidates(
     candidates
 }
 
+fn parse_caller_thread_id_env(value: Option<&str>) -> Option<&str> {
+    let trimmed = value?.trim();
+    looks_like_thread_id(trimmed).then_some(trimmed)
+}
+
 /// The local Codex thread identities that may act as the caller.
 pub fn candidate_caller_thread_ids() -> Vec<String> {
     let mut identities: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Ok(raw) = std::env::var(CALLER_THREAD_ENV) {
-        let trimmed = raw.trim();
-        if looks_like_thread_id(trimmed) && seen.insert(trimmed.to_ascii_lowercase()) {
-            identities.push(trimmed.to_owned());
-        }
+    if let Some(identity) = parse_caller_thread_id_env(std::env::var(CALLER_THREAD_ENV).ok().as_deref()) {
+        seen.insert(identity.to_ascii_lowercase());
+        identities.push(identity.to_owned());
     }
 
     for identity in session_file_thread_ids() {
@@ -1079,9 +1082,15 @@ mod tests {
 
     #[test]
     fn the_caller_identities_reject_a_malformed_environment_value() {
-        for identity in candidate_caller_thread_ids() {
-            assert!(looks_like_thread_id(&identity), "{identity}");
+        let valid = "123e4567-e89b-12d3-a456-426614174000";
+        let overlong = format!("{valid}0");
+        for value in ["", "../bad", "not a uuid", "  ../bad  ", &overlong] {
+            assert_eq!(parse_caller_thread_id_env(Some(value)), None, "{value:?}");
         }
+        assert_eq!(parse_caller_thread_id_env(None), None);
+        assert_eq!(parse_caller_thread_id_env(Some(valid)), Some(valid));
+        let padded = format!("  {valid}	");
+        assert_eq!(parse_caller_thread_id_env(Some(&padded)), Some(valid));
     }
 
     #[test]

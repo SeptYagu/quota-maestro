@@ -121,12 +121,6 @@ pub fn triggered_quotas(settings: &OverlaySettings, usage: &CodexUsage) -> Vec<T
     triggers
 }
 
-/// The overlay owns resume scheduling; a cooperative message only asks to pause.
-#[cfg(test)]
-pub fn pause_message(language: &str, _triggers: &[Trigger], _observed_at: i64) -> String {
-    pause_message_for_language(language).to_string()
-}
-
 /// The de-duplication key of one delivered request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeliveryKey {
@@ -1273,71 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn a_five_hour_pause_does_not_delegate_unverified_resume_scheduling() {
-        let triggers = vec![Trigger {
-            quota: QuotaKind::FiveHour,
-            resets_at: Some(1_000 + 3_600 + 120),
-        }];
-        let message = pause_message("zh-CN", &triggers, 1_000);
-        assert_eq!(message, PAUSE_MESSAGE_ZH_CN);
-    }
-
-    #[test]
-    fn a_partial_minute_reset_still_requests_pause_only() {
-        let triggers = vec![Trigger {
-            quota: QuotaKind::FiveHour,
-            resets_at: Some(1_000 + 61),
-        }];
-        assert_eq!(pause_message("zh-CN", &triggers, 1_000), PAUSE_MESSAGE_ZH_CN);
-    }
-
-    #[test]
-    fn an_unusable_reset_time_falls_back_to_the_plain_pause() {
-        for resets_at in [
-            None,
-            Some(999),
-            Some(1_000 + 6 * 3_600 + 1),
-            Some(1_000 + 30 * 24 * 3_600),
-            Some(i64::MIN),
-            Some(i64::MAX),
-        ] {
-            let triggers = vec![Trigger {
-                quota: QuotaKind::FiveHour,
-                resets_at,
-            }];
-            assert_eq!(pause_message("zh-CN", &triggers, 1_000), PAUSE_MESSAGE_ZH_CN);
-        }
-    }
-
-    #[test]
-    fn weekly_wins_over_the_five_hour_window() {
-        let triggers = vec![
-            Trigger {
-                quota: QuotaKind::FiveHour,
-                resets_at: Some(1_000 + 3_600),
-            },
-            Trigger {
-                quota: QuotaKind::Weekly,
-                resets_at: Some(1_000 + 86_400),
-            },
-        ];
-        assert_eq!(pause_message("zh-CN", &triggers, 1_000), PAUSE_MESSAGE_ZH_CN);
-    }
-
-    #[test]
-    fn a_weekly_trigger_alone_uses_the_plain_pause() {
-        let triggers = vec![Trigger {
-            quota: QuotaKind::Weekly,
-            resets_at: Some(1_000 + 86_400),
-        }];
-        assert_eq!(pause_message("zh-CN", &triggers, 1_000), PAUSE_MESSAGE_ZH_CN);
-    }
-
-    #[test]
     fn pause_message_matches_overlay_display_language() {
-        assert_eq!(pause_message("zh-CN", &[], 0), PAUSE_MESSAGE_ZH_CN);
-        assert_eq!(pause_message("zh-Hant", &[], 0), PAUSE_MESSAGE_ZH_HANT);
-        assert_eq!(pause_message("en-US", &[], 0), PAUSE_MESSAGE_EN);
         assert_eq!(pause_message_for_locale("zh-CN"), PAUSE_MESSAGE_ZH_CN);
         assert_eq!(pause_message_for_locale("zh-Hant"), PAUSE_MESSAGE_ZH_HANT);
         assert_eq!(pause_message_for_locale("en-US"), PAUSE_MESSAGE_EN);

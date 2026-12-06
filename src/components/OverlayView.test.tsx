@@ -116,7 +116,7 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     }
 
     rerender(<OverlayView settings={{ ...settings, provider, showProviderLogo: false }} usage={usage} isLoading={false} />);
-    expect(screen.queryByRole('img', { name: current })).toBeNull();
+    expect(container.querySelector('.overlay-provider')).toBeNull();
   });
 
   it('shows the Antigravity Argon limit after the weekly reading', () => {

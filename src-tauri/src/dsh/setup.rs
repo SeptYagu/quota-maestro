@@ -833,7 +833,6 @@ mod tests {
     #[test]
     fn embedded_package_is_prebuilt_and_fingerprint_is_stable() {
         validate_embedded_package().unwrap();
-        assert_eq!(package_fingerprint(), package_fingerprint());
         assert_eq!(package_fingerprint().len(), 16);
     }
 

@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(metadata.last_crossing_observation_at, Some(900));
         assert_eq!(metadata.idle_rate_ceiling, None);
 
-        // A malformed ceiling next to a valid bound is cleared on repair.
+        // A valid positive ceiling survives deserialization and normalization.
         let mut metadata: WeightedShadowState = serde_json::from_value(serde_json::json!({
             "lastCrossingObservationAt": 900,
             "idleRateCeiling": 10.0,
@@ -481,6 +481,18 @@ mod tests {
         assert_eq!(metadata.idle_rate_ceiling, Some(10.0));
         assert!(!metadata.normalize(&state));
         assert_eq!(metadata.idle_rate_ceiling, Some(10.0));
+
+        for ceiling in [0.0, -1.0] {
+            let mut metadata: WeightedShadowState = serde_json::from_value(serde_json::json!({
+                "lastCrossingObservationAt": 900,
+                "idleRateCeiling": ceiling,
+            }))
+            .unwrap();
+            assert_eq!(metadata.idle_rate_ceiling, Some(ceiling));
+            assert!(metadata.normalize(&state), "{ceiling}");
+            assert_eq!(metadata.idle_rate_ceiling, None);
+            assert_eq!(metadata.last_crossing_observation_at, Some(900));
+        }
     }
 
     #[test]

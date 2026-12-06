@@ -1565,8 +1565,8 @@ mod tests {
 
     #[test]
     fn collapsed_pill_stays_at_its_anchor_across_display_changes_and_refreshes() {
-        let manager = DockManager::new(ConfigManager::with_runtime_dir(
-            std::env::temp_dir().join(format!("codex-pill-anchor-{}", std::process::id()))));
+        let dir = std::env::temp_dir().join(format!("codex-pill-anchor-{}", std::process::id()));
+        let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
         let work = PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 };
         for monitor_scale in [1.0, 1.75, 2.5] {
             for scale_percent in [100, 175, 250] {
@@ -1597,12 +1597,13 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn collapsed_pill_falls_back_to_current_center_and_clamps_on_monitor_changes() {
-        let manager = DockManager::new(ConfigManager::with_runtime_dir(
-            std::env::temp_dir().join(format!("codex-pill-fallback-{}", std::process::id()))));
+        let dir = std::env::temp_dir().join(format!("codex-pill-fallback-{}", std::process::id()));
+        let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
         let settings = OverlaySettings::default();
         let work = PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 };
         let rect = collapsed_pill_geometry(&manager, Edge::Top, &settings, work, 1.0, (832, 40));
@@ -1611,6 +1612,7 @@ mod tests {
         let clamped = collapsed_pill_geometry(&manager, Edge::Top, &settings, work, 1.0, (832, 40));
         assert_eq!(clamped.x, 1745);
         assert!(contains(work, clamped));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

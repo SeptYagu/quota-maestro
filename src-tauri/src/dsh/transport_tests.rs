@@ -419,12 +419,14 @@ async fn companion_uses_bearer_and_record_rotation_invalidates_the_binding() {
     let server = Server::start(Behavior::Bridge).await;
     let manager = Manager::default();
     let record = fixture_record(&server.origin).await;
-    let parsed = bridge::read_record_in_directory(&record.path, &record.directory)
+    let prepared = manager
+        .prepare_bridge_in_directory(&record.path, &record.directory)
         .await
         .unwrap();
     let status = {
-        let mut state = manager.inner.lock().await;
-        install_bridge(&mut state, parsed).await.unwrap()
+        let mut installation = manager.installation().await;
+        assert!(installation.accepts(&prepared));
+        installation.install(prepared)
     };
     assert!(status.connected);
     assert!(status.error.is_none());

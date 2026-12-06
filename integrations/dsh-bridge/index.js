@@ -10,7 +10,7 @@ export const MAX_BODY_BYTES = 32 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SESSION = /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const PAUSE_TEXTS = new Set(['Pause', '暂停', '暫停']);
+const PAUSE_TEXTS = new Set(['Pause', '暂停', '暫停', 'Пауза']);
 const recordObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const keysAre = (value, required, optional = []) => recordObject(value) &&
   required.every((key) => Object.hasOwn(value, key)) &&

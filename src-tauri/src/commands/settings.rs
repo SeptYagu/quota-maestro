@@ -795,11 +795,6 @@ mod settings_patch_tests {
         let raw = std::fs::read_to_string(state.config_manager.settings_path()).unwrap();
         assert!(raw.contains("\"showPercentageGrid\": true"), "wire key missing from {raw}");
 
-        // The command also bumps its revision on a successful patch; the state field
-        // is what a frontend assertion sees, so prove the two agree here.
-        state.settings_revision.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(state.settings_revision.load(Ordering::SeqCst), 1);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 

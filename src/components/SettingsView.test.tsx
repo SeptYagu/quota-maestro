@@ -124,7 +124,7 @@ describe('settings tabs', () => {
     expect(onPatchSettings).toHaveBeenCalledWith({providerPreferences:{claude:{refreshIntervalSeconds:120}}}, false);
     expect(onPatchSettings.mock.calls[0][0].provider).toBeUndefined();
   });
-  it('keeps reminder preferences and explicit null paths separate', async () => {
+  it('keeps notification reminder preferences independent', async () => {
     const { panel, onPatchSettings } = await mount();
     fireEvent.click(panel('dsh').getByRole('checkbox', {name:'Weekly quota reset notification Enable notification'}));
     expect(onPatchSettings).toHaveBeenCalledWith({providerPreferences:{dsh:{weeklyResetNotification:false}}}, false);

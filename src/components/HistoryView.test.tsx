@@ -78,7 +78,10 @@ beforeEach(async () => {
   await i18n.changeLanguage('en-US');
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('usage history window', () => {
   it('opens on the displayed provider and draws all three views', async () => {
@@ -218,9 +221,17 @@ describe('usage history window', () => {
   });
 
   it('reports a failed load with a retry', async () => {
-    tauri.invoke.mockRejectedValue(new Error('boom'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockHistory();
+    tauri.invoke.mockRejectedValueOnce(new Error('boom'));
     const view = await mount();
     expect(view.getByRole('alert').textContent).toContain('Could not load usage history.');
+
+    fireEvent.click(view.getByRole('button', { name: 'Retry' }));
+
+    expect(await view.findByRole('img', { name: 'Remaining quota over time' })).toBeTruthy();
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === 'get_usage_history_series')).toHaveLength(2);
   });
 
   it('refreshes quietly when a monitor publishes a new reading', async () => {

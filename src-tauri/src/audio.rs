@@ -206,9 +206,16 @@ impl PlaybackQueue {
             .or_else(|| self.previews.pop_front())
     }
 
-    #[cfg(test)]
-    fn clear_previews(&mut self) {
-        self.previews.clear();
+    fn stop_previews(&mut self, id: Option<&str>, mut on_stopped: impl FnMut(&Option<PlaybackContext>)) {
+        self.previews.retain(|job| {
+            let matches = id.is_none_or(|id| {
+                job.context.as_ref().is_some_and(|context| context.playback_id == id)
+            });
+            if matches {
+                on_stopped(&job.context);
+            }
+            !matches
+        });
     }
 }
 
@@ -313,10 +320,8 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 }
             }
             Ok(AudioCommand::StopPreview(id)) => {
-                queue.previews.retain(|job| {
-                    let matches = id.as_ref().is_none_or(|id| job.context.as_ref().is_some_and(|c| &c.playback_id == id));
-                    if matches { let _ = app.emit("sound_preview_finished", &job.context); }
-                    !matches
+                queue.stop_previews(id.as_deref(), |context| {
+                    let _ = app.emit("sound_preview_finished", context);
                 });
                 if current.as_ref().is_some_and(|p| p.job.preview && id.as_ref().is_none_or(|id| p.job.context.as_ref().is_some_and(|c| &c.playback_id == id))) {
                     if let Some(old) = current.take() { old.player.stop(); let _ = app.emit("sound_preview_finished", &old.job.context); }
@@ -380,12 +385,30 @@ mod tests {
 
     #[test]
     fn stopping_previews_does_not_remove_notification_jobs() {
-        let mut queue = PlaybackQueue::default();
-        queue.push_notification("alert.wav".into(), QuotaKind::Week);
-        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour);
-        queue.clear_previews();
-        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
-        assert!(queue.pop_next().is_none());
+        for id in [Some("first"), None] {
+            let mut queue = PlaybackQueue::default();
+            queue.push_notification("alert.wav".into(), QuotaKind::Week);
+            for (id, file) in [("first", "first.wav"), ("second", "second.wav")] {
+                queue.push_preview(file.into(), QuotaKind::FiveHour);
+                queue.previews.back_mut().unwrap().context = Some(PlaybackContext {
+                    provider: Provider::Codex,
+                    playback_id: id.into(),
+                });
+            }
+
+            let mut stopped = Vec::new();
+            queue.stop_previews(id, |context| {
+                stopped.push(context.as_ref().unwrap().playback_id.clone());
+            });
+            assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
+            if id.is_some() {
+                assert_eq!(stopped, ["first"]);
+                assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("second.wav"));
+            } else {
+                assert_eq!(stopped, ["first", "second"]);
+            }
+            assert!(queue.pop_next().is_none());
+        }
     }
 }
 

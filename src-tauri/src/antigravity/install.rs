@@ -320,8 +320,15 @@ mod tests {
         let updated_hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
         let status_cmd = updated_settings.pointer("/statusLine/command").and_then(Value::as_str).unwrap();
         let hook_cmd = updated_hooks.pointer("/codex-usage-overlay/PreInvocation/0/command").and_then(Value::as_str).unwrap();
-        assert!(!status_cmd.contains('"'), "unexpected quotes in statusLine: {status_cmd}");
-        assert!(!hook_cmd.contains('"'), "unexpected quotes in hook: {hook_cmd}");
+        let target = resolve_command_target(&runtime, &bridge).unwrap();
+        if shared::is_unquoted_safe(&shared::resolve_execution_path(&target)) {
+            assert!(!status_cmd.contains('"'), "unexpected quotes in statusLine: {status_cmd}");
+            assert!(!hook_cmd.contains('"'), "unexpected quotes in hook: {hook_cmd}");
+        }
+        assert!(!shared::needs_repair(&updated_settings, &updated_hooks, &target));
+        assert_ne!(updated_settings["statusLine"]["command"], legacy_settings["statusLine"]["command"]);
+        assert_ne!(updated_hooks.pointer("/codex-usage-overlay/PreInvocation/0/command"),
+            legacy_hooks.pointer("/codex-usage-overlay/PreInvocation/0/command"));
         assert!(status_cmd.ends_with("statusline"));
         assert!(hook_cmd.ends_with("hook invocation"));
         let _ = fs::remove_dir_all(runtime.parent().unwrap());

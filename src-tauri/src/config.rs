@@ -1500,7 +1500,8 @@ mod independent_preferences_tests {
     }
     #[test]
     fn dsh_estimator_history_follows_account_across_transport_changes() {
-        let root = ConfigManager::with_runtime_dir(std::env::temp_dir().join(format!("overlay-estimator-path-{}", std::process::id())));
+        let dir = std::env::temp_dir().join(format!("overlay-estimator-path-{}", std::process::id()));
+        let root = ConfigManager::with_runtime_dir(dir.clone());
         let mut settings = OverlaySettings::default();
         settings.provider = Provider::Dsh;
         settings.dsh_instance_id = "instance-a".into();
@@ -1512,6 +1513,7 @@ mod independent_preferences_tests {
         assert_eq!(first.burn_rate_state_path(), reconnected.burn_rate_state_path());
         settings.dsh_account_id = "account-b".into();
         assert_ne!(first.burn_rate_state_path(), root.for_provider(Provider::Dsh, &settings).burn_rate_state_path());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn default_pause_messages_follow_the_language_setting_not_the_os_locale() {

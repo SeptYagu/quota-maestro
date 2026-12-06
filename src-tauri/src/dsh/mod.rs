@@ -396,25 +396,6 @@ fn bridge_connection(record: bridge::Record) -> Result<Connection, String> {
     })
 }
 
-#[cfg(test)]
-async fn install_bridge(
-    state: &mut State,
-    record: bridge::Record,
-) -> Result<ConnectionStatus, String> {
-    state.connection.take();
-    state.last_usage_ms.clear();
-    state.error = None;
-    state.connection = Some(bridge_connection(record)?);
-    let status = status_locked(state).await;
-    if !status.connected {
-        state.connection.take();
-        return Err(status
-            .error
-            .unwrap_or_else(|| "DSH companion is not available".into()));
-    }
-    Ok(status)
-}
-
 fn live_connection(state: &State) -> Result<&Connection, String> {
     state
         .connection

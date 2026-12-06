@@ -564,6 +564,9 @@ mod tests {
         assert_eq!(match_supported_locale("zh-Hans-CN"), "zh-CN");
         assert_eq!(match_supported_locale("zh-Hans-SG"), "zh-CN");
 
+        assert_eq!(match_supported_locale("ru"), "ru-RU");
+        assert_eq!(match_supported_locale("ru-RU"), "ru-RU");
+
         // Fallbacks
         assert_eq!(match_supported_locale("en-US"), "en-US");
         assert_eq!(match_supported_locale("en-GB"), "en-US");
@@ -577,5 +580,6 @@ mod tests {
         assert_eq!(resolve_locale("zh-CN"), "zh-CN");
         assert_eq!(resolve_locale("zh-Hant"), "zh-Hant");
         assert_eq!(resolve_locale("en-US"), "en-US");
+        assert_eq!(resolve_locale("ru-RU"), "ru-RU");
     }
 }

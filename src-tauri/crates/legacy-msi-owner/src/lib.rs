@@ -523,9 +523,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_legacy_executable_is_considered() {
+    fn known_msi_executables_are_matched() {
         assert!(legacy_file_name("codex-usage-overlay.exe"));
         assert!(legacy_file_name("SHORT~1.EXE|Codex-Usage-Overlay.exe"));
+        assert!(legacy_file_name("QuotaMaestro.exe"));
+        assert!(legacy_file_name("SHORT~1.EXE|QuotaMaestro.exe"));
         assert!(!legacy_file_name("codex-usage-overlay.exe.backup"));
         assert!(!legacy_file_name("codex-usage-updater.exe"));
     }

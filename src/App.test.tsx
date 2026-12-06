@@ -506,6 +506,7 @@ describe('locale selection', () => {
 });
 
 it('rolls back failed optimistic edits even when reloading settings also fails',async()=>{
+  vi.spyOn(console, 'error').mockImplementation(() => {});
   let reads=0;tauri.invoke.mockImplementation(async(command:string)=>{
     if(command==='get_settings'){if(reads++>0)throw new Error('reload failed');return {revision:0,settings:serverSettings};}
     if(command==='patch_settings')throw new Error('disk failed');
