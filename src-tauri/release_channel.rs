@@ -27,8 +27,6 @@ pub fn release_repository<'a>(
     match contract["kind"].as_str() {
         Some("legacy") if repository == LEGACY_REPOSITORY => Ok(repository),
         Some("legacy") => Err("Legacy releases must use the existing repository"),
-        Some("migration") if !repository.eq_ignore_ascii_case(LEGACY_REPOSITORY) => Ok(repository),
-        Some("migration") => Err("Migration builds require a distinct update repository"),
         _ => Err("Unknown release channel kind"),
     }
 }
@@ -43,13 +41,15 @@ mod tests {
         assert!(release_repository(&contract, "1.12.1").is_err());
         contract["updaterRepository"] = "ExampleOwner/future-updates".into();
         assert!(release_repository(&contract, "1.12.0").is_err());
-        contract["kind"] = "migration".into();
-        assert_eq!(release_repository(&contract, "1.12.0"), Ok("ExampleOwner/future-updates"));
-        for invalid in ["", "owner/..", "owner/name?x", "owner/repo/extra", "septyagu/QUOTA-MAESTRO"] {
-            contract["updaterRepository"] = invalid.into();
-            assert!(release_repository(&contract, "1.12.0").is_err());
+        contract["updaterRepository"] = "septyagu/QUOTA-MAESTRO".into();
+        assert!(release_repository(&contract, "1.12.0").is_err());
+        for invalid in ["", "owner/..", "owner/name?x", "owner/repo/extra"] {
+            assert!(!valid_repository(invalid), "{invalid}");
         }
-        contract["updaterRepository"] = "ExampleOwner/future-updates".into();
+        contract["updaterRepository"] = LEGACY_REPOSITORY.into();
+        contract["kind"] = "unknown".into();
+        assert!(release_repository(&contract, "1.12.0").is_err());
+        contract["kind"] = "legacy".into();
         contract["unexpected"] = true.into();
         assert!(release_repository(&contract, "1.12.0").is_err());
     }

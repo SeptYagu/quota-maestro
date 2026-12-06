@@ -13,35 +13,10 @@ function Assert-LegacyReleaseChannel {
         throw 'Release channel contract has an invalid version or tag.'
     }
     if ($Contract.kind -isnot [string] -or $Contract.kind -cne 'legacy') {
-        throw 'Only legacy publication is enabled. Migration publication requires cross-repository coordination and acceptance.'
+        throw 'Release channel kind must be legacy.'
     }
     if ($Contract.updaterRepository -isnot [string] -or $Contract.updaterRepository -cne 'SeptYagu/quota-maestro') {
         throw 'Legacy builds must retain the existing update repository.'
-    }
-}
-
-# Compare the versions the clients will actually see. The caller verifies
-# discovery against live manifests before accepting any of these claims.
-function Assert-MigrationCutoverOrder {
-    param(
-        [string]$LegacyVersion,
-        [string]$MigrationVersion,
-        [string]$SuccessorVersion,
-        [string]$SuccessorRepository
-    )
-    foreach ($version in @($LegacyVersion, $MigrationVersion, $SuccessorVersion)) {
-        if ($version -cnotmatch '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$') {
-            throw 'The cutover check requires canonical stable release versions.'
-        }
-    }
-    if ($SuccessorRepository -cnotmatch '^[A-Za-z0-9-]+/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-        $SuccessorRepository -iin @('SeptYagu/codex-usage-overlay', 'SeptYagu/quota-maestro')) {
-        throw 'Cutover requires a distinct successor release repository.'
-    }
-    if ([version]$MigrationVersion -le [version]'1.11.2' -or
-        [version]$LegacyVersion -gt [version]$MigrationVersion -or
-        [version]$MigrationVersion -ge [version]$SuccessorVersion) {
-        throw 'The migration version must exceed the original bridge and cover the legacy entry. The successor must be higher.'
     }
 }
 

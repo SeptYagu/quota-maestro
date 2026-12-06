@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn alternate_build_channel_keeps_stable_and_preview_on_one_repository() {
+    fn discovery_helpers_validate_and_use_the_supplied_repository() {
         let repository = "ExampleOwner/future-updates";
         let tag = "v2.0.0-preview.1";
         let expected = format!("https://github.com/{repository}/releases/download/{tag}/latest.json");

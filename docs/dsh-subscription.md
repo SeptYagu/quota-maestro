@@ -60,13 +60,10 @@ DSH 两个阈值与本机 Codex 分开设置，默认都是 `0%`。开启保护�
 | 订阅未登录或额度不可用 | 在 DSH 订阅插件中检查活动账户；不会借用本机账号 |
 | 连接失效 | 会话绑定已清理，重连后重新选择保护目标 |
 
-隔离安装验证可运行：
+运行以下测试验证隔离安装。先打开 DSH Desktop。
 
 ```powershell
-$desktop = @(Get-CimInstance Win32_Process -Filter "Name = 'DeepSeek Harness.exe'" |
-    ForEach-Object { $_.ExecutablePath } | Where-Object { $_ } | Sort-Object -Unique)
-if ($desktop.Count -ne 1) { throw '请只保留一个可识别的 DSH Desktop 安装运行' }
-.\scripts\Test-DshDesktopSetup.ps1 -DesktopExecutable $desktop[0]
+cargo test --manifest-path src-tauri/Cargo.toml official_desktop_cli_installs_locked_embedded_package_in_isolated_home -- --ignored
 ```
 
-此脚本只在仓库忽略的测试目录创建临时独立 home，调用实际官方 CLI，并验证依赖和 bundle 自动选择；不修改真实 profile、不启动 Host、不读取账户。它**不证明**真实 Host 热加载、订阅读数或暂停成功。这些必须分别有实机证据；不以单元测试数或 CLI exit 0 代替。
+该测试在隔离的临时 home 中调用官方 CLI，验证嵌入的桥接包及其锁定依赖。真实 Host 热加载、订阅读数和暂停仍需分别实机验证。

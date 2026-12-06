@@ -54,6 +54,6 @@ Preview releases are published as GitHub prereleases with `latest.json`. Install
 
 A draft check and an upload are separate GitHub operations; do not publish or edit the draft concurrently with a workflow.
 
-The build reads `release-channel.json` from the checked-out source and uses its repository for both stable and preview discovery. The version must match Cargo, `legacy` must use `SeptYagu/quota-maestro`, and `migration` requires a distinct repository. Both architecture jobs build the verified source commit. The publication workflow accepts only `legacy`.
+The build reads `release-channel.json` from the checked-out source and uses its repository for both stable and preview discovery. The version must match Cargo, the channel kind must be `legacy`, and the repository must be `SeptYagu/quota-maestro`. Both architecture jobs build the verified source commit.
 
 Run `./scripts/Test-LegacyDiscovery.ps1 -ExpectedVersion <stable-version>` to verify both discovery repositories (`v1.11.2` in `SeptYagu/codex-usage-overlay` and the specified version in `SeptYagu/quota-maestro`), checking all six manifest asset URLs and published preview selection rules.

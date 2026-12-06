@@ -134,22 +134,6 @@ fn platform_asset_names(version: &Version, arch: &str) -> [(&'static str, String
     ]
 }
 
-fn verify_successor(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
-    let config: AppConfig = read_json(app_config)?;
-    let migration = Version::parse(&config.version)?;
-    let successor = Version::parse(tag.strip_prefix('v').context("Invalid successor tag")?)?;
-    ensure!(
-        migration.pre.is_empty()
-            && migration.build.is_empty()
-            && successor.pre.is_empty()
-            && successor.build.is_empty()
-            && successor > migration,
-        "The successor must be a higher stable version than the migration app"
-    );
-    // Check the successor with the key embedded in the migration app.
-    verify_release_assets(&config, &successor.to_string(), assets, repository, tag)
-}
-
 fn validate_manifest_urls(
     manifest: &Manifest,
     version: &Version,
@@ -206,21 +190,6 @@ fn validate_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verify one historical package for an isolated compatibility experiment.
-/// Production publication continues to use `verify_release` and all six assets.
-fn verify_sample(app_config: &Path, package: &Path, signature: &Path, version: &str) -> Result<()> {
-    let config: AppConfig = read_json(app_config)?;
-    let key = PublicKey::decode(&decode(&config.plugins.updater.pubkey)?)
-        .context("Invalid app updater public key")?;
-    let expected = Version::parse(version)?;
-    let bytes = fs::read(package).context("Could not read historical package")?;
-    let signature = fs::read_to_string(signature).context("Could not read historical signature")?;
-    verify_package(&key, &bytes, &signature, &expected)
-        .context("Historical package verification failed")?;
-    println!("Verified historical package version {expected}");
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match arguments.as_slice() {
@@ -229,21 +198,12 @@ fn main() -> Result<()> {
             repository.to_str().context("Release repository is not UTF-8")?,
             tag.to_str().context("Release tag is not UTF-8")?,
         ),
-        [flag, app_config, package, signature, version] if flag == "--sample" => {
-            let version = version.to_str().context("Historical version is not UTF-8")?;
-            verify_sample(Path::new(app_config), Path::new(package), Path::new(signature), version)
-        }
         [flag, version, repository] if flag == "--check-legacy-discovery" => {
             let version = version.to_str().context("Expected version is not UTF-8")?;
             let repository = repository.to_str().context("Release repository is not UTF-8")?;
             legacy_discovery::check_stdin(version, repository)
         }
-        [flag, app_config, assets, repository, tag] if flag == "--check-successor" => verify_successor(
-            Path::new(app_config), Path::new(assets),
-            repository.to_str().context("Successor repository is not UTF-8")?,
-            tag.to_str().context("Successor tag is not UTF-8")?,
-        ),
-        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --sample <tauri.conf.json> <package> <signature> <version> | --check-legacy-discovery <stable version> <repository> (JSON on stdin) | --check-successor <migration tauri.conf.json> <successor assets> <repository> <tag>"),
+        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --check-legacy-discovery <stable version> <repository> (JSON on stdin)"),
     }
 }
 
@@ -282,6 +242,31 @@ mod tests {
             "QuotaMaestro_1.12.2_arm64_en-US.msi",
             "QuotaMaestro-v1.12.2-Windows-arm64.zip",
         ]);
+    }
+
+    #[test]
+    fn branded_manifest_uses_the_release_repository_and_tag_for_every_asset() {
+        let repository = "SeptYagu/quota-maestro";
+        let version = Version::parse("1.12.2").unwrap();
+        let tag = "v1.12.2";
+        let mut platforms = BTreeMap::new();
+        for (asset_arch, platform_arch) in [("x64", "x86_64"), ("arm64", "aarch64")] {
+            for (kind, name) in [
+                ("nsis", format!("QuotaMaestro_1.12.2_{asset_arch}-setup.exe")),
+                ("msi", format!("QuotaMaestro_1.12.2_{asset_arch}_en-US.msi")),
+                ("portable", format!("QuotaMaestro-v1.12.2-Windows-{asset_arch}.zip")),
+            ] {
+                platforms.insert(
+                    format!("windows-{platform_arch}-{kind}"),
+                    Platform {
+                        url: format!("https://github.com/{repository}/releases/download/{tag}/{name}"),
+                        signature: PREVIEW_SIGNATURE.into(),
+                    },
+                );
+            }
+        }
+        let manifest = Manifest { version: version.to_string(), platforms };
+        validate_manifest_urls(&manifest, &version, repository, tag).unwrap();
     }
 
     #[test]
@@ -414,37 +399,4 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
 
-    #[test]
-    fn historical_sample_path_still_verifies_bytes_and_signed_version() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("qm-release-sample-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let config = root.join("config.json");
-        let package = root.join("sample.bin");
-        let signature = root.join("sample.sig");
-        fs::write(
-            &config,
-            serde_json::json!({
-                "version": "1.2.3-preview.1",
-                "plugins": { "updater": { "pubkey": KEY } }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(&package, CONTENT).unwrap();
-        fs::write(&signature, PREVIEW_SIGNATURE).unwrap();
-        assert!(verify_sample(&config, &package, &signature, "1.2.3-preview.1").is_ok());
-        assert!(verify_sample(&config, &package, &signature, "1.2.3").is_err());
-        fs::write(&package, b"modified").unwrap();
-        assert!(verify_sample(&config, &package, &signature, "1.2.3-preview.1").is_err());
-        fs::remove_file(&signature).unwrap();
-        fs::remove_file(&package).unwrap();
-        fs::remove_file(&config).unwrap();
-        fs::remove_dir(&root).unwrap();
-    }
 }
