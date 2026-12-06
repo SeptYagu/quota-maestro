@@ -291,7 +291,13 @@ static TRAY_MENU_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(0);
 /// The click-opened generation whose first layout already showed the popup.
 /// Later layouts of that generation may resize it but never show it again.
 static TRAY_MENU_SHOWN_GENERATION: AtomicU64 = AtomicU64::new(0);
-static TRAY_MENU_LAYOUT_LOCK: StdMutex<()> = StdMutex::new(());
+struct TrayMenuAnchor {
+    click: PhysicalPosition<f64>,
+    icon: tauri::Rect,
+}
+
+/// Holds the click anchor for the current generation and serializes layout.
+static TRAY_MENU_ANCHOR: StdMutex<Option<TrayMenuAnchor>> = StdMutex::new(None);
 /// Right-click debounce state, independent of left overlay gestures.
 static TRAY_MENU_CLICK_GATE: StdMutex<TrayMenuClickGate> = StdMutex::new(TrayMenuClickGate::new());
 
@@ -377,7 +383,7 @@ fn handle_tray_left_event(app: &AppHandle, event: TrayLeftEvent) {
     let toggle = TRAY_LEFT_GESTURE.lock().ok()
         .is_some_and(|mut gesture| gesture.on_event(event));
     if toggle {
-        apply_tray_menu_action(app, TrayMenuClickAction::Hide);
+        hide_tray_menu_window(app);
         toggle_main_window(app);
     }
 }
@@ -482,8 +488,14 @@ pub(crate) fn create_tray_icon(
                 TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
                     handle_tray_left_event(app, TrayLeftEvent::DoubleClick);
                 }
-                TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. } => {
-                    handle_tray_click(app);
+                TrayIconEvent::Click {
+                    position,
+                    rect,
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    handle_tray_click(app, TrayMenuAnchor { click: position, icon: rect });
                 }
                 _ => {}
             }
@@ -508,23 +520,21 @@ fn tray_menu_visible(app: &AppHandle) -> bool {
 }
 
 /// Immediate right-click toggle with burst debounce.
-pub fn handle_tray_click(app: &AppHandle) {
+fn handle_tray_click(app: &AppHandle, anchor: TrayMenuAnchor) {
     let action = match TRAY_MENU_CLICK_GATE.lock() {
         Ok(mut gate) => gate.on_click(Instant::now(), tray_menu_visible(app)),
         Err(_) => TrayMenuClickAction::Ignore,
     };
-    apply_tray_menu_action(app, action);
+    match action {
+        TrayMenuClickAction::Open => open_tray_menu_window(app, anchor),
+        TrayMenuClickAction::Hide => hide_tray_menu_window(app),
+        TrayMenuClickAction::Ignore => {}
+    }
 }
 
-fn apply_tray_menu_action(app: &AppHandle, action: TrayMenuClickAction) {
-    match action {
-        TrayMenuClickAction::Open => open_tray_menu_window(app),
-        TrayMenuClickAction::Hide => {
-            if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
-                let _ = window.hide();
-            }
-        }
-        TrayMenuClickAction::Ignore => {}
+fn hide_tray_menu_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
+        let _ = window.hide();
     }
 }
 
@@ -553,11 +563,11 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
     }
 }
 
-pub fn open_tray_menu_window(app: &AppHandle) {
-    let Ok(_layout_guard) = TRAY_MENU_LAYOUT_LOCK.lock() else { return };
+fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
+    let Ok(mut layout_anchor) = TRAY_MENU_ANCHOR.lock() else { return };
+    *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     TRAY_MENU_LAYOUT_REVISION.store(0, Ordering::SeqCst);
-    let Some(_tray) = app.tray_by_id(TRAY_ID) else { return };
     let window = if let Some(window) = app.get_webview_window("tray-menu") {
         window
     } else {
@@ -585,7 +595,7 @@ pub fn open_tray_menu_window(app: &AppHandle) {
         }
     };
     let _ = window.hide();
-    drop(_layout_guard);
+    drop(layout_anchor);
     let _ = window.emit("tray_menu_opened", generation);
 }
 
@@ -638,21 +648,18 @@ fn schedule_tray_menu_grace_check(app: &AppHandle) {
     });
 }
 
-/// Resolves the tray icon's physical anchor rectangle.
-///
-/// `rect` is `None` when the Windows API fails — which it does while the icon sits
-/// in the notification-area overflow flyout. That case degrades to the bottom-right
-/// corner of the fallback monitor's work area, so the popup is still shown inside
-/// the screen instead of the layout aborting before `show()`.
+/// The overflow flyout can report a rectangle that does not contain the click.
 fn tray_icon_anchor(
-    rect: Option<(i32, i32, i32, i32)>,
-    work: Option<(i32, i32, i32, i32)>,
-) -> Option<(i32, i32, i32, i32)> {
-    match rect {
-        Some(rect) => Some(rect),
-        None => work.map(|(left, top, width, height)| {
-            (left.saturating_add(width), top.saturating_add(height), 0, 0)
-        }),
+    click: PhysicalPosition<i32>,
+    icon_position: PhysicalPosition<i32>,
+    icon_size: PhysicalSize<i32>,
+) -> (i32, i32, i32, i32) {
+    let right = icon_position.x.saturating_add(icon_size.width);
+    let bottom = icon_position.y.saturating_add(icon_size.height);
+    if (icon_position.x..right).contains(&click.x) && (icon_position.y..bottom).contains(&click.y) {
+        (icon_position.x, icon_position.y, icon_size.width, icon_size.height)
+    } else {
+        (click.x, click.y, 0, 0)
     }
 }
 
@@ -667,8 +674,7 @@ pub struct TrayMenuPlacement {
     pub height_logical: f64,
 }
 
-/// Places the popup next to the given icon anchor. Pure, so `rect() == None` can be
-/// asserted offline: the caller owns the window calls.
+/// Places the popup next to the given icon or click anchor inside its work area.
 fn plan_tray_menu_placement(
     icon: (i32, i32, i32, i32),
     work: (i32, i32, i32, i32),
@@ -706,25 +712,6 @@ fn plan_tray_menu_placement(
     }
 }
 
-/// Resolves the tray icon anchor box from a raw tray rect result, degrading safely
-/// to `None` on any error (so `tray_icon_anchor` falls back to the monitor corner).
-pub fn resolve_tray_icon_anchor_box(
-    tray_rect_res: Result<Option<(i32, i32, i32, i32)>, String>,
-    fallback_work: Option<(i32, i32, i32, i32)>,
-) -> Option<(i32, i32, i32, i32)> {
-    let icon_rect = tray_rect_res.ok().flatten();
-    tray_icon_anchor(icon_rect, fallback_work)
-}
-
-/// Fallback-aware anchor computation guaranteeing that any tray rect error
-/// degrades safely to the fallback monitor work area without aborting layout.
-pub fn compute_tray_anchor_with_fallback(
-    rect_result: Result<Option<(i32, i32, i32, i32)>, String>,
-    fallback_work: Option<(i32, i32, i32, i32)>,
-) -> Option<(i32, i32, i32, i32)> {
-    resolve_tray_icon_anchor_box(rect_result, fallback_work)
-}
-
 /// What one layout request may do to the popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuLayoutMode {
@@ -756,7 +743,7 @@ pub fn layout_tray_menu(
     height_logical: f64,
     width_logical: f64,
 ) -> Result<f64, String> {
-    let _layout_guard = TRAY_MENU_LAYOUT_LOCK.lock().map_err(|e| e.to_string())?;
+    let layout_anchor = TRAY_MENU_ANCHOR.lock().map_err(|e| e.to_string())?;
     if generation != tray_menu_generation()
         || revision <= TRAY_MENU_LAYOUT_REVISION.load(Ordering::SeqCst)
         || !height_logical.is_finite()
@@ -776,53 +763,24 @@ pub fn layout_tray_menu(
         // Nothing to place; the next tray click starts a new generation.
         return Ok(height_logical);
     }
-    let tray = app.tray_by_id(TRAY_ID).ok_or("Tray icon unavailable")?;
-    // `tray.rect()` fails while the icon lives in the notification-area overflow
-    // flyout. It must degrade to the fallback corner rather than short-circuit the
-    // layout: the `?` that used to sit here skipped `window.show()` entirely, so a
-    // click on such an icon looked like it did nothing at all.
-    let fallback_monitor = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten());
-    let fallback_scale = fallback_monitor.as_ref().map(tauri::Monitor::scale_factor).unwrap_or(1.0);
-    let raw_icon_rect = tray.rect().map_err(|e| e.to_string()).map(|opt_rect| {
-        opt_rect.map(|rect| {
-            let x = match rect.position {
-                Position::Physical(p) => p.x,
-                Position::Logical(p) => (p.x * fallback_scale).round() as i32,
-            };
-            let y = match rect.position {
-                Position::Physical(p) => p.y,
-                Position::Logical(p) => (p.y * fallback_scale).round() as i32,
-            };
-            let width = match rect.size {
-                Size::Physical(s) => s.width as i32,
-                Size::Logical(s) => (s.width * fallback_scale).round() as i32,
-            };
-            let height = match rect.size {
-                Size::Physical(s) => s.height as i32,
-                Size::Logical(s) => (s.height * fallback_scale).round() as i32,
-            };
-            (x, y, width, height)
-        })
-    });
-    let fallback_work = fallback_monitor.as_ref().map(|monitor| {
-        let work = monitor.work_area();
-        (work.position.x, work.position.y, work.size.width as i32, work.size.height as i32)
-    });
-    let (icon_x, icon_y, icon_width, icon_height) =
-        compute_tray_anchor_with_fallback(raw_icon_rect, fallback_work)
-            .ok_or("Tray monitor unavailable")?;
-    let center_x = icon_x + icon_width / 2;
-    let center_y = icon_y + icon_height / 2;
-    let monitor = app.available_monitors().map_err(|e| e.to_string())?.into_iter().find(|monitor| {
-        let p = monitor.position();
-        let s = monitor.size();
-        center_x >= p.x && center_x < p.x + s.width as i32
-            && center_y >= p.y && center_y < p.y + s.height as i32
-    }).or(fallback_monitor).ok_or("Tray monitor unavailable")?;
+    // Every resize belongs to the original click, even after the shell closes
+    // the overflow flyout and the icon rectangle is no longer available.
+    let anchor = layout_anchor.as_ref().ok_or("Tray click anchor unavailable")?;
+    let monitor = app
+        .monitor_from_point(anchor.click.x, anchor.click.y)
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .ok_or("Tray monitor unavailable")?;
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
+    let icon = tray_icon_anchor(
+        anchor.click.cast(),
+        anchor.icon.position.to_physical(scale),
+        anchor.icon.size.to_physical(scale),
+    );
     let placement = plan_tray_menu_placement(
-        (icon_x, icon_y, icon_width, icon_height),
+        icon,
         (work.position.x, work.position.y, work.size.width as i32, work.size.height as i32),
         scale,
         height_logical,
@@ -1615,23 +1573,11 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_tray_icon_rect_degrades_to_the_fallback_corner() {
-        let work = (0, 0, 1920, 1040);
-        // `tray.rect()` failing must not abort the layout: fall back to the corner.
-        assert_eq!(tray_icon_anchor(None, Some(work)), Some((1920, 1040, 0, 0)));
-        // A readable rect wins, whether or not a fallback work area exists.
-        assert_eq!(tray_icon_anchor(Some((10, 20, 24, 24)), Some(work)), Some((10, 20, 24, 24)));
-        assert_eq!(tray_icon_anchor(Some((10, 20, 24, 24)), None), Some((10, 20, 24, 24)));
-        // Nothing to place against at all: an error, never a panic.
-        assert_eq!(tray_icon_anchor(None, None), None);
-    }
-
-    /// The offline half of "`rect() == None` must still show the popup": the
-    /// placement itself is computed from the fallback anchor and stays on screen.
-    #[test]
     fn a_popup_without_a_tray_icon_rect_still_lands_inside_the_work_area() {
         let work = (0, 0, 1920, 1040);
-        let anchor = tray_icon_anchor(None, Some(work)).expect("the fallback corner must resolve");
+        let click = PhysicalPosition::new(1870, 1060);
+        let anchor = tray_icon_anchor(click, PhysicalPosition::new(0, 0), PhysicalSize::new(0, 0));
+        assert_eq!(anchor, (1870, 1060, 0, 0));
         let placement = plan_tray_menu_placement(anchor, work, 1.0, 300.0, 380.0);
         assert_eq!(placement.width, 380, "the requested width must survive the fallback");
         assert!(placement.x >= 0 && placement.y >= 0);
@@ -1814,20 +1760,10 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_anchor_box_degrades_when_tray_rect_fails() {
-        let fallback_work = Some((0, 0, 1920, 1080));
-        let error_res: Result<Option<(i32, i32, i32, i32)>, String> = Err("overflow flyout".into());
-        let anchor = resolve_tray_icon_anchor_box(error_res, fallback_work);
-        assert!(anchor.is_some(), "tray.rect() error must not short-circuit anchor resolution");
-        assert_eq!(anchor, Some((1920, 1080, 0, 0)));
-
-        let none_res: Result<Option<(i32, i32, i32, i32)>, String> = Ok(None);
-        let anchor_none = resolve_tray_icon_anchor_box(none_res, fallback_work);
-        assert_eq!(anchor_none, Some((1920, 1080, 0, 0)));
-
-        let success_res: Result<Option<(i32, i32, i32, i32)>, String> = Ok(Some((100, 200, 24, 24)));
-        let anchor_success = resolve_tray_icon_anchor_box(success_res, fallback_work);
-        assert_eq!(anchor_success, Some((100, 200, 24, 24)));
+    fn tray_anchor_keeps_the_icon_when_it_contains_the_click() {
+        let click = PhysicalPosition::new(2198, 1412);
+        let icon = PhysicalPosition::new(2188, 1398);
+        assert_eq!(tray_icon_anchor(click, icon, PhysicalSize::new(30, 32)), (2188, 1398, 30, 32));
     }
 
     #[test]
@@ -1859,10 +1795,24 @@ mod tests {
     }
 
     #[test]
-    fn compute_tray_anchor_with_fallback_survives_tray_rect_error() {
-        let fallback_work = Some((0, 0, 1920, 1080));
-        let err_res: Result<Option<(i32, i32, i32, i32)>, String> = Err("overflow flyout".into());
-        let anchor = compute_tray_anchor_with_fallback(err_res, fallback_work);
-        assert_eq!(anchor, Some((1920, 1080, 0, 0)));
+    fn overflow_click_keeps_the_menu_on_the_clicked_monitor() {
+        let click = PhysicalPosition::new(2460, 1320);
+        let chevron = PhysicalPosition::new(2298, 1390);
+        let icon_size = PhysicalSize::new(30, 50);
+        let anchor = tray_icon_anchor(click, chevron, icon_size);
+        let placement = plan_tray_menu_placement(anchor, (0, 0, 2560, 1390), 1.25, 500.0, 380.0);
+
+        assert_eq!(anchor, (2460, 1320, 0, 0));
+        assert_eq!((placement.x, placement.y), (1985, 685));
+        assert!(placement.x + placement.width as i32 <= 2560);
+        assert!(placement.y + placement.height as i32 <= 1390);
+    }
+
+    #[test]
+    fn stale_rect_does_not_override_a_click_on_a_negative_coordinate_monitor() {
+        let click = PhysicalPosition::new(-120, 950);
+        let stale = PhysicalPosition::new(2320, 1400);
+
+        assert_eq!(tray_icon_anchor(click, stale, PhysicalSize::new(32, 32)), (-120, 950, 0, 0));
     }
 }
