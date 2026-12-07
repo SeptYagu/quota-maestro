@@ -461,6 +461,62 @@ describe('weekly activation persistence', () => {
   });
 });
 
+describe('weekly activation receipts', () => {
+  it('does not let the confirmation for request A authorize request B', async () => {
+    vi.useFakeTimers();
+    try {
+      let requestId = 'request-a';
+      const status = () => ({
+        preferences: { enabled: true, model: '', target: null }, session: null,
+        last: { status: 'unknown', model: '', effort: '', requestId, recordedAt: 0 },
+      });
+      tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status' ? status() : null);
+      const view = await mount();
+      const panel = view.panel('antigravity');
+      await act(async () => {});
+      const open = () => fireEvent.click(panel.getByRole('button', { name: 'Review manual retry' }));
+      act(open);
+      expect(panel.getByRole('button', { name: 'Send again' })).toBeTruthy();
+      requestId = 'request-b';
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+      expect(tauri.invoke.mock.calls.filter(([name]) => name === 'retry_antigravity_weekly_activation')).toEqual([]);
+      act(open);
+      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send again' })); });
+      expect(tauri.invoke).toHaveBeenCalledWith('retry_antigravity_weekly_activation', { requestId: 'request-b' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears a recovered read error without clearing a failed write', async () => {
+    vi.useFakeTimers();
+    try {
+      let failRead = true;
+      tauri.invoke.mockImplementation(async (command: string) => {
+        if (command === 'weekly_activation_status') {
+          if (failRead) throw 'storageUnavailable';
+          return { preferences: { enabled: false, model: '', target: null }, session: null, last: null };
+        }
+        if (command === 'configure_weekly_activation') throw 'storageUnavailable';
+        return null;
+      });
+      const view = await mount();
+      const panel = view.panel('codex');
+      await act(async () => {});
+      expect(panel.getByText('Activation settings could not be loaded or saved.')).toBeTruthy();
+      failRead = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(panel.queryByText('Activation settings could not be loaded or saved.')).toBeNull();
+      await act(async () => { fireEvent.click(panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(panel.getByText(/Changes not saved/)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('weekly window evidence', () => {
   it('displays the verified rollover for its observed source', async () => {
     tauri.invoke.mockImplementation(async (command: string) => {

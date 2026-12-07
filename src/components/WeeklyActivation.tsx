@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { weeklyError, type WeeklyActivationEditor, type WeeklySource, type WeeklyState, type WeeklyTarget } from '../hooks/useWeeklyActivationEditor';
@@ -26,9 +26,12 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
   const [report, setReport] = useState<WorkspaceReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [retryOpen, setRetryOpen] = useState(false);
+  const [retryFor, setRetryFor] = useState<string | null>(null);
   const composing = useRef(false);
   const antigravity = provider === 'antigravity';
+  const retryable = antigravity && !pending && status?.preferences.enabled && status.last?.status === 'unknown'
+    ? status.last.requestId : null;
+  useEffect(() => { setRetryFor(null); }, [retryable]);
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -148,16 +151,19 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
       {status.last.recordedAt > 0 && ' · ' + new Date(status.last.recordedAt * 1000).toLocaleString()}
       {status.last.model && <span> · {status.last.model}{status.last.effort && ' / ' + status.last.effort}</span>}
     </p>}
-    {antigravity && status?.preferences.enabled && status?.last?.status === 'unknown' && (
-      retryOpen ? <div className="space-y-1">
+    {retryable && (
+      retryFor === retryable ? <div className="space-y-1">
         <p>{t('weeklyActivation.retryWarning')}</p>
-        <button type="button" className={button} disabled={busy} onClick={() => void action(async () => {
-          await invoke<WeeklyState>('retry_antigravity_weekly_activation', { requestId: status.last?.requestId });
-          void editor.refresh();
-          setRetryOpen(false);
-        })}>{t('weeklyActivation.retryConfirm')}</button>
+        <button type="button" className={button} disabled={busy} onClick={() => {
+          const requestId = retryFor;
+          setRetryFor(null);
+          void action(async () => {
+            try { await invoke<WeeklyState>('retry_antigravity_weekly_activation', { requestId }); }
+            finally { void editor.refresh(); }
+          });
+        }}>{t('weeklyActivation.retryConfirm')}</button>
       </div> : <button type="button" className={button} disabled={busy}
-        onClick={() => setRetryOpen(true)}>{t('weeklyActivation.retry')}</button>
+        onClick={() => setRetryFor(retryable)}>{t('weeklyActivation.retry')}</button>
     )}
   </section>;
 }
