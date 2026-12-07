@@ -15,7 +15,7 @@
 
 ## 历史设计与验证
 
-- [v1.12.4 代码审查与修复方案](reviews/v1.12.4-code-review-and-fix-plan.md)，含换周设置自动保存、AI 软件工作区与会话列表、缺陷复现及回归验收。
+- [v1.12.4 代码审查与修复方案](reviews/v1.12.4-code-review-and-fix-plan.md)，含换周设置自动保存、AI 软件工作区与会话列表、Antigravity 模型目录故障及整体验证。
 - 早期 v1.1.0：[多阶段计划](v1.1.0-multistage-plan.md)、[技术规格](v1.1.0-technical-spec.md)、[预览记录](v1.1.0-preview-notes.md)。
 - [阶段 0 验证](stage0-verification.md)。
 - [v1.9.3-preview.1 代码评审](v1.9.3-preview.1-code-review-gpt6sol.md)；更多评审见 [reviews](reviews/)。
