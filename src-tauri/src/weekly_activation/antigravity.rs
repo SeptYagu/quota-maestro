@@ -27,21 +27,11 @@ use super::{
 
 async fn executable(source: &ProviderRuntime) -> Result<PathBuf, ResultState> {
     let settings = source.settings.lock().await.antigravity_cli_path.clone();
-    let cli = tokio::task::spawn_blocking(move || discovery::cli_path(&settings))
+    tokio::task::spawn_blocking(move || discovery::direct_cli_path(&settings))
         .await
         .ok()
         .flatten()
-        .ok_or(ResultState::Unavailable)?;
-    // Direct argument passing is required for arbitrary user messages on Windows.
-    if cfg!(windows)
-        && !cli
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return Err(ResultState::Unavailable);
-    }
-    Ok(cli)
+        .ok_or(ResultState::Unavailable)
 }
 
 async fn capture(

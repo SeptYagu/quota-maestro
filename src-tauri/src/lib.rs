@@ -194,6 +194,7 @@ pub fn run() {
             weekly_activation::weekly_activation_status,
             weekly_activation::weekly_activation_models,
             weekly_activation::begin_weekly_activation_edit,
+            weekly_activation::set_local_weekly_model,
             weekly_activation::configure_weekly_activation,
             settings_close_delegation_ready,
             weekly_activation::retry_antigravity_weekly_activation,

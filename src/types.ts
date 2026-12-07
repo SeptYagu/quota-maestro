@@ -320,6 +320,8 @@ export interface AntigravityConnectionStatus {
   hooks: boolean;
   bridgeAvailable: boolean;
   cliAvailable: boolean;
+  /** A direct executable for sessions, models, and the interactive sign-in. */
+  compatibleCli: { path: string; version: string | null } | null;
   settingsPath: string | null;
   hooksPath: string | null;
   snapshotCapturedAt: number | null;

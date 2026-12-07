@@ -168,14 +168,16 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 })}
               </p>
             )}
-            {status && !status.cliAvailable && !settings.antigravityCliPath?.trim() && !setup.version && <div className="space-y-1 text-xs">
+            {status && !status.compatibleCli && settings.antigravityCliPath?.trim() &&
+              <p className="text-xs">{t('agySetup.directPathHint')}</p>}
+            {status && !status.compatibleCli && !settings.antigravityCliPath?.trim() && !setup.version && <div className="space-y-1 text-xs">
               <p>{t('agySetup.hint')}</p>
               <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
                 onClick={() => void setup.install()}>{t(setup.stage ? 'agySetup.installing' : setup.error ? 'agySetup.retry' : 'agySetup.install')}</button>
             </div>}
             {setup.stage && <p role="status" className="text-xs">{t(`agySetup.stage.${setup.stage}`)}</p>}
             {setup.version && <p role="status" className="text-xs">{t('agySetup.installed', { version: setup.version })}</p>}
-            {status?.cliAvailable && <div className="space-y-1 text-xs">
+            {status?.compatibleCli && <div className="space-y-1 text-xs">
               <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
                 onClick={() => void setup.signIn()}>{t('agySetup.signIn')}</button>
               {setup.auth === 'open' && <p role="status">{t('agySetup.signInOpened')}</p>}

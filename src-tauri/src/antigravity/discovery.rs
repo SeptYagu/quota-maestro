@@ -382,15 +382,37 @@ pub fn discover(setting: &str) -> Discovery {
     }
 }
 
-/// The copy a probe should run first, if any.
-pub fn cli_path(setting: &str) -> Option<PathBuf> {
-    discover(setting).order.into_iter().next()
+impl Discovery {
+    /// These commands take a session ID or free-form arguments. On Windows
+    /// they need a direct executable; polling can still use legacy shims.
+    pub fn direct_path(&self) -> Option<&Path> {
+        self.order.iter().map(PathBuf::as_path).find(|path| {
+            !cfg!(windows) || path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        })
+    }
+}
+
+pub fn direct_cli_path(setting: &str) -> Option<PathBuf> {
+    discover(setting).direct_path().map(Path::to_path_buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_use_skips_legacy_shims_without_removing_them_from_polling() {
+        let shim = PathBuf::from(r"D:\fixture\agy.cmd");
+        let native = PathBuf::from(r"D:\other\agy.EXE");
+        let automatic = Discovery { order: vec![shim.clone(), native.clone()], ..Default::default() };
+        assert_eq!(automatic.order.first(), Some(&shim));
+        assert_eq!(automatic.direct_path(), Some(native.as_path()));
+        let explicit_shim = Discovery { order: vec![shim], ..Default::default() };
+        assert_eq!(explicit_shim.direct_path(), None);
+    }
 
     #[test]
     fn versions_parse_from_cli_output_and_sidecars() {

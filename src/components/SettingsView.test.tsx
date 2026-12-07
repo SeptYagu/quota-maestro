@@ -62,6 +62,18 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
 }
 
 describe('Antigravity CLI setup', () => {
+  it('offers explicit setup when only a legacy polling shim is present', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'antigravity_connection_status' ? {
+      cliAvailable: true, compatibleCli: null, statusLine: false, hooks: false,
+    } : null);
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    expect(panel.getByRole('button', { name: 'Download and install Antigravity CLI' })).toBeTruthy();
+    expect(panel.queryByRole('button', { name: 'Open official CLI sign-in' })).toBeNull();
+    expect(tauri.invoke).not.toHaveBeenCalledWith('install_antigravity_cli', expect.anything());
+  });
+
   it('never downloads on opening or switching; retries explicitly and refreshes after installation and sign-in', async () => {
     let available = false;
     let finishInstall: (version: string) => void = () => {};
@@ -69,7 +81,8 @@ describe('Antigravity CLI setup', () => {
     const install = vi.fn().mockRejectedValueOnce('checksum').mockImplementationOnce(() => new Promise(resolve => { finishInstall = resolve; }));
     const workspace = vi.fn(async () => ({ groups: [], notices: ['cliEmpty'] }));
     const models = vi.fn(async () => []);
-    const readStatus = vi.fn(async () => ({ cliAvailable: available, statusLine: false, hooks: false }));
+    const readStatus = vi.fn(async () => ({ cliAvailable: available, statusLine: false, hooks: false,
+      compatibleCli: available ? { path: 'D:/fixture/agy.exe', version: '1.5.25' } : null }));
     tauri.invoke.mockImplementation(async (command: string, args) => {
       if (command === 'antigravity_connection_status') return readStatus();
       if (command === 'list_antigravity_workspaces') return workspace();
@@ -427,11 +440,11 @@ describe('weekly activation persistence', () => {
     let saved = { enabled: false, model: '', target: null };
     const writes: Array<typeof saved> = [];
     const status = () => ({ preferences: saved, last: null, session: null });
-    tauri.invoke.mockImplementation(async (command: string, args?: { preferences: typeof saved }) => {
+    tauri.invoke.mockImplementation(async (command: string, args?: { preferences: typeof saved; model: string }) => {
       if (command === 'weekly_activation_status') return status();
       if (command === 'weekly_activation_models') return [{ id: 'new-model', label: 'New model', efforts: [] }];
-      if (command === 'configure_weekly_activation') {
-        saved = args!.preferences;
+      if (command === 'configure_weekly_activation' || command === 'set_local_weekly_model') {
+        saved = command === 'configure_weekly_activation' ? args!.preferences : { ...saved, model: args!.model };
         writes.push(saved);
         return status();
       }
@@ -453,6 +466,86 @@ describe('weekly activation persistence', () => {
     await act(async () => {});
     expect(writes.at(-1)).toEqual({ enabled: false, model: 'new-model', target: null });
     expect((reopened.getByRole('combobox', { name: 'Model' }) as HTMLSelectElement).value).toBe('new-model');
+  });
+
+  it('does not re-enable Codex when editing its model from a snapshot older than a DSH enable', async () => {
+    type Prefs = import('../hooks/useWeeklyActivationEditor').WeeklyPreferences;
+    type Local = 'codex' | 'dsh';
+    const saved: Record<Local, Prefs> = {
+      codex: { enabled: true, model: '', target: null }, dsh: { enabled: false, model: '', target: null },
+    };
+    const status = (provider: Local) => ({ preferences: saved[provider], last: null, session: null });
+    const initialCodex = status('codex');
+    let holdCodexReads = false;
+    tauri.invoke.mockImplementation(async (command: string, args?: { provider: Local; preferences: Prefs; model: string }) => {
+      const provider = args?.provider ?? 'codex';
+      if (command === 'weekly_activation_status') return holdCodexReads && provider === 'codex' ? initialCodex : status(provider);
+      if (command === 'weekly_activation_models') return [{ id: 'new-model', label: 'New model', efforts: [] }];
+      if (command === 'configure_weekly_activation') {
+        saved[provider] = args!.preferences;
+        const other = provider === 'codex' ? 'dsh' : 'codex';
+        if (saved[provider].enabled) saved[other] = { ...saved[other], enabled: false };
+        return status(provider);
+      }
+      if (command === 'set_local_weekly_model') {
+        saved[provider] = { ...saved[provider], model: args!.model };
+        return status(provider);
+      }
+      return null;
+    });
+    const view = await mount();
+    view.panel('codex');
+    await act(async () => {});
+    holdCodexReads = true;
+    const dsh = view.panel('dsh');
+    await act(async () => {});
+    await act(async () => { fireEvent.click(dsh.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+    expect(saved.dsh.enabled).toBe(true);
+    const codex = view.panel('codex');
+    await act(async () => { fireEvent.click(codex.getByRole('button', { name: 'Load available models' })); });
+    await act(async () => {
+      fireEvent.change(codex.getByRole('combobox', { name: 'Model' }), { target: { value: 'new-model' } });
+    });
+    expect(saved.codex).toEqual({ enabled: false, model: 'new-model', target: null });
+    expect(saved.dsh.enabled).toBe(true);
+  });
+
+  it('drains new edits in another source before hiding a settings window already waiting for a write', async () => {
+    type Prefs = import('../hooks/useWeeklyActivationEditor').WeeklyPreferences;
+    const target = { workspace: 'C:\\Project', session: '', message: '', effort: '' };
+    let finishAntigravity = () => {};
+    let finishCodex = () => {};
+    const agDisk = new Promise<void>(resolve => { finishAntigravity = resolve; });
+    const codexDisk = new Promise<void>(resolve => { finishCodex = resolve; });
+    tauri.invoke.mockImplementation(async (command: string, args?: { provider: string; preferences: Prefs }) => {
+      if (command === 'weekly_activation_status') return {
+        preferences: { enabled: false, model: '', target: args?.provider === 'antigravity' ? target : null },
+        last: null, session: null,
+      };
+      if (command === 'configure_weekly_activation') {
+        await (args?.provider === 'antigravity' ? agDisk : codexDisk);
+        return { preferences: args!.preferences, last: null, session: null };
+      }
+      return null;
+    });
+    const view = await mount();
+    const ag = view.panel('antigravity');
+    await act(async () => {});
+    const message = ag.getByRole('textbox', { name: 'Message' });
+    let closing: Promise<void> | undefined;
+    await act(async () => {
+      message.focus();
+      fireEvent.change(message, { target: { value: 'completed input' } });
+      closing = tauri.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault: vi.fn() });
+    });
+    const codex = view.panel('codex');
+    await act(async () => {});
+    await act(async () => { fireEvent.click(codex.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+    await act(async () => { finishAntigravity(); });
+    const hiddenBeforeSecondWrite = tauri.hide.mock.calls.length;
+    await act(async () => { finishCodex(); await closing; });
+    expect(hiddenBeforeSecondWrite).toBe(0);
+    expect(tauri.hide).toHaveBeenCalledOnce();
   });
 
   it('persists a partial Antigravity workspace and waits for final IME text before native close', async () => {

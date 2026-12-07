@@ -69,7 +69,7 @@ pub(crate) async fn list_antigravity_workspaces(
     };
     let (cli, registry) = tokio::task::spawn_blocking(move || {
         (
-            super::discovery::cli_path(&setting),
+            super::discovery::direct_cli_path(&setting),
             read_default_desktop_registry(),
         )
     })

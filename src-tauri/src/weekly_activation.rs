@@ -418,6 +418,25 @@ impl Service {
         self.view(provider)
     }
 
+    fn set_local_model(&self, provider: Provider, model: String) -> Result<View, String> {
+        if competing_rule(provider).is_none() {
+            return Err("sourceUnsupported".into());
+        }
+        if !model.is_empty() && !valid_text(&model, 256) {
+            return Err("modelUnavailable".into());
+        }
+        self.update(|saved| {
+            let rule = saved.rules.entry(provider.key().into()).or_default();
+            if rule.preferences.model == model {
+                return Ok(None);
+            }
+            // Model picks never implicitly change the local/DSH switch.
+            rule.preferences.model = model;
+            Ok(Some(()))
+        })?;
+        self.view(provider)
+    }
+
     fn claim(
         &self,
         provider: Provider,
@@ -602,6 +621,24 @@ pub(crate) fn begin_weekly_activation_edit<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn set_local_weekly_model<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Provider,
+    model: String,
+) -> Result<View, String> {
+    if window.label() != "settings" {
+        return Err("sourceUnsupported".into());
+    }
+    let source = state.monitors.get(provider);
+    let _commit = source.source_commit.lock().await;
+    state
+        .services
+        .weekly_activation
+        .set_local_model(provider, model)
+}
+
+#[tauri::command]
 pub(crate) async fn configure_weekly_activation<R: tauri::Runtime>(
     window: tauri::Window<R>,
     state: tauri::State<'_, Arc<AppState>>,
@@ -627,33 +664,54 @@ pub(crate) async fn configure_weekly_activation<R: tauri::Runtime>(
     if !preferences.model.is_empty() && !valid_text(&preferences.model, 256) {
         return Err("modelUnavailable".into());
     }
-    let target_binding = match (provider, preferences.enabled, preferences.target.as_ref()) {
-        (Provider::Antigravity, true, Some(target)) => {
-            if crate::workspace::workspace_key(&target.workspace).is_none()
-                || !valid_text(&target.session, 256)
-                || target.message.trim().is_empty()
-                || target.message.encode_utf16().count() > 2000
-                || target.message.contains('\0')
-                || (!target.effort.is_empty() && effort_rank(&target.effort).is_none())
-            {
-                return Err("invalidTarget".into());
-            }
-            let (account, verified) = antigravity::verify_target(
-                &state.monitors.get(provider),
-                target,
-                &preferences.model,
-            )
-            .await?;
-            Some((account_key(&account), verified))
-        }
-        (Provider::Antigravity, true, None) | (Provider::Codex | Provider::Dsh, _, Some(_)) => {
-            return Err("invalidTarget".into());
-        }
-        _ => None,
-    };
     let source = state.monitors.get(provider);
+    if provider == Provider::Antigravity && preferences.enabled {
+        return validate_and_commit_target(
+            &source,
+            service,
+            intent,
+            preferences,
+            async |target, model| antigravity::verify_target(&source, target, model).await,
+        )
+        .await;
+    }
+    if competing_rule(provider).is_some() && preferences.target.is_some() {
+        return Err("invalidTarget".into());
+    }
     let _commit = source.source_commit.lock().await;
-    service.commit_configuration(provider, intent, preferences, target_binding)
+    service.commit_configuration(provider, intent, preferences, None)
+}
+
+async fn validate_and_commit_target(
+    source: &ProviderRuntime,
+    service: &Service,
+    intent: Uuid,
+    preferences: Preferences,
+    verify: impl AsyncFnOnce(&Target, &str) -> Result<(String, VerifiedTarget), String>,
+) -> Result<View, String> {
+    let target = preferences.target.as_ref().ok_or("invalidTarget")?;
+    if crate::workspace::workspace_key(&target.workspace).is_none()
+        || !valid_text(&target.session, 256)
+        || target.message.trim().is_empty()
+        || target.message.encode_utf16().count() > 2000
+        || target.message.contains('\0')
+        || (!target.effort.is_empty() && effort_rank(&target.effort).is_none())
+    {
+        return Err("invalidTarget".into());
+    }
+    let generation = source.source_generation.load(Ordering::Acquire);
+    let verified = verify(target, &preferences.model).await;
+    let _commit = source.source_commit.lock().await;
+    if !source.is_current() || source.source_generation.load(Ordering::Acquire) != generation {
+        return Err("sourceChanged".into());
+    }
+    let (account, verified) = verified?;
+    service.commit_configuration(
+        Provider::Antigravity,
+        intent,
+        preferences,
+        Some((account_key(&account), verified)),
+    )
 }
 
 pub(crate) fn observe_antigravity_target(
@@ -883,6 +941,58 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn changing_the_antigravity_source_during_validation_never_saves_the_old_proof() {
+        use crate::config::ConfigManager;
+        use std::sync::atomic::Ordering;
+
+        let dir = temp();
+        let state = Arc::new(AppState::for_test(ConfigManager::with_runtime_dir(
+            dir.clone(),
+        )));
+        let provider = Provider::Antigravity;
+        let source = state.monitors.get(provider);
+        let service = &state.services.weekly_activation;
+        let intent = service.begin_configuration(provider, true);
+        let preferences = Preferences {
+            enabled: true,
+            model: "test-model".into(),
+            target: Some(Target {
+                workspace: PathBuf::from("D:/fixture"),
+                session: "fixture-session".into(),
+                message: "test".into(),
+                effort: "low".into(),
+            }),
+        };
+        let result =
+            validate_and_commit_target(&source, service, intent, preferences, async |_, _| {
+                // Same generation fence used by a CLI-path or polling change.
+                let _commit = source.source_commit.lock().await;
+                source.source_generation.fetch_add(1, Ordering::AcqRel);
+                Ok((
+                    "fixture-account".into(),
+                    VerifiedTarget {
+                        pool: PoolKind::Gemini,
+                        selection: Selection {
+                            model: "test-model".into(),
+                            effort: "low".into(),
+                        },
+                    },
+                ))
+            })
+            .await;
+        assert_eq!(result.err().as_deref(), Some("sourceChanged"));
+        assert!(!service.view(provider).unwrap().preferences.enabled);
+        assert!(
+            !Service::new(&dir)
+                .view(provider)
+                .unwrap()
+                .preferences
+                .enabled
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn legacy_weekly_settings_round_trip_through_tauri_ipc() {
         use crate::config::ConfigManager;
@@ -919,6 +1029,7 @@ mod tests {
                 .invoke_handler(tauri::generate_handler![
                     weekly_activation_status,
                     begin_weekly_activation_edit,
+                    set_local_weekly_model,
                     configure_weekly_activation
                 ])
                 .build(mock_context(noop_assets()))
@@ -966,6 +1077,13 @@ mod tests {
             assert_eq!(read("codex")["session"], "legacy-session");
             write("dsh", true, "dsh-model", Value::Null);
             assert_eq!(read("codex")["preferences"]["enabled"], false);
+            let model = invoke(
+                "set_local_weekly_model",
+                json!({"provider": "codex", "model": "after"}),
+            );
+            assert_eq!(model["preferences"]["model"], "after");
+            assert_eq!(model["preferences"]["enabled"], false);
+            assert_eq!(read("dsh")["preferences"]["enabled"], true);
             write("codex", true, "after", Value::Null);
             assert_eq!(read("dsh")["preferences"]["enabled"], false);
             write(

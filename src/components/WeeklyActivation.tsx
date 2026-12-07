@@ -103,7 +103,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
         <select className={field} value={draft.model}
           onChange={event => {
             const model = event.target.value;
-            edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }));
+            edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }), 'now', !antigravity);
           }}>
           <option value="">{t('weeklyActivation.automatic')}</option>
           {draft.model && !selected && <option value={draft.model} disabled>{draft.model}</option>}

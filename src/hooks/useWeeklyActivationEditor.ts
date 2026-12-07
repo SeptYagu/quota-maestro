@@ -25,18 +25,23 @@ export interface WeeklyState {
 }
 
 const errors = new Set(['accountUnavailable', 'catalogUnavailable', 'cliUnavailable', 'invalidTarget',
-  'modelUnavailable', 'targetUnavailable', 'storageUnavailable']);
+  'modelUnavailable', 'targetUnavailable', 'sourceChanged', 'storageUnavailable']);
 export const weeklyError = (failure: unknown) =>
   typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable';
 
 type Write = () => Promise<WeeklyState>;
-type Reserve = (provider: WeeklySource, preferences: WeeklyPreferences) => Promise<Write>;
+type Reserve = (provider: WeeklySource, preferences: WeeklyPreferences, modelOnly: boolean) => Promise<Write>;
 
 /** Keep registrations ordered across tabs, without serializing long Antigravity validation. */
 export function useWeeklyActivationReservation(): Reserve {
   const tail = useRef<Promise<unknown>>(Promise.resolve());
-  return useCallback((provider, preferences) => {
+  return useCallback((provider, preferences, modelOnly) => {
     const reservation = tail.current.then(async () => {
+      if (modelOnly && provider !== 'antigravity') {
+        const result = invoke<WeeklyState>('set_local_weekly_model', { provider, model: preferences.model });
+        await result.catch(() => {});
+        return () => result;
+      }
       const intent = await invoke<string>('begin_weekly_activation_edit', { provider, enabled: preferences.enabled });
       const write = () => invoke<WeeklyState>('configure_weekly_activation', { provider, preferences, intent });
       // Local writes only touch disk. Finish them in display order so a switch
@@ -58,6 +63,7 @@ type Pending = {
   write: Promise<Write>;
   result?: Promise<boolean>;
   timer?: number;
+  modelOnly: boolean;
 };
 
 export type WeeklyActivationEditor = ReturnType<typeof useWeeklyActivationEditor>;
@@ -125,15 +131,15 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
   }, [record, refresh]);
 
   const edit = useCallback((change: (value: WeeklyPreferences) => WeeklyPreferences,
-    timing: 'now' | 'debounce' | 'compose' = 'now') => {
+    timing: 'now' | 'debounce' | 'compose' = 'now', modelOnly = false) => {
     const current = record.pending?.preferences ?? record.confirmed?.preferences;
     if (!current) return;
     window.clearTimeout(record.pending?.timer);
     const preferences = change(current);
-    const write = reserve(provider, preferences);
+    const write = reserve(provider, preferences, modelOnly);
     // The reservation can fail before the debounce timer flushes it.
     void write.catch(() => {});
-    const pending = { preferences, write } as Pending;
+    const pending: Pending = { preferences, write, modelOnly };
     record.pending = pending;
     record.writeError = null;
     if (timing === 'now') void flush();
@@ -150,6 +156,8 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     return false;
   }, [flush, record]);
 
+  const hasPending = useCallback(() => record.pending !== null, [record]);
+
   return {
     status: record.confirmed,
     draft: record.pending?.preferences ?? record.confirmed?.preferences,
@@ -159,8 +167,9 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     edit,
     flush,
     flushLatest,
+    hasPending,
     refresh,
-    retry: () => edit(value => value),
+    retry: () => edit(value => value, 'now', record.pending?.modelOnly),
     discard: () => {
       if (!record.writeError) return;
       record.pending = null;

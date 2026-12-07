@@ -17,6 +17,7 @@ pub struct AntigravityConnectionStatus {
     pub hooks: bool,
     pub bridge_available: bool,
     pub cli_available: bool,
+    pub compatible_cli: Option<DirectCli>,
     /// The installed `agy` CLIs and the one probes run.
     pub cli: super::discovery::Discovery,
     pub settings_path: Option<String>,
@@ -32,6 +33,12 @@ pub struct AntigravityConnectionStatus {
     pub error: Option<String>,
     pub read_failure: Option<crate::codex::reader::FailureKind>,
     pub read_http_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DirectCli {
+    path: String,
+    version: Option<String>,
 }
 
 /// Antigravity CLI settings file: `~/.gemini/antigravity-cli/settings.json`.
@@ -79,6 +86,12 @@ pub fn status(
         hooks: connection.hooks,
         bridge_available: bridge.is_some_and(Path::is_file),
         cli_available: !cli.order.is_empty(),
+        compatible_cli: cli.direct_path().map(|path| {
+            let path = path.to_string_lossy().into_owned();
+            let version = cli.installations.iter().find(|copy| copy.path == path)
+                .and_then(|copy| copy.version.clone());
+            DirectCli { path, version }
+        }),
         cli,
         settings_path: settings_path.map(|p| p.display().to_string()),
         hooks_path: hooks_file_path.map(|p| p.display().to_string()),

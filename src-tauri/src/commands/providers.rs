@@ -566,7 +566,7 @@ pub async fn sign_in_antigravity_cli(
     {
         let setting = state.settings.lock().await.antigravity_cli_path.clone();
         let mut child = tokio::task::spawn_blocking(move || {
-            let cli = crate::antigravity::discovery::cli_path(&setting).ok_or("launch")?;
+            let cli = crate::antigravity::discovery::direct_cli_path(&setting).ok_or("launch")?;
             crate::antigravity::cli_setup::sign_in(&cli)
         }).await.map_err(|_| "launch")??;
         let state = Arc::clone(&state);

@@ -100,9 +100,10 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
   const weekly = { codex, dsh, antigravity };
   const antigravityWorkspaces = useWorkspaceCatalog('antigravity');
   const cliSetup = useAntigravityCliSetup(antigravityWorkspaces.refresh);
-  const { flushLatest: flushCodex, refresh: refreshCodex } = codex;
-  const { flushLatest: flushDsh, refresh: refreshDsh } = dsh;
-  const { flushLatest: flushAntigravity } = antigravity;
+  const { flushLatest: flushCodex, hasPending: pendingCodex, refresh: refreshCodex } = codex;
+  const { flushLatest: flushDsh, hasPending: pendingDsh, refresh: refreshDsh } = dsh;
+  const { flushLatest: flushAntigravity, hasPending: pendingAntigravity } = antigravity;
+  const body = useRef<HTMLDivElement>(null);
   const codexEnabled = codex.status?.preferences.enabled;
   const dshEnabled = dsh.status?.preferences.enabled;
   useEffect(() => { if (codexEnabled) void refreshDsh(); }, [codexEnabled, refreshDsh]);
@@ -116,17 +117,33 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
       event.preventDefault();
       if (closing || disposed) return;
       closing = true;
+      const bodyAtClose = body.current;
+      const blurInput = () => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      };
       try {
         // Let the focused input finalize IME composition before flushing.
-        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-        const results = await Promise.all([flushCodex(), flushDsh(), flushAntigravity()]);
-        const failed = results.indexOf(false);
-        if (disposed) return;
-        if (failed === -1) await native.hide();
-        else setActivePage((['codex', 'dsh', 'antigravity'] as const)[failed]);
+        blurInput();
+        while (!disposed) {
+          const results = await Promise.all([flushCodex(), flushDsh(), flushAntigravity()]);
+          if (disposed) return;
+          const failed = results.indexOf(false);
+          if (failed !== -1) {
+            setActivePage((['codex', 'dsh', 'antigravity'] as const)[failed]);
+            return;
+          }
+          // A source that drained early may have received a new edit while
+          // another source was still validating. Check the whole window again.
+          blurInput();
+          if (pendingCodex() || pendingDsh() || pendingAntigravity()) continue;
+          if (bodyAtClose) bodyAtClose.inert = true;
+          await native.hide();
+          return;
+        }
       } catch (failure) {
         console.error(failure);
       } finally {
+        if (bodyAtClose) bodyAtClose.inert = false;
         closing = false;
       }
     });
@@ -137,7 +154,7 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
       disposed = true;
       void listener.then(unlisten => unlisten()).catch(() => {});
     };
-  }, [flushCodex, flushDsh, flushAntigravity]);
+  }, [flushCodex, flushDsh, flushAntigravity, pendingCodex, pendingDsh, pendingAntigravity]);
 
   function navigate(page: SettingsPage) {
     if (page === activePage) return;
@@ -182,7 +199,7 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
     <header className="flex shrink-0 justify-between items-center border-b border-slate-200 dark:border-slate-800 pb-3">
       <h2 className="text-base font-bold">{t('windowSettings')}</h2><span className="text-xs font-mono">v{APP_VERSION}</span>
     </header>
-    <div className="settings-body">
+    <div ref={body} className="settings-body">
       <nav role="tablist" aria-orientation="vertical" aria-label={t('windowSettings')} className="settings-nav">
         {appPages.map((item, index) => navButton(item, index))}
         <p className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400" aria-hidden>{t('settingsProviders')}</p>

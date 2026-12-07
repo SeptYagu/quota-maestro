@@ -20,9 +20,9 @@ export function useAntigravityCliSetup(refreshWorkspaces: (replace?: boolean) =>
   const refreshPending = useRef(false);
   const observed = useRef<{ cli: string | null; auth: boolean; pool: unknown } | null>(null);
   const observeStatus = useCallback((status: AntigravityConnectionStatus) => {
-    const cli = status.cliAvailable ? JSON.stringify([status.cli?.chosenPath, status.cli?.chosenVersion]) : null;
+    const cli = status.compatibleCli ? JSON.stringify(status.compatibleCli) : null;
     const auth = status.readFailure === 'authentication';
-    const pool = status.cliAvailable ? status.effectivePool ?? null : null;
+    const pool = status.compatibleCli ? status.effectivePool ?? null : null;
     const previous = observed.current;
     observed.current = { cli, auth, pool };
     const changed = cli !== (previous?.cli ?? null);
