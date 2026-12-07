@@ -57,6 +57,8 @@ pub enum Origin {
     Path,
     /// A known install folder that is not on `PATH`.
     Known,
+    /// The overlay's private, explicitly installed and verified copy.
+    Managed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -123,6 +125,11 @@ fn candidates(path_dirs: &[PathBuf], local_app_data: Option<&Path>, home: Option
     }
     if let Some(home) = home {
         push(&home.join(".local").join("bin"), Origin::Known, None);
+    }
+    #[cfg(windows)]
+    if let Some(local) = local_app_data {
+        let path = super::cli_setup::managed_path(local);
+        found.push(Candidate { path, origin: Origin::Managed, path_rank: None });
     }
     dedupe(found)
 }
@@ -194,7 +201,15 @@ fn facts(path: &Path, updating: bool) -> Option<Facts> {
             return Some(known.clone());
         }
     }
-    let sidecar = sidecar_version(path, len, modified);
+    #[cfg(windows)]
+    let managed = dirs::data_local_dir().is_some_and(|local| {
+        path_key(path) == path_key(&super::cli_setup::managed_path(&local))
+    });
+    #[cfg(not(windows))]
+    let managed = false;
+    #[cfg(windows)]
+    if managed && !super::cli_setup::google_signed(path) { return None; }
+    let sidecar = (!managed).then(|| sidecar_version(path, len, modified)).flatten();
     if updating {
         return Some(Facts { len, modified, version: sidecar, incompatible: false });
     }

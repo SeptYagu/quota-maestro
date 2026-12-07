@@ -33,29 +33,36 @@ export function useWorkspaceCatalog(provider: Provider) {
   const [catalog, setCatalog] = useState<WorkspaceCatalog | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<typeof errors[number] | null>(null);
-  const inFlight = useRef(false);
-  const refresh = useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
+  const inFlight = useRef<number | null>(null);
+  const revision = useRef(0);
+  const refresh = useCallback(async (replace = false) => {
+    if (inFlight.current !== null && !replace) return;
+    const id = ++revision.current;
+    inFlight.current = id;
+    if (replace) setCatalog(null);
     setBusy(true);
     setError(null);
     try {
       const command = provider === 'codex' ? 'list_codex_workspaces' : 'list_antigravity_workspaces';
       const result = await invoke<WorkspaceCatalog>(command);
       if (!result || !Array.isArray(result.groups) || !Array.isArray(result.notices)) throw 'workspaceUnavailable';
-      setCatalog(result);
+      if (inFlight.current === id) setCatalog(result);
     } catch (failure) {
-      setCatalog(null);
-      setError(errors.find(reason => reason === failure) ?? 'workspaceUnavailable');
+      if (inFlight.current === id) {
+        setCatalog(null);
+        setError(errors.find(reason => reason === failure) ?? 'workspaceUnavailable');
+      }
     } finally {
-      inFlight.current = false;
-      setBusy(false);
+      if (inFlight.current === id) {
+        inFlight.current = null;
+        setBusy(false);
+      }
     }
   }, [provider]);
   return { catalog, busy, error, refresh };
 }
 
-type CatalogState = ReturnType<typeof useWorkspaceCatalog>;
+export type CatalogState = ReturnType<typeof useWorkspaceCatalog>;
 
 function Group({ group, completeForProvider, selectWorkspace, selectedWorkspace }: {
   group: WorkspaceGroup;
@@ -110,13 +117,18 @@ export function WorkspaceCatalogView({ provider, state, selectWorkspace, selecte
   const label = selectWorkspace ? t('weeklyActivation.workspace')
     : t('workspaceSessions.label', { provider: t(provider === 'codex' ? 'providerCodex' : 'providerAntigravity') });
   const { busy, catalog, error, refresh } = state;
+  const [opened, setOpened] = useState(false);
+  const visible = opened || autoLoad;
   const limited = catalog?.notices.some(notice => !complete.includes(notice));
-  return <div className="space-y-2 text-xs" role="group" aria-label={label} aria-busy={busy}>
-    <button type="button" className={button} disabled={busy} onClick={() => void refresh()}>
-      {t(busy ? 'workspaceSessions.checking' : catalog || autoLoad ? 'workspaceSessions.refresh' : 'workspaceSessions.check')}
+  return <div className="space-y-2 text-xs" role="group" aria-label={label} aria-busy={visible && busy}>
+    <button type="button" className={button} disabled={visible && busy} onClick={() => {
+      setOpened(true);
+      if (visible || !catalog) void refresh();
+    }}>
+      {t(visible && busy ? 'workspaceSessions.checking' : visible && catalog ? 'workspaceSessions.refresh' : 'workspaceSessions.check')}
     </button>
-    {error && <p role="alert">{t(`workspaceSessions.${error}`)}</p>}
-    {catalog && <div className="space-y-1">
+    {visible && error && <p role="alert">{t(`workspaceSessions.${error}`)}</p>}
+    {visible && catalog && <div className="space-y-1">
       {catalog.notices.map(notice => <p key={notice} className={secondary}>{t(`workspaceSessions.${notice}`)}</p>)}
       {catalog.groups.map(group => <Group key={group.id} group={group} completeForProvider={!limited}
         selectWorkspace={selectWorkspace} selectedWorkspace={selectedWorkspace} />)}

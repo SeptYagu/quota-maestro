@@ -9,7 +9,8 @@ import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
 import { CodexOptions } from './CodexOptions';
-import { WorkspaceSessions } from './WorkspaceSessions';
+import { type CatalogState, useWorkspaceCatalog, WorkspaceCatalogView, WorkspaceSessions } from './WorkspaceSessions';
+import { type AntigravityCliSetup, useAntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 import { WeeklyActivation } from './WeeklyActivation';
 import { BurnRateOptions } from './BurnRateOptions';
 import { SoundPicker } from './SoundPicker';
@@ -97,6 +98,8 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
   const dsh = useWeeklyActivationEditor('dsh', activePage === 'dsh', reserve);
   const antigravity = useWeeklyActivationEditor('antigravity', activePage === 'antigravity', reserve);
   const weekly = { codex, dsh, antigravity };
+  const antigravityWorkspaces = useWorkspaceCatalog('antigravity');
+  const cliSetup = useAntigravityCliSetup(antigravityWorkspaces.refresh);
   const { flushLatest: flushCodex, refresh: refreshCodex } = codex;
   const { flushLatest: flushDsh, refresh: refreshDsh } = dsh;
   const { flushLatest: flushAntigravity } = antigravity;
@@ -187,7 +190,7 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
       </nav>
       <main ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`} tabIndex={0} className="settings-content rounded-xl border border-slate-200 dark:border-slate-700 bg-white/60 dark:bg-slate-800/30">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} />
           : <div className="space-y-5 p-4" data-app-settings={page.id}>
             <h3 className="text-sm font-semibold">{t(page.label)}</h3>
             {page.id === 'general' && <GeneralPage settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
@@ -420,8 +423,10 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
   </>;
 }
 
-function ProviderPage({ provider, label, settings, savePatch, monitors, displayed, weeklyEditor }: {
+function ProviderPage({ provider, label, settings, savePatch, monitors, displayed, weeklyEditor, antigravityWorkspaces, cliSetup }: {
   weeklyEditor?: WeeklyActivationEditor;
+  antigravityWorkspaces: CatalogState;
+  cliSetup: AntigravityCliSetup;
   provider: Provider;
   label: string;
   settings: OverlaySettings;
@@ -472,7 +477,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
           {t(`monitorHealth.${monitors[provider]?.health ?? (preference.monitorEnabled ? 'checking' : 'disabled')}`)}
         </p>
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
-        {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
+        {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
         {dsh && <DshConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
         <div className={selectRow}>
           <span className="text-sm font-medium">{t('refreshInterval')}</span>
@@ -499,9 +504,11 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
             })}</p>
           </div>
         )}
-        {(provider === 'codex' || provider === 'antigravity') && preference.monitorEnabled
-          && <WorkspaceSessions provider={provider} />}
-        {provider !== 'claude' && weeklyEditor && <WeeklyActivation provider={provider} editor={weeklyEditor} />}
+        {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
+        {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
+        {provider !== 'claude' && weeklyEditor && <WeeklyActivation provider={provider} editor={weeklyEditor} workspaces={antigravityWorkspaces}
+          autoCatalog={antigravity && cliSetup.dataRevision > 0}
+          modelScope={antigravity ? JSON.stringify([cliSetup.dataRevision, settings.antigravityPool, settings.antigravityCliPath, settings.antigravityLivePolling]) : provider} />}
       </Section>
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,

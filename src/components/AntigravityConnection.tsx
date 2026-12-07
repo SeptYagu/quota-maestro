@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AgyDiscovery, AntigravityConnectionStatus, AntigravityPool, OverlaySettings } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
+import type { AntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 
 interface AntigravityConnectionViewProps {
   settings: OverlaySettings;
   onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
+  setup: AntigravityCliSetup;
 }
 
 const POOLS: AntigravityPool[] = ['auto', 'gemini', 'argon', '3p'];
@@ -40,6 +42,7 @@ export function AgyCliPanel({ cli, setting, onPatchSettings }: {
             ? t('antigravityCliUsing', { version: chosen.version, path: chosen.path })
             : t('antigravityCliUsingUnknown', { path: chosen.path })}
           {chosen.origin === 'ide' && ` ${t('antigravityCliIde')}`}
+          {chosen.origin === 'managed' && ` ${t('agySetup.managed')}`}
         </p>
       )}
       {chosen && !cli?.supportsProfiles && (
@@ -81,7 +84,7 @@ export function AgyCliPanel({ cli, setting, onPatchSettings }: {
  * Connects the bundled `antigravity-usage-bridge` helper to Antigravity CLI
  * (statusline + `PreInvocation` guard hook) and selects which quota pool is projected.
  */
-export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps> = ({ settings, onPatchSettings }) => {
+export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps> = ({ settings, onPatchSettings, setup }) => {
   const { t } = useTranslation();
   const pool = settings.antigravityPool ?? 'auto';
   const live = settings.antigravityLivePolling ?? true;
@@ -91,6 +94,8 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
       settings={settings}
       provider="antigravity"
       statusCommand="antigravity_connection_status"
+      refreshRevision={setup.refreshRevision}
+      onStatus={setup.observeStatus}
       connectCommand="antigravity_connect"
       disconnectCommand="antigravity_disconnect"
       liveChecked={live}
@@ -163,6 +168,19 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 })}
               </p>
             )}
+            {status && !status.cliAvailable && !settings.antigravityCliPath?.trim() && !setup.version && <div className="space-y-1 text-xs">
+              <p>{t('agySetup.hint')}</p>
+              <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
+                onClick={() => void setup.install()}>{t(setup.stage ? 'agySetup.installing' : setup.error ? 'agySetup.retry' : 'agySetup.install')}</button>
+            </div>}
+            {setup.stage && <p role="status" className="text-xs">{t(`agySetup.stage.${setup.stage}`)}</p>}
+            {setup.version && <p role="status" className="text-xs">{t('agySetup.installed', { version: setup.version })}</p>}
+            {status?.cliAvailable && <div className="space-y-1 text-xs">
+              <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
+                onClick={() => void setup.signIn()}>{t('agySetup.signIn')}</button>
+              {setup.auth === 'open' && <p role="status">{t('agySetup.signInOpened')}</p>}
+            </div>}
+            {setup.error && <p role="alert" className="text-xs">{t(`agySetup.error.${setup.error}`)}</p>}
             <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
           </>
         );

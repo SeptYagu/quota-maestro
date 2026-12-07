@@ -340,7 +340,7 @@ export interface AntigravityConnectionStatus {
 export interface AgyInstallation {
   path: string;
   /** setting: the path set in Settings; ide: kept current by the Antigravity IDE. */
-  origin: 'setting' | 'ide' | 'path' | 'known';
+  origin: 'setting' | 'ide' | 'path' | 'known' | 'managed';
   version: string | null;
   incompatible: boolean;
   updating: boolean;

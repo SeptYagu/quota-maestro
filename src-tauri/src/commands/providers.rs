@@ -527,21 +527,67 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
     Ok(status)
 }
 
+fn refresh_antigravity_connection(state: &AppState) {
+    let runtime = state.monitors.get(Provider::Antigravity);
+    let mut live = runtime.antigravity_live.lock().unwrap_or_else(|p| p.into_inner());
+    if live.failure.is_some() || live.answer.is_none() {
+        *live = Default::default();
+    }
+    drop(live);
+    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+    runtime.poll_wake.notify_one();
+}
+
+#[tauri::command]
+pub async fn install_antigravity_cli(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    progress: tauri::ipc::Channel<String>,
+) -> Result<String, &'static str> {
+    if window.label() != "settings" { return Err("notAllowed"); }
+    #[cfg(windows)]
+    {
+        let version = crate::antigravity::cli_setup::install(progress).await?;
+        refresh_antigravity_connection(&state);
+        Ok(version)
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, progress); Err("platform") }
+}
+
+#[tauri::command]
+pub async fn sign_in_antigravity_cli(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    finished: tauri::ipc::Channel<()>,
+) -> Result<(), &'static str> {
+    if window.label() != "settings" { return Err("notAllowed"); }
+    #[cfg(windows)]
+    {
+        let setting = state.settings.lock().await.antigravity_cli_path.clone();
+        let mut child = tokio::task::spawn_blocking(move || {
+            let cli = crate::antigravity::discovery::cli_path(&setting).ok_or("launch")?;
+            crate::antigravity::cli_setup::sign_in(&cli)
+        }).await.map_err(|_| "launch")??;
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            refresh_antigravity_connection(&state);
+            let _ = finished.send(());
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, finished); Err("platform") }
+}
+
 #[tauri::command]
 pub async fn antigravity_connect(state: State<'_, Arc<AppState>>) -> Result<crate::antigravity::install::AntigravityConnectionStatus, String> {
     let settings_path = crate::antigravity::install::cli_settings_path().ok_or("Could not locate the Antigravity CLI settings folder")?;
     let hooks_path = crate::antigravity::install::hooks_path().ok_or("Could not locate the Antigravity hooks folder")?;
     let bridge = crate::antigravity::install::bridge_path().ok_or("Could not locate the overlay executable")?;
     crate::antigravity::install::connect(&settings_path, &hooks_path, state.config_manager.runtime_dir(), &bridge)?;
-    let runtime = state.monitors.get(Provider::Antigravity);
-    {
-        let mut live = runtime.antigravity_live.lock().unwrap_or_else(|p| p.into_inner());
-        if live.failure.is_some() || live.answer.is_none() {
-            *live = Default::default();
-        }
-    }
-    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
+    refresh_antigravity_connection(&state);
     antigravity_connection_status(state).await
 }
 

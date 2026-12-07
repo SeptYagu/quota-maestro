@@ -12,7 +12,10 @@ const tauri = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauri.invoke,
+  Channel: class { onmessage = (_message: unknown) => {}; },
+}));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ setTitle: tauri.setTitle, hide: tauri.hide, onCloseRequested: tauri.onCloseRequested }),
 }));
@@ -57,6 +60,87 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
   const page = (label: string) => fireEvent.click(view.getByRole('tab', { name: i18n.t(label) }));
   return { ...view, panel, page, onPatchSettings };
 }
+
+describe('Antigravity CLI setup', () => {
+  it('never downloads on opening or switching; retries explicitly and refreshes after installation and sign-in', async () => {
+    let available = false;
+    let finishInstall: (version: string) => void = () => {};
+    let finishAuth: (_: null) => void = () => {};
+    const install = vi.fn().mockRejectedValueOnce('checksum').mockImplementationOnce(() => new Promise(resolve => { finishInstall = resolve; }));
+    const workspace = vi.fn(async () => ({ groups: [], notices: ['cliEmpty'] }));
+    const models = vi.fn(async () => []);
+    const readStatus = vi.fn(async () => ({ cliAvailable: available, statusLine: false, hooks: false }));
+    tauri.invoke.mockImplementation(async (command: string, args) => {
+      if (command === 'antigravity_connection_status') return readStatus();
+      if (command === 'list_antigravity_workspaces') return workspace();
+      if (command === 'weekly_activation_models') return models();
+      if (command === 'install_antigravity_cli') {
+        args.progress.onmessage('download');
+        return install();
+      }
+      if (command === 'sign_in_antigravity_cli') finishAuth = args.finished.onmessage;
+      return null;
+    });
+    const view = await mount();
+    let panel = view.panel('antigravity');
+    await act(async () => {});
+    expect(install).not.toHaveBeenCalled();
+    expect(workspace).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Download and install Antigravity CLI' })); });
+    expect(panel.getByText(/did not match its SHA-512/)).toBeTruthy();
+    expect(workspace).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Retry Antigravity CLI installation' })); });
+    expect(panel.getByText('Downloading from Google…')).toBeTruthy();
+    view.panel('codex');
+    panel = view.panel('antigravity');
+    await act(async () => {});
+    expect(panel.getByText('Downloading from Google…')).toBeTruthy();
+    await act(async () => { available = true; finishInstall('1.5.25'); });
+    expect(panel.getByText('Antigravity CLI 1.5.25 installed and verified.')).toBeTruthy();
+    expect(workspace).toHaveBeenCalledTimes(1);
+    expect(models).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Open official CLI sign-in' })); });
+    expect(panel.getByText(/Complete sign-in in the Google CLI window/)).toBeTruthy();
+    await act(async () => { finishAuth(null); });
+    expect(workspace).toHaveBeenCalledTimes(2);
+    expect(models).toHaveBeenCalledTimes(2);
+    expect(readStatus.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe('Antigravity weekly model catalog', () => {
+  it('distinguishes empty, same-pool, other-pool, fixed and stale results', async () => {
+    const model = (id: string, label: string, availability: string, fixedEffort = false) => ({ id, label, availability, efforts: fixedEffort ? [] : ['low'], fixedEffort });
+    const rows = [model('gemini', 'Gemini', 'available'), model('fixed', 'Fixed model', 'available', true),
+      model('claude', 'Claude', 'otherPool'), model('unknown', 'Unknown model', 'unverified')];
+    const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce(rows).mockRejectedValueOnce('catalogUnavailable').mockResolvedValueOnce(rows);
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'weekly_activation_status') return { preferences: { enabled: false, model: '', target: null }, last: null };
+      if (command === 'weekly_activation_models') return read();
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    const load = () => act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
+    await load();
+    expect(panel.getByText(/no supported models or reasoning efforts/)).toBeTruthy();
+    await load();
+    const option = (name: string) => panel.getByRole('option', { name }) as HTMLOptionElement;
+    expect(option('Gemini · Current pool').disabled).toBe(false);
+    expect(option('Fixed model · Current pool · Fixed effort').disabled).toBe(false);
+    expect(option('Claude · Other pool').disabled).toBe(true);
+    expect(option('Unknown model · Pool unverified').disabled).toBe(true);
+    await load();
+    expect(panel.getByRole('alert').textContent).toContain('The previous list is stale');
+    expect(option('Gemini · Current pool').disabled).toBe(true);
+    await load();
+    expect(panel.queryByRole('alert')).toBeNull();
+    expect(option('Gemini · Current pool').disabled).toBe(false);
+  });
+});
 
 describe('settings tabs', () => {
   it.each([

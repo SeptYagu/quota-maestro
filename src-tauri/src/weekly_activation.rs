@@ -115,6 +115,23 @@ pub(crate) struct Model {
     pub cost_rank: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ModelAvailability {
+    Available,
+    OtherPool,
+    Unverified,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogEntry {
+    #[serde(flatten)]
+    model: Model,
+    availability: ModelAvailability,
+    fixed_effort: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Selection {
     model: String,
@@ -543,17 +560,28 @@ pub(crate) fn weekly_activation_status(
 pub(crate) async fn weekly_activation_models(
     state: tauri::State<'_, Arc<AppState>>,
     provider: Provider,
-) -> Result<Vec<Model>, String> {
+) -> Result<Vec<CatalogEntry>, String> {
     let state = state.inner().clone();
     supported(provider)?;
     let monitor = state.monitors.get(provider);
     let models = match provider {
         Provider::Codex => codex::models(None).await,
         Provider::Dsh => dsh::models(&monitor, None).await,
-        Provider::Antigravity => antigravity::models(&monitor).await,
+        Provider::Antigravity => return antigravity::models(&monitor).await,
         Provider::Claude => unreachable!(),
     };
-    models.map_err(|_| "catalogUnavailable".into())
+    models
+        .map(|models| {
+            models
+                .into_iter()
+                .map(|model| CatalogEntry {
+                    model,
+                    availability: ModelAvailability::Available,
+                    fixed_effort: false,
+                })
+                .collect()
+        })
+        .map_err(|_| "catalogUnavailable".into())
 }
 
 #[tauri::command]

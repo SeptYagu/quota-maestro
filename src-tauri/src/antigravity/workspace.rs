@@ -104,8 +104,9 @@ async fn query_cli(cli: &Path, cwd: Option<&str>) -> Result<Vec<Observation>, &'
     let _tree = live::ProcessTreeGuard::attach(&child);
     let mut reader = BufReader::new(child.stdout.take().ok_or(UNAVAILABLE)?);
     let mut writer = child.stdin.take().ok_or(UNAVAILABLE)?;
+    // Cold ACP startup plus the first history page can take over 30 seconds.
     tokio::time::timeout(
-        live::COMMAND_TIMEOUT,
+        std::time::Duration::from_secs(60),
         list_sessions(&mut reader, &mut writer, cwd),
     )
     .await

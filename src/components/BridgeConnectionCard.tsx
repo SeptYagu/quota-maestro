@@ -41,6 +41,8 @@ interface BridgeConnectionCardProps<S extends BridgeStatusBase> {
   renderLiveFailure: (status: S, formatFailure: (reason: string) => string) => string | null;
   renderSnapshotText: (status: S, formatTime: (seconds: number) => string) => string;
   noSnapshotKey: string;
+  refreshRevision?: number;
+  onStatus?: (status: S) => void;
   children?: (status: S | null, guardSummary: string) => React.ReactNode;
 }
 
@@ -68,6 +70,8 @@ export function BridgeConnectionCard<S extends BridgeStatusBase>({
   renderLiveFailure,
   renderSnapshotText,
   noSnapshotKey,
+  refreshRevision,
+  onStatus,
   children,
 }: BridgeConnectionCardProps<S>) {
   const { t, i18n } = useTranslation();
@@ -118,7 +122,7 @@ export function BridgeConnectionCard<S extends BridgeStatusBase>({
     } else {
       void refresh();
     }
-  }, [refresh, cliPath, pool, liveChecked, observeCache]);
+  }, [refresh, cliPath, pool, liveChecked, observeCache, refreshRevision]);
 
   const run = async (command: string) => {
     if (activeAction.current !== null) return;
@@ -142,6 +146,8 @@ export function BridgeConnectionCard<S extends BridgeStatusBase>({
       }
     }
   };
+
+  useEffect(() => { if (status) onStatus?.(status); }, [status, onStatus]);
 
   const connected = Boolean(status?.statusLine && status.hooks);
   const partly = Boolean(status && !connected && (status.statusLine || status.hooks));

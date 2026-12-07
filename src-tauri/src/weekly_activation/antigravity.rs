@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -20,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    account_key, choose_model, effort_rank, normalized_efforts, valid_text, Delivery, Model,
-    ResultState, Rule, Selection, Target, VerifiedTarget,
+    account_key, effort_rank, normalized_efforts, valid_text, CatalogEntry, Delivery, Model,
+    ModelAvailability, ResultState, Rule, Selection, Target, VerifiedTarget,
 };
 
 async fn executable(source: &ProviderRuntime) -> Result<PathBuf, ResultState> {
@@ -79,46 +80,97 @@ async fn capture(
     ready
 }
 
-async fn read_models(cli: &Path) -> Result<Vec<Model>, ResultState> {
+struct CliModel {
+    model: Model,
+    variants: BTreeMap<String, String>,
+}
+
+impl CliModel {
+    fn fixed_effort(&self) -> bool {
+        self.model.efforts.is_empty()
+    }
+
+    fn select(&self, effort: &str) -> Result<ResolvedVariant, ResultState> {
+        let effort = if effort.is_empty() {
+            self.model.efforts.first().map_or("", String::as_str)
+        } else {
+            effort
+        };
+        let exact_id = self
+            .variants
+            .get(effort)
+            .ok_or(ResultState::ModelUnavailable)?
+            .clone();
+        Ok(ResolvedVariant {
+            selection: Selection {
+                model: self.model.id.clone(),
+                effort: effort.into(),
+            },
+            exact_id,
+        })
+    }
+}
+
+struct ResolvedVariant {
+    selection: Selection,
+    exact_id: String,
+}
+
+async fn read_models(cli: &Path) -> Result<Vec<CliModel>, ResultState> {
     let mut command = live::local_cli_command(cli).map_err(|_| ResultState::Unavailable)?;
-    let bytes = capture(command.arg("models"), Duration::from_secs(15), &|| true)
+    let bytes = capture(command.arg("models"), Duration::from_secs(30), &|| true)
         .await
         .map_err(|_| ResultState::Unavailable)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| ResultState::Unavailable)?;
     Ok(parse_models(text))
 }
 
-fn parse_models(text: &str) -> Vec<Model> {
-    let mut models: Vec<Model> = Vec::new();
-    // agy's catalog names the exact effort-bound model variants. Only offer
-    // variants we can verify independently in the headless init receipt.
-    for (id, label) in text.lines().filter_map(|line| line.split_once('\t')) {
-        let (base, effort) = match id.trim().rsplit_once('-') {
-            Some((base, effort))
-                if effort_rank(effort).is_some_and(|rank| (2..=6).contains(&rank)) =>
-            {
-                (base, effort)
-            }
-            _ => continue,
-        };
-        if !base
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || !valid_text(base, 128)
+fn parse_models(text: &str) -> Vec<CliModel> {
+    let mut models: BTreeMap<String, CliModel> = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let split = line
+            .split_once('\t')
+            .or_else(|| line.split_once(char::is_whitespace));
+        let Some((id, label)) = split else { continue };
+        let id = id.trim();
+        let label = label.trim();
+        if !valid_text(id, 128)
+            || !valid_text(label, 160)
+            || !id.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || (!line.contains('\t') && !id.contains('-'))
         {
             continue;
         }
-        if let Some(existing) = models.iter_mut().find(|model| model.id == base) {
-            existing.efforts.push(effort.into());
+        let (base, effort) = match id.rsplit_once('-') {
+            Some((base, suffix)) if effort_rank(suffix).is_some() => {
+                // Antigravity's own effort levels (not other providers' settings).
+                if !effort_rank(suffix).is_some_and(|rank| (2..=6).contains(&rank)) {
+                    continue;
+                }
+                (base, suffix)
+            }
+            _ => (id, ""),
+        };
+        let display = if effort.is_empty() {
+            label
         } else {
-            let label = label
-                .trim()
+            label
                 .rsplit_once(" (")
-                .map_or(label.trim(), |(name, _)| name);
-            models.push(Model {
+                .filter(|(_, tail)| {
+                    tail.strip_suffix(')')
+                        .is_some_and(|v| v.eq_ignore_ascii_case(effort))
+                })
+                .map_or(label, |(name, _)| name)
+        };
+        let group = models.entry(base.into()).or_insert_with(|| CliModel {
+            model: Model {
                 id: base.into(),
-                label: if valid_text(label, 160) { label } else { base }.into(),
-                efforts: vec![effort.into()],
+                label: display.into(),
+                efforts: vec![],
                 cost_rank: if base.contains("flash-lite") {
                     Some(0)
                 } else if base.contains("flash") {
@@ -126,17 +178,78 @@ fn parse_models(text: &str) -> Vec<Model> {
                 } else {
                     None
                 },
-            });
+            },
+            variants: BTreeMap::new(),
+        });
+        group.variants.insert(effort.into(), id.into());
+        if !effort.is_empty() {
+            group.model.efforts.push(effort.into());
         }
     }
-    for model in &mut models {
-        model.efforts = normalized_efforts(std::mem::take(&mut model.efforts));
-    }
     models
+        .into_values()
+        .map(|mut item| {
+            item.model.efforts = normalized_efforts(std::mem::take(&mut item.model.efforts));
+            if !item.fixed_effort() {
+                item.variants.remove("");
+            }
+            item
+        })
+        .collect()
 }
 
-pub(super) async fn models(source: &ProviderRuntime) -> Result<Vec<Model>, ResultState> {
-    read_models(&executable(source).await?).await
+pub(super) async fn models(source: &ProviderRuntime) -> Result<Vec<CatalogEntry>, String> {
+    use std::sync::atomic::Ordering;
+    let generation = source.source_generation.load(Ordering::Acquire);
+    let cli = executable(source).await.map_err(|_| "cliUnavailable")?;
+    let models = read_models(&cli).await.map_err(|_| "catalogUnavailable")?;
+    let _commit = source.source_commit.lock().await;
+    if source.source_generation.load(Ordering::Acquire) != generation {
+        return Err("catalogUnavailable".into());
+    }
+    let settings = source.settings.lock().await;
+    let live = source
+        .antigravity_live
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let snapshot = (settings.antigravity_live_polling && live.failure.is_none())
+        .then_some(live.answer.as_ref())
+        .flatten()
+        .map(|(_, snapshot)| snapshot)
+        .filter(|snapshot| (0..=120).contains(&unix_now().saturating_sub(snapshot.captured_at)));
+    Ok(catalog_entries(models, snapshot, settings.antigravity_pool))
+}
+
+fn catalog_entries(
+    models: Vec<CliModel>,
+    snapshot: Option<&Snapshot>,
+    selected: PoolKind,
+) -> Vec<CatalogEntry> {
+    let quota = snapshot.and_then(|snapshot| {
+        if selected == PoolKind::Auto && !snapshot.active_model_from_sample {
+            return None;
+        }
+        let effective = effective_pool(snapshot, selected)?;
+        let weekly = snapshot.windows_for(effective).weekly?;
+        (weekly.resets_at? > unix_now()).then_some((snapshot, effective))
+    });
+    models
+        .into_iter()
+        .map(|item| {
+            let availability = match quota.and_then(|(snapshot, selected)| {
+                resolved_model_pool(snapshot, &item.model).map(|actual| actual == selected)
+            }) {
+                Some(true) => ModelAvailability::Available,
+                Some(false) => ModelAvailability::OtherPool,
+                None => ModelAvailability::Unverified,
+            };
+            CatalogEntry {
+                fixed_effort: item.fixed_effort(),
+                model: item.model,
+                availability,
+            }
+        })
+        .collect()
 }
 
 async fn cli_target(cli: &Path, target: &Target) -> Result<(), ResultState> {
@@ -347,12 +460,15 @@ pub(super) async fn verify_target(
     {
         return Err("accountUnavailable".into());
     }
-    let selection = selection(&cli, &quota, pool, model, &target.effort)
-        .await
-        .map_err(|_| "modelUnavailable")?;
+    let models = read_models(&cli).await.map_err(|_| "modelUnavailable")?;
+    let selection =
+        selection(&models, &quota, pool, model, &target.effort).map_err(|_| "modelUnavailable")?;
     Ok((
         quota.account_id.ok_or("accountUnavailable")?,
-        VerifiedTarget { pool, selection },
+        VerifiedTarget {
+            pool,
+            selection: selection.selection,
+        },
     ))
 }
 
@@ -375,20 +491,28 @@ fn resolved_model_pool(snapshot: &Snapshot, model: &Model) -> Option<PoolKind> {
     Some(snapshot.resolve_pool(probe.detected_pool()?))
 }
 
-async fn selection(
-    cli: &Path,
+fn selection(
+    models: &[CliModel],
     quota: &Snapshot,
     pool: PoolKind,
     model: &str,
     effort: &str,
-) -> Result<Selection, ResultState> {
-    let mut models = read_models(cli).await?;
-    models.retain(|model| resolved_model_pool(quota, model) == Some(pool));
-    choose_model(&models, model, Some(effort))
+) -> Result<ResolvedVariant, ResultState> {
+    let mut compatible = models
+        .iter()
+        .filter(|item| resolved_model_pool(quota, &item.model) == Some(pool));
+    let chosen = if model.is_empty() {
+        compatible.min_by_key(|item| item.model.cost_rank.unwrap_or(u32::MAX))
+    } else {
+        compatible.find(|item| item.model.id == model)
+    }
+    .ok_or(ResultState::ModelUnavailable)?;
+    chosen.select(effort)
 }
 
 pub(super) struct Prepared {
     pub selection: Selection,
+    exact_id: String,
     cli: PathBuf,
     target: Target,
 }
@@ -420,6 +544,8 @@ pub(super) async fn prepare(
         return Err(ResultState::TargetUnavailable);
     }
     let cli = executable(source).await?;
+    cli_target(&cli, target).await?;
+    let models = read_models(&cli).await?;
     let quota = fresh_quota(
         &cli,
         source.config_manager.runtime_dir(),
@@ -433,17 +559,16 @@ pub(super) async fn prepare(
     {
         return Err(ResultState::Unavailable);
     }
-    cli_target(&cli, target).await?;
-    let selection = selection(
-        &cli,
+    let variant = selection(
+        &models,
         &quota,
         effective,
         &rule.preferences.model,
         &target.effort,
-    )
-    .await?;
+    )?;
     Ok(Prepared {
-        selection,
+        selection: variant.selection,
+        exact_id: variant.exact_id,
         cli,
         target: target.clone(),
     })
@@ -455,14 +580,17 @@ impl Prepared {
             Ok(command) => command,
             Err(_) => return Delivery::new(ResultState::Unavailable),
         };
-        let variant = format!("{}-{}", self.selection.model, self.selection.effort);
+        let variant = self.exact_id;
         command.current_dir(&self.target.workspace).args([
             "--conversation",
             &self.target.session,
             "--model",
             &variant,
-            "--effort",
-            &self.selection.effort,
+        ]);
+        if !self.selection.effort.is_empty() {
+            command.args(["--effort", &self.selection.effort]);
+        }
+        command.args([
             "--disable-slash-commands",
             "--settings",
             r#"{"useG1Credits":false}"#,
@@ -563,15 +691,56 @@ mod tests {
     }
 
     #[test]
-    fn catalog_supports_only_explicit_effort_variants_and_sorts_their_efforts() {
+    fn catalog_preserves_exact_variants_and_never_invents_an_effort() {
         let models = parse_models(
-            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
-             gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
-             model-without-an-effort\tUnknown",
+            "Fetching available models...\n\
+             gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+             gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)\n\
+             gemini-4-hydrogen-max\tGemini 4 Hydrogen (Max)\n\
+             gemini-4-hydrogen-ultra\tUnsupported effort\n\
+             gemini-fixed\tGemini Fixed",
         );
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gemini-4-hydrogen");
-        assert_eq!(models[0].efforts, ["low", "high"]);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model.id, "gemini-4-hydrogen");
+        assert_eq!(models[0].model.efforts, ["low", "high", "max"]);
+        assert_eq!(
+            models[0].select("").unwrap().exact_id,
+            "gemini-4-hydrogen-low"
+        );
+        assert!(models[0].select("medium").is_err());
+        assert!(models[1].fixed_effort());
+        assert_eq!(models[1].select("").unwrap().exact_id, "gemini-fixed");
+        assert!(models[1].select("low").is_err());
+        assert!(parse_models("No available models\ngemini-test-ultra\tUnsupported").is_empty());
+    }
+
+    #[test]
+    fn model_catalog_distinguishes_same_other_and_unverified_pools() {
+        let listing = "gemini-4-low\tGemini\nclaude-opus-low\tOpus\nunknown-fixed\tUnknown";
+        let now = unix_now();
+        let snapshot = crate::antigravity::shared::parse_usage_command(
+            &json!({"num_turns":0,"command":{"name":"usage","data":{"groups":[
+                {"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":now+1000}]}
+            ]}}}),
+            now,
+        )
+        .unwrap();
+        let explicit = catalog_entries(parse_models(listing), Some(&snapshot), PoolKind::Gemini);
+        assert_eq!(
+            explicit
+                .iter()
+                .map(|model| model.availability)
+                .collect::<Vec<_>>(),
+            [
+                ModelAvailability::OtherPool,
+                ModelAvailability::Available,
+                ModelAvailability::Unverified,
+            ]
+        );
+        let auto = catalog_entries(parse_models(listing), Some(&snapshot), PoolKind::Auto);
+        assert!(auto
+            .iter()
+            .all(|model| model.availability == ModelAvailability::Unverified));
     }
 
     #[test]
@@ -650,9 +819,10 @@ mod tests {
         .await
         .expect("verified authenticated statusline and matching live weekly bucket");
         let pool = effective_pool(&proof, PoolKind::Auto).unwrap();
-        let selected = selection(&cli, &proof, pool, "", "")
-            .await
-            .expect("available model and effort");
+        let models = read_models(&cli).await.expect("official model catalog");
+        let selected = selection(&models, &proof, pool, "", "")
+            .expect("available model and effort")
+            .selection;
         assert!(proof.account_id.is_some());
         cli_target(&cli, &target)
             .await

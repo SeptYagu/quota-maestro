@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { weeklyError, type WeeklyActivationEditor, type WeeklySource, type WeeklyState, type WeeklyTarget } from '../hooks/useWeeklyActivationEditor';
@@ -7,20 +7,47 @@ interface Model {
   id: string;
   label: string;
   efforts: string[];
+  availability?: 'available' | 'otherPool' | 'unverified';
+  fixedEffort?: boolean;
 }
 
-import { useWorkspaceCatalog, WorkspaceCatalogView } from './WorkspaceSessions';
+import { type CatalogState, WorkspaceCatalogView } from './WorkspaceSessions';
 
 const emptyTarget: WeeklyTarget = { workspace: '', session: '', message: '', effort: '' };
 const field = 'rounded border border-slate-300 px-2 py-1 dark:border-slate-600 dark:bg-slate-800';
 const button = field + ' disabled:opacity-50';
 const label = 'flex flex-col gap-1';
 
-export function WeeklyActivation({ provider, editor }: { provider: WeeklySource; editor: WeeklyActivationEditor }) {
+export function WeeklyActivation({ provider, editor, workspaces, modelScope, autoCatalog }: {
+  provider: WeeklySource; editor: WeeklyActivationEditor; workspaces: CatalogState;
+  modelScope: string; autoCatalog: boolean;
+}) {
   const { t } = useTranslation();
   const { status, draft, edit, flush, pending, readError, writeError } = editor;
-  const [models, setModels] = useState<Model[] | null>(null);
-  const workspaces = useWorkspaceCatalog('antigravity');
+  const [catalog, setCatalog] = useState<{ models: Model[] | null; loading: boolean; error: string | null; scope: string }>({
+    models: null, loading: false, error: null, scope: modelScope,
+  });
+  const catalogRequest = useRef(0);
+  const loadModels = useCallback(async () => {
+    const request = ++catalogRequest.current;
+    setCatalog(previous => ({ ...previous, loading: true }));
+    try {
+      const models = await invoke<Model[]>('weekly_activation_models', { provider });
+      if (!Array.isArray(models)) throw 'catalogUnavailable';
+      if (request === catalogRequest.current) setCatalog({ models, scope: modelScope, loading: false, error: null });
+    } catch (failure) {
+      if (request === catalogRequest.current) setCatalog(previous => ({
+        ...previous, loading: false, error: failure === 'cliUnavailable' ? failure : 'catalogUnavailable',
+      }));
+    }
+  }, [provider, modelScope]);
+  useEffect(() => {
+    if (autoCatalog) void loadModels();
+    else setCatalog(previous => previous.loading ? { ...previous, loading: false } : previous);
+    return () => { catalogRequest.current++; };
+  }, [loadModels, autoCatalog]);
+  const models = catalog.models;
+  const stale = catalog.scope !== modelScope || !!catalog.error;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retryFor, setRetryFor] = useState<string | null>(null);
@@ -50,6 +77,8 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
   const sessions = workspaces.catalog?.groups.flatMap(group => group.sessions)
     .filter(session => session.targetWorkspace && session.targetWorkspace === target.workspace) ?? [];
   const selected = models?.find(model => model.id === draft.model);
+  const available = (model: Model) => !antigravity || model.availability === 'available';
+  const canSetEffort = selected && available(selected) && !selected.fixedEffort && !catalog.loading && !stale;
   const patchTarget = (patch: Partial<WeeklyTarget>, timing?: 'now' | 'debounce' | 'compose') =>
     edit(value => ({ ...value, target: { ...(value.target ?? emptyTarget), ...patch } }), timing);
   const targetReady = !!target.workspace && !!target.session && !!target.message.trim();
@@ -77,14 +106,21 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
             edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }));
           }}>
           <option value="">{t('weeklyActivation.automatic')}</option>
-          {draft.model && !selected && <option value={draft.model}>{draft.model}</option>}
-          {models?.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
+          {draft.model && !selected && <option value={draft.model} disabled>{draft.model}</option>}
+          {models?.map(model => <option key={model.id} value={model.id}
+            disabled={stale || catalog.loading || !available(model)}>
+            {model.label}{antigravity && ` · ${t(`weeklyActivation.catalog_${model.availability ?? 'unverified'}`)}`}
+            {model.fixedEffort && ` · ${t('weeklyActivation.fixedEffort')}`}
+          </option>)}
         </select>
       </label>
-      <button type="button" className={button} disabled={busy} onClick={() => void action(async () => {
-        setModels(await invoke<Model[]>('weekly_activation_models', { provider }));
-      })}>{t('weeklyActivation.loadModels')}</button>
+      <button type="button" className={button} disabled={catalog.loading} onClick={() => void loadModels()}>
+        {t(catalog.loading ? 'weeklyActivation.loadingModels' : 'weeklyActivation.loadModels')}
+      </button>
     </div>
+    {catalog.error && <p role="alert">{t(`weeklyActivation.${catalog.error}`)} {models && t('weeklyActivation.staleModels')}</p>}
+    {!catalog.loading && !stale && models?.length === 0 && <p role="status">{t('weeklyActivation.noModels')}</p>}
+    {!catalog.loading && !stale && antigravity && !!models?.length && !models.some(available) && <p role="status">{t('weeklyActivation.noPoolModels')}</p>}
     {antigravity && <>
       <WorkspaceCatalogView provider="antigravity" state={workspaces} selectedWorkspace={target.workspace}
         selectWorkspace={workspace => edit(value => workspace === value.target?.workspace ? value : ({
@@ -117,9 +153,9 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
       </label>
       <label className={label}>
         {t('weeklyActivation.effort')}
-        <select className={field} value={target.effort}
+        <select className={field} value={target.effort} disabled={!canSetEffort}
           onChange={event => patchTarget({ effort: event.target.value })}>
-          <option value="">{t('weeklyActivation.lowest')}</option>
+          <option value="">{t(selected?.fixedEffort ? 'weeklyActivation.fixedEffort' : 'weeklyActivation.lowest')}</option>
           {target.effort && !selected?.efforts.includes(target.effort) && <option value={target.effort}>{target.effort}</option>}
           {selected?.efforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
         </select>
