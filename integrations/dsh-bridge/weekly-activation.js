@@ -78,7 +78,8 @@ export function createWeeklyActivation({ root, profileId, getController, getArch
     let submitted = false;
     try {
       const available = await catalog(accountId, signal);
-      if (!available?.models.some(item => item.id === model && item.efforts.includes(effort))) {
+      if (!available) return incomplete();
+      if (!available.models.some(item => item.id === model && item.efforts.includes(effort))) {
         return incomplete('modelUnavailable');
       }
 

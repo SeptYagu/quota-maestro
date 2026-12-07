@@ -28,6 +28,14 @@ impl Window {
         (starts_at > 0 && starts_at <= observed_at.saturating_add(WINDOW_JITTER_SECS) && observed_at < ends_at)
             .then_some(Self { starts_at, ends_at })
     }
+
+    fn rolls_over(self, previous: Self, at: i64) -> bool {
+        // Reported boundaries can overlap slightly when the service rounds its time-to-reset.
+        let boundary = previous.ends_at.saturating_sub(WINDOW_JITTER_SECS);
+        self.starts_at >= boundary
+            && at >= boundary
+            && self.ends_at > previous.ends_at.saturating_add(WINDOW_JITTER_SECS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +187,22 @@ impl Tracker {
         {
             return Ok(None);
         }
+        let older = previous_at.is_some_and(|previous| at < previous);
+        if older {
+            // A small clock correction can explain a rollover for the same identity.
+            // It must never replace newer identity or delivery evidence.
+            let historical_rollover = self.checked_identity
+                && self.latest_activation.is_none()
+                && reading.as_ref().is_some_and(|reading| {
+                    self.saved.identity.as_ref() == Some(&reading.identity)
+                        && reading.window.zip(self.saved.window).is_some_and(|(window, previous)| {
+                            window.rolls_over(previous, at)
+                        })
+                });
+            if !historical_rollover {
+                return Ok(None);
+            }
+        }
         let mut next = self.saved.clone();
         next.observed_at = Some(previous_at.map_or(at, |previous| previous.max(at)));
         let identity_seen = reading.is_some();
@@ -187,11 +211,7 @@ impl Tracker {
             Some(reading) if next.identity.as_ref() == Some(&reading.identity) => {
                 if let Some(window) = reading.window {
                     if let Some(previous) = next.window {
-                        // Reported boundaries can overlap slightly when the
-                        // service rounds its time-to-reset.
-                        let boundary = previous.ends_at.saturating_sub(WINDOW_JITTER_SECS);
-                        let crossed = window.starts_at >= boundary && at >= boundary
-                            && window.ends_at > previous.ends_at.saturating_add(WINDOW_JITTER_SECS);
+                        let crossed = window.rolls_over(previous, at);
                         if crossed {
                             next.rollover = Some(Evidence {
                                 pool: reading.identity.pool,
@@ -216,12 +236,15 @@ impl Tracker {
                     }
                 }
             }
-            other => {
-                next.identity = other.as_ref().map(|reading| reading.identity.clone());
-                next.window = other.and_then(|reading| reading.window);
+            Some(reading) => {
+                next.identity = Some(reading.identity);
+                next.window = reading.window;
                 next.window_observed_at = next.window.map(|_| at);
                 next.rollover = None;
             }
+            // Without an identity, hide history and withdraw delivery until the
+            // next confirmed reading. The previous identity has not changed.
+            None => {}
         }
         if let Err(error) = agent_bridge::write_json_atomic(&path(config, provider), &next) {
             *self = Self::default();
@@ -231,7 +254,7 @@ impl Tracker {
         self.checked_identity = identity_seen;
         // History tolerates small clock corrections. Delivery requires a new
         // observation so an older reply cannot restore a withdrawn window.
-        self.latest_activation = if previous_at.is_none_or(|previous| at > previous) {
+        self.latest_activation = if !older {
             self.activation_window(sample_window, at).map(|window| (at, window))
         } else {
             None
@@ -528,4 +551,33 @@ mod tests {
         fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
 
+    #[test]
+    fn late_identity_cannot_erase_a_rollover_and_anonymous_gaps_require_fresh_confirmation() {
+        let config = config();
+        let provider = Provider::Dsh;
+        let mut tracker = Tracker::load(&config, provider);
+        let observe = |tracker: &mut Tracker, account, at, end, now| {
+            tracker
+                .record(&config, provider, Reading::codex(&codex(account, Some(end), at)), at, now)
+                .unwrap()
+        };
+        let end = END + WEEK_SECONDS;
+        assert!(observe(&mut tracker, Some("account"), END - 10, END, END - 10).is_none());
+        let ready = observe(&mut tracker, Some("account"), END + 4, end, END + 4).unwrap();
+        assert!(observe(&mut tracker, Some("other"), END + 3, end, END + 5).is_none());
+        assert!(tracker.still_current(&ready, END + 5));
+
+        assert!(observe(&mut tracker, None, END + 6, end, END + 6).is_none());
+        assert!(tracker.evidence().is_none());
+        assert!(!tracker.still_current(&ready, END + 6));
+
+        let mut tracker = Tracker::load(&config, provider);
+        assert!(observe(&mut tracker, Some("account"), END + 5, end, END + 7).is_none());
+        assert_eq!(observe(&mut tracker, Some("account"), END + 8, end, END + 8), Some(ready));
+        assert!(observe(&mut tracker, Some("other"), END + 9, end, END + 9).is_none());
+        assert!(tracker.evidence().is_none());
+        let resolved = config.runtime_dir().canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+        fs::remove_dir_all(resolved).unwrap();
+    }
 }

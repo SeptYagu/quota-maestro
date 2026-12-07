@@ -70,6 +70,12 @@ enum ResultState {
     ModelUnavailable,
 }
 
+impl ResultState {
+    fn definitely_not_submitted(self) -> bool {
+        matches!(self, Self::Unavailable | Self::ModelUnavailable)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Attempt {
@@ -350,7 +356,7 @@ impl Service {
             else {
                 return Ok(None);
             };
-            let retryable = delivery.status == ResultState::Unavailable;
+            let retryable = delivery.status.definitely_not_submitted();
             attempt.status = delivery.status;
             attempt.recorded_at = unix_now();
             saved.last.insert(key.into(), attempt.clone());
@@ -572,7 +578,10 @@ pub(crate) async fn retry_antigravity_weekly_activation(
 
 fn can_claim(previous: Option<&Attempt>, ends_at: i64, repeat: Option<Uuid>) -> bool {
     match repeat {
-        None => previous.is_none_or(|attempt| attempt.ends_at < ends_at),
+        None => previous.is_none_or(|attempt| {
+            attempt.ends_at < ends_at
+                || (attempt.ends_at == ends_at && attempt.status.definitely_not_submitted())
+        }),
         Some(request) => previous.is_some_and(|attempt| {
             attempt.ends_at == ends_at
                 && attempt.request_id == request
@@ -685,7 +694,7 @@ async fn run(
         Prepared::Dsh(value) => value.deliver(source, request_id, &may_submit).await,
         Prepared::Antigravity(value) => value.deliver(&may_submit).await,
     };
-    if repeat.is_some() && delivery.status == ResultState::Unavailable {
+    if repeat.is_some() && delivery.status.definitely_not_submitted() {
         // A failed manual retry cannot erase uncertainty about the first submission.
         delivery.status = ResultState::Unknown;
     }
@@ -757,6 +766,30 @@ mod tests {
                 &scope,
                 claim,
                 Delivery::new(ResultState::Unavailable),
+            )
+            .unwrap();
+        let retry = service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .unwrap();
+        // Older versions kept this pre-submission result in the claim table.
+        service
+            .update(|saved| {
+                saved.attempts.get_mut(&scope).unwrap().status = ResultState::ModelUnavailable;
+                Ok(Some(()))
+            })
+            .unwrap();
+        let legacy_retry = service
+            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .unwrap()
+            .unwrap();
+        assert_ne!(legacy_retry, retry);
+        service
+            .finish(
+                Provider::Codex,
+                &scope,
+                legacy_retry,
+                Delivery::new(ResultState::ModelUnavailable),
             )
             .unwrap();
         let retry = service

@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-usage-overlay-bridge",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Restricted loopback companion for QuotaMaestro and DSH",
   "type": "module",
   "main": "./index.js",

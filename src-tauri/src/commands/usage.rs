@@ -208,8 +208,7 @@ async fn read_antigravity_live(
             // so `Auto` quota pool switches immediately when changing desktop models.
             if let Some(stored) = shared::read_snapshot(dir) {
                 if stored.active_model_id.is_some() || stored.active_model_name.is_some() {
-                    snapshot.active_model_id = stored.active_model_id;
-                    snapshot.active_model_name = stored.active_model_name;
+                    snapshot.copy_display_model_from(&stored);
                 }
                 if snapshot.cli_version.is_none() {
                     snapshot.cli_version = stored.cli_version;
@@ -236,8 +235,7 @@ async fn read_antigravity_live(
     let weekly = crate::weekly_window::Reading::antigravity(&stored, settings.antigravity_pool);
     if let Some(previous) = shared::read_snapshot(dir) {
         if stored.active_model_id.is_none() && stored.active_model_name.is_none() {
-            stored.active_model_id = previous.active_model_id;
-            stored.active_model_name = previous.active_model_name;
+            stored.copy_display_model_from(&previous);
         }
         if stored.cli_version.is_none() {
             stored.cli_version = previous.cli_version;

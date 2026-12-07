@@ -48,7 +48,10 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
     // explicit absence of a reset time. WindowSnapshot::at is display-only.
     let notification_five_hour = snapshot.account_id.as_deref()
         .filter(|account| !account.trim().is_empty())
-        .filter(|_| pool != PoolKind::Auto || snapshot.detected_pool().is_some())
+        .filter(|_| {
+            pool != PoolKind::Auto
+                || (snapshot.active_model_from_sample && snapshot.detected_pool().is_some())
+        })
         .and_then(|_| windows.five_hour)
         .map(|window| QuotaSnapshot {
             used_percent: Some(window.used_percent),
@@ -195,6 +198,31 @@ mod tests {
         assert_eq!(original.resets_at, Some(now + 5));
         snapshot.account_id = None;
         assert!(sample(&snapshot, PoolKind::Auto, now + 6).usage.notification_five_hour.is_none());
+    }
+
+    #[test]
+    fn the_automatic_notification_pool_uses_only_models_observed_with_quota() {
+        let now = 1_793_000_000;
+        let mut input = json!({
+            "account_id": "current-account",
+            "rate_limits": {"gemini-5h": {"used_percentage": 0.0}}
+        });
+        let mut live = shared::parse_statusline(&input, now).unwrap();
+        input["active_model_id"] = json!("gemini-4-hydrogen-low");
+        let original = shared::parse_statusline(&input, now).unwrap();
+        assert!(sample(&original, PoolKind::Auto, now).usage.notification_five_hour.is_some());
+
+        live.copy_display_model_from(&original);
+        assert_eq!(sample(&live, PoolKind::Auto, now).usage.five_hour.used_percent, Some(0.0));
+        let persisted = serde_json::to_value(&live).unwrap();
+        let restored = serde_json::from_value(persisted.clone()).unwrap();
+        assert!(sample(&restored, PoolKind::Auto, now).usage.notification_five_hour.is_none());
+        assert!(sample(&restored, PoolKind::Gemini, now).usage.notification_five_hour.is_some());
+
+        let mut legacy = persisted;
+        legacy.as_object_mut().unwrap().remove("activeModelFromSample");
+        let restored = serde_json::from_value(legacy).unwrap();
+        assert!(sample(&restored, PoolKind::Auto, now).usage.notification_five_hour.is_none());
     }
 
     #[test]

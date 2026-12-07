@@ -79,6 +79,11 @@ test('DSH keeps the dedicated session across restarts and replaces it when the H
     profileId: PROFILE, models: [{ id: 'm', label: 'Codex test', efforts: ['low'] }],
   });
   const request = { accountId: ACCOUNT, model: 'm', effort: 'low', requestId: REQUEST };
+  requestedAccount = 'other';
+  assert.deepEqual(await bridge.activate(request, signal), { status: 'unavailable' });
+  assert.equal(created, 0);
+  assert.equal(prompts, 0);
+  requestedAccount = ACCOUNT;
   assert.deepEqual(await bridge.activate(request, signal), { profileId: PROFILE, sessionId: SESSION, status: 'sent' });
   const restarted = createWeeklyActivation(options);
   requestedId = NEXT_REQUEST;
@@ -95,8 +100,7 @@ test('DSH keeps the dedicated session across restarts and replaces it when the H
     { profileId: PROFILE, sessionId: REPLACEMENT, status: 'sent' });
   archiveDuringResolution = true;
   assert.deepEqual(await restarted.activate(request, signal), { status: 'unavailable' });
-  requestedAccount = 'other';
-  assert.deepEqual(await restarted.activate(request, signal), { status: 'modelUnavailable' });
+  assert.deepEqual(await restarted.activate({ ...request, model: 'missing' }, signal), { status: 'modelUnavailable' });
   assert.equal(created, 2);
   assert.equal(prompts, 3);
 });

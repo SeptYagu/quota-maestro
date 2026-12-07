@@ -106,6 +106,7 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
   const dirty = JSON.stringify(draft) !== JSON.stringify(status?.preferences);
   return <section className="space-y-2 text-xs" aria-label={t('weeklyActivation.title')}>
     <h4 className="text-sm font-semibold">{t('weeklyActivation.title')}</h4>
+    <p className="text-slate-600 dark:text-slate-300">{t('weeklyActivation.experimental')}</p>
     <label className="flex items-center justify-between">
       {t('weeklyActivation.enabled')}
       <input type="checkbox" checked={draft.enabled} disabled={busy}

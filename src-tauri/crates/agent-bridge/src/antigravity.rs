@@ -82,6 +82,10 @@ pub struct Snapshot {
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_model_name: Option<String>,
+    // A cached or hook-only model can select the display pool, but it did not
+    // identify the active pool at the time this quota was sampled.
+    #[serde(default)]
+    pub active_model_from_sample: bool,
     #[serde(default)]
     pub credits_display: Option<String>,
     #[serde(default)]
@@ -175,6 +179,16 @@ impl Snapshot {
         }
     }
 
+    pub fn copy_display_model_from(&mut self, previous: &Self) {
+        if self.active_model_id != previous.active_model_id
+            || self.active_model_name != previous.active_model_name
+        {
+            self.active_model_id.clone_from(&previous.active_model_id);
+            self.active_model_name.clone_from(&previous.active_model_name);
+            self.active_model_from_sample = false;
+        }
+    }
+
     /// Argon falls back to the shared `gemini-5h` window when no Argon 5H bucket exists.
     pub fn windows_for(&self, pool: PoolKind) -> PoolWindows {
         match self.resolve_pool(pool) {
@@ -208,6 +222,9 @@ impl Snapshot {
                 self.active_model_name = Some(name);
                 changed = true;
             }
+        }
+        if changed {
+            self.active_model_from_sample = false;
         }
         changed
     }
@@ -481,6 +498,7 @@ pub fn parse_statusline(input: &Value, now: i64) -> Option<Snapshot> {
         gemini,
         argon,
         third_party,
+        active_model_from_sample: active_model_id.is_some() || active_model_name.is_some(),
         active_model_id,
         active_model_name,
         credits_display,
@@ -534,6 +552,7 @@ pub fn parse_usage_command(input: &Value, now: i64) -> Option<Snapshot> {
         third_party,
         active_model_id: None,
         active_model_name: None,
+        active_model_from_sample: false,
         credits_display: None,
         credits_balance: None,
         has_credits: false,
@@ -617,6 +636,7 @@ pub fn should_write(previous: Option<&Snapshot>, next: &Snapshot) -> bool {
             || previous.third_party != next.third_party
             || previous.active_model_id != next.active_model_id
             || previous.active_model_name != next.active_model_name
+            || previous.active_model_from_sample != next.active_model_from_sample
             || previous.credits_display != next.credits_display
             || previous.has_credits != next.has_credits
             || previous.cli_version != next.cli_version
