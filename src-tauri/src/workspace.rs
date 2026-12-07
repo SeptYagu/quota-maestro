@@ -1,8 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,27 +16,55 @@ pub(crate) struct WorkspaceSession {
     pub host_id: Option<String>,
     pub title: Option<String>,
     pub status: Option<SessionStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_workspace: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceCatalog {
+    pub groups: Vec<WorkspaceGroup>,
+    pub notices: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WorkspaceReport {
-    pub workspace: String,
+pub(crate) struct WorkspaceGroup {
+    pub id: String,
+    pub kind: WorkspaceKind,
+    pub label: Option<String>,
+    pub paths: Vec<String>,
+    pub host: Option<String>,
     pub sessions: Vec<WorkspaceSession>,
 }
 
-pub(crate) async fn pick_directory(app: AppHandle) -> Result<Option<PathBuf>, String> {
-    let picked =
-        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
-            .await
-            .map_err(|_| "workspaceUnavailable")?;
-    picked
-        .map(|directory| {
-            directory
-                .into_path()
-                .map_err(|_| "workspaceUnavailable".into())
-        })
-        .transpose()
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WorkspaceKind {
+    CodexProject,
+    DesktopProject,
+    CliDirectory,
+    NoProject,
+    Unresolved,
+}
+
+impl WorkspaceGroup {
+    pub(crate) fn new(id: String, kind: WorkspaceKind) -> Self {
+        Self {
+            id,
+            kind,
+            label: None,
+            paths: Vec::new(),
+            host: None,
+            sessions: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn clean(value: &str, limit: usize) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && !value.chars().any(char::is_control))
+        .then(|| value.chars().take(limit).collect())
 }
 
 pub(crate) fn workspace_key(path: &Path) -> Option<PathBuf> {

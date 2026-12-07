@@ -700,16 +700,35 @@ pub(crate) async fn request_thread_listing(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
 ) -> Result<String, BridgeError> {
+    request_workspace_listing(transport, candidate, "list_threads", json!({ "limit": 50 })).await
+}
+
+pub(crate) async fn request_workspace_listing(
+    transport: &dyn BridgeTransport,
+    candidate: &BridgeCandidate,
+    method: &'static str,
+    arguments: Value,
+) -> Result<String, BridgeError> {
     let requested = AtomicBool::new(false);
-    read_thread_listing(transport.call_tool_observed(
+    let call = transport.call_tool_observed(
         &candidate.pipe,
         &candidate.caller_thread_id,
-        "list_threads",
-        json!({ "limit": 50 }),
+        method,
+        arguments,
         &requested,
         &|| true,
-    ))
-    .await
+    );
+    let outcome = tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .map_err(|_| BridgeError::Unavailable(format!("the {method} call timed out")))??;
+    if !outcome.success {
+        return Err(BridgeError::Protocol(format!(
+            "the {method} call was not confirmed"
+        )));
+    }
+    outcome
+        .text
+        .ok_or_else(|| BridgeError::Protocol(format!("the {method} result carries no content")))
 }
 
 async fn read_thread_listing(

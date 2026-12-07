@@ -143,14 +143,10 @@ async fn cli_target(cli: &Path, target: &Target) -> Result<(), ResultState> {
     // Check the exact absolute workspace over ACP, then verify the same ID is
     // an idle CLI conversation. Imported clones have their own separate ID.
     if crate::pause_control::looks_like_thread_id(&target.session) {
-        let report = inspect_workspace(cli, &target.workspace)
+        let sessions = inspect_workspace(cli, &target.workspace)
             .await
             .map_err(|_| ResultState::Unavailable)?;
-        if report
-            .sessions
-            .iter()
-            .any(|row| row.thread_id == target.session)
-        {
+        if sessions.iter().any(|row| row.thread_id == target.session) {
             return cli_idle(cli, target).await;
         }
     }

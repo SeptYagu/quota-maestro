@@ -11,7 +11,9 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
-use crate::workspace::{pick_directory, workspace_key, WorkspaceReport, WorkspaceSession};
+use crate::workspace::{
+    clean, workspace_key, WorkspaceCatalog, WorkspaceGroup, WorkspaceKind, WorkspaceSession,
+};
 
 use super::live;
 
@@ -25,53 +27,74 @@ struct SessionPage {
     next_cursor: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionInfo {
     session_id: String,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
     title: Option<String>,
+    project_id: Option<String>,
 }
 
-fn reported_workspace_key(path: &Path) -> Option<PathBuf> {
+struct Observation {
+    cwd: Option<PathBuf>,
+    project_id: Option<String>,
+    session: WorkspaceSession,
+}
+
+fn local_cli_workspace(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
     #[cfg(windows)]
+    let text = if matches!(text.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
     {
-        let text = path.to_str()?;
-        // agy may report a Windows drive in the path form of a file URI.
-        if matches!(text.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
-            return workspace_key(Path::new(&text[1..]));
-        }
+        &text[1..]
+    } else {
+        text
+    };
+    if text.len() > 4096 || text.chars().any(char::is_control) {
+        return None;
     }
-    workspace_key(path)
+    workspace_key(Path::new(text))?;
+    Some(text.to_owned())
 }
 
 #[tauri::command]
-pub(crate) async fn inspect_antigravity_workspace(
+pub(crate) async fn list_antigravity_workspaces(
     app: AppHandle,
-) -> Result<Option<WorkspaceReport>, String> {
-    let Some(path) = pick_directory(app.clone()).await? else {
-        return Ok(None);
-    };
+) -> Result<WorkspaceCatalog, String> {
     let setting = {
         let state = app.state::<std::sync::Arc<crate::commands::AppState>>();
         let settings = state.settings.lock().await;
         settings.antigravity_cli_path.clone()
     };
-    let cli = tokio::task::spawn_blocking(move || super::discovery::cli_path(&setting))
-        .await
-        .ok()
-        .flatten()
-        .ok_or("cliUnavailable")?;
-    inspect_workspace(&cli, &path)
-        .await
-        .map(Some)
-        .map_err(str::to_owned)
+    let (cli, registry) = tokio::task::spawn_blocking(move || {
+        (
+            super::discovery::cli_path(&setting),
+            read_default_desktop_registry(),
+        )
+    })
+    .await
+    .map_err(|_| "workspaceUnavailable")?;
+    let sessions = match cli {
+        Some(cli) => query_cli(&cli, None).await,
+        None => Err("cliUnavailable"),
+    };
+    Ok(assemble_catalog(registry, sessions))
 }
 
-pub(crate) async fn inspect_workspace(cli: &Path, path: &Path) -> Result<WorkspaceReport, &'static str> {
+pub(crate) async fn inspect_workspace(
+    cli: &Path,
+    path: &Path,
+) -> Result<Vec<WorkspaceSession>, &'static str> {
     let workspace = workspace_key(path).ok_or("workspaceUnavailable")?;
     let display = path.to_str().ok_or("workspaceUnavailable")?;
-    let mut child = live::local_cli_command(cli).map_err(|_| UNAVAILABLE)?
+    let observed = query_cli(cli, Some(display)).await?;
+    Ok(matching_sessions(observed, &workspace))
+}
+
+async fn query_cli(cli: &Path, cwd: Option<&str>) -> Result<Vec<Observation>, &'static str> {
+    let mut child = live::local_cli_command(cli)
+        .map_err(|_| UNAVAILABLE)?
         .args(["acp", "--disable-telemetry"])
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
@@ -81,25 +104,26 @@ pub(crate) async fn inspect_workspace(cli: &Path, path: &Path) -> Result<Workspa
     let _tree = live::ProcessTreeGuard::attach(&child);
     let mut reader = BufReader::new(child.stdout.take().ok_or(UNAVAILABLE)?);
     let mut writer = child.stdin.take().ok_or(UNAVAILABLE)?;
-    let sessions = tokio::time::timeout(
+    tokio::time::timeout(
         live::COMMAND_TIMEOUT,
-        list_sessions(&mut reader, &mut writer, &workspace, display),
+        list_sessions(&mut reader, &mut writer, cwd),
     )
     .await
-    .map_err(|_| UNAVAILABLE)??;
+    .map_err(|_| UNAVAILABLE)?
+}
 
-    Ok(WorkspaceReport {
-        workspace: display.to_owned(),
-        sessions,
-    })
+fn matching_sessions(observed: Vec<Observation>, workspace: &Path) -> Vec<WorkspaceSession> {
+    observed
+        .into_iter()
+        .filter_map(|row| (row.cwd.as_deref() == Some(workspace)).then_some(row.session))
+        .collect()
 }
 
 async fn list_sessions(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-    workspace: &Path,
-    cwd: &str,
-) -> Result<Vec<WorkspaceSession>, &'static str> {
+    cwd: Option<&str>,
+) -> Result<Vec<Observation>, &'static str> {
     let capabilities = request(reader, writer, 1, "initialize", json!({
         "protocolVersion": 1,
         "clientCapabilities": {},
@@ -116,59 +140,222 @@ async fn list_sessions(
 
     let mut observed = BTreeMap::new();
     let mut cursors = BTreeSet::new();
-    let mut params = json!({"cwd": cwd});
-    let mut id = 2;
-    loop {
-        let page = request(reader, writer, id, "session/list", params).await?;
+    let mut params = json!({});
+    if let Some(cwd) = cwd {
+        params["cwd"] = json!(cwd);
+    }
+    for id in 2..=101 {
+        let page = request(reader, writer, id, "session/list", params.clone()).await?;
         let page: SessionPage = serde_json::from_value(page).map_err(|_| UNAVAILABLE)?;
         for session in page.sessions {
-            if session.session_id.trim().is_empty()
-                || session.session_id.chars().any(char::is_control)
-            {
+            if session.session_id.len() > 1024 || clean(&session.session_id, 1024).is_none() {
                 continue;
             }
-            let path = reported_workspace_key(&session.cwd);
+            let target = session.cwd.as_deref().and_then(local_cli_workspace);
+            let cwd = target
+                .as_deref()
+                .and_then(|path| workspace_key(Path::new(path)));
+            let project_id = session
+                .project_id
+                .filter(|id| id.len() <= 1024 && clean(id, 1024).is_some());
+            let row = Observation {
+                cwd,
+                project_id,
+                session: WorkspaceSession {
+                    thread_id: session.session_id.clone(),
+                    title: session.title.as_deref().and_then(|title| clean(title, 160)),
+                    host_id: None,
+                    status: None,
+                    target_workspace: target,
+                },
+            };
             match observed.entry(session.session_id) {
                 Entry::Vacant(entry) => {
-                    entry.insert(path.map(|path| (path, session.title)));
+                    entry.insert((row, false));
                 }
                 Entry::Occupied(mut entry) => {
-                    if entry.get().as_ref().map(|(previous, _)| previous) != path.as_ref() {
-                        entry.insert(None);
+                    let (previous, conflict) = entry.get_mut();
+                    if *conflict || previous.cwd != row.cwd || previous.project_id != row.project_id
+                    {
+                        *conflict = true;
+                        previous.cwd = None;
+                        previous.project_id = None;
+                        previous.session.target_workspace = None;
                     }
                 }
             }
         }
         let Some(cursor) = page.next_cursor else {
-            break;
+            return Ok(observed.into_values().map(|(row, _)| row).collect());
         };
-        if !cursors.insert(cursor.clone()) {
+        if cursor.is_empty() || cursor.len() > 16_384 || !cursors.insert(cursor.clone()) {
             return Err(UNAVAILABLE);
         }
-        id += 1;
-        params = json!({"cwd": cwd, "cursor": cursor});
+        params["cursor"] = json!(cursor);
     }
+    Err(UNAVAILABLE)
+}
+type DesktopProjects = BTreeMap<String, WorkspaceGroup>;
 
-    Ok(observed
-        .into_iter()
-        .filter_map(|(thread_id, session)| {
-            let (path, title) = session?;
-            if path != workspace {
-                return None;
+fn read_default_desktop_registry() -> Result<(DesktopProjects, bool), &'static str> {
+    let root = match std::env::var_os("GEMINI_HOME") {
+        Some(home) if Path::new(&home).is_absolute() => PathBuf::from(home),
+        _ => dirs::home_dir()
+            .ok_or("desktopRegistryUnavailable")?
+            .join(".gemini"),
+    };
+    read_desktop_registry(&root.join("config").join("projects"))
+}
+
+fn read_desktop_registry(path: &Path) -> Result<(DesktopProjects, bool), &'static str> {
+    use std::io::Read;
+    let entries = std::fs::read_dir(path).map_err(|_| "desktopRegistryUnavailable")?;
+    let mut projects = BTreeMap::new();
+    let mut partial = false;
+    for (index, entry) in entries.enumerate() {
+        if index >= 4096 {
+            partial = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            partial = true;
+            continue;
+        };
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            partial = true;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if std::fs::File::open(&path)
+            .and_then(|file| file.take(262_145).read_to_end(&mut bytes))
+            .is_err()
+            || bytes.len() > 262_144
+        {
+            partial = true;
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                partial = true;
+                continue;
             }
-            let title = title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty() && !title.chars().any(char::is_control))
-                .map(|title| title.chars().take(160).collect());
-            Some(WorkspaceSession {
-                thread_id,
-                title,
-                host_id: None,
-                status: None,
-            })
-        })
-        .collect())
+        };
+        let Some(id) = value["id"]
+            .as_str()
+            .filter(|id| id.len() <= 1024 && clean(id, 1024).is_some())
+        else {
+            partial = true;
+            continue;
+        };
+        // These are registrations, not sessions and not delivery destinations.
+        let mut group = WorkspaceGroup::new(format!("desktop:{id}"), WorkspaceKind::DesktopProject);
+        group.label = value["name"].as_str().and_then(|name| clean(name, 200));
+        if let Some(resources) = value
+            .pointer("/projectResources/resources")
+            .and_then(Value::as_array)
+        {
+            for entry in resources {
+                if let Some(uri) = entry
+                    .get("folderUri")
+                    .or_else(|| entry.pointer("/gitFolder/folderUri"))
+                    .and_then(Value::as_str)
+                    .and_then(|uri| clean(uri, 4096))
+                {
+                    let path = url::Url::parse(&uri)
+                        .ok()
+                        .and_then(|url| url.to_file_path().ok())
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .unwrap_or(uri);
+                    group.paths.push(path);
+                }
+            }
+            group.paths.sort();
+            group.paths.dedup();
+        }
+        if projects.insert(id.to_owned(), group).is_some() {
+            partial = true;
+        }
+    }
+    Ok((projects, partial))
+}
+
+fn assemble_catalog(
+    registry: Result<(DesktopProjects, bool), &'static str>,
+    sessions: Result<Vec<Observation>, &'static str>,
+) -> WorkspaceCatalog {
+    let mut catalog = WorkspaceCatalog {
+        groups: Vec::new(),
+        notices: vec!["desktopHistoryNotVerified"],
+    };
+    let mut projects = match registry {
+        Ok((projects, partial)) => {
+            if partial {
+                catalog.notices.push("projectRegistryPartial");
+            }
+            projects
+        }
+        Err(error) => {
+            catalog.notices.push(error);
+            BTreeMap::new()
+        }
+    };
+    let mut dirs = BTreeMap::new();
+    let mut unresolved = WorkspaceGroup::new("cli-unresolved".into(), WorkspaceKind::Unresolved);
+    match sessions {
+        Ok(observations) => {
+            catalog.notices.push(if observations.is_empty() {
+                "cliEmpty"
+            } else {
+                "cliKnownSessions"
+            });
+            for mut observation in observations {
+                let display = observation.session.target_workspace.clone();
+                if !crate::pause_control::looks_like_thread_id(&observation.session.thread_id) {
+                    observation.session.target_workspace = None;
+                }
+                if let Some(id) = observation.project_id.as_ref() {
+                    if let Some(project) = projects.get_mut(id) {
+                        project.sessions.push(observation.session);
+                    } else {
+                        unresolved.sessions.push(observation.session);
+                    }
+                } else if let (Some(path), Some(display)) = (observation.cwd, display.as_ref()) {
+                    let group = dirs.entry(path.clone()).or_insert_with(|| {
+                        let mut group = WorkspaceGroup::new(
+                            format!("cli:{}", path.to_string_lossy()),
+                            WorkspaceKind::CliDirectory,
+                        );
+                        group.label = Path::new(display)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned());
+                        group.paths.push(display.clone());
+                        group
+                    });
+                    group.sessions.push(observation.session);
+                } else {
+                    unresolved.sessions.push(observation.session);
+                }
+            }
+        }
+        Err(error) => catalog.notices.push(error),
+    }
+    catalog.groups = projects.into_values().collect();
+    catalog
+        .groups
+        .sort_by(|a, b| (&a.label, &a.paths, &a.id).cmp(&(&b.label, &b.paths, &b.id)));
+    catalog.groups.extend(dirs.into_values());
+    if !unresolved.sessions.is_empty() {
+        catalog.groups.push(unresolved);
+    }
+    catalog
 }
 
 async fn request(
@@ -258,7 +445,9 @@ mod tests {
         let mut reader = BufReader::new(incoming.as_bytes());
         let mut written = Vec::new();
         let workspace = workspace_key(Path::new(WORKSPACE)).unwrap();
-        let sessions = list_sessions(&mut reader, &mut written, &workspace, WORKSPACE).await;
+        let sessions = list_sessions(&mut reader, &mut written, Some(WORKSPACE))
+            .await
+            .map(|rows| matching_sessions(rows, &workspace));
         let sent = serde_json::Deserializer::from_slice(&written)
             .into_iter::<Value>()
             .map(Result::unwrap)
@@ -269,16 +458,27 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_drive_cwd_formats_match_the_selected_workspace() {
-        let (result, _) = replay(vec![supported(), response(2, json!({"sessions": [{
-            "sessionId": "mixed-case", "cwd": r"\\?\D:\SOURCE\Project"
-        }, {
-            "sessionId": "uri-path", "cwd": "/d:/Source/Project"
-        }, {
-            "sessionId": "unrelated", "cwd": "/d:/Different/Project"
-        }]}))]).await;
+        let (result, _) = replay(vec![
+            supported(),
+            response(
+                2,
+                json!({"sessions": [{
+                    "sessionId": "mixed-case", "cwd": r"\\?\D:\SOURCE\Project"
+                }, {
+                    "sessionId": "uri-path", "cwd": "/d:/Source/Project"
+                }, {
+                    "sessionId": "unrelated", "cwd": "/d:/Different/Project"
+                }]}),
+            ),
+        ])
+        .await;
         let rows = result.unwrap();
-        assert_eq!(rows.iter().map(|row| row.thread_id.as_str()).collect::<Vec<_>>(),
-            ["mixed-case", "uri-path"]);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["mixed-case", "uri-path"]
+        );
     }
 
     #[tokio::test]
@@ -354,6 +554,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unfiltered_uses_project_registry_and_keeps_unknown_membership_separate() {
+        let root =
+            std::env::temp_dir().join(format!("qm-project-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for (id, resources) in [
+            (
+                "verified",
+                json!({"resources":[{"folderUri":"file:///D:/one"},{"gitFolder":{"folderUri":"file:///D:/two"}}]}),
+            ),
+            ("empty", json!({})),
+        ] {
+            std::fs::write(
+                root.join(format!("{id}.json")),
+                json!({"id":id,"name":"Same","projectResources":resources}).to_string(),
+            )
+            .unwrap();
+        }
+        let registered = read_desktop_registry(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let rows = [
+            supported(),
+            response(
+                2,
+                json!({"sessions":[
+            {"sessionId":"00000000-0000-4000-8000-000000000001","cwd":WORKSPACE,"projectId":"verified"},
+            {"sessionId":"no-routable-id","cwd":WORKSPACE},
+        ],"nextCursor":"next"}),
+            ),
+            response(
+                3,
+                json!({"sessions":[
+                    {"sessionId":"no-cwd","projectId":"unknown"},
+                ]}),
+            ),
+        ];
+        let incoming: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+        let mut requests = Vec::new();
+        let listed = list_sessions(
+            &mut BufReader::new(incoming.as_bytes()),
+            &mut requests,
+            None,
+        )
+        .await;
+        let catalog = assemble_catalog(registered, listed);
+        let sent: Vec<Value> = serde_json::Deserializer::from_slice(&requests)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(sent[1]["params"], json!({}));
+        assert_eq!(sent[2]["params"], json!({"cursor":"next"}));
+        assert_eq!(
+            catalog.notices,
+            ["desktopHistoryNotVerified", "cliKnownSessions"]
+        );
+        assert_eq!(catalog.groups.len(), 4);
+        assert!(catalog.groups[0].sessions.is_empty());
+        assert_eq!(catalog.groups[1].paths.len(), 2);
+        assert_eq!(
+            catalog.groups[1].sessions[0].target_workspace.as_deref(),
+            Some(WORKSPACE)
+        );
+        assert_eq!(catalog.groups[2].kind, WorkspaceKind::CliDirectory);
+        assert!(catalog.groups[2].sessions[0].target_workspace.is_none());
+        assert_eq!(catalog.groups[3].kind, WorkspaceKind::Unresolved);
+        assert!(catalog.groups[3].sessions[0].target_workspace.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a verified Antigravity CLI binary and local Desktop project registry"]
+    async fn live_antigravity_unfiltered_catalog() {
+        let cli = std::env::var_os("QUOTA_MAESTRO_TEST_AGY").expect("set QUOTA_MAESTRO_TEST_AGY");
+        let sessions = query_cli(Path::new(&cli), None)
+            .await
+            .expect("unfiltered ACP");
+        let registry = read_default_desktop_registry().expect("Desktop project registry");
+        let catalog = assemble_catalog(Ok(registry), Ok(sessions));
+        let projects = catalog
+            .groups
+            .iter()
+            .filter(|group| group.kind == WorkspaceKind::DesktopProject)
+            .count();
+        let sessions: usize = catalog
+            .groups
+            .iter()
+            .map(|group| group.sessions.len())
+            .sum();
+        println!(
+            "{projects} Desktop registrations, {sessions} CLI sessions; notices: {:?}",
+            catalog.notices
+        );
+        assert!(projects > 0 && sessions > 0);
+    }
+
+    #[tokio::test]
     #[ignore = "requires a verified Antigravity CLI binary"]
     async fn live_antigravity_workspace_reports_existing_sessions() {
         let cli = std::env::var_os("QUOTA_MAESTRO_TEST_AGY").expect("set QUOTA_MAESTRO_TEST_AGY");
@@ -364,7 +658,7 @@ mod tests {
             .unwrap();
         println!(
             "ACP reported {} saved session(s) for the specified folder.",
-            report.sessions.len()
+            report.len()
         );
     }
 }

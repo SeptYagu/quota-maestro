@@ -1,287 +1,418 @@
-//! Read-only checks of the workspace and session information a Codex bridge reports.
+//! Read-only Codex workspace registry and paginated history on the desktop bridge.
 
-use std::collections::{btree_map::Entry, BTreeMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use serde_json::Value;
-use tauri::AppHandle;
+use serde_json::{json, Value};
+use tokio::time::{timeout_at, Instant};
 
 use crate::workspace::{
-    pick_directory, workspace_key, SessionStatus, WorkspaceReport, WorkspaceSession,
+    clean, SessionStatus, WorkspaceCatalog, WorkspaceGroup, WorkspaceKind, WorkspaceSession,
 };
 
 use super::transport::{
     build_candidates, default_transport, discover_bridge, looks_like_thread_id,
-    parse_thread_listing, request_thread_listing, thread_groups, BridgeCandidate, BridgeError,
-    BridgeTransport,
+    parse_thread_listing, request_thread_listing, request_workspace_listing, thread_groups,
+    BridgeCandidate, BridgeTransport,
 };
-use super::DELIVERY_DEADLINE;
+
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(12);
+const PAGE_LIMIT: usize = 40;
 
 #[tauri::command]
-pub(crate) async fn inspect_codex_workspace(
-    app: AppHandle,
-) -> Result<Option<WorkspaceReport>, String> {
-    let Some(path) = pick_directory(app).await? else {
-        return Ok(None);
-    };
-    inspect_workspace(&path).await.map(Some)
-}
-
-async fn inspect_workspace(path: &Path) -> Result<WorkspaceReport, String> {
-    let workspace = workspace_key(path).ok_or("workspaceUnavailable")?;
-    let display = path.to_str().ok_or("workspaceUnavailable")?.to_owned();
-
-    let sessions = tokio::time::timeout(DELIVERY_DEADLINE, async {
-        let discovery = discover_bridge().await;
-        let candidates = build_candidates(
-            discovery.explicit_pipe_path.as_deref(),
-            &discovery.pipe_names,
-            &discovery.caller_thread_ids,
-        );
-        inspect_candidates(default_transport().as_ref(), candidates, &workspace).await
-    })
-    .await
-    .map_err(|_| "bridgeUnavailable")?
-    .ok_or("bridgeUnavailable")?;
-
-    Ok(WorkspaceReport {
-        workspace: display,
-        sessions,
-    })
-}
-
-async fn inspect_candidates(
-    transport: &dyn BridgeTransport,
-    candidates: Vec<BridgeCandidate>,
-    workspace: &Path,
-) -> Option<Vec<WorkspaceSession>> {
+pub(crate) async fn list_codex_workspaces() -> Result<WorkspaceCatalog, String> {
+    let deadline = Instant::now() + BROWSE_TIMEOUT;
+    let discovery = timeout_at(deadline, discover_bridge())
+        .await
+        .map_err(|_| "bridgeUnavailable")?;
+    let candidates = build_candidates(
+        discovery.explicit_pipe_path.as_deref(),
+        &discovery.pipe_names,
+        &discovery.caller_thread_ids,
+    );
     for candidate in candidates {
-        let Ok(text) = request_thread_listing(transport, &candidate).await else {
-            continue;
-        };
-        if let Ok(sessions) = match_workspace(&text, workspace) {
-            return Some(sessions);
+        if let Some(catalog) =
+            read_catalog(default_transport().as_ref(), &candidate, deadline).await
+        {
+            return Ok(catalog);
+        }
+        if Instant::now() >= deadline {
+            break;
         }
     }
-    None
+    Err("bridgeUnavailable".into())
 }
 
-fn field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
-    row.get(key)?
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
-}
+async fn read_catalog(
+    transport: &dyn BridgeTransport,
+    candidate: &BridgeCandidate,
+    deadline: Instant,
+) -> Option<WorkspaceCatalog> {
+    // Anchor the registry and every cursor on the same connector/caller.
+    let (recent, projects, first_page) = tokio::join!(
+        timeout_at(deadline, request_thread_listing(transport, candidate)),
+        timeout_at(
+            deadline,
+            request_workspace_listing(transport, candidate, "list_projects", json!({}))
+        ),
+        timeout_at(
+            deadline,
+            request_workspace_listing(transport, candidate, "list_threads", history_args(None))
+        ),
+    );
+    let recent = recent
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|raw| parse_thread_listing(&raw).ok());
+    let recent_groups = recent.as_ref().and_then(|value| thread_groups(value).ok());
+    let projects = projects
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|raw| parse_thread_listing(&raw).ok());
+    let project_rows = projects
+        .as_ref()
+        .and_then(|value| value["projects"].as_array());
+    let first_page = first_page
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|raw| history_page(&raw));
+    if recent_groups.is_none() && first_page.is_none() && project_rows.is_none() {
+        return None;
+    }
 
-fn observation(row: &Value, thread_id: &str, host_id: &str) -> Option<(PathBuf, WorkspaceSession)> {
-    let status = match field(row, "status")? {
-        "active" => SessionStatus::Active,
-        "idle" => SessionStatus::Idle,
-        _ => return None,
-    };
-    let workspace = workspace_key(Path::new(field(row, "cwd")?))?;
-    let title = field(row, "title").map(|name| name.chars().take(160).collect());
-    let session = WorkspaceSession {
-        thread_id: thread_id.into(),
-        host_id: Some(host_id.into()),
-        title,
-        status: Some(status),
-    };
-    Some((workspace, session))
-}
-
-fn match_workspace(text: &str, workspace: &Path) -> Result<Vec<WorkspaceSession>, BridgeError> {
-    let listing = parse_thread_listing(text)?;
-    let mut observations = BTreeMap::new();
-    for row in thread_groups(&listing)?.into_iter().flatten() {
-        if field(row, "kind") != Some("codex") {
-            continue;
-        }
-        let Some(thread_id) = field(row, "id").filter(|id| looks_like_thread_id(id)) else {
-            continue;
-        };
-        let Some(host_id) = field(row, "hostId") else {
-            continue;
-        };
-        let thread_id = thread_id.to_ascii_lowercase();
-        let observed = observation(row, &thread_id, host_id);
-        match observations.entry((host_id, thread_id)) {
-            Entry::Vacant(entry) => {
-                entry.insert(observed);
+    let mut catalog = WorkspaceCatalog::default();
+    let mut registered = BTreeMap::new();
+    if let Some(rows) = project_rows {
+        for row in rows {
+            if let Some((key, group)) = project(row) {
+                registered.insert(key, group);
+            } else if !catalog.notices.contains(&"projectRegistryPartial") {
+                catalog.notices.push("projectRegistryPartial");
             }
-            Entry::Occupied(mut entry) => {
-                let agrees = entry.get().as_ref().zip(observed.as_ref()).is_some_and(
-                    |((previous_path, previous), (path, session))| {
-                        previous_path == path && previous.status == session.status
-                    },
-                );
-                if !agrees {
-                    entry.insert(None);
+        }
+    } else {
+        catalog.notices.push("projectRegistryUnavailable");
+    }
+    let mut threads = BTreeMap::new();
+    if let Some(groups) = recent_groups {
+        for row in groups.into_iter().flatten() {
+            insert_session(&mut threads, row, false);
+        }
+    }
+    let mut limited = false;
+    if let Some((mut page, mut cursor)) = first_page {
+        let mut seen = BTreeSet::new();
+        for index in 0..PAGE_LIMIT {
+            limited |= sources_unavailable(&page);
+            for row in page["threads"].as_array().expect("validated history shape") {
+                insert_session(&mut threads, row, true);
+            }
+            let Some(next) = cursor.take() else {
+                break;
+            };
+            if index + 1 == PAGE_LIMIT || !seen.insert(next.clone()) {
+                limited = true;
+                break;
+            }
+            let response = timeout_at(
+                deadline,
+                request_workspace_listing(
+                    transport,
+                    candidate,
+                    "list_threads",
+                    history_args(Some(&next)),
+                ),
+            )
+            .await;
+            let Some(result) = response
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|raw| history_page(&raw))
+            else {
+                limited = true;
+                break;
+            };
+            (page, cursor) = result;
+        }
+    } else {
+        catalog.notices.push(if recent.is_some() {
+            "recentOnly"
+        } else {
+            "historyUnavailable"
+        });
+    }
+    if limited || recent.as_ref().is_some_and(sources_unavailable) {
+        catalog.notices.push("historyPartial");
+    }
+    let mut no_project = WorkspaceGroup::new("no-project".into(), WorkspaceKind::NoProject);
+    let mut unresolved = WorkspaceGroup::new("unresolved".into(), WorkspaceKind::Unresolved);
+    for (host, membership, session, _) in threads.into_values() {
+        match membership {
+            Membership::None => no_project.sessions.push(session),
+            Membership::Project(id) if registered.contains_key(&(host.clone(), id.clone())) => {
+                if let Some(group) = registered.get_mut(&(host, id)) {
+                    group.sessions.push(session);
                 }
             }
+            _ => unresolved.sessions.push(session),
         }
     }
-    Ok(observations
-        .into_values()
-        .flatten()
-        .filter_map(|(path, session)| (path == workspace).then_some(session))
-        .collect())
+    catalog.groups = registered.into_values().collect();
+    catalog.groups.sort_by(|a, b| {
+        (&a.label, &a.host, &a.paths, &a.id).cmp(&(&b.label, &b.host, &b.paths, &b.id))
+    });
+    catalog.groups.extend(
+        [no_project, unresolved]
+            .into_iter()
+            .filter(|group| !group.sessions.is_empty()),
+    );
+    Some(catalog)
+}
+
+fn history_args(cursor: Option<&str>) -> Value {
+    let mut args = json!({"mode":"history", "source":"codex", "limit":50});
+    if let Some(cursor) = cursor {
+        args["cursor"] = json!(cursor);
+    }
+    args
+}
+
+fn history_page(raw: &str) -> Option<(Value, Option<String>)> {
+    let value = parse_thread_listing(raw).ok()?;
+    // Old connectors can ignore mode and return their recent sidebar list.
+    if !value["threads"].is_array()
+        || value.get("pinnedThreads").is_some()
+        || value.get("sections").is_some()
+    {
+        return None;
+    }
+    let cursor = match value.get("nextCursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(next)) if !next.is_empty() && next.len() <= 16_384 => Some(next.clone()),
+        _ => return None,
+    };
+    Some((value, cursor))
+}
+
+fn sources_unavailable(value: &Value) -> bool {
+    ["unavailableHosts", "unavailableSources"]
+        .iter()
+        .any(|key| value[key].as_array().is_some_and(|rows| !rows.is_empty()))
+}
+
+fn field(row: &Value, key: &str, limit: usize) -> Option<String> {
+    clean(row.get(key)?.as_str()?, limit)
+}
+
+fn identity(row: &Value, key: &str) -> Option<String> {
+    let value = row.get(key)?.as_str()?;
+    (value.len() <= 1024 && !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .then(|| value.to_owned())
+}
+
+fn project(row: &Value) -> Option<((String, String), WorkspaceGroup)> {
+    let host = identity(row, "hostId")?;
+    let id = identity(row, "projectId")?;
+    let mut group =
+        WorkspaceGroup::new(json!([&host, &id]).to_string(), WorkspaceKind::CodexProject);
+    group.label = field(row, "label", 200);
+    group.host = field(row, "hostDisplayName", 200).or_else(|| Some(host.clone()));
+    group.paths.extend(field(row, "path", 4096));
+    Some(((host, id), group))
+}
+
+#[derive(PartialEq, Eq)]
+enum Membership {
+    None,
+    Project(String),
+    Unresolved,
+}
+
+type ThreadKey = (String, String);
+type ThreadRow = (String, Membership, WorkspaceSession, bool);
+
+fn insert_session(threads: &mut BTreeMap<ThreadKey, ThreadRow>, row: &Value, history: bool) {
+    if row["kind"] != "codex" {
+        return;
+    }
+    let Some(thread_id) = identity(row, "id").filter(|id| looks_like_thread_id(id)) else {
+        return;
+    };
+    let thread_id = thread_id.to_ascii_lowercase();
+    let host_id = identity(row, "hostId");
+    let host = host_id.clone().unwrap_or_default();
+    let membership = if host_id.is_none() {
+        Membership::Unresolved
+    } else {
+        match row.get("projectId") {
+            Some(Value::Null) => Membership::None,
+            _ => identity(row, "projectId").map_or(Membership::Unresolved, Membership::Project),
+        }
+    };
+    let session = WorkspaceSession {
+        thread_id: thread_id.clone(),
+        host_id,
+        title: field(row, "title", 160),
+        target_workspace: None,
+        status: match row["status"].as_str() {
+            Some("active") => Some(SessionStatus::Active),
+            Some("idle") => Some(SessionStatus::Idle),
+            _ => None,
+        },
+    };
+    match threads.entry((host.clone(), thread_id)) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert((host, membership, session, history));
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let previous = entry.get_mut();
+            if history && !previous.3 {
+                *previous = (host, membership, session, true);
+            } else if history == previous.3 && previous.1 != membership {
+                previous.1 = Membership::Unresolved;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pause_control::testing::ScriptedTransport;
-    use crate::pause_control::ToolCallOutcome;
-    use serde_json::json;
+    use crate::pause_control::transport::{BridgeError, ToolCallOutcome};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
 
-    const THREAD: &str = "4a55300d-ab0a-4651-a6d0-61f56a7d756b";
-    const SECOND: &str = "0d2fe6aa-0128-4563-aa3a-eb124eff40a2";
-    #[cfg(windows)]
-    const WORKSPACE: &str = r"D:\source\project";
-    #[cfg(windows)]
-    const OTHER: &str = r"D:\other\project";
-    #[cfg(not(windows))]
-    const WORKSPACE: &str = "/source/project";
-    #[cfg(not(windows))]
-    const OTHER: &str = "/other/project";
-
-    fn row(id: &str, host: &str, cwd: &str, status: &str) -> Value {
-        json!({"kind": "codex", "id": id, "hostId": host, "cwd": cwd, "status": status, "title": "Same title"})
+    struct Fixture {
+        calls: Mutex<Vec<(String, Value)>>,
+        legacy: bool,
+        repeats: bool,
     }
-
-    #[test]
-    fn exact_workspace_preserves_distinct_hosts_and_ignores_other_sources() {
-        let same = row(THREAD, "host-one", WORKSPACE, "idle");
-        let mut other_kind = row(SECOND, "host-three", WORKSPACE, "active");
-        other_kind["kind"] = json!("other");
-        let listing = json!({
-            "pinnedThreads": [same.clone()],
-            "threads": [
-                same, row(THREAD, "host-two", WORKSPACE, "active"),
-                row(SECOND, "host-one", OTHER, "idle"), other_kind,
-                row(SECOND, "", WORKSPACE, "idle"), row(SECOND, "host-two", "project", "idle"),
-            ],
-        });
-        let workspace = workspace_key(Path::new(WORKSPACE)).unwrap();
-        let sessions = match_workspace(&listing.to_string(), &workspace).unwrap();
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].host_id.as_deref(), Some("host-one"));
-        assert_eq!(sessions[0].status, Some(SessionStatus::Idle));
-        assert_eq!(sessions[1].host_id.as_deref(), Some("host-two"));
-        assert_eq!(sessions[1].status, Some(SessionStatus::Active));
-        assert!(sessions.iter().all(|session| session.thread_id == THREAD));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn mixed_case_and_verbatim_paths_match_the_selected_workspace() {
-        let listing = json!({
-            "pinnedThreads": [row(THREAD, "host-one", r"\\?\D:\SOURCE\Project", "idle")],
-            "threads": [row(THREAD, "host-one", r"d:\Source\project", "idle")],
-        });
-        let selected = workspace_key(Path::new(WORKSPACE)).unwrap();
-        assert_eq!(match_workspace(&listing.to_string(), &selected).unwrap().len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_first_pipe_leaves_time_for_a_live_second_pipe() {
-        use crate::pause_control::transport::BridgeError;
-        use std::{future::Future, pin::Pin, time::Duration};
-
-        struct Transport(ScriptedTransport, String);
-        impl BridgeTransport for Transport {
-            fn call_tool<'a>(
-                &'a self, pipe: &'a str, caller: &'a str, tool: &'a str, arguments: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<ToolCallOutcome, BridgeError>> + Send + 'a>> {
-                if pipe == self.1 {
-                    return Box::pin(async {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        Err(BridgeError::Unavailable("fixture pipe timed out".into()))
-                    });
+    impl BridgeTransport for Fixture {
+        fn call_tool<'a>(
+            &'a self,
+            _pipe: &'a str,
+            _caller: &'a str,
+            method: &'a str,
+            args: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolCallOutcome, BridgeError>> + Send + 'a>>
+        {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), args.clone()));
+            let row = |index, project, host| json!({"kind":"codex","id":format!("4a55300d-ab0a-4651-a6d0-{index:012x}"),"hostId":host,"projectId":project,"title":"Same title"});
+            let value = match method {
+                "list_projects" if !self.legacy => json!({"projects":[
+                    {"projectId":"one","label":"Same","hostId":"h1","path":"D:/one"},
+                    {"projectId":"one","label":"Same","hostId":"h2","path":"D:/two"},
+                    {"projectId":"empty","label":"Empty","hostId":"h1"}
+                ]}),
+                "list_projects" => {
+                    return Box::pin(async { Err(BridgeError::Unavailable("legacy".into())) })
                 }
-                self.0.call_tool(pipe, caller, tool, arguments)
-            }
+                "list_threads" if self.legacy || args.get("mode").is_none() => {
+                    json!({"pinnedThreads":[row(1,json!("wrong-recent"),"h1")],"threads":[]})
+                }
+                "list_threads" if args.get("cursor").is_none() => {
+                    json!({"threads":[row(1,json!("one"),"h1"),row(2,Value::Null,"h1")],"nextCursor":"two"})
+                }
+                "list_threads" if args["cursor"] == "two" => {
+                    json!({"threads":[row(1,json!("one"),"h2"),row(3,json!("missing"),"h2")],"nextCursor":self.repeats.then_some("two")})
+                }
+                _ => panic!("unexpected request"),
+            };
+            Box::pin(async move {
+                Ok(ToolCallOutcome {
+                    success: true,
+                    text: Some(value.to_string()),
+                })
+            })
         }
-
-        let transport = ScriptedTransport::new();
-        transport.set_list_threads(ToolCallOutcome {
-            success: true,
-            text: Some(json!({"threads": [row(THREAD, "host-one", WORKSPACE, "idle")]}).to_string()),
-        });
-        let first = "codex-app-tools-123e4567-e89b-12d3-a456-426614174000".to_owned();
-        let second = "codex-app-tools-123e4567-e89b-12d3-a456-426614174001".to_owned();
-        let candidates = build_candidates(None, &[first, second], &vec![THREAD.to_owned(); 32]);
-        assert_eq!(candidates.len(), 64);
-        let first = candidates[0].pipe.clone();
-        let selected = workspace_key(Path::new(WORKSPACE)).unwrap();
-        let sessions = tokio::time::timeout(
-            DELIVERY_DEADLINE,
-            inspect_candidates(&Transport(transport, first), candidates, &selected),
-        ).await.unwrap().unwrap();
-        assert_eq!(sessions.len(), 1);
     }
 
-    #[test]
-    fn contradictory_workspace_or_status_is_not_listed() {
-        let listing = json!({
-            "pinnedThreads": [
-                row(THREAD, "host-one", WORKSPACE, "idle"),
-                row(SECOND, "host-one", WORKSPACE, "idle"),
-            ],
-            "threads": [
-                row(THREAD, "host-one", OTHER, "idle"),
-                row(THREAD, "host-one", WORKSPACE, "idle"),
-                row(SECOND, "host-one", WORKSPACE, "archived"),
-            ],
-        });
-        let sessions = match_workspace(&listing.to_string(), &workspace_key(Path::new(WORKSPACE)).unwrap()).unwrap();
-        assert!(sessions.is_empty());
-        assert!(workspace_key(&Path::new(WORKSPACE).join("../project")).is_none());
+    fn fixture(legacy: bool, repeats: bool) -> Fixture {
+        Fixture {
+            calls: Mutex::default(),
+            legacy,
+            repeats,
+        }
+    }
+
+    async fn load(fixture: &Fixture) -> WorkspaceCatalog {
+        read_catalog(
+            fixture,
+            &BridgeCandidate {
+                pipe: "pipe".into(),
+                caller_thread_id: "caller".into(),
+            },
+            Instant::now() + BROWSE_TIMEOUT,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn workspace_check_only_requests_a_read_only_listing() {
-        let transport = ScriptedTransport::new();
-        transport.set_list_threads(ToolCallOutcome {
-            success: true,
-            text: Some(
-                json!({"threads": [row(THREAD, "host-one", WORKSPACE, "idle")]}).to_string(),
-            ),
-        });
-        let candidates = vec![BridgeCandidate {
-            pipe: "fixture".into(),
-            caller_thread_id: THREAD.into(),
-        }];
-        let sessions = inspect_candidates(&transport, candidates, &workspace_key(Path::new(WORKSPACE)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(sessions.len(), 1);
-        let calls = transport.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].tool_name, "list_threads");
+    async fn groups_paginated_history_by_explicit_host_and_project_and_retains_empty() {
+        let fixture = fixture(false, false);
+        let catalog = load(&fixture).await;
+        assert!(catalog.notices.is_empty());
+        assert_eq!(
+            catalog
+                .groups
+                .iter()
+                .map(|g| (&g.kind, g.sessions.len()))
+                .collect::<Vec<_>>(),
+            vec![
+                (&WorkspaceKind::CodexProject, 0),
+                (&WorkspaceKind::CodexProject, 1),
+                (&WorkspaceKind::CodexProject, 1),
+                (&WorkspaceKind::NoProject, 1),
+                (&WorkspaceKind::Unresolved, 1),
+            ]
+        );
+        assert_ne!(catalog.groups[1].id, catalog.groups[2].id);
+        assert_eq!(
+            catalog.groups[1].sessions[0].thread_id,
+            catalog.groups[2].sessions[0].thread_id
+        );
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().any(|(method, args)| method == "list_threads"
+            && args["cursor"] == "two"
+            && args["source"] == "codex"));
+    }
+
+    #[tokio::test]
+    async fn labels_legacy_response_and_looped_cursor_without_losing_results() {
+        let legacy = load(&fixture(true, false)).await;
+        assert_eq!(legacy.notices, ["projectRegistryUnavailable", "recentOnly"]);
+        assert_eq!(legacy.groups[0].sessions.len(), 1);
+        let repeated = load(&fixture(false, true)).await;
+        assert_eq!(repeated.notices, ["historyPartial"]);
+        assert_eq!(repeated.groups.len(), 5);
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "requires a live Codex desktop bridge and its current workspace"]
-    async fn live_codex_workspace_reports_the_current_caller() {
-        let workspace = std::env::var_os("QUOTA_MAESTRO_TEST_WORKSPACE")
-            .expect("set QUOTA_MAESTRO_TEST_WORKSPACE to the current Codex workspace");
-        let caller = std::env::var("CODEX_THREAD_ID").expect("requires a Codex caller identity");
-        let report = inspect_workspace(Path::new(&workspace))
-            .await
-            .expect("the live desktop bridge should report workspace sessions");
-        assert!(
-            report
-                .sessions
-                .iter()
-                .any(|session| session.thread_id.eq_ignore_ascii_case(&caller)),
-            "the live report did not include the caller in the specified workspace"
-        );
+    #[ignore = "requires a live Codex desktop bridge"]
+    async fn live_codex_pipe_workspace_catalog() {
+        let catalog = list_codex_workspaces().await.expect("live connector");
+        let registered = catalog
+            .groups
+            .iter()
+            .filter(|group| group.kind == WorkspaceKind::CodexProject)
+            .count();
+        let sessions: usize = catalog
+            .groups
+            .iter()
+            .map(|group| group.sessions.len())
+            .sum();
         println!(
-            "Matched the current caller in a read-only workspace report with {} session(s).",
-            report.sessions.len()
+            "{registered} registered projects, {sessions} sessions; notices: {:?}",
+            catalog.notices
         );
+        assert!(registered > 0 && sessions > 0);
+        assert!(!catalog.notices.contains(&"recentOnly"));
     }
 }

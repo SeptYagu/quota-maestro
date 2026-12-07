@@ -382,7 +382,10 @@ describe('weekly activation persistence', () => {
       const status = () => ({ preferences: saved, session: null, last: null });
       tauri.invoke.mockImplementation(async (command: string, args?: { preferences: typeof saved }) => {
         if (command === 'weekly_activation_status') return status();
-        if (command === 'inspect_antigravity_workspace') return { workspace, sessions: [] };
+        if (command === 'list_antigravity_workspaces') return { notices: ['cliKnownSessions'], groups: [
+          { id: 'cli:test', kind: 'cliDirectory', label: null, paths: [workspace], host: null,
+            sessions: [{ threadId: 'test-session', hostId: null, title: null, status: null, targetWorkspace: workspace }] },
+        ] };
         if (command === 'configure_weekly_activation') {
           writes.push(args!.preferences);
           if (args!.preferences.target?.message) await disk;
@@ -394,7 +397,10 @@ describe('weekly activation persistence', () => {
       const view = await mount();
       let panel = view.panel('antigravity');
       await act(async () => {});
-      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Choose workspace' })); });
+      const picker = within(panel.getByRole('group', { name: 'Choose workspace' }));
+      await act(async () => { fireEvent.click(picker.getByRole('button', { name: 'View workspaces and sessions' })); });
+      expect(writes).toHaveLength(0);
+      await act(async () => { fireEvent.click(picker.getByText(/Use workspace/)); });
       expect(saved).toEqual({ enabled: false, model: '', target: { workspace, session: '', message: '', effort: '' } });
       act(() => { view.page('settingsPageGeneral'); });
       panel = view.panel('antigravity');
@@ -534,78 +540,83 @@ describe('weekly window evidence', () => {
     expect(view.panel('claude').queryByText('Weekly window rollover observed')).toBeNull();
   });
 
-  it('checks Codex workspace sessions on demand and leaves settings unchanged', async () => {
+  it('browses Codex projects, duplicate labels, empty and no-project groups without changing settings', async () => {
     const workspace = 'D:\\source\\project';
     const session = {
       threadId: '4a55300d-ab0a-4651-a6d0-61f56a7d756b',
       hostId: 'host-one', title: 'Working session', status: 'idle',
     };
     const inspect = vi.fn()
-      .mockResolvedValueOnce({ workspace, sessions: [session] })
-      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ notices: [], groups: [
+        { id: 'p1', kind: 'codexProject', label: 'Duplicate', paths: [workspace], host: 'Local', sessions: [session] },
+        { id: 'p2', kind: 'codexProject', label: 'Duplicate', paths: ['Other'], host: 'Remote', sessions: [] },
+        { id: 'p3', kind: 'noProject', label: null, paths: [], host: 'Local', sessions: [{ ...session, title: 'Independent' }] },
+      ] })
       .mockRejectedValueOnce('bridgeUnavailable');
     tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'inspect_codex_workspace') return inspect();
+      if (command === 'list_codex_workspaces') return inspect();
       return null;
     });
     const view = await mount();
     const panel = view.panel('codex');
     expect(inspect).not.toHaveBeenCalled();
-    const check = () => act(async () => {
-      fireEvent.click(panel.getByRole('button', { name: 'Check workspace sessions' }));
-    });
-    await check();
+    const click = (name: string) => act(async () => { fireEvent.click(panel.getByRole('button', { name })); });
+    await click('View workspaces and sessions');
+    expect(panel.getAllByText('Duplicate')).toHaveLength(2);
     expect(panel.getByText(workspace)).toBeTruthy();
+    expect(panel.getByText('No sessions in this workspace.')).toBeTruthy();
+    expect(panel.getByText('No project')).toBeTruthy();
+    expect(panel.getByText('Independent')).toBeTruthy();
     expect(panel.getByText('Working session')).toBeTruthy();
-    expect(panel.getByText('Idle · host-one · 6a7d756b')).toBeTruthy();
+    expect(panel.getAllByText('Idle · host-one · 6a7d756b')).toHaveLength(2);
     expect(panel.queryByText(session.threadId)).toBeNull();
-    expect(panel.getByText(/Sending requires verification/)).toBeTruthy();
-
-    await check();
-    expect(panel.getByText('Working session')).toBeTruthy();
-    await check();
+    expect(panel.getByText(/Browsing does not open/)).toBeTruthy();
+    await click('Refresh workspaces and sessions');
     expect(panel.queryByText('Working session')).toBeNull();
-    expect(panel.getByRole('alert').textContent).toContain('Could not read the Codex desktop session list.');
+    expect(panel.getByRole('alert').textContent).toContain('Could not read the Codex desktop project and session lists.');
     expect(view.onPatchSettings).not.toHaveBeenCalled();
-    expect(view.panel('claude').queryByRole('button', { name: 'Check workspace sessions' })).toBeNull();
+    expect(view.panel('claude').queryByRole('button', { name: 'View workspaces and sessions' })).toBeNull();
   });
 
-  it('shows Antigravity saved sessions without inferring live activity', async () => {
+  it('distinguishes Antigravity CLI results, desktop-only coverage, and authentication', async () => {
     const workspace = 'D:\\source\\project';
+    const desktop = { id: 'desk:1', kind: 'desktopProject', label: 'Desktop-only', paths: [], host: null, sessions: [] };
     const inspect = vi.fn()
-      .mockResolvedValueOnce({ workspace, sessions: [{
-        threadId: 'session-opaque-id', title: 'Saved conversation', hostId: null, status: null,
+      .mockResolvedValueOnce({ notices: ['desktopHistoryNotVerified', 'cliKnownSessions'], groups: [desktop, {
+        id: 'cli:1', kind: 'cliDirectory', label: null, paths: [workspace], host: null, sessions: [{
+          threadId: 'session-opaque-id', title: 'Saved conversation', hostId: null, status: null, targetWorkspace: workspace,
+        }],
       }] })
-      .mockResolvedValueOnce({ workspace, sessions: [] })
-      .mockRejectedValueOnce('authenticationRequired');
+      .mockResolvedValueOnce({ notices: ['cliEmpty'], groups: [] })
+      .mockResolvedValueOnce({ notices: ['authenticationRequired', 'desktopHistoryNotVerified'], groups: [desktop] });
     tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'inspect_antigravity_workspace') return inspect();
+      if (command === 'list_antigravity_workspaces') return inspect();
       return null;
     });
-    const view = await mount({
-      providerPreferences: {
-        ...DEFAULT_SETTINGS.providerPreferences,
-        antigravity: { ...DEFAULT_SETTINGS.providerPreferences.antigravity, monitorEnabled: true },
-      },
-    });
+    const view = await mount({ providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences,
+      antigravity: { ...DEFAULT_SETTINGS.providerPreferences.antigravity, monitorEnabled: true },
+    } });
     const panel = view.panel('antigravity');
+    const report = within(panel.getByRole('group', { name: 'Antigravity workspaces and sessions' }));
     expect(inspect).not.toHaveBeenCalled();
-    const check = () => act(async () => {
-      fireEvent.click(panel.getByRole('button', { name: 'Check workspace sessions' }));
-    });
-    await check();
-    const report = panel.getByRole('group', { name: 'Antigravity workspace sessions' });
-    expect(within(report).getByText('Saved conversation')).toBeTruthy();
-    expect(within(report).getByText('paque-id')).toBeTruthy();
-    expect(within(report).queryByText(/idle|active/i)).toBeNull();
-    expect(within(report).queryByText('session-opaque-id')).toBeNull();
-    await check();
-    expect(within(report).getByText('Antigravity reported no saved sessions in this workspace.')).toBeTruthy();
-    await check();
-    expect(within(report).getByRole('alert').textContent).toContain('Sign in to Antigravity CLI');
-    expect(within(report).queryByText(workspace)).toBeNull();
+    const click = (name: string) => act(async () => { fireEvent.click(report.getByRole('button', { name })); });
+    await click('View workspaces and sessions');
+    expect(report.getByText('Desktop-only')).toBeTruthy();
+    expect(report.getByText(/Desktop and IDE conversation history is not verified/)).toBeTruthy();
+    expect(report.getByText('Saved conversation')).toBeTruthy();
+    expect(report.getByText('paque-id')).toBeTruthy();
+    expect(report.queryByText(/idle|active/i)).toBeNull();
+    expect(report.queryByText('session-opaque-id')).toBeNull();
+    expect(report.queryByText(/Use workspace/)).toBeNull();
+    await click('Refresh workspaces and sessions');
+    expect(report.getByText('Antigravity CLI reported no saved sessions.')).toBeTruthy();
+    await click('Refresh workspaces and sessions');
+    expect(report.getByText(/Sign in to Antigravity CLI/)).toBeTruthy();
+    expect(report.getByText('Desktop-only')).toBeTruthy();
+    expect(report.queryByText(workspace)).toBeNull();
     expect(view.onPatchSettings).not.toHaveBeenCalled();
-    expect(tauri.invoke.mock.calls.some(([command]) => command === 'inspect_codex_workspace')).toBe(false);
+    expect(tauri.invoke.mock.calls.some(([command]) => command === 'list_codex_workspaces')).toBe(false);
   });
 });
 

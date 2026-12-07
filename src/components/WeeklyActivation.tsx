@@ -9,10 +9,7 @@ interface Model {
   efforts: string[];
 }
 
-interface WorkspaceReport {
-  workspace: string;
-  sessions: Array<{ threadId: string; title: string | null }>;
-}
+import { useWorkspaceCatalog, WorkspaceCatalogView } from './WorkspaceSessions';
 
 const emptyTarget: WeeklyTarget = { workspace: '', session: '', message: '', effort: '' };
 const field = 'rounded border border-slate-300 px-2 py-1 dark:border-slate-600 dark:bg-slate-800';
@@ -23,7 +20,7 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
   const { t } = useTranslation();
   const { status, draft, edit, flush, pending, readError, writeError } = editor;
   const [models, setModels] = useState<Model[] | null>(null);
-  const [report, setReport] = useState<WorkspaceReport | null>(null);
+  const workspaces = useWorkspaceCatalog('antigravity');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retryFor, setRetryFor] = useState<string | null>(null);
@@ -50,6 +47,8 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
   }
 
   const target = draft.target ?? emptyTarget;
+  const sessions = workspaces.catalog?.groups.flatMap(group => group.sessions)
+    .filter(session => session.targetWorkspace && session.targetWorkspace === target.workspace) ?? [];
   const selected = models?.find(model => model.id === draft.model);
   const patchTarget = (patch: Partial<WeeklyTarget>, timing?: 'now' | 'debounce' | 'compose') =>
     edit(value => ({ ...value, target: { ...(value.target ?? emptyTarget), ...patch } }), timing);
@@ -87,14 +86,10 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
       })}>{t('weeklyActivation.loadModels')}</button>
     </div>
     {antigravity && <>
-      <button type="button" className={button} disabled={busy} onClick={() => void action(async () => {
-        const workspace = await invoke<WorkspaceReport | null>('inspect_antigravity_workspace');
-        if (!workspace) return;
-        setReport(workspace);
-        edit(value => workspace.workspace === value.target?.workspace ? value : ({
-          ...value, enabled: false, target: { ...(value.target ?? emptyTarget), workspace: workspace.workspace, session: '' },
-        }));
-      })}>{t('weeklyActivation.workspace')}</button>
+      <WorkspaceCatalogView provider="antigravity" state={workspaces} selectedWorkspace={target.workspace}
+        selectWorkspace={workspace => edit(value => workspace === value.target?.workspace ? value : ({
+          ...value, enabled: false, target: { ...(value.target ?? emptyTarget), workspace, session: '' },
+        }))} />
       {target.workspace && <p dir="auto" className="break-all font-mono">{target.workspace}</p>}
       <label className={label}>
         {t('weeklyActivation.session')}
@@ -104,9 +99,9 @@ export function WeeklyActivation({ provider, editor }: { provider: WeeklySource;
             edit(value => ({ ...value, enabled: !!session && value.enabled, target: { ...(value.target ?? emptyTarget), session } }));
           }}>
           <option value="">{t('weeklyActivation.chooseSession')}</option>
-          {target.session && !report?.sessions.some(session => session.threadId === target.session) &&
+          {target.session && !sessions.some(session => session.threadId === target.session) &&
             <option value={target.session}>{target.session.slice(-8)}</option>}
-          {report?.sessions.map(session => <option key={session.threadId} value={session.threadId}>
+          {sessions.map(session => <option key={session.threadId} value={session.threadId}>
             {session.title ?? t('workspaceSessions.untitled')} · {session.threadId.slice(-8)}
           </option>)}
         </select>
