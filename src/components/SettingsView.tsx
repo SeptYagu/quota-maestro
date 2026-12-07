@@ -4,6 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
 import { providerPreference } from '../providerSettings';
 import { useProviderMonitors } from '../hooks/useProviderMonitors';
+import { useWeeklyActivationEditor, useWeeklyActivationReservation, type WeeklyActivationEditor } from '../hooks/useWeeklyActivationEditor';
 import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
@@ -91,6 +92,60 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
   const [isInstalled, setIsInstalled] = useState(false);
   const [notificationStatus, setNotificationStatus] = useState<string>('loading');
   const [activePage, setActivePage] = useState<SettingsPage>('general');
+  const reserve = useWeeklyActivationReservation();
+  const codex = useWeeklyActivationEditor('codex', activePage === 'codex', reserve);
+  const dsh = useWeeklyActivationEditor('dsh', activePage === 'dsh', reserve);
+  const antigravity = useWeeklyActivationEditor('antigravity', activePage === 'antigravity', reserve);
+  const weekly = { codex, dsh, antigravity };
+  const { flushLatest: flushCodex, refresh: refreshCodex } = codex;
+  const { flushLatest: flushDsh, refresh: refreshDsh } = dsh;
+  const { flushLatest: flushAntigravity } = antigravity;
+  const codexEnabled = codex.status?.preferences.enabled;
+  const dshEnabled = dsh.status?.preferences.enabled;
+  useEffect(() => { if (codexEnabled) void refreshDsh(); }, [codexEnabled, refreshDsh]);
+  useEffect(() => { if (dshEnabled) void refreshCodex(); }, [dshEnabled, refreshCodex]);
+
+  useEffect(() => {
+    const native = getCurrentWindow();
+    let disposed = false;
+    let closing = false;
+    const listener = native.onCloseRequested(async event => {
+      event.preventDefault();
+      if (closing || disposed) return;
+      closing = true;
+      try {
+        // Let the focused input finalize IME composition before flushing.
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        const results = await Promise.all([flushCodex(), flushDsh(), flushAntigravity()]);
+        const failed = results.indexOf(false);
+        if (disposed) return;
+        if (failed === -1) await native.hide();
+        else setActivePage((['codex', 'dsh', 'antigravity'] as const)[failed]);
+      } catch (failure) {
+        console.error(failure);
+      } finally {
+        closing = false;
+      }
+    });
+    void listener.then(() => {
+      if (!disposed) return invoke('settings_close_delegation_ready');
+    }).catch(console.error);
+    return () => {
+      disposed = true;
+      void listener.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [flushCodex, flushDsh, flushAntigravity]);
+
+  function navigate(page: SettingsPage) {
+    if (page === activePage) return;
+    if (activePage === 'codex' || activePage === 'dsh' || activePage === 'antigravity') {
+      if (document.activeElement instanceof HTMLElement && content.current?.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+      void weekly[activePage].flush();
+    }
+    setActivePage(page);
+  }
   const content = useRef<HTMLElement>(null);
   // Each page opens at its top, not at the previous page's scroll position.
   useEffect(() => { content.current?.scrollTo?.({ top: 0 }); }, [activePage]);
@@ -106,13 +161,13 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
     const selected = activePage === item.id;
     const provider = 'provider' in item ? item.provider : null;
     return <button key={item.id} type="button" role="tab" id={`settings-tab-${item.id}`} aria-controls="settings-tab-panel" aria-selected={selected} tabIndex={selected ? 0 : -1}
-      onClick={() => setActivePage(item.id)}
+      onClick={() => navigate(item.id)}
       onKeyDown={event => {
         const last = settingsPages.length - 1;
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
           : event.key === 'ArrowDown' ? (index + 1) % settingsPages.length
             : event.key === 'ArrowUp' ? (index - 1 + settingsPages.length) % settingsPages.length : -1;
-        if (next >= 0) { event.preventDefault(); setActivePage(settingsPages[next].id); document.getElementById(`settings-tab-${settingsPages[next].id}`)?.focus(); }
+        if (next >= 0) { event.preventDefault(); navigate(settingsPages[next].id); document.getElementById(`settings-tab-${settingsPages[next].id}`)?.focus(); }
       }}
       className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-sm font-medium ${selected ? 'bg-white dark:bg-slate-800 text-cyan-700 dark:text-cyan-300 border border-slate-200 dark:border-slate-700' : 'border border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'}`}>
       <span className="min-w-0 truncate">{t(item.label)}</span>
@@ -132,7 +187,7 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
       </nav>
       <main ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`} tabIndex={0} className="settings-content rounded-xl border border-slate-200 dark:border-slate-700 bg-white/60 dark:bg-slate-800/30">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} />
           : <div className="space-y-5 p-4" data-app-settings={page.id}>
             <h3 className="text-sm font-semibold">{t(page.label)}</h3>
             {page.id === 'general' && <GeneralPage settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
@@ -365,7 +420,8 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
   </>;
 }
 
-function ProviderPage({ provider, label, settings, savePatch, monitors, displayed }: {
+function ProviderPage({ provider, label, settings, savePatch, monitors, displayed, weeklyEditor }: {
+  weeklyEditor?: WeeklyActivationEditor;
   provider: Provider;
   label: string;
   settings: OverlaySettings;
@@ -445,7 +501,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
         )}
         {(provider === 'codex' || provider === 'antigravity') && preference.monitorEnabled
           && <WorkspaceSessions provider={provider} />}
-        {provider !== 'claude' && <WeeklyActivation provider={provider} />}
+        {provider !== 'claude' && weeklyEditor && <WeeklyActivation provider={provider} editor={weeklyEditor} />}
       </Section>
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,

@@ -187,10 +187,29 @@ fn account_key(account: &str) -> String {
     format!("{:x}", Sha256::digest(account.as_bytes()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigurationIntent {
+    id: Uuid,
+    enabled: bool,
+}
+
+struct ServiceState {
+    saved: Option<Saved>,
+    configuration: [Option<ConfigurationIntent>; 4],
+}
+
 pub(crate) struct Service {
     path: PathBuf,
-    saved: Mutex<Option<Saved>>,
+    state: Mutex<ServiceState>,
     gates: [tokio::sync::Mutex<()>; 4],
+}
+
+fn competing_rule(provider: Provider) -> Option<Provider> {
+    match provider {
+        Provider::Codex => Some(Provider::Dsh),
+        Provider::Dsh => Some(Provider::Codex),
+        _ => None,
+    }
 }
 
 impl Service {
@@ -203,7 +222,10 @@ impl Service {
         };
         Self {
             path,
-            saved: Mutex::new(saved),
+            state: Mutex::new(ServiceState {
+                saved,
+                configuration: Default::default(),
+            }),
             gates: Default::default(),
         }
     }
@@ -212,20 +234,55 @@ impl Service {
         &self,
         change: impl FnOnce(&mut Saved) -> Result<Option<T>, &'static str>,
     ) -> Result<Option<T>, String> {
-        let mut guard = self.saved.lock().unwrap_or_else(|p| p.into_inner());
-        let mut next = guard.as_ref().ok_or("storageUnavailable")?.clone();
+        self.update_checked(None, change)
+    }
+
+    fn update_checked<T>(
+        &self,
+        intent: Option<(Provider, ConfigurationIntent)>,
+        change: impl FnOnce(&mut Saved) -> Result<Option<T>, &'static str>,
+    ) -> Result<Option<T>, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((provider, expected)) = intent {
+            if guard.configuration[provider.index() as usize] != Some(expected) {
+                return Err("superseded".into());
+            }
+        }
+        let mut next = guard.saved.as_ref().ok_or("storageUnavailable")?.clone();
         let Some(value) = change(&mut next)? else {
             return Ok(None);
         };
         agent_bridge::write_json_atomic(&self.path, &next).map_err(|_| "storageUnavailable")?;
-        *guard = Some(next);
+        guard.saved = Some(next);
         Ok(Some(value))
     }
 
-    fn inspect<T>(&self, read: impl FnOnce(&Saved) -> T) -> Result<T, String> {
-        self.saved
+    fn begin_configuration(&self, provider: Provider, enabled: bool) -> Uuid {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let id = Uuid::new_v4();
+        guard.configuration[provider.index() as usize] = Some(ConfigurationIntent { id, enabled });
+        if let Some(other) = enabled.then(|| competing_rule(provider)).flatten() {
+            let other = &mut guard.configuration[other.index() as usize];
+            if other.is_some_and(|intent| intent.enabled) {
+                *other = None;
+            }
+        }
+        id
+    }
+
+    fn is_current_configuration(&self, provider: Provider, expected: ConfigurationIntent) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .configuration[provider.index() as usize]
+            == Some(expected)
+    }
+
+    fn inspect<T>(&self, read: impl FnOnce(&Saved) -> T) -> Result<T, String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .saved
             .as_ref()
             .map(read)
             .ok_or_else(|| "storageUnavailable".into())
@@ -262,18 +319,34 @@ impl Service {
             .flatten()
     }
 
+    #[cfg(test)]
     fn set_rule(
         &self,
         provider: Provider,
         preferences: Preferences,
         target_binding: Option<(String, VerifiedTarget)>,
     ) -> Result<View, String> {
+        let id = self.begin_configuration(provider, preferences.enabled);
+        self.commit_configuration(provider, id, preferences, target_binding)
+    }
+
+    fn commit_configuration(
+        &self,
+        provider: Provider,
+        id: Uuid,
+        preferences: Preferences,
+        target_binding: Option<(String, VerifiedTarget)>,
+    ) -> Result<View, String> {
         let key = provider.key();
+        let intent = ConfigurationIntent {
+            id,
+            enabled: preferences.enabled,
+        };
         let (target_account, verified_target) = match target_binding {
             Some((account, verified)) => (Some(account), Some(verified)),
             None => (None, None),
         };
-        self.update(|saved| {
+        self.update_checked(Some((provider, intent)), |saved| {
             let previous = saved.rules.get(key);
             if previous.is_some_and(|rule| {
                 rule.preferences == preferences
@@ -282,13 +355,28 @@ impl Service {
             }) {
                 return Ok(None);
             }
+            let enabled_at = previous
+                .filter(|rule| {
+                    rule.preferences.enabled
+                        && preferences.enabled
+                        && rule.target_account == target_account
+                        && rule.verified_target.as_ref().map(|target| target.pool)
+                            == verified_target.as_ref().map(|target| target.pool)
+                        && match (&rule.preferences.target, &preferences.target) {
+                            (None, None) => true,
+                            (Some(old), Some(new)) => {
+                                old.session == new.session
+                                    && crate::workspace::workspace_key(&old.workspace)
+                                        == crate::workspace::workspace_key(&new.workspace)
+                            }
+                            _ => false,
+                        }
+                })
+                .map_or_else(|| unix_now().saturating_add(1), |rule| rule.enabled_at);
             if preferences.enabled {
-                let other = match provider {
-                    Provider::Codex => Some(Provider::Dsh),
-                    Provider::Dsh => Some(Provider::Codex),
-                    _ => None,
-                };
-                if let Some(previous) = other.and_then(|other| saved.rules.get_mut(other.key())) {
+                if let Some(previous) =
+                    competing_rule(provider).and_then(|other| saved.rules.get_mut(other.key()))
+                {
                     previous.preferences.enabled = false;
                 }
             }
@@ -296,7 +384,7 @@ impl Service {
                 key.into(),
                 Rule {
                     preferences,
-                    enabled_at: unix_now().saturating_add(1),
+                    enabled_at,
                     target_account,
                     verified_target,
                 },
@@ -462,13 +550,45 @@ pub(crate) async fn weekly_activation_models(
 }
 
 #[tauri::command]
+pub(crate) fn begin_weekly_activation_edit(
+    window: tauri::Window,
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Provider,
+    enabled: bool,
+) -> Result<Uuid, String> {
+    if window.label() != "settings" {
+        return Err("sourceUnsupported".into());
+    }
+    supported(provider)?;
+    Ok(state
+        .services
+        .weekly_activation
+        .begin_configuration(provider, enabled))
+}
+
+#[tauri::command]
 pub(crate) async fn configure_weekly_activation(
+    window: tauri::Window,
     state: tauri::State<'_, Arc<AppState>>,
     provider: Provider,
     preferences: Preferences,
+    intent: Uuid,
 ) -> Result<View, String> {
+    if window.label() != "settings" {
+        return Err("sourceUnsupported".into());
+    }
     let state = state.inner().clone();
     supported(provider)?;
+    let service = &state.services.weekly_activation;
+    if !service.is_current_configuration(
+        provider,
+        ConfigurationIntent {
+            id: intent,
+            enabled: preferences.enabled,
+        },
+    ) {
+        return Err("superseded".into());
+    }
     if !preferences.model.is_empty() && !valid_text(&preferences.model, 256) {
         return Err("modelUnavailable".into());
     }
@@ -496,10 +616,7 @@ pub(crate) async fn configure_weekly_activation(
         }
         _ => None,
     };
-    state
-        .services
-        .weekly_activation
-        .set_rule(provider, preferences, target_binding)
+    service.commit_configuration(provider, intent, preferences, target_binding)
 }
 
 pub(crate) fn observe_antigravity_target(
@@ -811,8 +928,98 @@ mod tests {
     }
 
     #[test]
+    fn editing_an_enabled_rule_keeps_its_previous_week_eligibility() {
+        let dir = temp();
+        let service = Service::new(&dir);
+        let enabled = Preferences {
+            enabled: true,
+            ..Preferences::default()
+        };
+        service
+            .set_rule(Provider::Codex, enabled.clone(), None)
+            .unwrap();
+        let prior_observed_at = unix_now() - 60;
+        service
+            .update(|saved| {
+                saved
+                    .rules
+                    .get_mut(Provider::Codex.key())
+                    .unwrap()
+                    .enabled_at = prior_observed_at - 1;
+                Ok(Some(()))
+            })
+            .unwrap();
+        let edited = Preferences {
+            model: "edited-model".into(),
+            ..enabled
+        };
+        service
+            .set_rule(Provider::Codex, edited.clone(), None)
+            .unwrap();
+        let restarted = Service::new(&dir);
+        let rule = restarted.rule(Provider::Codex).unwrap();
+        assert_eq!(rule.preferences, edited);
+        assert!(
+            rule.enabled_at <= prior_observed_at,
+            "editing an already enabled rule invalidated the last old-week observation"
+        );
+
+        restarted
+            .set_rule(
+                Provider::Codex,
+                Preferences {
+                    enabled: false,
+                    ..edited.clone()
+                },
+                None,
+            )
+            .unwrap();
+        restarted.set_rule(Provider::Codex, edited, None).unwrap();
+        assert!(restarted.rule(Provider::Codex).unwrap().enabled_at > prior_observed_at);
+    }
+
+    #[test]
+    fn a_late_antigravity_validation_cannot_overwrite_a_new_disable_on_disk() {
+        let dir = temp();
+        let service = Service::new(&dir);
+        let old_intent = service.begin_configuration(Provider::Antigravity, true);
+        let preferences = Preferences {
+            enabled: false,
+            model: "new-model".into(),
+            target: Some(Target {
+                workspace: PathBuf::from("C:/Project"),
+                session: String::new(),
+                message: "你好".into(),
+                effort: String::new(),
+            }),
+        };
+        service
+            .set_rule(Provider::Antigravity, preferences.clone(), None)
+            .unwrap();
+        let older = Preferences {
+            enabled: true,
+            ..Preferences::default()
+        };
+        assert_eq!(
+            service
+                .commit_configuration(Provider::Antigravity, old_intent, older, None)
+                .err()
+                .as_deref(),
+            Some("superseded")
+        );
+        assert_eq!(
+            Service::new(&dir)
+                .view(Provider::Antigravity)
+                .unwrap()
+                .preferences,
+            preferences
+        );
+    }
+
+    #[test]
     fn selecting_dsh_invalidates_an_outstanding_local_configuration() {
-        let service = Service::new(&temp());
+        let dir = temp();
+        let service = Service::new(&dir);
         let prefs = Preferences {
             enabled: true,
             ..Preferences::default()
@@ -820,8 +1027,19 @@ mod tests {
         service
             .set_rule(Provider::Codex, prefs.clone(), None)
             .unwrap();
-        service.set_rule(Provider::Dsh, prefs, None).unwrap();
-        assert!(service.rule(Provider::Dsh).unwrap().preferences.enabled);
-        assert!(!service.rule(Provider::Codex).unwrap().preferences.enabled);
+        let old_intent = service.begin_configuration(Provider::Codex, true);
+        service
+            .set_rule(Provider::Dsh, prefs.clone(), None)
+            .unwrap();
+        assert_eq!(
+            service
+                .commit_configuration(Provider::Codex, old_intent, prefs, None)
+                .err()
+                .as_deref(),
+            Some("superseded")
+        );
+        let restarted = Service::new(&dir);
+        assert!(restarted.rule(Provider::Dsh).unwrap().preferences.enabled);
+        assert!(!restarted.rule(Provider::Codex).unwrap().preferences.enabled);
     }
 }

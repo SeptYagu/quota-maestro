@@ -24,6 +24,7 @@ vi.mock('@tauri-apps/api/window', () => ({
     setSize: tauri.setSize,
     scaleFactor: async () => 1,
     onScaleChanged: async () => () => {},
+    onCloseRequested: async () => () => {},
   }),
   LogicalSize: class { constructor(public width: number, public height: number) {} },
 }));

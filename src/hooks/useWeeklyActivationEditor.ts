@@ -1,0 +1,172 @@
+import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import type { Provider } from '../types';
+
+export type WeeklySource = Exclude<Provider, 'claude'>;
+
+export interface WeeklyTarget {
+  workspace: string;
+  session: string;
+  message: string;
+  effort: string;
+}
+
+export interface WeeklyPreferences {
+  enabled: boolean;
+  model: string;
+  target: WeeklyTarget | null;
+}
+
+export interface WeeklyState {
+  preferences: WeeklyPreferences;
+  session: string | null;
+  last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
+  verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
+}
+
+const errors = new Set(['accountUnavailable', 'catalogUnavailable', 'cliUnavailable', 'invalidTarget',
+  'modelUnavailable', 'targetUnavailable', 'storageUnavailable']);
+export const weeklyError = (failure: unknown) =>
+  typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable';
+
+type Write = () => Promise<WeeklyState>;
+type Reserve = (provider: WeeklySource, preferences: WeeklyPreferences) => Promise<Write>;
+
+/** Keep registrations ordered across tabs, without serializing long Antigravity validation. */
+export function useWeeklyActivationReservation(): Reserve {
+  const tail = useRef<Promise<unknown>>(Promise.resolve());
+  return useCallback((provider, preferences) => {
+    const reservation = tail.current.then(async () => {
+      const intent = await invoke<string>('begin_weekly_activation_edit', { provider, enabled: preferences.enabled });
+      const write = () => invoke<WeeklyState>('configure_weekly_activation', { provider, preferences, intent });
+      // Local writes only touch disk. Finish them in display order so a switch
+      // to the other source also keeps any preceding edits to this source.
+      if (provider !== 'antigravity') {
+        const result = write();
+        await result.catch(() => {});
+        return () => result;
+      }
+      return write;
+    });
+    tail.current = reservation.catch(() => {});
+    return reservation;
+  }, []);
+}
+
+type Pending = {
+  preferences: WeeklyPreferences;
+  write: Promise<Write>;
+  result?: Promise<boolean>;
+  timer?: number;
+};
+
+export type WeeklyActivationEditor = ReturnType<typeof useWeeklyActivationEditor>;
+
+/** This hook lives in the settings window, not in the tab that presents its fields. */
+export function useWeeklyActivationEditor(provider: WeeklySource, active: boolean, reserve: Reserve) {
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const record = useRef({
+    confirmed: null as WeeklyState | null,
+    pending: null as Pending | null,
+    readError: false,
+    writeError: null as string | null,
+    readVersion: 0,
+  }).current;
+
+  const refresh = useCallback(async () => {
+    const version = ++record.readVersion;
+    try {
+      const view = await invoke<WeeklyState>('weekly_activation_status', { provider });
+      if (version !== record.readVersion || !view?.preferences) return;
+      record.confirmed = view;
+      record.readError = false;
+    } catch {
+      if (version !== record.readVersion) return;
+      record.readError = true;
+    }
+    redraw();
+  }, [provider, record]);
+
+  useEffect(() => {
+    if (!active) return;
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 4_000);
+    return () => { window.clearInterval(timer); };
+  }, [active, refresh]);
+
+  const flush = useCallback((): Promise<boolean> => {
+    const pending = record.pending;
+    if (!pending) return Promise.resolve(true);
+    if (pending.result) return pending.result;
+    window.clearTimeout(pending.timer);
+    pending.result = (async () => {
+      try {
+        const write = await pending.write;
+        if (record.pending !== pending) return false;
+        const view = await write();
+        if (record.pending !== pending) return false;
+        ++record.readVersion;
+        record.confirmed = view;
+        record.pending = null;
+        record.writeError = null;
+        return true;
+      } catch (failure) {
+        if (record.pending === pending) {
+          record.writeError = weeklyError(failure);
+          void refresh();
+        }
+        return false;
+      } finally {
+        redraw();
+      }
+    })();
+    redraw();
+    return pending.result;
+  }, [record, refresh]);
+
+  const edit = useCallback((change: (value: WeeklyPreferences) => WeeklyPreferences,
+    timing: 'now' | 'debounce' | 'compose' = 'now') => {
+    const current = record.pending?.preferences ?? record.confirmed?.preferences;
+    if (!current) return;
+    window.clearTimeout(record.pending?.timer);
+    const preferences = change(current);
+    const write = reserve(provider, preferences);
+    // The reservation can fail before the debounce timer flushes it.
+    void write.catch(() => {});
+    const pending = { preferences, write } as Pending;
+    record.pending = pending;
+    record.writeError = null;
+    if (timing === 'now') void flush();
+    else if (timing === 'debounce') pending.timer = window.setTimeout(() => { void flush(); }, 300);
+    redraw();
+  }, [provider, record, reserve, flush]);
+
+  const flushLatest = useCallback(async (): Promise<boolean> => {
+    let current: Pending | null;
+    do {
+      current = record.pending;
+      if (await flush() && !record.pending) return true;
+    } while (current !== record.pending);
+    return false;
+  }, [flush, record]);
+
+  return {
+    status: record.confirmed,
+    draft: record.pending?.preferences ?? record.confirmed?.preferences,
+    pending: !!record.pending,
+    readError: record.readError,
+    writeError: record.writeError,
+    edit,
+    flush,
+    flushLatest,
+    refresh,
+    retry: () => edit(value => value),
+    discard: () => {
+      if (!record.writeError) return;
+      record.pending = null;
+      record.writeError = null;
+      redraw();
+      void refresh();
+    },
+  };
+}

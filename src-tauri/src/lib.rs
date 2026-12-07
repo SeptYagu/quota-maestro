@@ -28,7 +28,7 @@ mod weekly_activation;
 mod weekly_window;
 mod workspace;
 
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
 use tauri::{AppHandle, Listener, Manager};
 
@@ -69,9 +69,25 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
 
 struct StartupSettings(config::OverlaySettings);
 
+#[derive(Default)]
+struct SettingsCloseDelegation(AtomicBool);
+
+#[tauri::command]
+fn settings_close_delegation_ready(window: tauri::Window, delegate: tauri::State<'_, SettingsCloseDelegation>) {
+    if window.label() == "settings" {
+        delegate.0.store(true, Ordering::Release);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(SettingsCloseDelegation::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "settings" && payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
+            }
+        })
         .on_window_event(|window, event| {
             let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
                 return;
@@ -88,7 +104,11 @@ pub fn run() {
                         window.is_minimized().unwrap_or(false),
                         cached.as_ref(),
                     );
-                    let _ = window.hide();
+                    // The registered settings listener waits for weekly edits before hiding.
+                    // Keep the startup fallback when the webview isn't ready yet.
+                    if !window.state::<SettingsCloseDelegation>().0.load(Ordering::Acquire) {
+                        let _ = window.hide();
+                    }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. }
                     if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
@@ -173,7 +193,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             weekly_activation::weekly_activation_status,
             weekly_activation::weekly_activation_models,
+            weekly_activation::begin_weekly_activation_edit,
             weekly_activation::configure_weekly_activation,
+            settings_close_delegation_ready,
             weekly_activation::retry_antigravity_weekly_activation,
             commands::fetch_usage,
             commands::get_settings,

@@ -7,12 +7,14 @@ import i18n from '../i18n';
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
   setTitle: vi.fn(async () => {}),
+  hide: vi.fn(async () => {}),
+  onCloseRequested: vi.fn(async (_handler: (event: { preventDefault(): void }) => Promise<void>) => () => {}),
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/window', () => ({
-  getCurrentWindow: () => ({ setTitle: tauri.setTitle }),
+  getCurrentWindow: () => ({ setTitle: tauri.setTitle, hide: tauri.hide, onCloseRequested: tauri.onCloseRequested }),
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
@@ -23,6 +25,8 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 beforeEach(async () => {
   tauri.invoke.mockReset();
+  tauri.hide.mockClear();
+  tauri.onCloseRequested.mockClear();
   tauri.invoke.mockImplementation(async (command: string) => {
     if (command === 'is_installed_version') return true;
     if (command === 'get_notification_status') return 'enabled';
@@ -331,6 +335,129 @@ describe('Claude Code sign-in', () => {
   it('keeps the setup message when no login is stored', async () => {
     const panel = await mountWith(null, 'authentication');
     expect(panel.getByRole('alert').textContent).toContain('No usable terminal login.');
+  });
+});
+
+describe('weekly activation persistence', () => {
+  it('writes on toggle, then preserves the newly selected model when immediately disabled and reopened', async () => {
+    let saved = { enabled: false, model: '', target: null };
+    const writes: Array<typeof saved> = [];
+    const status = () => ({ preferences: saved, last: null, session: null });
+    tauri.invoke.mockImplementation(async (command: string, args?: { preferences: typeof saved }) => {
+      if (command === 'weekly_activation_status') return status();
+      if (command === 'weekly_activation_models') return [{ id: 'new-model', label: 'New model', efforts: [] }];
+      if (command === 'configure_weekly_activation') {
+        saved = args!.preferences;
+        writes.push(saved);
+        return status();
+      }
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('codex');
+    const enabled = () => panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' });
+    await act(async () => {});
+    await act(async () => { fireEvent.click(enabled()); });
+    expect(writes).toEqual([{ enabled: true, model: '', target: null }]);
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
+    await act(async () => {
+      fireEvent.change(panel.getByRole('combobox', { name: 'Model' }), { target: { value: 'new-model' } });
+      fireEvent.click(enabled());
+      view.page('settingsPageGeneral');
+    });
+    const reopened = view.panel('codex');
+    await act(async () => {});
+    expect(writes.at(-1)).toEqual({ enabled: false, model: 'new-model', target: null });
+    expect((reopened.getByRole('combobox', { name: 'Model' }) as HTMLSelectElement).value).toBe('new-model');
+  });
+
+  it('persists a partial Antigravity workspace and waits for final IME text before native close', async () => {
+    vi.useFakeTimers();
+    try {
+      const workspace = 'C:\\Projects\\First';
+      let saved: import('../hooks/useWeeklyActivationEditor').WeeklyPreferences = { enabled: false, model: '', target: null };
+      let finish = () => {};
+      const disk = new Promise<void>(resolve => { finish = resolve; });
+      const writes: Array<typeof saved> = [];
+      const status = () => ({ preferences: saved, session: null, last: null });
+      tauri.invoke.mockImplementation(async (command: string, args?: { preferences: typeof saved }) => {
+        if (command === 'weekly_activation_status') return status();
+        if (command === 'inspect_antigravity_workspace') return { workspace, sessions: [] };
+        if (command === 'configure_weekly_activation') {
+          writes.push(args!.preferences);
+          if (args!.preferences.target?.message) await disk;
+          saved = args!.preferences;
+          return status();
+        }
+        return null;
+      });
+      const view = await mount();
+      let panel = view.panel('antigravity');
+      await act(async () => {});
+      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Choose workspace' })); });
+      expect(saved).toEqual({ enabled: false, model: '', target: { workspace, session: '', message: '', effort: '' } });
+      act(() => { view.page('settingsPageGeneral'); });
+      panel = view.panel('antigravity');
+      expect(panel.getByText(workspace)).toBeTruthy();
+      const message = panel.getByRole('textbox', { name: 'Message' });
+      act(() => { message.focus(); fireEvent.compositionStart(message); fireEvent.change(message, { target: { value: 'ni' } }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      expect(writes).toHaveLength(1);
+      const preventDefault = vi.fn();
+      let closing: Promise<void> | undefined;
+      await act(async () => {
+        fireEvent.change(message, { target: { value: '你好' } });
+        fireEvent.compositionEnd(message, { data: '你好' });
+        closing = tauri.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault });
+      });
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(writes.at(-1)?.target?.message).toBe('你好');
+      expect(tauri.hide).not.toHaveBeenCalled();
+      await act(async () => { finish(); await closing; });
+      expect(saved.target?.message).toBe('你好');
+      expect(tauri.hide).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps failed edits separate from the active rule and ignores an older validation response', async () => {
+    type Prefs = import('../hooks/useWeeklyActivationEditor').WeeklyPreferences;
+    let saved: Prefs = { enabled: true, model: '', target: { workspace: 'C:\\Project', session: 'thread-id', message: 'confirmed', effort: '' } };
+    const status = (preferences = saved) => ({ preferences, session: null, last: null });
+    let finish = (_value: ReturnType<typeof status>) => {};
+    const older = new Promise<ReturnType<typeof status>>(resolve => { finish = resolve; });
+    let rejectWrite = false;
+    tauri.invoke.mockImplementation(async (command: string, args?: { preferences: Prefs }) => {
+      if (command === 'weekly_activation_status') return status();
+      if (command === 'configure_weekly_activation') {
+        if (rejectWrite) throw 'storageUnavailable';
+        if (args!.preferences.enabled) return older;
+        saved = args!.preferences;
+        return status();
+      }
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    const message = panel.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
+    const enabled = panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' }) as HTMLInputElement;
+    await act(async () => { fireEvent.change(message, { target: { value: 'updated' } }); fireEvent.blur(message); });
+    rejectWrite = true;
+    await act(async () => { fireEvent.click(enabled); });
+    expect(enabled.checked).toBe(false);
+    expect(message.value).toBe('updated');
+    expect(panel.getByText('The last confirmed rule is still active:')).toBeTruthy();
+    const onClose = tauri.onCloseRequested.mock.calls.at(-1)![0];
+    await act(async () => { await onClose({ preventDefault: vi.fn() }); });
+    expect(tauri.hide).not.toHaveBeenCalled();
+    rejectWrite = false;
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Retry saving' })); });
+    await act(async () => { finish(status({ ...saved, enabled: true })); });
+    expect(enabled.checked).toBe(false);
+    expect(saved.target?.message).toBe('updated');
+    expect(panel.queryByText(/Changes not saved/)).toBeNull();
   });
 });
 

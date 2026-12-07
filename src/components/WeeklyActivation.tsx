@@ -1,22 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
-import type { Provider } from '../types';
-
-type Source = Exclude<Provider, 'claude'>;
-
-interface Target {
-  workspace: string;
-  session: string;
-  message: string;
-  effort: string;
-}
-
-interface Preferences {
-  enabled: boolean;
-  model: string;
-  target: Target | null;
-}
+import { weeklyError, type WeeklyActivationEditor, type WeeklySource, type WeeklyState, type WeeklyTarget } from '../hooks/useWeeklyActivationEditor';
 
 interface Model {
   id: string;
@@ -24,55 +9,26 @@ interface Model {
   efforts: string[];
 }
 
-interface State {
-  preferences: Preferences;
-  session: string | null;
-  last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
-  verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
-}
-
 interface WorkspaceReport {
   workspace: string;
   sessions: Array<{ threadId: string; title: string | null }>;
 }
 
-const emptyTarget: Target = { workspace: '', session: '', message: '', effort: '' };
-const errors = new Set(['accountUnavailable', 'catalogUnavailable', 'cliUnavailable', 'invalidTarget',
-  'modelUnavailable', 'targetUnavailable', 'storageUnavailable']);
+const emptyTarget: WeeklyTarget = { workspace: '', session: '', message: '', effort: '' };
 const field = 'rounded border border-slate-300 px-2 py-1 dark:border-slate-600 dark:bg-slate-800';
 const button = field + ' disabled:opacity-50';
 const label = 'flex flex-col gap-1';
 
-export function WeeklyActivation({ provider }: { provider: Source }) {
+export function WeeklyActivation({ provider, editor }: { provider: WeeklySource; editor: WeeklyActivationEditor }) {
   const { t } = useTranslation();
-  const [status, setStatus] = useState<State | null>(null);
-  const [draft, setDraft] = useState<Preferences | null>(null);
+  const { status, draft, edit, flush, pending, readError, writeError } = editor;
   const [models, setModels] = useState<Model[] | null>(null);
   const [report, setReport] = useState<WorkspaceReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retryOpen, setRetryOpen] = useState(false);
+  const composing = useRef(false);
   const antigravity = provider === 'antigravity';
-
-  useEffect(() => {
-    let current = true;
-    const update = async () => {
-      try {
-        const view = await invoke<State>('weekly_activation_status', { provider });
-        if (!current || !view?.preferences) return;
-        setStatus(view);
-        setDraft(previous => previous ?? view.preferences);
-      } catch {
-        if (current) setError('storageUnavailable');
-      }
-    };
-    void update();
-    const timer = window.setInterval(() => { void update(); }, 4_000);
-    return () => {
-      current = false;
-      window.clearInterval(timer);
-    };
-  }, [provider]);
 
   async function action(work: () => Promise<void>) {
     setBusy(true);
@@ -80,41 +36,31 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
     try {
       await work();
     } catch (failure) {
-      setError(typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable');
+      setError(weeklyError(failure));
     } finally {
       setBusy(false);
     }
   }
 
   if (!draft) {
-    return error ? <p role="alert" className="text-xs">{t('weeklyActivation.storageUnavailable')}</p> : null;
+    return readError ? <p role="alert" className="text-xs">{t('weeklyActivation.storageUnavailable')}</p> : null;
   }
 
   const target = draft.target ?? emptyTarget;
   const selected = models?.find(model => model.id === draft.model);
-  const patchTarget = (patch: Partial<Target>) =>
-    setDraft({ ...draft, target: { ...target, ...patch } });
+  const patchTarget = (patch: Partial<WeeklyTarget>, timing?: 'now' | 'debounce' | 'compose') =>
+    edit(value => ({ ...value, target: { ...(value.target ?? emptyTarget), ...patch } }), timing);
+  const targetReady = !!target.workspace && !!target.session && !!target.message.trim();
 
-  const save = (preferences: Preferences) => action(async () => {
-    const view = await invoke<State>('configure_weekly_activation', { provider, preferences });
-    setStatus(view);
-    setDraft(view.preferences);
-  });
-
-  const targetReady = !!target.session && !!target.message.trim();
-  const missingModel = models !== null && !!draft.model && !selected;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(status?.preferences);
   return <section className="space-y-2 text-xs" aria-label={t('weeklyActivation.title')}>
     <h4 className="text-sm font-semibold">{t('weeklyActivation.title')}</h4>
     <p className="text-slate-600 dark:text-slate-300">{t('weeklyActivation.experimental')}</p>
     <label className="flex items-center justify-between">
       {t('weeklyActivation.enabled')}
-      <input type="checkbox" checked={draft.enabled} disabled={busy}
+      <input type="checkbox" checked={draft.enabled} disabled={antigravity && !draft.enabled && !targetReady}
         onChange={event => {
           const enabled = event.target.checked;
-          if (enabled) setDraft({ ...draft, enabled });
-          else if (status?.preferences.enabled) void save({ ...status.preferences, enabled });
-          else setDraft({ ...draft, enabled });
+          edit(value => ({ ...value, enabled }));
         }} />
     </label>
     <p className="text-slate-600 dark:text-slate-300">
@@ -123,9 +69,11 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
     <div className="flex flex-wrap items-end gap-2">
       <label className={label}>
         {t('weeklyActivation.model')}
-        <select className={field} value={draft.model} disabled={busy}
-          onChange={event => setDraft({ ...draft, model: event.target.value,
-            target: draft.target && { ...draft.target, effort: '' } })}>
+        <select className={field} value={draft.model}
+          onChange={event => {
+            const model = event.target.value;
+            edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }));
+          }}>
           <option value="">{t('weeklyActivation.automatic')}</option>
           {draft.model && !selected && <option value={draft.model}>{draft.model}</option>}
           {models?.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
@@ -140,13 +88,18 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
         const workspace = await invoke<WorkspaceReport | null>('inspect_antigravity_workspace');
         if (!workspace) return;
         setReport(workspace);
-        if (workspace.workspace !== target.workspace) patchTarget({ workspace: workspace.workspace, session: '' });
+        edit(value => workspace.workspace === value.target?.workspace ? value : ({
+          ...value, enabled: false, target: { ...(value.target ?? emptyTarget), workspace: workspace.workspace, session: '' },
+        }));
       })}>{t('weeklyActivation.workspace')}</button>
       {target.workspace && <p dir="auto" className="break-all font-mono">{target.workspace}</p>}
       <label className={label}>
         {t('weeklyActivation.session')}
-        <select className={field} value={target.session} disabled={busy}
-          onChange={event => patchTarget({ session: event.target.value })}>
+        <select className={field} value={target.session}
+          onChange={event => {
+            const session = event.target.value;
+            edit(value => ({ ...value, enabled: !!session && value.enabled, target: { ...(value.target ?? emptyTarget), session } }));
+          }}>
           <option value="">{t('weeklyActivation.chooseSession')}</option>
           {target.session && !report?.sessions.some(session => session.threadId === target.session) &&
             <option value={target.session}>{target.session.slice(-8)}</option>}
@@ -155,14 +108,18 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
           </option>)}
         </select>
       </label>
+      {target.workspace && !target.session && <p>{t('weeklyActivation.selectBeforeEnabling')}</p>}
       <label className={label}>
         {t('weeklyActivation.message')}
-        <textarea className={field} rows={2} maxLength={2000} value={target.message} disabled={busy}
-          onChange={event => patchTarget({ message: event.target.value })} />
+        <textarea className={field} rows={2} maxLength={2000} value={target.message}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={event => { composing.current = false; patchTarget({ message: event.currentTarget.value }, 'debounce'); }}
+          onChange={event => patchTarget({ message: event.target.value }, composing.current ? 'compose' : 'debounce')}
+          onBlur={() => { composing.current = false; void flush(); }} />
       </label>
       <label className={label}>
         {t('weeklyActivation.effort')}
-        <select className={field} value={target.effort} disabled={busy}
+        <select className={field} value={target.effort}
           onChange={event => patchTarget({ effort: event.target.value })}>
           <option value="">{t('weeklyActivation.lowest')}</option>
           {target.effort && !selected?.efforts.includes(target.effort) && <option value={target.effort}>{target.effort}</option>}
@@ -170,13 +127,20 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
         </select>
       </label>
     </>}
-    <button type="button" className={button} disabled={busy || !dirty || missingModel ||
-      (draft.enabled && antigravity && !targetReady)} onClick={() => void save(draft)}>
-      {t('weeklyActivation.save')}
-    </button>
+    {pending && !writeError && <p role="status">{t('weeklyActivation.saving')}</p>}
+    {readError && <p role="alert">{t('weeklyActivation.storageUnavailable')}</p>}
+    {writeError && <div role="alert" className="space-y-1">
+      <p>{t('weeklyActivation.unsaved')} {t('weeklyActivation.' + writeError)}</p>
+      <p>{t(status?.preferences.enabled ? 'weeklyActivation.previousActive' : 'weeklyActivation.previousDisabled')}</p>
+      {status?.preferences.enabled && status.preferences.target && <p dir="auto" className="break-all">
+        {status.preferences.target.workspace} · {status.preferences.target.session.slice(-8)} · {status.preferences.target.message}
+      </p>}
+      <button type="button" className={button} onClick={editor.retry}>{t('weeklyActivation.retrySave')}</button>{' '}
+      <button type="button" className={button} onClick={editor.discard}>{t('weeklyActivation.discard')}</button>
+    </div>}
     {error && <p role="alert">{t('weeklyActivation.' + error)}</p>}
     {status?.session && <p>{t('weeklyActivation.bound', { id: status.session.slice(-8) })}</p>}
-    {!dirty && status?.verifiedTarget && <p>
+    {status?.verifiedTarget && <p>
       {t('antigravityPoolLabel')} · {t('antigravityPool_' + status.verifiedTarget.pool)} · {status.verifiedTarget.model} / {status.verifiedTarget.effort}
     </p>}
     {status?.last && <p role="status">
@@ -188,8 +152,8 @@ export function WeeklyActivation({ provider }: { provider: Source }) {
       retryOpen ? <div className="space-y-1">
         <p>{t('weeklyActivation.retryWarning')}</p>
         <button type="button" className={button} disabled={busy} onClick={() => void action(async () => {
-          const view = await invoke<State>('retry_antigravity_weekly_activation', { requestId: status.last?.requestId });
-          setStatus(view);
+          await invoke<WeeklyState>('retry_antigravity_weekly_activation', { requestId: status.last?.requestId });
+          void editor.refresh();
           setRetryOpen(false);
         })}>{t('weeklyActivation.retryConfirm')}</button>
       </div> : <button type="button" className={button} disabled={busy}
