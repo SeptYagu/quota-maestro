@@ -33,7 +33,9 @@ struct Window {
 impl Window {
     fn observed(ends_at: i64, observed_at: i64) -> Option<Self> {
         let starts_at = ends_at.checked_sub(WEEK_SECONDS)?;
-        (starts_at > 0 && starts_at <= observed_at.saturating_add(WINDOW_JITTER_SECS) && observed_at < ends_at)
+        (starts_at > 0
+            && starts_at <= observed_at.saturating_add(WINDOW_JITTER_SECS)
+            && observed_at < ends_at)
             .then_some(Self { starts_at, ends_at })
     }
 
@@ -93,7 +95,13 @@ impl Reading {
             && now < window.ends_at
             && self.identity.account == window.account
             && self.identity.pool == window.pool
-            && self.window.is_some_and(|sample| now < sample.ends_at && same_deadline(sample.ends_at, window.ends_at))
+            && self.window.is_some_and(|sample| {
+                now < sample.ends_at && same_deadline(sample.ends_at, window.ends_at)
+            })
+    }
+
+    pub(crate) fn account_and_pool(&self) -> (&str, &str) {
+        (&self.identity.account, &self.identity.pool)
     }
 
     fn from_provider(
@@ -155,6 +163,7 @@ pub(crate) struct Tracker {
     saved: Saved,
     checked_identity: bool,
     latest_activation: Option<(i64, ActivationWindow)>,
+    pending_probe: Option<(uuid::Uuid, i64)>,
 }
 
 fn path(config: &ConfigManager, provider: Provider) -> PathBuf {
@@ -167,8 +176,7 @@ impl Tracker {
     pub(crate) fn load(config: &ConfigManager, provider: Provider) -> Self {
         Self {
             saved: agent_bridge::read_json(&path(config, provider)).unwrap_or_default(),
-            checked_identity: false,
-            latest_activation: None,
+            ..Self::default()
         }
     }
 
@@ -194,11 +202,64 @@ impl Tracker {
         at: i64,
         now: i64,
     ) -> io::Result<Option<ActivationWindow>> {
+        if sample_is_fresh(at, now) && self.saved.observed_at.is_none_or(|previous| at >= previous)
+        {
+            self.pending_probe = None;
+        }
+        self.record_inner(config, provider, reading, at, now, false)
+    }
+
+    pub(crate) fn withdraw_for_probe(
+        &mut self,
+        config: &ConfigManager,
+        at: i64,
+        now: i64,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        if !sample_is_fresh(at, now) || self.saved.observed_at.is_some_and(|previous| at < previous)
+        {
+            return Ok(None);
+        }
+        // There can be two reads within one Unix second. An anonymous current
+        // response still withdraws delivery, even if its timestamp ties the last read.
+        self.latest_activation = None;
+        self.checked_identity = false;
+        self.record(config, Provider::Antigravity, None, at, now)?;
+        let token = uuid::Uuid::new_v4();
+        self.pending_probe = Some((token, at));
+        Ok(Some(token))
+    }
+
+    pub(crate) fn finish_probe(
+        &mut self,
+        config: &ConfigManager,
+        token: uuid::Uuid,
+        reading: Reading,
+        at: i64,
+        now: i64,
+    ) -> io::Result<Option<ActivationWindow>> {
+        if !self
+            .pending_probe
+            .is_some_and(|(current, floor)| current == token && at >= floor)
+        {
+            return Ok(None);
+        }
+        self.pending_probe = None;
+        self.record_inner(config, Provider::Antigravity, Some(reading), at, now, true)
+    }
+
+    fn record_inner(
+        &mut self,
+        config: &ConfigManager,
+        provider: Provider,
+        reading: Option<Reading>,
+        at: i64,
+        now: i64,
+        accept_tie: bool,
+    ) -> io::Result<Option<ActivationWindow>> {
         let previous_at = self.saved.observed_at;
-        if at <= 0
-            || !(0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at))
+        if !sample_is_fresh(at, now)
             || previous_at.is_some_and(|previous| {
-                at == previous || at < previous.saturating_sub(WINDOW_JITTER_SECS)
+                (!accept_tie && at == previous) || at < previous.saturating_sub(WINDOW_JITTER_SECS)
             })
         {
             return Ok(None);
@@ -211,9 +272,10 @@ impl Tracker {
                 && self.latest_activation.is_none()
                 && reading.as_ref().is_some_and(|reading| {
                     self.saved.identity.as_ref() == Some(&reading.identity)
-                        && reading.window.zip(self.saved.window).is_some_and(|(window, previous)| {
-                            window.rolls_over(previous, at)
-                        })
+                        && reading
+                            .window
+                            .zip(self.saved.window)
+                            .is_some_and(|(window, previous)| window.rolls_over(previous, at))
                 });
             if !historical_rollover {
                 return Ok(None);
@@ -242,7 +304,7 @@ impl Tracker {
                             next.window = Some(window);
                             next.window_observed_at = Some(at);
                         } else if at < previous.ends_at
-                            && window.ends_at.abs_diff(previous.ends_at) <= WINDOW_JITTER_SECS as u64
+                            && same_deadline(window.ends_at, previous.ends_at)
                         {
                             next.window_observed_at = Some(at);
                         }
@@ -271,7 +333,8 @@ impl Tracker {
         // History tolerates small clock corrections. Delivery requires a new
         // observation so an older reply cannot restore a withdrawn window.
         self.latest_activation = if !older {
-            self.activation_window(sample_window, at).map(|window| (at, window))
+            self.activation_window(sample_window, at)
+                .map(|window| (at, window))
         } else {
             None
         };
@@ -284,8 +347,7 @@ impl Tracker {
 
     pub(crate) fn current_activation(&self, now: i64) -> Option<ActivationWindow> {
         let (at, window) = self.latest_activation.as_ref()?;
-        (sample_is_fresh(*at, now) && now < window.ends_at)
-            .then(|| window.clone())
+        (sample_is_fresh(*at, now) && now < window.ends_at).then(|| window.clone())
     }
 
     fn activation_window(&self, sample: Option<Window>, at: i64) -> Option<ActivationWindow> {
@@ -294,14 +356,14 @@ impl Tracker {
         let identity = self.saved.identity.as_ref()?;
         let prior_observed_at = rollover.prior_observed_at?;
         // A locally elapsed timer and a prematurely reported rollover never submit a prompt.
-        (at >= rollover.prior_ended_at
-            && same_deadline(sample.ends_at, rollover.new_ends_at))
-            .then(|| ActivationWindow {
+        (at >= rollover.prior_ended_at && same_deadline(sample.ends_at, rollover.new_ends_at)).then(
+            || ActivationWindow {
                 account: identity.account.clone(),
                 pool: identity.pool.clone(),
                 ends_at: rollover.new_ends_at,
                 prior_observed_at,
-            })
+            },
+        )
     }
 }
 
@@ -323,16 +385,40 @@ mod tests {
         };
         let at = END - 600;
         let reading = |account, pool, deadline| {
-            Reading::from_provider(Some(account), pool, true, Some(30.0), Some(deadline), at).unwrap()
+            Reading::from_provider(Some(account), pool, true, Some(30.0), Some(deadline), at)
+                .unwrap()
         };
-        for (offset, matches) in [(-121, false), (-120, true), (-1, true), (1, true), (120, true), (121, false)] {
-            assert_eq!(reading("account-a", "gemini", END + offset).confirms_activation(&activation, at, at + 30), matches, "offset {offset}");
+        for (offset, matches) in [
+            (-121, false),
+            (-120, true),
+            (-1, true),
+            (1, true),
+            (120, true),
+            (121, false),
+        ] {
+            assert_eq!(
+                reading("account-a", "gemini", END + offset).confirms_activation(
+                    &activation,
+                    at,
+                    at + 30
+                ),
+                matches,
+                "offset {offset}"
+            );
         }
         assert!(!reading("account-b", "gemini", END).confirms_activation(&activation, at, at));
         assert!(!reading("account-a", "argon", END).confirms_activation(&activation, at, at));
         assert!(!reading("account-a", "gemini", END).confirms_activation(&activation, at, at + 31));
         assert!(!reading("account-a", "gemini", END).confirms_activation(&activation, at, at - 1));
-        let almost_elapsed = Reading::from_provider(Some("account-a"), "gemini", true, Some(30.0), Some(END - 1), END - 2).unwrap();
+        let almost_elapsed = Reading::from_provider(
+            Some("account-a"),
+            "gemini",
+            true,
+            Some(30.0),
+            Some(END - 1),
+            END - 2,
+        )
+        .unwrap();
         assert!(!almost_elapsed.confirms_activation(&activation, END - 2, END - 1));
     }
 
@@ -371,6 +457,76 @@ mod tests {
                 now,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn anonymous_sample_withdraws_immediately_and_only_its_current_probe_can_restore() {
+        let config = config();
+        let provider = Provider::Antigravity;
+        let mut tracker = Tracker::load(&config, provider);
+        let reading = |end, at| {
+            Reading::from_provider(Some("account"), "gemini", true, Some(30.0), Some(end), at)
+                .unwrap()
+        };
+        let next = END + WEEK_SECONDS;
+        tracker
+            .record(
+                &config,
+                provider,
+                Some(reading(END, END - 1)),
+                END - 1,
+                END - 1,
+            )
+            .unwrap();
+        let window = tracker
+            .record(
+                &config,
+                provider,
+                Some(reading(next, END + 1)),
+                END + 1,
+                END + 1,
+            )
+            .unwrap()
+            .unwrap();
+        let first = tracker
+            .withdraw_for_probe(&config, END + 1, END + 1)
+            .unwrap()
+            .unwrap();
+        assert!(!tracker.still_current(&window, END + 1));
+        assert!(
+            !tracker.still_current(&window, END + 2),
+            "failed or unfinished probe must not leave eligibility"
+        );
+        assert!(tracker.evidence().is_none());
+        let second = tracker
+            .withdraw_for_probe(&config, END + 2, END + 2)
+            .unwrap()
+            .unwrap();
+        assert!(tracker
+            .finish_probe(&config, first, reading(next, END + 3), END + 3, END + 3)
+            .unwrap()
+            .is_none());
+        assert!(tracker
+            .finish_probe(&config, second, reading(next, END + 1), END + 1, END + 2)
+            .unwrap()
+            .is_none());
+        let restored = tracker
+            .finish_probe(&config, second, reading(next, END + 2), END + 2, END + 2)
+            .unwrap();
+        assert_eq!(restored, Some(window.clone()));
+        let third = tracker
+            .withdraw_for_probe(&config, END + 3, END + 3)
+            .unwrap()
+            .unwrap();
+        tracker
+            .record(&config, provider, None, END + 3, END + 3)
+            .unwrap();
+        assert!(tracker
+            .finish_probe(&config, third, reading(next, END + 3), END + 3, END + 3)
+            .unwrap()
+            .is_none());
+        assert!(!tracker.still_current(&window, END + 3));
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
 
     #[test]
@@ -427,10 +583,20 @@ mod tests {
         for jitter in [-30, -1, 1, 30] {
             let config = config();
             let mut tracker = Tracker::load(&config, Provider::Codex);
-            use_codex(&mut tracker, &config, codex(Some("account"), Some(END), END - 1), END - 1);
+            use_codex(
+                &mut tracker,
+                &config,
+                codex(Some("account"), Some(END), END - 1),
+                END - 1,
+            );
             let at = END - 2;
             let next_end = END + WEEK_SECONDS + jitter;
-            use_codex(&mut tracker, &config, codex(Some("account"), Some(next_end), at), at);
+            use_codex(
+                &mut tracker,
+                &config,
+                codex(Some("account"), Some(next_end), at),
+                at,
+            );
             let evidence = tracker.evidence().expect("new weekly window");
             assert_eq!(evidence.prior_ended_at, END);
             assert_eq!(evidence.new_ends_at, next_end);
@@ -540,8 +706,15 @@ mod tests {
         let config = config();
         let provider = Provider::Codex;
         let record = |tracker: &mut Tracker, sample_at, end| {
-            tracker.record(&config, provider, Reading::codex(&codex(Some("acct"), Some(end), sample_at)),
-                sample_at, sample_at).unwrap()
+            tracker
+                .record(
+                    &config,
+                    provider,
+                    Reading::codex(&codex(Some("acct"), Some(end), sample_at)),
+                    sample_at,
+                    sample_at,
+                )
+                .unwrap()
         };
         assert!(record(&mut tracker, END - 60, END).is_none());
         assert!(record(&mut tracker, END - 3, END + WEEK_SECONDS).is_none());
@@ -549,9 +722,16 @@ mod tests {
         assert_eq!(delivered.prior_observed_at, END - 60);
         assert!(tracker.still_current(&delivered, END + 1));
         assert!(!tracker.still_current(&delivered, END + MAX_SAMPLE_AGE + 2));
-        assert!(tracker.record(&config, provider,
-            Reading::codex(&codex(Some("different"), Some(END + WEEK_SECONDS), END + 3)),
-            END + 3, END + 3).unwrap().is_none());
+        assert!(tracker
+            .record(
+                &config,
+                provider,
+                Reading::codex(&codex(Some("different"), Some(END + WEEK_SECONDS), END + 3)),
+                END + 3,
+                END + 3
+            )
+            .unwrap()
+            .is_none());
         assert!(!tracker.still_current(&delivered, END + 4));
     }
 
@@ -580,13 +760,19 @@ mod tests {
         assert!(!tracker.still_current(&ready, END + 3));
         assert!(observe(&mut tracker, END + 2, Some(end), END + 3).is_none());
         assert!(tracker.current_activation(END + 3).is_none());
-        assert_eq!(observe(&mut tracker, END + 4, Some(end), END + 4), Some(ready.clone()));
+        assert_eq!(
+            observe(&mut tracker, END + 4, Some(end), END + 4),
+            Some(ready.clone())
+        );
 
         assert!(observe(&mut tracker, END + 5, Some(end - 600), END + 5).is_none());
         assert!(!tracker.still_current(&ready, END + 5));
         let mut tracker = Tracker::load(&config, provider);
         assert!(tracker.current_activation(END + 6).is_none());
-        assert_eq!(observe(&mut tracker, END + 6, Some(end), END + 6), Some(ready));
+        assert_eq!(
+            observe(&mut tracker, END + 6, Some(end), END + 6),
+            Some(ready)
+        );
         fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
 
@@ -597,7 +783,13 @@ mod tests {
         let mut tracker = Tracker::load(&config, provider);
         let observe = |tracker: &mut Tracker, account, at, end, now| {
             tracker
-                .record(&config, provider, Reading::codex(&codex(account, Some(end), at)), at, now)
+                .record(
+                    &config,
+                    provider,
+                    Reading::codex(&codex(account, Some(end), at)),
+                    at,
+                    now,
+                )
                 .unwrap()
         };
         let end = END + WEEK_SECONDS;
@@ -612,11 +804,17 @@ mod tests {
 
         let mut tracker = Tracker::load(&config, provider);
         assert!(observe(&mut tracker, Some("account"), END + 5, end, END + 7).is_none());
-        assert_eq!(observe(&mut tracker, Some("account"), END + 8, end, END + 8), Some(ready));
+        assert_eq!(
+            observe(&mut tracker, Some("account"), END + 8, end, END + 8),
+            Some(ready)
+        );
         assert!(observe(&mut tracker, Some("other"), END + 9, end, END + 9).is_none());
         assert!(tracker.evidence().is_none());
         let resolved = config.runtime_dir().canonicalize().unwrap();
-        assert_eq!(resolved.parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+        assert_eq!(
+            resolved.parent(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+        );
         fs::remove_dir_all(resolved).unwrap();
     }
 }

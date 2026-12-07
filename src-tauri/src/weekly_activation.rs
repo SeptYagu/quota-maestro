@@ -319,6 +319,13 @@ impl Service {
             .flatten()
     }
 
+    fn antigravity_probe_rule(&self) -> Option<(Rule, Option<ConfigurationIntent>)> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let provider = Provider::Antigravity;
+        let rule = guard.saved.as_ref()?.rules.get(provider.key())?.clone();
+        Some((rule, guard.configuration[provider.index() as usize]))
+    }
+
     #[cfg(test)]
     fn set_rule(
         &self,
@@ -616,6 +623,8 @@ pub(crate) async fn configure_weekly_activation(
         }
         _ => None,
     };
+    let source = state.monitors.get(provider);
+    let _commit = source.source_commit.lock().await;
     service.commit_configuration(provider, intent, preferences, target_binding)
 }
 
@@ -624,13 +633,10 @@ pub(crate) fn observe_antigravity_target(
     source: &ProviderRuntime,
     generation: u64,
     pool: PoolKind,
-) -> bool {
-    let Some(rule) = source
-        .services
-        .weekly_activation
-        .rule(Provider::Antigravity)
-    else {
-        return false;
+    token: Uuid,
+) {
+    let Some((rule, intent)) = source.services.weekly_activation.antigravity_probe_rule() else {
+        return;
     };
     let Some(target) = rule
         .preferences
@@ -638,14 +644,14 @@ pub(crate) fn observe_antigravity_target(
         .as_ref()
         .filter(|_| rule.preferences.enabled)
     else {
-        return false;
+        return;
     };
     let Some(state) = app.try_state::<Arc<AppState>>() else {
-        return false;
+        return;
     };
     let current = state.monitors.get(Provider::Antigravity);
     if !std::ptr::eq(source, current.as_ref()) {
-        return false;
+        return;
     }
     let app = app.clone();
     let target = target.clone();
@@ -653,6 +659,15 @@ pub(crate) fn observe_antigravity_target(
         let Some((at, reading)) = antigravity::observe_target(&current, &target, pool).await else {
             return;
         };
+        let (account, actual_pool) = reading.account_and_pool();
+        if rule.target_account.as_deref() != Some(account_key(account).as_str())
+            || rule
+                .verified_target
+                .as_ref()
+                .is_none_or(|verified| verified.pool.key() != actual_pool)
+        {
+            return;
+        }
         let _commit = current.source_commit.lock().await;
         let settings = current.settings.lock().await;
         if current.is_current()
@@ -660,17 +675,16 @@ pub(crate) fn observe_antigravity_target(
             && current.monitor_enabled.load(Ordering::Acquire)
             && settings.antigravity_live_polling
             && settings.antigravity_pool == pool
-            && current
-                .services
-                .weekly_activation
-                .rule(Provider::Antigravity)
-                .as_ref()
-                == Some(&rule)
+            && current.services.weekly_activation.antigravity_probe_rule() == Some((rule, intent))
         {
-            current.record_weekly_read(&app, Some(reading), at);
+            let observed = current
+                .weekly_window
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_probe(&current.config_manager, token, reading, at, unix_now());
+            current.queue_weekly_read(&app, observed);
         }
     });
-    true
 }
 
 #[tauri::command]

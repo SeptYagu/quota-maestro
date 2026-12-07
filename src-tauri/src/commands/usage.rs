@@ -154,12 +154,19 @@ async fn read_antigravity_usage(app: &AppHandle, state: &ProviderRuntime, settin
         if current.antigravity_live_polling && current.antigravity_pool == settings.antigravity_pool
             && state.is_current() && state.monitor_enabled.load(Ordering::Acquire)
         {
-            if reading.is_some()
-                || !crate::weekly_activation::observe_antigravity_target(
-                    app, state, generation, settings.antigravity_pool,
-                )
-            {
-                state.record_weekly_read(app, reading, at);
+            if let Some(reading) = reading {
+                state.record_weekly_read(app, Some(reading), at);
+            } else {
+                // Anonymous samples withdraw delivery before a target probe can start.
+                let probe = state.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
+                    .withdraw_for_probe(&state.config_manager, at, reader::unix_now());
+                match probe {
+                    Ok(Some(token)) => crate::weekly_activation::observe_antigravity_target(
+                        app, state, generation, settings.antigravity_pool, token,
+                    ),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Could not store weekly window evidence: {error}"),
+                }
             }
         }
     }

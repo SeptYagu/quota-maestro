@@ -164,6 +164,14 @@ impl ProviderRuntime {
     ) {
         let observed = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
             .record(&self.config_manager, self.provider, reading, at, crate::codex::reader::unix_now());
+        self.queue_weekly_read(app, observed);
+    }
+
+    pub(crate) fn queue_weekly_read(
+        &self,
+        app: &tauri::AppHandle,
+        observed: std::io::Result<Option<crate::weekly_window::ActivationWindow>>,
+    ) {
         match observed {
             Ok(Some(window)) => crate::weekly_activation::queue(app, self, window),
             Ok(None) => {}
