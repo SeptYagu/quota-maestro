@@ -291,6 +291,7 @@ static TRAY_MENU_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(0);
 /// The click-opened generation whose first layout already showed the popup.
 /// Later layouts of that generation may resize it but never show it again.
 static TRAY_MENU_SHOWN_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TRAY_MENU_DISMISSED_GENERATION: AtomicU64 = AtomicU64::new(0);
 struct TrayMenuAnchor {
     click: PhysicalPosition<f64>,
     icon: tauri::Rect,
@@ -533,6 +534,7 @@ fn handle_tray_click(app: &AppHandle, anchor: TrayMenuAnchor) {
 }
 
 fn hide_tray_menu_window(app: &AppHandle) {
+    TRAY_MENU_DISMISSED_GENERATION.store(tray_menu_generation(), Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         let _ = window.hide();
     }
@@ -741,6 +743,18 @@ pub fn plan_tray_menu_layout_mode(generation: u64, shown_generation: u64, visibl
     }
 }
 
+fn show_tray_menu_generation<E>(
+    generation: u64,
+    shown: &AtomicU64,
+    show: impl FnOnce() -> Result<(), E>,
+    after_show: impl FnOnce(),
+) -> Result<(), E> {
+    show()?;
+    shown.store(generation, Ordering::SeqCst);
+    after_show();
+    Ok(())
+}
+
 pub fn layout_tray_menu(
     app: &AppHandle,
     generation: u64,
@@ -758,6 +772,9 @@ pub fn layout_tray_menu(
         return Err("Stale or invalid tray menu layout request".into());
     }
     TRAY_MENU_LAYOUT_REVISION.store(revision, Ordering::SeqCst);
+    if TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst) == generation {
+        return Ok(height_logical);
+    }
     let window = app.get_webview_window(TRAY_MENU_WINDOW_LABEL).ok_or("Tray menu window unavailable")?;
     let mode = plan_tray_menu_layout_mode(
         generation,
@@ -792,11 +809,11 @@ pub fn layout_tray_menu(
     let _ = window.set_size(Size::Physical(PhysicalSize::new(placement.width, placement.height)));
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(placement.x, placement.y)));
     if mode == TrayMenuLayoutMode::Open {
-        TRAY_MENU_SHOWN_GENERATION.store(generation, Ordering::SeqCst);
-        let _ = window.show();
-        note_tray_menu_shown(app);
-        let _ = window.set_focus();
-        schedule_tray_menu_grace_check(app);
+        show_tray_menu_generation(generation, &TRAY_MENU_SHOWN_GENERATION, || window.show(), || {
+            note_tray_menu_shown(app);
+            let _ = window.set_focus();
+            schedule_tray_menu_grace_check(app);
+        }).map_err(|error| error.to_string())?;
     }
     Ok(placement.height_logical)
 }
@@ -1764,6 +1781,22 @@ mod tests {
         assert_eq!(a.intersection_area(&b), 0.0);
         let c = PhysicalRect::new(50.0, 50.0, 100.0, 100.0);
         assert_eq!(a.intersection_area(&c), 2500.0);
+    }
+
+    #[test]
+    fn a_failed_first_show_leaves_the_generation_openable_and_does_not_start_grace() {
+        let shown = AtomicU64::new(2);
+        let mut grace_starts = 0;
+        let generation = 3;
+        assert_eq!(plan_tray_menu_layout_mode(generation, shown.load(Ordering::SeqCst), false), TrayMenuLayoutMode::Open);
+        let result = show_tray_menu_generation(generation, &shown, || Err("show failed"), || grace_starts += 1);
+        assert_eq!(result, Err("show failed"));
+        assert_eq!(grace_starts, 0);
+        // A later layout in this same click generation may retry before the user dismisses it.
+        assert_eq!(plan_tray_menu_layout_mode(generation, shown.load(Ordering::SeqCst), false), TrayMenuLayoutMode::Open);
+        show_tray_menu_generation(generation, &shown, || Ok::<(), &str>(()), || grace_starts += 1).unwrap();
+        assert_eq!(grace_starts, 1);
+        assert_eq!(plan_tray_menu_layout_mode(generation, shown.load(Ordering::SeqCst), false), TrayMenuLayoutMode::Skip);
     }
 
     #[test]
