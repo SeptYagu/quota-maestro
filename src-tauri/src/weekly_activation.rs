@@ -585,8 +585,8 @@ pub(crate) async fn weekly_activation_models(
 }
 
 #[tauri::command]
-pub(crate) fn begin_weekly_activation_edit(
-    window: tauri::Window,
+pub(crate) fn begin_weekly_activation_edit<R: tauri::Runtime>(
+    window: tauri::Window<R>,
     state: tauri::State<'_, Arc<AppState>>,
     provider: Provider,
     enabled: bool,
@@ -602,8 +602,8 @@ pub(crate) fn begin_weekly_activation_edit(
 }
 
 #[tauri::command]
-pub(crate) async fn configure_weekly_activation(
-    window: tauri::Window,
+pub(crate) async fn configure_weekly_activation<R: tauri::Runtime>(
+    window: tauri::Window<R>,
     state: tauri::State<'_, Arc<AppState>>,
     provider: Provider,
     preferences: Preferences,
@@ -881,6 +881,141 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("quota-maestro-activation-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn legacy_weekly_settings_round_trip_through_tauri_ipc() {
+        use crate::config::ConfigManager;
+        use serde_json::{json, Value};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let dir = temp();
+        let window = ActivationWindow {
+            account: "fixture-account".into(),
+            pool: "codex".into(),
+            ends_at: unix_now() + 86_400,
+            prior_observed_at: unix_now() - 1,
+        };
+        let scope = scope_key(Provider::Codex, &window);
+        let request_id = "e914d91b-aa31-45bc-ae9d-a9ba1c199a1e";
+        let legacy_receipt = json!({
+            "requestId": request_id, "endsAt": window.ends_at, "status": "submitted",
+            "recordedAt": window.prior_observed_at, "model": "before", "effort": "low"
+        });
+        // v1.12.4 on-disk field names, seeded independently of the current serializer.
+        let legacy = json!({
+            "rules": {"codex": {"preferences": {"enabled": true, "model": "before", "target": null},
+                                 "enabled_at": 123, "target_account": null}},
+            "bindings": {"codex": {"scope": scope, "host": "legacy-host", "session": "legacy-session"}},
+            "attempts": {(&scope): legacy_receipt}, "last": {"codex": legacy_receipt}
+        });
+        std::fs::write(dir.join("weekly-activation.json"), legacy.to_string()).unwrap();
+
+        {
+            let app = mock_builder()
+                .manage(Arc::new(AppState::for_test(
+                    ConfigManager::with_runtime_dir(dir.clone()),
+                )))
+                .invoke_handler(tauri::generate_handler![
+                    weekly_activation_status,
+                    begin_weekly_activation_edit,
+                    configure_weekly_activation
+                ])
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            let webview = tauri::WebviewWindowBuilder::new(&app, "settings", Default::default())
+                .build()
+                .unwrap();
+            let invoke = |cmd: &str, body: Value| {
+                get_ipc_response(
+                    &webview,
+                    tauri::webview::InvokeRequest {
+                        cmd: cmd.into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: if cfg!(windows) {
+                            "http://tauri.localhost"
+                        } else {
+                            "tauri://localhost"
+                        }
+                        .parse()
+                        .unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.into(),
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{cmd}: {error}"))
+                .deserialize::<Value>()
+                .unwrap()
+            };
+            let read =
+                |provider: &str| invoke("weekly_activation_status", json!({"provider": provider}));
+            let write = |provider: &str, enabled: bool, model: &str, target: Value| {
+                let intent = invoke(
+                    "begin_weekly_activation_edit",
+                    json!({"provider": provider, "enabled": enabled}),
+                );
+                invoke(
+                    "configure_weekly_activation",
+                    json!({"provider": provider, "intent": intent,
+                    "preferences": {"enabled": enabled, "model": model, "target": target}}),
+                )
+            };
+            assert_eq!(read("codex")["last"]["status"], "unknown");
+            assert_eq!(read("codex")["session"], "legacy-session");
+            write("dsh", true, "dsh-model", Value::Null);
+            assert_eq!(read("codex")["preferences"]["enabled"], false);
+            write("codex", true, "after", Value::Null);
+            assert_eq!(read("dsh")["preferences"]["enabled"], false);
+            write(
+                "antigravity",
+                false,
+                "",
+                json!({"workspace": "D:/fixture", "session": "", "message": "继续", "effort": ""}),
+            );
+        }
+
+        let service = Service::new(&dir);
+        let rule = service.rule(Provider::Codex).unwrap();
+        assert_eq!(rule.preferences.model, "after");
+        assert!(rule.preferences.enabled);
+        assert!(!service.rule(Provider::Dsh).unwrap().preferences.enabled);
+        assert_eq!(
+            service
+                .rule(Provider::Antigravity)
+                .unwrap()
+                .preferences
+                .target
+                .unwrap()
+                .message,
+            "继续"
+        );
+        let view = service.view(Provider::Codex).unwrap();
+        assert_eq!(view.session.as_deref(), Some("legacy-session"));
+        assert_eq!(view.last.unwrap().request_id.to_string(), request_id);
+        assert_eq!(
+            service
+                .inspect(|saved| saved.bindings["codex"].host.clone())
+                .unwrap(),
+            "legacy-host"
+        );
+        assert!(service
+            .claim(
+                Provider::Codex,
+                &scope,
+                &window,
+                &rule,
+                &Selection {
+                    model: "after".into(),
+                    effort: "low".into()
+                },
+                None
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
