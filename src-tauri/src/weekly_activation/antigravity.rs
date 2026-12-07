@@ -432,13 +432,8 @@ pub(super) async fn prepare(
     )
     .await?;
     let effective = effective_pool(&quota, selected_pool).ok_or(ResultState::Unavailable)?;
-    if quota.account_id.as_deref() != Some(window.account.as_str())
-        || effective.key() != window.pool
-        || quota
-            .windows_for(effective)
-            .weekly
-            .and_then(|reading| reading.resets_at)
-            != Some(window.ends_at)
+    if !Reading::antigravity(&quota, selected_pool)
+        .is_some_and(|reading| reading.confirms_activation(window, quota.captured_at, unix_now()))
     {
         return Err(ResultState::Unavailable);
     }

@@ -15,6 +15,14 @@ const WEEK_SECONDS: i64 = WEEK_MINUTES as i64 * 60;
 const MAX_SAMPLE_AGE: i64 = 30;
 const WINDOW_JITTER_SECS: i64 = 120;
 
+fn same_deadline(left: i64, right: i64) -> bool {
+    left.abs_diff(right) <= WINDOW_JITTER_SECS as u64
+}
+
+fn sample_is_fresh(at: i64, now: i64) -> bool {
+    at > 0 && (0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(at))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Window {
@@ -78,6 +86,14 @@ impl Reading {
             weekly.and_then(|reading| reading.resets_at),
             raw.captured_at,
         )
+    }
+
+    pub(crate) fn confirms_activation(&self, window: &ActivationWindow, at: i64, now: i64) -> bool {
+        sample_is_fresh(at, now)
+            && now < window.ends_at
+            && self.identity.account == window.account
+            && self.identity.pool == window.pool
+            && self.window.is_some_and(|sample| now < sample.ends_at && same_deadline(sample.ends_at, window.ends_at))
     }
 
     fn from_provider(
@@ -268,7 +284,7 @@ impl Tracker {
 
     pub(crate) fn current_activation(&self, now: i64) -> Option<ActivationWindow> {
         let (at, window) = self.latest_activation.as_ref()?;
-        ((0..=MAX_SAMPLE_AGE).contains(&now.saturating_sub(*at)) && now < window.ends_at)
+        (sample_is_fresh(*at, now) && now < window.ends_at)
             .then(|| window.clone())
     }
 
@@ -279,7 +295,7 @@ impl Tracker {
         let prior_observed_at = rollover.prior_observed_at?;
         // A locally elapsed timer and a prematurely reported rollover never submit a prompt.
         (at >= rollover.prior_ended_at
-            && sample.ends_at.abs_diff(rollover.new_ends_at) <= WINDOW_JITTER_SECS as u64)
+            && same_deadline(sample.ends_at, rollover.new_ends_at))
             .then(|| ActivationWindow {
                 account: identity.account.clone(),
                 pool: identity.pool.clone(),
@@ -296,6 +312,29 @@ mod tests {
     use serde_json::json;
 
     const END: i64 = 1_800_000_000;
+
+    #[test]
+    fn preflight_uses_observer_jitter_without_relaxing_identity_or_freshness() {
+        let activation = ActivationWindow {
+            account: "account-a".into(),
+            pool: "gemini".into(),
+            ends_at: END,
+            prior_observed_at: END - WEEK_SECONDS - 1,
+        };
+        let at = END - 600;
+        let reading = |account, pool, deadline| {
+            Reading::from_provider(Some(account), pool, true, Some(30.0), Some(deadline), at).unwrap()
+        };
+        for (offset, matches) in [(-121, false), (-120, true), (-1, true), (1, true), (120, true), (121, false)] {
+            assert_eq!(reading("account-a", "gemini", END + offset).confirms_activation(&activation, at, at + 30), matches, "offset {offset}");
+        }
+        assert!(!reading("account-b", "gemini", END).confirms_activation(&activation, at, at));
+        assert!(!reading("account-a", "argon", END).confirms_activation(&activation, at, at));
+        assert!(!reading("account-a", "gemini", END).confirms_activation(&activation, at, at + 31));
+        assert!(!reading("account-a", "gemini", END).confirms_activation(&activation, at, at - 1));
+        let almost_elapsed = Reading::from_provider(Some("account-a"), "gemini", true, Some(30.0), Some(END - 1), END - 2).unwrap();
+        assert!(!almost_elapsed.confirms_activation(&activation, END - 2, END - 1));
+    }
 
     fn config() -> ConfigManager {
         ConfigManager::with_runtime_dir(
