@@ -211,14 +211,20 @@ fn identity(row: &Value, key: &str) -> Option<String> {
 }
 
 fn project(row: &Value) -> Option<((String, String), WorkspaceGroup)> {
-    let host = identity(row, "hostId")?;
+    // The live registry also reports hostless, pathless projects. Keep them
+    // visible without inferring a host or resolving ambiguous thread membership.
+    let host = if row["hostId"].is_null() {
+        None
+    } else {
+        Some(identity(row, "hostId")?)
+    };
     let id = identity(row, "projectId")?;
     let mut group =
         WorkspaceGroup::new(json!([&host, &id]).to_string(), WorkspaceKind::CodexProject);
     group.label = field(row, "label", 200);
-    group.host = field(row, "hostDisplayName", 200).or_else(|| Some(host.clone()));
+    group.host = field(row, "hostDisplayName", 200).or_else(|| host.clone());
     group.paths.extend(field(row, "path", 4096));
-    Some(((host, id), group))
+    Some(((host.unwrap_or_default(), id), group))
 }
 
 #[derive(PartialEq, Eq)]
@@ -306,7 +312,8 @@ mod tests {
                 "list_projects" if !self.legacy => json!({"projects":[
                     {"projectId":"one","label":"Same","hostId":"h1","path":"D:/one"},
                     {"projectId":"one","label":"Same","hostId":"h2","path":"D:/two"},
-                    {"projectId":"empty","label":"Empty","hostId":"h1"}
+                    {"projectId":"empty","label":"Empty","hostId":"h1"},
+                    {"projectId":"unassigned","label":"Unassigned","hostId":null,"path":null}
                 ]}),
                 "list_projects" => {
                     return Box::pin(async { Err(BridgeError::Unavailable("legacy".into())) })
@@ -367,6 +374,7 @@ mod tests {
                 (&WorkspaceKind::CodexProject, 0),
                 (&WorkspaceKind::CodexProject, 1),
                 (&WorkspaceKind::CodexProject, 1),
+                (&WorkspaceKind::CodexProject, 0),
                 (&WorkspaceKind::NoProject, 1),
                 (&WorkspaceKind::Unresolved, 1),
             ]
@@ -390,7 +398,7 @@ mod tests {
         assert_eq!(legacy.groups[0].sessions.len(), 1);
         let repeated = load(&fixture(false, true)).await;
         assert_eq!(repeated.notices, ["historyPartial"]);
-        assert_eq!(repeated.groups.len(), 5);
+        assert_eq!(repeated.groups.len(), 6);
     }
 
     #[cfg(windows)]
