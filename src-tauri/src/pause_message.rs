@@ -25,28 +25,24 @@ pub struct Templates { pub pause: String, pub continuation: String }
 pub fn templates(language: &str) -> Templates {
     let continuation = match crate::commands::resolve_locale(language) {
         "ru-RU" => concat!(
-            "Кратко подведи итог работы и укажи следующий шаг. ",
             "Через automation_update настрой однократное продолжение в этом чате на {resume_at}. Если на это время уже есть активный таймер продолжения, используй его. ",
-            "Если в чате есть запущенный Goal, поставь его на паузу. После итогов и настройки таймера немедленно остановись и заверши текущий ход.\n\n",
-            "Текст heartbeat: «Возьми automation_id из контекста heartbeat, поставь вызвавший этот ход таймер на паузу и продолжи исходную работу со следующего шага из итогов».",
+            "Если в чате есть запущенный Goal, поставь его на паузу. Затем немедленно остановись и заверши текущий ход.\n\n",
+            "Текст heartbeat: «Возьми automation_id из контекста heartbeat, поставь вызвавший этот ход таймер на паузу и продолжи исходную работу».",
         ),
         "zh-CN" => concat!(
-            "简要总结当前进度和下一步。",
             "用 automation_update 在本会话设置 {resume_at} 的一次性续跑定时器；若已有同一时刻的启用续跑定时器，就复用它。",
-            "如果本会话有正在运行的 Goal，将它设为 paused。总结并设置定时器后，立即停止工作并结束本轮。\n\n",
-            "心跳提示词：「用心跳中的 automation_id 暂停触发本轮的定时器，然后从总结的下一步继续原任务。」",
+            "如果本会话有正在运行的 Goal，将它设为 paused。然后立即停止工作并结束本轮。\n\n",
+            "心跳提示词：「用心跳中的 automation_id 暂停触发本轮的定时器，然后继续原任务。」",
         ),
         "zh-Hant" => concat!(
-            "簡要總結目前進度和下一步。",
             "用 automation_update 在本聊天設定 {resume_at} 的一次性續跑計時器；若已有同一時刻的啟用續跑計時器，就重用它。",
-            "如果本聊天有執行中的 Goal，將它設為 paused。總結並設定計時器後，立即停止工作並結束本輪。\n\n",
-            "心跳提示詞：「用心跳中的 automation_id 暫停觸發本輪的計時器，然後從總結的下一步繼續原任務。」",
+            "如果本聊天有執行中的 Goal，將它設為 paused。然後立即停止工作並結束本輪。\n\n",
+            "心跳提示詞：「用心跳中的 automation_id 暫停觸發本輪的計時器，然後繼續原任務。」",
         ),
         _ => concat!(
-            "Briefly summarize the current progress and next step. ",
             "Use automation_update to set a one-time continuation timer in this chat for {resume_at}. Reuse an active continuation timer for the same time if one exists. ",
-            "If this chat has a running Goal, set it to paused. After summarizing and setting the timer, stop immediately and end the current turn.\n\n",
-            "Heartbeat prompt: “Use the automation_id from the heartbeat to pause the timer that triggered this turn, then resume the original work from the next step in the summary.”",
+            "If this chat has a running Goal, set it to paused. Then stop immediately and end the current turn.\n\n",
+            "Heartbeat prompt: “Use the automation_id from the heartbeat to pause the timer that triggered this turn, then resume the original work.”",
         ),
     };
     Templates { pause: default_pause(language), continuation: continuation.into() }
@@ -54,7 +50,7 @@ pub fn templates(language: &str) -> Templates {
 
 /// Update exact historical preset text only. Keep the preset's language and leave
 /// even lightly customized text alone. Hashes are over the original UTF-8 strings
-/// from 47c38a0/fb4c9ee, 56eca1f and eee17ea, respectively, within each locale.
+/// from 47c38a0/fb4c9ee, 56eca1f, eee17ea and ae707fe, respectively, within each locale.
 pub fn upgrade_saved_continuation(text: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
 
@@ -64,16 +60,20 @@ pub fn upgrade_saved_continuation(text: &str) -> Option<String> {
     let language = match format!("{:x}", Sha256::digest(text.as_bytes())).as_str() {
         "1122642092b7d084b5dc3555492e706870d2f46f5fa97940ba498fcc8cddca05"
         | "0a57d732143be44e600df416c39731ae3bae7b27880f449a12302aecb43775aa"
-        | "6443e96d367ae718366f534caa47563dd939568c4350f6b1eb18e9852cdaaf16" => "en-US",
+        | "6443e96d367ae718366f534caa47563dd939568c4350f6b1eb18e9852cdaaf16"
+        | "98be6fb2561774c6a07807328f948257e2ad474e43d3bcc362f509d3f6ee03f6" => "en-US",
         "5f1a44ce1b9a5fdc36eca3f1f1b889a531026aadaafcd89f53d3422328dced40"
         | "c99532c728982235ca99aa6701c6454c7f48116551eeb9555e188589028816c3"
-        | "90380cc3358d7970abf163a22f6006992779ad8f2c4f6da887d83dd8bbd23ff5" => "zh-CN",
+        | "90380cc3358d7970abf163a22f6006992779ad8f2c4f6da887d83dd8bbd23ff5"
+        | "534e17bdd7b62a344238475384658ccb9daf1a7bc092010141cf2bbd120d6fc0" => "zh-CN",
         "027d0b96169dc3a5f40537ce40487f710cc676f7dca43362b210501bc5e9492d"
         | "2ca1f47e82727279217d4a296ed003e3e48cefa4fca4e58aebc89c08ff978b4e"
-        | "6f8e3ca20e7fe74b5ffd181c652b422f937f248461e954a4271733b7d002201f" => "zh-Hant",
+        | "6f8e3ca20e7fe74b5ffd181c652b422f937f248461e954a4271733b7d002201f"
+        | "1477908b1f3eef92b6694a191d900f9d3c894bd3e458aa756016b77bfe02edae" => "zh-Hant",
         "fc8ba375ce9ed66adaed790168a851cec15c117a6e8bbec99295564fa60b2a03"
         | "48853d13886ec831e11443705373d8c65c6fc8277c3f9c0b13dcce5ad37a61db"
-        | "5d0d83ea54ec526492485d93cd5a4e5a20b4d77e60953e275b51d748b03f468f" => "ru-RU",
+        | "5d0d83ea54ec526492485d93cd5a4e5a20b4d77e60953e275b51d748b03f468f"
+        | "fec84b26317b9928747b3d75f6647e529a410aab0e8f9c20c90e2c1d1360719c" => "ru-RU",
         _ => return None,
     };
     Some(templates(language).continuation)
@@ -128,19 +128,19 @@ mod tests {
     }
 
     #[test]
-    fn all_localized_presets_start_with_summary_then_schedule_and_stop() {
-        for (locale, summarize, stop) in [
-            ("en-US", "Briefly summarize", "stop immediately and end the current turn"),
-            ("zh-CN", "简要总结", "立即停止工作并结束本轮"),
-            ("zh-Hant", "簡要總結", "立即停止工作並結束本輪"),
-            ("ru-RU", "Кратко подведи итог", "немедленно остановись и заверши текущий ход"),
+    fn all_localized_presets_go_straight_to_scheduling_then_stop() {
+        for (locale, schedule, stop) in [
+            ("en-US", "Use automation_update", "stop immediately and end the current turn"),
+            ("zh-CN", "用 automation_update", "立即停止工作并结束本轮"),
+            ("zh-Hant", "用 automation_update", "立即停止工作並結束本輪"),
+            ("ru-RU", "Через automation_update", "немедленно остановись и заверши текущий ход"),
         ] {
             let template = templates(locale).continuation;
             assert!(valid_message(&template), "{locale} exceeds the editor's limit");
             assert_eq!(template.matches("{resume_at}").count(), 1, "{locale}");
-            let mut remaining = template.strip_prefix(summarize)
-                .unwrap_or_else(|| panic!("{locale}: start with the summary, without a preamble"));
-            let steps = ["automation_update", "{resume_at}", "Goal", stop, "automation_id"];
+            let mut remaining = template.strip_prefix(schedule)
+                .unwrap_or_else(|| panic!("{locale}: start directly with scheduling"));
+            let steps = ["{resume_at}", "Goal", stop, "automation_id"];
             for step in steps {
                 remaining = remaining.split_once(step).unwrap_or_else(|| panic!("{locale}: missing or out of order: {step}")).1;
             }

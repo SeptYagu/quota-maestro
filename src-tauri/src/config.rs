@@ -1536,9 +1536,16 @@ mod independent_preferences_tests {
     #[test]
     fn exact_saved_continuation_preset_is_upgraded_without_touching_custom_or_weekly_text() {
         const OLD: &str = "QuotaMaestro is relaying this pause instruction on the user's behalf.\nPause the current work. First, use automation_update to schedule a continuation in this chat for {resume_at}. Reuse an active continuation scheduled for the same time. Then, if this chat has a running Goal, set it to paused. Briefly report the scheduling and pause results, then end the turn.\n\nSave the following as the heartbeat prompt.\n“Use the automation_id from the heartbeat to set the task that triggered this turn to PAUSED. Once it is confirmed paused, continue the original work.”";
-        let customized = format!("{OLD}\nKeep my checkpoint notes.");
+        const WITH_SUMMARY: &str = concat!(
+            "Briefly summarize the current progress and next step. ",
+            "Use automation_update to set a one-time continuation timer in this chat for {resume_at}. Reuse an active continuation timer for the same time if one exists. ",
+            "If this chat has a running Goal, set it to paused. After summarizing and setting the timer, stop immediately and end the current turn.\n\n",
+            "Heartbeat prompt: “Use the automation_id from the heartbeat to pause the timer that triggered this turn, then resume the original work from the next step in the summary.”",
+        );
+        let customized = format!("{WITH_SUMMARY}\nKeep my checkpoint notes.");
         for (saved, expected) in [
             (OLD, crate::pause_message::templates("en-US").continuation),
+            (WITH_SUMMARY, crate::pause_message::templates("en-US").continuation),
             (customized.as_str(), customized.clone()),
             ("Pause", "Pause".into()),
         ] {
