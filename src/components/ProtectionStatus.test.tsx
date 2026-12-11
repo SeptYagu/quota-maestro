@@ -88,6 +88,14 @@ describe('protection status', () => {
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(tauri.invoke.mock.calls.every(([name]) => name === 'get_auto_pause_status')).toBe(true);
   });
+  it('directs the user to the original chat after a Codex relay is accepted', async () => {
+    tauri.invoke.mockResolvedValue(snapshot({ reason: 'codexRelayAccepted' }));
+    render(<ProtectionStatusView settings={settings} />);
+    const warning = await screen.findByText(/stopping and any timer are unverified/);
+    expect(warning.textContent).toContain('Check the original Codex chat');
+    expect(warning.textContent).toContain('use Steer if available, not Queue');
+    expect(tauri.invoke.mock.calls.every(([command]) => command === 'get_auto_pause_status')).toBe(true);
+  });
   it('keeps DSH cooperative-only even when stale paused chats are present', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ provider: 'dsh',
       confirmedInterruptionCount: 9,

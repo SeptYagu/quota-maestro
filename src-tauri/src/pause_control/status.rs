@@ -364,12 +364,10 @@ fn derive_summary(
             {
                 status.summary = "needsAttention".into();
                 status.reason = Some(if status.targets.iter().any(|t|t.active && t.phase=="unknown"){"submissionUnknown"}else if status.targets.iter().any(|t|t.active && t.reason.as_deref()==Some("ledgerFull")){"ledgerFull"}else{"deliveryFailed"}.into());
-            } else if running
-                || status
-                    .targets
-                    .iter()
-                    .any(|t| t.active && (t.phase == "accepted" || t.phase == "requested"))
-            {
+            } else if status.targets.iter().any(|t| t.active && t.phase == "accepted") {
+                status.summary = "pauseRequested".into();
+                status.reason = Some("codexRelayAccepted".into());
+            } else if running || status.targets.iter().any(|t| t.active && t.phase == "requested") {
                 status.summary = "pauseRequested".into();
                 status.reason = Some("stoppingUnconfirmed".into());
             } else {
@@ -495,14 +493,27 @@ mod tests {
             };
             controller.refresh_periods(std::slice::from_ref(&thread));
             let period = controller.period_id("chat").unwrap();
-            controller
-                .telemetry
-                .record(&thread, &period, "accepted", Some("stoppingUnconfirmed"));
+            controller.telemetry.record(&thread, &period, "requested", None);
+        }
+        let requested = snapshot(&state).await;
+        assert_eq!(requested.summary, "pauseRequested");
+        assert_eq!(requested.reason.as_deref(), Some("stoppingUnconfirmed"));
+        assert_eq!(requested.accepted_request_count, 0);
+        {
+            let mut controller = state.auto_pause.lock().unwrap();
+            let thread = super::super::ActiveThread {
+                id: "chat".into(),
+                host_id: Some("local".into()),
+                turn_id: None,
+            };
+            let period = controller.period_id("chat").unwrap();
+            controller.telemetry.record(&thread, &period, "accepted", Some("codexRelayAccepted"));
             controller.confirmed_count = 1;
         }
         let next = snapshot(&state).await;
-        assert!(next.revision > first.revision);
+        assert!(next.revision > requested.revision && requested.revision > first.revision);
         assert_eq!(next.summary, "pauseRequested");
+        assert_eq!(next.reason.as_deref(), Some("codexRelayAccepted"));
         assert_eq!(next.accepted_request_count, 1);
         assert_eq!(next.confirmed_interruption_count, 0);
         assert!(state.protection_status.lock().unwrap().emitted_revision < next.revision);

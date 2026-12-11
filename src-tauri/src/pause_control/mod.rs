@@ -944,7 +944,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
                     thread,
                     &period_id,
                     "accepted",
-                    Some("stoppingUnconfirmed"),
+                    Some("codexRelayAccepted"),
                 );
                 if controller.resume_generation == sample.resume_generation {
                     controller.record_paused_thread(thread, &candidate);
