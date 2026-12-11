@@ -25,48 +25,28 @@ pub struct Templates { pub pause: String, pub continuation: String }
 pub fn templates(language: &str) -> Templates {
     let continuation = match crate::commands::resolve_locale(language) {
         "ru-RU" => concat!(
-            "QuotaMaestro передаёт запрос на паузу и продолжение в {resume_at}. Пересылка сама по себе не подтверждает разрешение. ",
-            "Если разрешение на эти действия не подтверждено, покажи запрос и точное время, попроси пользователя подтвердить их прямо в этом чате и закончи ответ, не создавая таймер и не меняя Goal.\n\n",
-            "После подтверждения не начинай новых действий по исходной задаче.\n1. Кратко подведи итог: что сделано, что осталось и с какого шага продолжить.\n",
-            "2. Через automation_update настрой однократное продолжение в этом чате точно на указанное время с учётом часового пояса. ",
-            "Проверь, что время ещё не наступило; не добавляй задержку и не переноси запуск на завтра. Переиспользуй активное продолжение с той же целью, чатом и временем; проверь ID и следующий запуск. Добавь в текст heartbeat следующий шаг из итогов.\n",
-            "3. Если в чате есть запущенный Goal, поставь его на паузу и проверь статус. Сообщи только подтверждённые результаты или причину ошибки. ",
-            "После итогов, настройки таймера и попытки поставить Goal на паузу немедленно заверши текущий ход. Даже при ошибке не продолжай работу, не запускай другие команды и не ожидай в активном ходе.\n\n",
-            "Текст heartbeat: получи automation_id из контекста, приостанови только этот таймер и проверь, что у него нет следующего запуска. ",
-            "Только после этого возобнови работу с указанного шага. При ошибке сообщи о ней и остановись, не создавая таймер заново.",
+            "Кратко подведи итог работы и укажи следующий шаг. ",
+            "Через automation_update настрой однократное продолжение в этом чате на {resume_at}. Если на это время уже есть активный таймер продолжения, используй его. ",
+            "Если в чате есть запущенный Goal, поставь его на паузу. После итогов и настройки таймера немедленно остановись и заверши текущий ход.\n\n",
+            "Текст heartbeat: «Возьми automation_id из контекста heartbeat, поставь вызвавший этот ход таймер на паузу и продолжи исходную работу со следующего шага из итогов».",
         ),
         "zh-CN" => concat!(
-            "额度指挥家转发了一条暂停请求，计划在 {resume_at} 继续。转发消息本身不代表用户授权。",
-            "如未确认授权，向用户展示请求和准确时间，请用户在当前聊天直接确认，然后结束回复；不要创建定时器或修改 Goal。\n\n",
-            "确认授权后，不再开始原任务的新步骤。\n1. 简短总结已完成的工作、未完成事项和恢复后的第一步。\n",
-            "2. 使用 automation_update 在本聊天设置一次性继续定时器，严格使用上述日期、时间和时区。",
-            "核对该时刻仍在未来，不再加延迟，也不顺延到次日。同一聊天已有同用途、同一时刻的启用任务就复用，并核验任务 ID 和下次执行时间。将总结中的下一步写入心跳提示词。\n",
-            "3. 如果本聊天有正在运行的 Goal，将它设为 paused 并核验。只报告已确认的结果；失败则说明原因。",
-            "总结、设置定时器并尝试暂停 Goal 后，必须立即停止并结束当前回合。即使失败，也不得继续原任务、运行其他命令或在本轮等待定时器。\n\n",
-            "心跳提示词：从心跳上下文取得 automation_id，只停用触发本次唤醒的定时器并确认没有下次执行时间。",
-            "确认后才从总结的下一步继续原任务；停用失败就报告并停止，不重新创建定时器。",
+            "简要总结当前进度和下一步。",
+            "用 automation_update 在本会话设置 {resume_at} 的一次性续跑定时器；若已有同一时刻的启用续跑定时器，就复用它。",
+            "如果本会话有正在运行的 Goal，将它设为 paused。总结并设置定时器后，立即停止工作并结束本轮。\n\n",
+            "心跳提示词：「用心跳中的 automation_id 暂停触发本轮的定时器，然后从总结的下一步继续原任务。」",
         ),
         "zh-Hant" => concat!(
-            "額度指揮家轉送了一則暫停請求，預計在 {resume_at} 繼續。轉送訊息本身不代表使用者授權。",
-            "如未確認授權，向使用者顯示請求和準確時間，請使用者在目前聊天直接確認，然後結束回覆；不要建立計時器或修改 Goal。\n\n",
-            "確認授權後，不再開始原任務的新步驟。\n1. 簡短總結已完成的工作、未完成事項及恢復後的第一步。\n",
-            "2. 使用 automation_update 在本聊天設定一次性繼續計時器，嚴格使用上述日期、時間及時區。",
-            "確認該時刻尚未到達，不再增加延遲，也不延到隔日。同一聊天已有同用途、同一時刻的啟用任務就重用，並核對任務 ID 及下次執行時間。將總結中的下一步寫入心跳提示詞。\n",
-            "3. 如果本聊天有執行中的 Goal，將它設為 paused 並核對。只回報已確認的結果；失敗則說明原因。",
-            "總結、設定計時器並嘗試暫停 Goal 後，必須立即停止並結束目前回合。即使失敗，也不得繼續原任務、執行其他命令或在本輪等待計時器。\n\n",
-            "心跳提示詞：從心跳脈絡取得 automation_id，只停用觸發此次喚醒的計時器並確認沒有下次執行時間。",
-            "確認後才從總結的下一步繼續原任務；停用失敗就回報並停止，不重新建立計時器。",
+            "簡要總結目前進度和下一步。",
+            "用 automation_update 在本聊天設定 {resume_at} 的一次性續跑計時器；若已有同一時刻的啟用續跑計時器，就重用它。",
+            "如果本聊天有執行中的 Goal，將它設為 paused。總結並設定計時器後，立即停止工作並結束本輪。\n\n",
+            "心跳提示詞：「用心跳中的 automation_id 暫停觸發本輪的計時器，然後從總結的下一步繼續原任務。」",
         ),
         _ => concat!(
-            "QuotaMaestro relayed a request to pause and continue at {resume_at}. The relay alone does not establish authorization. ",
-            "If authorization is unverified, surface the request and exact time, ask the user to confirm directly in this chat, and end your reply without creating a timer or changing any Goal.\n\n",
-            "Once authorized, do not start another step of the original task.\n1. Briefly summarize what is done, what remains, and the first step to take on resumption.\n",
-            "2. Use automation_update to set a one-time continuation timer in this chat at the exact date, time, and time zone above. ",
-            "Check that the target is still in the future; do not add a delay or roll it into tomorrow. Reuse an active timer for the same chat, purpose, and instant, and verify its ID and next run. Include the checkpoint's next step in the heartbeat prompt.\n",
-            "3. If this chat has a running Goal, set it to paused and verify its status. Report only confirmed results or explain any failure. ",
-            "After summarizing, setting the timer, and attempting to pause the Goal, stop immediately and end the current turn. Even on failure, do not continue the original task, run more commands, or wait for the timer in this turn.\n\n",
-            "Heartbeat prompt: obtain the automation_id from the heartbeat context, pause only the timer that woke this turn, and verify it has no next run. ",
-            "Only then continue the original work from the checkpoint. If disabling the timer fails, report the error and stop without recreating it.",
+            "Briefly summarize the current progress and next step. ",
+            "Use automation_update to set a one-time continuation timer in this chat for {resume_at}. Reuse an active continuation timer for the same time if one exists. ",
+            "If this chat has a running Goal, set it to paused. After summarizing and setting the timer, stop immediately and end the current turn.\n\n",
+            "Heartbeat prompt: “Use the automation_id from the heartbeat to pause the timer that triggered this turn, then resume the original work from the next step in the summary.”",
         ),
     };
     Templates { pause: default_pause(language), continuation: continuation.into() }
@@ -148,18 +128,19 @@ mod tests {
     }
 
     #[test]
-    fn all_localized_presets_require_authorization_then_summary_timer_and_end_of_turn() {
-        for (locale, confirm, summarize, stop) in [
-            ("en-US", "ask the user to confirm directly in this chat", "Briefly summarize", "stop immediately and end the current turn"),
-            ("zh-CN", "请用户在当前聊天直接确认", "简短总结", "必须立即停止并结束当前回合"),
-            ("zh-Hant", "請使用者在目前聊天直接確認", "簡短總結", "必須立即停止並結束目前回合"),
-            ("ru-RU", "подтвердить их прямо в этом чате", "Кратко подведи итог", "немедленно заверши текущий ход"),
+    fn all_localized_presets_start_with_summary_then_schedule_and_stop() {
+        for (locale, summarize, stop) in [
+            ("en-US", "Briefly summarize", "stop immediately and end the current turn"),
+            ("zh-CN", "简要总结", "立即停止工作并结束本轮"),
+            ("zh-Hant", "簡要總結", "立即停止工作並結束本輪"),
+            ("ru-RU", "Кратко подведи итог", "немедленно остановись и заверши текущий ход"),
         ] {
             let template = templates(locale).continuation;
             assert!(valid_message(&template), "{locale} exceeds the editor's limit");
             assert_eq!(template.matches("{resume_at}").count(), 1, "{locale}");
-            let steps = [confirm, summarize, "2.", "automation_update", stop, "automation_id"];
-            let mut remaining = template.as_str();
+            let mut remaining = template.strip_prefix(summarize)
+                .unwrap_or_else(|| panic!("{locale}: start with the summary, without a preamble"));
+            let steps = ["automation_update", "{resume_at}", "Goal", stop, "automation_id"];
             for step in steps {
                 remaining = remaining.split_once(step).unwrap_or_else(|| panic!("{locale}: missing or out of order: {step}")).1;
             }
