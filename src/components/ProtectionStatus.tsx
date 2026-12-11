@@ -96,6 +96,8 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
         })}</p>}
         {reader?.lastSuccess && <p>{t('quotaReadTiming', { milliseconds: reader.lastSuccess.elapsedMs, attempt: reader.lastSuccess.attempt })}</p>}
         <p>{t('protectionCooperative')}</p>
+        {targetProvider === 'codex' && reason !== 'codexRelayAccepted' && status?.targets.some(target => target.phase === 'accepted')
+          && <p>{t('protectionReasons.codexRelayAccepted')}</p>}
         {dsh && <p>{t('dshResumeUnavailable')}</p>}
         {status && <p>{t('protectionCounts', { accepted: status.acceptedRequestCount, stopped: dsh ? 0 : status.confirmedInterruptionCount })}</p>}
         {status?.targets.map(target => <p key={target.periodId} title={target.threadId}>

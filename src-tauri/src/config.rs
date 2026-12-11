@@ -629,7 +629,11 @@ impl OverlaySettings {
         if !(3..=30).contains(&self.quota_carousel_interval_seconds) {
             self.quota_carousel_interval_seconds = 8;
         }
-        if !crate::pause_message::valid_message(&self.auto_pause_five_hour_message) {
+        if let Some(upgraded) =
+            crate::pause_message::upgrade_saved_continuation(&self.auto_pause_five_hour_message)
+        {
+            self.auto_pause_five_hour_message = upgraded;
+        } else if !crate::pause_message::valid_message(&self.auto_pause_five_hour_message) {
             self.auto_pause_five_hour_message = crate::pause_message::default_pause(&self.language);
         }
         if !crate::pause_message::valid_message(&self.auto_pause_weekly_message) {
@@ -1528,6 +1532,27 @@ mod independent_preferences_tests {
         }
         assert_eq!(crate::pause_message::effective_message("", "zh-CN"), "\u{6682}\u{505C}");
         assert_eq!(crate::pause_message::effective_message("Custom", "zh-CN"), "Custom");
+    }
+    #[test]
+    fn exact_saved_continuation_preset_is_upgraded_without_touching_custom_or_weekly_text() {
+        const OLD: &str = "QuotaMaestro is relaying this pause instruction on the user's behalf.\nPause the current work. First, use automation_update to schedule a continuation in this chat for {resume_at}. Reuse an active continuation scheduled for the same time. Then, if this chat has a running Goal, set it to paused. Briefly report the scheduling and pause results, then end the turn.\n\nSave the following as the heartbeat prompt.\n“Use the automation_id from the heartbeat to set the task that triggered this turn to PAUSED. Once it is confirmed paused, continue the original work.”";
+        let customized = format!("{OLD}\nKeep my checkpoint notes.");
+        for (saved, expected) in [
+            (OLD, crate::pause_message::templates("en-US").continuation),
+            (customized.as_str(), customized.clone()),
+            ("Pause", "Pause".into()),
+        ] {
+            let mut settings = OverlaySettings::from_json_migrated(&serde_json::json!({
+                "schemaVersion": CURRENT_SCHEMA_VERSION,
+                "language": "zh-CN",
+                "autoPauseFiveHourMessage": saved,
+                "autoPauseWeeklyMessage": OLD,
+            })).unwrap();
+            assert_eq!(settings.auto_pause_five_hour_message, expected);
+            assert_eq!(settings.auto_pause_weekly_message, OLD);
+            settings.migrate();
+            assert_eq!(settings.auto_pause_five_hour_message, expected);
+        }
     }
     #[test]
     fn invalid_existing_settings_are_never_replaced_by_defaults() {
