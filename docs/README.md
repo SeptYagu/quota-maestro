@@ -13,6 +13,11 @@
 - [五小时重置通知规划](five-hour-reset-notification-plan.md)；[Codex 周额度激活实施方案](codex-weekly-quota-activation-plan.md)；[DeepSeek Harness 周额度激活接入方案](dsh-weekly-quota-activation-plan.md)；[原周重置会话投递需求](weekly-reset-target-session-message-requirements.md)。
 - [Anthropic cache keeper 需求](anthropic-cache-keeper-requirements.md)；[DSH 订阅说明](dsh-subscription.md)；[悬浮窗可见性排查](overlay-visibility-diagnosis.md)。
 
+## 前后端审查与重构
+
+- [v1.12.5-preview.1 前后端审查与优化建议](reviews/v1.12.5-preview.1-full-stack-review.md)，按监控、保护、周激活、设置、历史、桌面体验和发布列出证据、影响与验收方法。
+- [分阶段重构与验收计划](reviews/v1.12.5-preview.1-refactoring-plan.md)，比较局部修复、模块重写和整体重写，给出迁移顺序、兼容约束、性能量测与回退条件。
+
 ## 历史设计与验证
 
 - [v1.12.4 代码审查与修复方案](reviews/v1.12.4-code-review-and-fix-plan.md)，含换周设置自动保存、AI 软件工作区与会话列表、Antigravity 模型目录故障及整体验证。
