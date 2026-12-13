@@ -90,95 +90,7 @@ pub fn run() {
                 }
             }
         })
-        .on_window_event(|window, event| {
-            let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
-                return;
-            };
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. }
-                    if window.label() == tray::HISTORY_WINDOW_LABEL
-                        && window.state::<exit::ExitCoordinator>().holds_writers() =>
-                {
-                    api.prevent_close();
-                }
-                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
-                    api.prevent_close();
-                    let cached = cached_settings_geometry(window_state.inner());
-                    persist_settings_geometry(
-                        &window_state.config_manager,
-                        window.outer_position(),
-                        window.inner_size(),
-                        window.scale_factor().unwrap_or(1.0),
-                        window.is_minimized().unwrap_or(false),
-                        cached.as_ref(),
-                    );
-                    // The registered settings listener waits for weekly edits before hiding.
-                    // Keep the startup fallback when the webview isn't ready yet.
-                    if !window.state::<SettingsCloseDelegation>().0.load(Ordering::Acquire) {
-                        let _ = window.hide();
-                    }
-                }
-                tauri::WindowEvent::CloseRequested { api, .. }
-                    if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-                // Nothing recreates the overlay once it is destroyed, so a close
-                // request must never reach it. It has no close button, but it takes
-                // focus whenever the tray shows it, so Alt+F4 lands here, as does a
-                // WM_CLOSE from `taskkill` without /F. Hiding and exiting go through
-                // the tray and the overlay menu instead.
-                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
-                    api.prevent_close();
-                }
-                // The only point where the "pre-minimize" geometry can still be
-                // observed. A minimized window reports a 0x0 client rect (and
-                // fires a degenerate `Resized`), so the reading is filtered and
-                // only a healthy one refreshes the cache.
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
-                    if window.label() == "settings" =>
-                {
-                    remember_valid_settings_geometry(
-                        window_state.inner(),
-                        window.outer_position(),
-                        window.inner_size(),
-                        window.scale_factor().unwrap_or(1.0),
-                        window.is_minimized().unwrap_or(false),
-                    );
-                }
-                tauri::WindowEvent::Focused(focused)
-                    if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
-                {
-                    if handle_tray_menu_focus_event(*focused, || {
-                        tray::on_tray_menu_blur(window.app_handle())
-                    }) {
-                        let _ = window.hide();
-                    }
-                }
-                tauri::WindowEvent::ScaleFactorChanged { .. }
-                    if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
-                {
-                    let app = window.app_handle().clone();
-                    let label = window.label().to_owned();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        if let Some(window) = app.get_webview_window(&label) {
-                            tray::fit_panel(&window);
-                        }
-                    });
-                }
-                tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
-                    let app = window.app_handle().clone();
-                    let state = window_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        dock::keep_in_work_area(&app, &state).await;
-                    });
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(handle_window_event)
         .on_menu_event(|app, event| {
             tray::handle_menu_action(app, event.id().as_ref());
         })
@@ -425,33 +337,7 @@ pub fn run() {
                 portable_update::mark_startup_ready(&current);
             }
 
-            // With automatic checks on, check right at launch and then every 12
-            // hours. A failed check (no network yet after sign-in, say) retries
-            // after 30 s, 2 min and 10 min before falling back to that interval.
-            let update_handle = app.handle().clone();
-            let update_state = app_state_clone.clone();
-            tauri::async_runtime::spawn(async move {
-                // Run portable backup cleanup before the first auto-update check so
-                // neither contends on legacy_msi_owner's single-flight BUSY flag.
-                let _ = tokio::task::spawn_blocking(|| {
-                    if config::is_installed_environment() { return; }
-                    if let Ok(current) = std::env::current_exe() {
-                        if portable_update::has_previous_updates(&current)
-                            && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
-                        {
-                            portable_update::cleanup_previous_updates(&current);
-                        }
-                    }
-                }).await;
-                let mut failures = 0;
-                loop {
-                    let auto_check = update_state.settings.lock().await.auto_check_updates;
-                    let checked = !auto_check
-                        || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
-                    failures = if checked { 0 } else { failures + 1 };
-                    tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
-                }
-            });
+            start_update_task(app.handle().clone(), app_state_clone);
 
             Ok(())
         })
@@ -468,6 +354,124 @@ pub fn run() {
                 finish_exit(app, webview_recovery::restarting(), commands::install_prepared_update_on_exit);
             }
         });
+}
+
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
+        return;
+    };
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. }
+            if window.label() == tray::HISTORY_WINDOW_LABEL
+                && window.state::<exit::ExitCoordinator>().holds_writers() =>
+        {
+            api.prevent_close();
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
+            api.prevent_close();
+            let cached = cached_settings_geometry(window_state.inner());
+            persist_settings_geometry(
+                &window_state.config_manager,
+                window.outer_position(),
+                window.inner_size(),
+                window.scale_factor().unwrap_or(1.0),
+                window.is_minimized().unwrap_or(false),
+                cached.as_ref(),
+            );
+            // The registered settings listener waits for weekly edits before hiding.
+            // Keep the startup fallback when the webview isn't ready yet.
+            if !window.state::<SettingsCloseDelegation>().0.load(Ordering::Acquire) {
+                let _ = window.hide();
+            }
+        }
+        tauri::WindowEvent::CloseRequested { api, .. }
+            if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
+        {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+        // Nothing recreates the overlay once it is destroyed, so a close
+        // request must never reach it. It has no close button, but it takes
+        // focus whenever the tray shows it, so Alt+F4 lands here, as does a
+        // WM_CLOSE from `taskkill` without /F. Hiding and exiting go through
+        // the tray and the overlay menu instead.
+        tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+            api.prevent_close();
+        }
+        // The only point where the "pre-minimize" geometry can still be
+        // observed. A minimized window reports a 0x0 client rect (and
+        // fires a degenerate `Resized`), so the reading is filtered and
+        // only a healthy one refreshes the cache.
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            if window.label() == "settings" =>
+        {
+            remember_valid_settings_geometry(
+                window_state.inner(),
+                window.outer_position(),
+                window.inner_size(),
+                window.scale_factor().unwrap_or(1.0),
+                window.is_minimized().unwrap_or(false),
+            );
+        }
+        tauri::WindowEvent::Focused(focused)
+            if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
+        {
+            if handle_tray_menu_focus_event(*focused, || {
+                tray::on_tray_menu_blur(window.app_handle())
+            }) {
+                let _ = window.hide();
+            }
+        }
+        tauri::WindowEvent::ScaleFactorChanged { .. }
+            if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
+        {
+            let app = window.app_handle().clone();
+            let label = window.label().to_owned();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Some(window) = app.get_webview_window(&label) {
+                    tray::fit_panel(&window);
+                }
+            });
+        }
+        tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
+            let app = window.app_handle().clone();
+            let state = window_state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                dock::keep_in_work_area(&app, &state).await;
+            });
+        }
+        _ => {}
+    }
+}
+
+fn start_update_task(update_handle: AppHandle, update_state: Arc<AppState>) {
+    // With automatic checks on, check right at launch and then every 12
+    // hours. A failed check (no network yet after sign-in, say) retries
+    // after 30 s, 2 min and 10 min before falling back to that interval.
+    tauri::async_runtime::spawn(async move {
+        // Run portable backup cleanup before the first auto-update check so
+        // neither contends on legacy_msi_owner's single-flight BUSY flag.
+        let _ = tokio::task::spawn_blocking(|| {
+            if config::is_installed_environment() { return; }
+            if let Ok(current) = std::env::current_exe() {
+                if portable_update::has_previous_updates(&current)
+                    && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
+                {
+                    portable_update::cleanup_previous_updates(&current);
+                }
+            }
+        }).await;
+        let mut failures = 0;
+        loop {
+            let auto_check = update_state.settings.lock().await.auto_check_updates;
+            let checked = !auto_check
+                || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
+            failures = if checked { 0 } else { failures + 1 };
+            tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
+        }
+    });
 }
 
 fn finish_exit(app: &AppHandle, restarting: bool, install: impl FnOnce(&AppHandle, &AppState)) {
