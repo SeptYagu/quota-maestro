@@ -1,10 +1,16 @@
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use portable_update_archive::{PORTABLE_APP, PORTABLE_HELPER};
 use tauri::{AppHandle, Emitter, State};
 
-use super::{AppState, AvailableUpdate, PreparedUpdate, UpdateProgress};
+use super::{AppState, AvailableUpdate, UpdateProgress};
+use tauri_plugin_updater::Update;
+
+mod state;
+#[cfg(test)]
+mod tests;
+use state::{Offer, UpdateSnapshot};
+pub(super) use state::UpdateService;
 
 // A version alone does not identify a downloaded package: different channels
 // or installation kinds may publish that version with different assets.
@@ -78,75 +84,108 @@ fn reject_detected_msi_portable_target(target: &str) -> Result<(), legacy_msi_ow
     legacy_msi_owner::reject_detected_msi_for_portable_update(&executable)
 }
 
+impl UpdateSnapshot {
+    fn publish(&self, app: &AppHandle) {
+        let _ = app.emit("update_snapshot", self);
+    }
+
+    pub(super) fn publish_preferences(&self, app: &AppHandle, channel_changed: bool) {
+        self.publish(app);
+        // Legacy tray windows do not understand snapshots.
+        if channel_changed {
+            let _ = app.emit("update_channel_changed", ());
+        } else if !self.installing && self.error.is_none() {
+            if let Some(info) = &self.available {
+                let _ = app.emit("update_available", info);
+            }
+        }
+    }
+
+    fn publish_failure(&self, app: &AppHandle) {
+        self.publish(app);
+        if let Some(error) = &self.error {
+            if is_msi_issue(error) {
+                let _ = app.emit("update_check_blocked", error);
+            } else if let Some(info) = &self.available {
+                let _ = app.emit("update_install_failed", info);
+            } else {
+                let _ = app.emit("update_check_failed", error);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn check_for_updates(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<AvailableUpdate>, String> {
-    let found = check_and_store_update(&app, &state, false).await?;
-    if found.is_some() && state.settings.lock().await.auto_install_updates {
-        let app_for_prepare = app.clone();
-        let state_for_prepare = state.inner().clone();
+    let Some(offer) = check_and_store_update(&app, &state, false).await? else {
+        return Ok(None);
+    };
+    let info = offer.info.clone();
+    if state.settings.lock().await.auto_install_updates {
+        let owner = state.inner().clone();
         tauri::async_runtime::spawn(async move {
-            let _ = prepare_update(&app_for_prepare, &state_for_prepare).await;
+            let _ = prepare_update(&app, &owner, &offer).await;
         });
     }
-    Ok(found)
+    Ok(Some(info))
 }
 
+#[tauri::command]
+pub fn get_update_snapshot(state: State<'_, Arc<AppState>>) -> UpdateSnapshot {
+    state.services.updates.snapshot()
+}
+
+// Keep the old IPC commands as projections for pre-snapshot clients.
 #[tauri::command]
 pub async fn get_available_update(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<AvailableUpdate>, String> {
-    Ok(state.available_update.lock().await.clone())
+    Ok(state.services.updates.snapshot().available)
 }
 
 #[tauri::command]
 pub async fn get_update_error(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
-    Ok(state.update_error.lock().await.clone())
+    Ok(state.services.updates.snapshot().error)
 }
 
 #[tauri::command]
 pub fn get_update_installing(state: State<'_, Arc<AppState>>) -> bool {
-    state.update_installing.load(Ordering::SeqCst)
+    state.services.updates.snapshot().installing
 }
 
 #[tauri::command]
 pub fn get_update_ready(state: State<'_, Arc<AppState>>) -> bool {
-    let Ok(pending) = state.pending_update.try_lock() else { return false; };
-    let Ok(error) = state.update_error.try_lock() else { return false; };
-    if error.as_deref().is_some_and(is_msi_issue) { return false; }
-    state.prepared_update.lock().is_ok_and(|prepared| {
-        prepared.as_ref().zip(pending.as_ref())
-            .is_some_and(|(package, checked)| update_identity(&package.update) == update_identity(checked))
-    })
+    state.services.updates.snapshot().ready
 }
 
-pub(crate) async fn check_and_store_update(
+async fn check_and_store_update(
     app: &AppHandle,
     state: &AppState,
     notify_block: bool,
-) -> Result<Option<AvailableUpdate>, String> {
+) -> Result<Option<Arc<Offer<Update>>>, String> {
     use tauri_plugin_updater::UpdaterExt;
 
-    // A check may clear a safety warning only after any earlier preparation or
-    // installation attempt has finished. Exit-time installs use try_lock and
-    // skip rather than racing a check or blocking shutdown.
-    let _operation = wait_for_update_operation(&state.update_operation, UPDATE_OPERATION_WAIT).await?;
-    let include_prereleases = state.settings.lock().await.include_prerelease_updates;
+    let updates = &state.services.updates;
+    let _operation = wait_for_update_operation(&updates.operation, UPDATE_OPERATION_WAIT).await?;
+    let (include_prereleases, channel) = {
+        let settings = state.settings.lock().await;
+        (settings.include_prerelease_updates, updates.lock().check_epoch()?)
+    };
     let target = crate::config::updater_target();
     let ownership_check = tokio::task::spawn_blocking(move || reject_detected_msi_portable_target(target))
         .await.unwrap_or(Err(legacy_msi_owner::PortableUpdateRisk::Unavailable));
     if let Err(risk) = ownership_check {
         let code = msi_issue_code(risk);
-        let mut pending = state.pending_update.lock().await;
-        *pending = None;
-        if let Ok(mut prepared) = state.prepared_update.lock() { *prepared = None; }
-        drop(pending);
-        *state.available_update.lock().await = None;
-        let previous = state.update_error.lock().await.replace(code.into());
-        let _ = app.emit("update_check_blocked", code);
-        if should_notify_msi_block(previous.as_deref(), code, notify_block) {
+        let (snapshot, notify) = {
+            let mut store = updates.lock();
+            let notify = should_notify_msi_block(store.error.as_deref(), code, notify_block);
+            (store.block(code), notify)
+        };
+        snapshot.publish_failure(app);
+        if notify {
             let language = state.settings.lock().await.language.clone();
             crate::notify::show_update_blocked_notification(app, &language);
         }
@@ -164,35 +203,45 @@ pub(crate) async fn check_and_store_update(
         }
         let updater = builder.build().map_err(|error| error.to_string())?;
         updater.check().await.map_err(|error| error.to_string())
-    }).await.map_err(|_| "Update check timed out; try again".to_string())??;
-    ensure_target_matches(target, crate::config::updater_target())?;
-    let info = update.as_ref().map(|update| AvailableUpdate {
-        version: update.version.clone(),
-        current_version: update.current_version.clone(),
-        notes: update.body.clone(),
-    });
-    // Do not publish a result fetched for a channel that was changed while
-    // the network request was in flight. Keep this setting stable while the
-    // pending and visible state is replaced.
-    let settings = state.settings.lock().await;
-    if settings.include_prerelease_updates != include_prereleases {
-        return Err("The update channel changed during checking; check again".into());
-    }
-    let mut pending = state.pending_update.lock().await;
-    if let Ok(mut prepared) = state.prepared_update.lock() {
-        if prepared.as_ref().zip(update.as_ref())
-            .is_none_or(|(package, next)| update_identity(&package.update) != update_identity(next))
-        {
-            *prepared = None;
+    }).await.unwrap_or_else(|_| Err("Update check timed out; try again".into()));
+    let update = match update {
+        Ok(update) => update,
+        Err(error) => {
+            // A periodic offline check must not hide a package that is
+            // already available. Manual failures should survive a tray reopen.
+            if !notify_block {
+                let failed = updates.lock().check_failed(channel, &error);
+                if let Some(snapshot) = failed {
+                    snapshot.publish(app);
+                    let _ = app.emit("update_check_failed", &error);
+                }
+            }
+            return Err(error);
         }
-    }
-    *pending = update;
-    *state.available_update.lock().await = info.clone();
-    let previous_error = state.update_error.lock().await.take();
-    if previous_error.as_deref().is_some_and(is_msi_issue) {
+    };
+    ensure_target_matches(target, crate::config::updater_target())?;
+
+    let (snapshot, offer, unblocked) = {
+        let mut store = updates.lock();
+        let same = store.pending.as_ref().zip(update.as_ref())
+            .is_some_and(|(old, next)| update_identity(&old.package) == update_identity(next));
+        let unblocked = store.error.as_deref().is_some_and(is_msi_issue);
+        let result = update.map(|package| {
+            let info = AvailableUpdate {
+                version: package.version.clone(),
+                current_version: package.current_version.clone(),
+                notes: package.body.clone(),
+            };
+            (package, info)
+        });
+        let snapshot = store.checked(channel, result, same)?;
+        (snapshot, store.pending.clone(), unblocked)
+    };
+    snapshot.publish(app);
+    if unblocked {
         let _ = app.emit("update_check_unblocked", ());
     }
-    Ok(info)
+    Ok(offer)
 }
 
 /// The regular automatic check, plus quick retries after a failed one (for
@@ -222,8 +271,8 @@ pub(crate) fn claim_update_notice(last: &mut Option<String>, version: &str, read
 
 /// Returns whether the check itself succeeded (finding no update counts).
 pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppState) -> bool {
-    let update = match check_and_store_update(app, state, true).await {
-        Ok(Some(update)) => update,
+    let offer = match check_and_store_update(app, state, true).await {
+        Ok(Some(offer)) => offer,
         Ok(None) => return true,
         Err(error) => {
             eprintln!("Automatic update check failed: {error}");
@@ -231,37 +280,24 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
         }
     };
     let auto_install = state.settings.lock().await.auto_install_updates;
-    // Automatic installation downloads now and installs on quit; the
-    // notification then says so instead of the download staying silent.
-    let ready = if auto_install && prepare_update(app, state).await.is_ok() {
-        let pending = state.pending_update.lock().await;
-        state.prepared_update.lock().is_ok_and(|prepared| {
-            prepared.as_ref().zip(pending.as_ref()).is_some_and(|(package, checked)| {
-                checked.version == update.version && update_identity(&package.update) == update_identity(checked)
-            })
-        })
-    } else {
-        false
-    };
-    // A newer check may have blocked or replaced the pending package while
-    // this task prepared it. Keep the check result stable through the event;
-    // otherwise a stale availability event can hide a later safety warning.
+    if auto_install {
+        let _ = prepare_update(app, state, &offer).await;
+    }
     let language = state.settings.lock().await.language.clone();
-    let pending = state.pending_update.lock().await;
-    if pending.as_ref().is_none_or(|checked| checked.version != update.version) {
-        return false;
-    }
-    if state.update_error.lock().await.as_deref().is_some_and(is_msi_issue) {
-        return false;
-    }
-    let should_notify = claim_update_notice(&mut *state.last_auto_notified_version.lock().await, &update.version, ready);
-    if should_notify {
-        if !auto_install {
-            let _ = app.emit("update_available", &update);
+    let (ready, notify) = {
+        let mut store = state.services.updates.lock();
+        if !store.current(&offer) || store.check_epoch().is_err() {
+            return false;
         }
-        crate::notify::show_update_notification(app, &language, &update.version, ready);
+        let ready = store.snapshot().ready;
+        (ready, claim_update_notice(&mut store.last_notice, &offer.info.version, ready))
+    };
+    if notify {
+        if !auto_install {
+            let _ = app.emit("update_available", &offer.info);
+        }
+        crate::notify::show_update_notification(app, &language, &offer.info.version, ready);
     }
-    drop(pending);
     true
 }
 
@@ -269,115 +305,51 @@ pub(crate) async fn check_and_notify_auto_update(app: &AppHandle, state: &AppSta
 pub async fn install_update(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    expected_revision: Option<u64>,
 ) -> Result<(), String> {
-    attempt_install_update(&app, state.inner()).await
-}
-
-async fn attempt_install_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let _operation = wait_for_update_operation(&state.update_operation, UPDATE_OPERATION_WAIT).await?;
-    if state.update_installing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Ok(());
-    }
-    {
-        let mut error = state.update_error.lock().await;
-        if let Some(issue) = error.as_ref().filter(|code| is_msi_issue(code)).cloned() {
-            state.update_installing.store(false, Ordering::SeqCst);
-            return Err(issue);
-        }
-        *error = None;
-    }
+    let updates = &state.services.updates;
+    let _operation = wait_for_update_operation(&updates.operation, UPDATE_OPERATION_WAIT).await?;
+    let (attempt, mut bytes, snapshot) = updates.lock().begin(expected_revision, false)?;
+    snapshot.publish(&app);
     let _ = app.emit("update_install_started", ());
-    let result = install_pending_update(app, state).await;
-    state.update_installing.store(false, Ordering::SeqCst);
+
+    // Both paths claim the exact same checked offer immediately before
+    // dispatch. Only a pre-downloaded package may be cached again on failure.
+    let result: Result<(), InstallFailure> = async {
+        let package = &attempt.offer.package;
+        ensure_current_target(package).map_err(|message| InstallFailure { message, retryable: false })?;
+        let payload = match bytes.take() {
+            Some(cached) => cached,
+            None => {
+                let mut downloaded = 0_u64;
+                package.download(|chunk, total| {
+                    downloaded += chunk as u64;
+                    let next = updates.lock().progress(&attempt, UpdateProgress { downloaded, total });
+                    if let Some(next) = next {
+                        next.publish(&app);
+                        let _ = app.emit("update_progress", &next.progress);
+                    }
+                }, || {}).await.map_err(|error| error.to_string())?
+            }
+        };
+        let installer = app.clone();
+        let offer = attempt.offer.clone();
+        let task = updates.handoff(&attempt, || tokio::task::spawn_blocking(move || {
+            let result = install_verified_bytes(&installer, &offer.package, &payload, false);
+            (payload, result)
+        }))?;
+        let (payload, outcome) = task.await.map_err(|error| error.to_string())?;
+        bytes = Some(payload);
+        outcome
+    }.await;
     if let Err(error) = result {
-        let pending = state.pending_update.lock().await;
-        if pending.is_none() && !is_msi_issue(&error) {
-            return Err(error);
+        let message = error.message.clone();
+        let failure = updates.lock().failed(&attempt, bytes, error);
+        if let Some(snapshot) = failure {
+            snapshot.publish_failure(&app);
         }
-        let mut stored = state.update_error.lock().await;
-        let effective = stored.as_ref().filter(|code| is_msi_issue(code)).cloned().unwrap_or(error);
-        *stored = Some(effective.clone());
-        drop(stored);
-        if is_msi_issue(&effective) {
-            let _ = app.emit("update_check_blocked", &effective);
-        } else if let Some(update) = state.available_update.lock().await.clone() {
-            let _ = app.emit("update_install_failed", update);
-        } else {
-            let _ = app.emit("update_check_failed", &effective);
-        }
-        eprintln!("Update installation failed: {effective}");
-        return Err(effective);
-    }
-    Ok(())
-}
-
-async fn install_pending_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let prepared = state.prepared_update.lock().map_err(|error| error.to_string())?.take();
-    if let Some(package) = prepared {
-        verify_pending(state, &package.update).await?;
-        let app = app.clone();
-        let (package, result) = tokio::task::spawn_blocking(move || {
-            let result = install_verified_bytes(&app, &package.update, &package.bytes, false);
-            (package, result)
-        }).await.map_err(|error| error.to_string())?;
-        if let Err(error) = result {
-            if error.retryable {
-                let pending = state.pending_update.lock().await;
-                if pending.as_ref().is_some_and(|current| update_identity(current) == update_identity(&package.update)) {
-                    *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(package);
-                }
-            } else {
-                *state.pending_update.lock().await = None;
-                *state.available_update.lock().await = None;
-            }
-            return Err(error.message);
-        }
-        return Ok(());
-    }
-
-    let update = state.pending_update.lock().await.as_ref().cloned()
-        .ok_or_else(|| "No checked update is available".to_string())?;
-    ensure_current_target(&update)?;
-
-    let progress_app = app.clone();
-    let mut downloaded = 0_u64;
-    let bytes = update
-        .download(
-            move |chunk, total| {
-                downloaded += chunk as u64;
-                let _ = progress_app.emit(
-                    "update_progress",
-                    UpdateProgress { downloaded, total },
-                );
-            },
-            || {},
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-
-    verify_pending(state, &update).await?;
-    let app = app.clone();
-    match tokio::task::spawn_blocking(move || install_verified_bytes(&app, &update, &bytes, false))
-        .await.map_err(|error| error.to_string())?
-    {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if !error.retryable {
-                *state.pending_update.lock().await = None;
-                if let Ok(mut prepared) = state.prepared_update.lock() {
-                    *prepared = None;
-                }
-                *state.available_update.lock().await = None;
-            }
-            Err(error.message)
-        }
-    }
-}
-
-async fn verify_pending(state: &AppState, update: &tauri_plugin_updater::Update) -> Result<(), String> {
-    let pending = state.pending_update.lock().await;
-    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(update)) {
-        return Err("The checked update changed; check again before installing".into());
+        eprintln!("Update installation failed: {message}");
+        return Err(message);
     }
     Ok(())
 }
@@ -476,62 +448,42 @@ fn start_portable_update(
     Ok(())
 }
 
-async fn prepare_update(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let _operation = wait_for_update_operation(&state.update_operation, UPDATE_OPERATION_WAIT).await?;
-    if !state.settings.lock().await.auto_install_updates {
-        return Ok(());
-    }
-    let update = state.pending_update.lock().await.as_ref().cloned()
-        .ok_or_else(|| "No checked update is available".to_string())?;
-    ensure_current_target(&update)?;
-    if state.prepared_update.lock().map_err(|error| error.to_string())?
-        .as_ref().is_some_and(|package| update_identity(&package.update) == update_identity(&update))
-    {
-        return Ok(());
-    }
-    let bytes = match update.download(|_, _| {}, || {}).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let pending = state.pending_update.lock().await;
-            if pending.as_ref().is_some_and(|current| update_identity(current) == update_identity(&update)) {
-                let mut stored = state.update_error.lock().await;
-                if !stored.as_deref().is_some_and(is_msi_issue) {
-                    *stored = Some(error.to_string());
-                    drop(stored);
-                    if let Some(info) = state.available_update.lock().await.clone() {
-                        let _ = app.emit("update_install_failed", info);
-                    }
-                }
-            }
-            eprintln!("Automatic update download failed: {error}");
-            return Err(error.to_string());
+async fn prepare_update(
+    app: &AppHandle,
+    state: &AppState,
+    offer: &Arc<Offer<Update>>,
+) -> Result<(), String> {
+    let updates = &state.services.updates;
+    let _operation = wait_for_update_operation(&updates.operation, UPDATE_OPERATION_WAIT).await?;
+    let cache_epoch = {
+        let settings = state.settings.lock().await;
+        let store = updates.lock();
+        if !settings.auto_install_updates || !store.current(offer) || store.snapshot().ready {
+            return Ok(());
         }
+        store.check_epoch()?;
+        store.cache_epoch
     };
-    let settings = state.settings.lock().await;
-    if !settings.auto_install_updates {
-        return Ok(());
+    let package = &offer.package;
+    ensure_current_target(package)?;
+    let result = package.download(|_, _| {}, || {}).await.map_err(|error| error.to_string());
+    ensure_current_target(package)?;
+    let next = updates.lock().prepared(offer, cache_epoch, result);
+    if let Some(snapshot) = next {
+        if let Some(error) = &snapshot.error {
+            snapshot.publish_failure(app);
+            eprintln!("Automatic update download failed: {error}");
+            return Err(error.clone());
+        }
+        snapshot.publish(app);
+        let _ = app.emit("update_ready", &offer.info);
     }
-    let pending = state.pending_update.lock().await;
-    if pending.as_ref().is_none_or(|current| update_identity(current) != update_identity(&update)) {
-        return Ok(());
-    }
-    ensure_current_target(&update)?;
-    let mut stored = state.update_error.lock().await;
-    if let Some(issue) = stored.as_ref().filter(|code| is_msi_issue(code)).cloned() {
-        return Err(issue);
-    }
-    *state.prepared_update.lock().map_err(|error| error.to_string())? = Some(PreparedUpdate { update, bytes });
-    *stored = None;
-    drop(stored);
-    if let Some(info) = state.available_update.lock().await.clone() {
-        let _ = app.emit("update_ready", info);
-    }
-    drop(pending);
     Ok(())
 }
 
 pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState) {
-    let Ok(_operation) = state.update_operation.try_lock() else {
+    let updates = &state.services.updates;
+    let Ok(_operation) = updates.operation.try_lock() else {
         eprintln!("An update operation is still running; exit-time installation skipped");
         return;
     };
@@ -539,22 +491,19 @@ pub(crate) fn install_prepared_update_on_exit(app: &AppHandle, state: &AppState)
     if !settings.auto_install_updates {
         return;
     }
-    let package = {
-        let Ok(pending) = state.pending_update.try_lock() else { return; };
-        if state.update_error.try_lock().map_or(true, |error| error.as_deref().is_some_and(is_msi_issue)) {
-            return;
-        }
-        let Ok(mut prepared) = state.prepared_update.lock() else { return; };
-        if prepared.as_ref().zip(pending.as_ref())
-            .is_none_or(|(package, checked)| update_identity(&package.update) != update_identity(checked))
-        {
-            return;
-        }
-        prepared.take()
+    let Ok((attempt, Some(bytes), snapshot)) = updates.lock().begin(None, true) else {
+        return;
     };
-    if let Some(package) = package {
-        if let Err(error) = install_verified_bytes(app, &package.update, &package.bytes, true) {
-            eprintln!("Could not install prepared update on exit: {}", error.message);
+    drop(settings);
+    snapshot.publish(app);
+    let result = updates.handoff(&attempt, || {
+        install_verified_bytes(app, &attempt.offer.package, &bytes, true)
+    });
+    if let Ok(Err(error)) = result {
+        eprintln!("Could not install prepared update on exit: {}", error.message);
+        let failed = updates.lock().failed(&attempt, Some(bytes), error);
+        if let Some(snapshot) = failed {
+            snapshot.publish_failure(app);
         }
     }
 }

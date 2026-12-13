@@ -19,6 +19,16 @@ interface UpdateProgress {
   total: number | null;
 }
 
+interface UpdateSnapshot {
+  revision: number;
+  checked: boolean;
+  available: UpdateInfo | null;
+  ready: boolean;
+  installing: boolean;
+  progress: UpdateProgress | null;
+  error: string | null;
+}
+
 interface TrayMenuViewProps {
   settings: OverlaySettings;
   display?: DisplayState;
@@ -102,11 +112,23 @@ const ownershipIssue = (error: unknown): 'msi' | 'unavailable' | undefined => {
   return undefined;
 };
 
+const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
+  const { available, error, ready, installing, progress, checked } = snapshot;
+  const reason = ownershipIssue(error);
+  if (reason) return { kind: 'ownership', reason };
+  if (installing) return { kind: 'installing', progress: progress ?? { downloaded: 0, total: null } };
+  if (error) return { kind: 'error', update: checked ? available ?? undefined : undefined, message: error };
+  if (available) return { kind: ready ? 'ready' : 'available', update: available };
+  return { kind: checked ? 'current' : 'idle' };
+};
+
 export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display }) => {
   const { t } = useTranslation();
   const [isInstalled, setIsInstalled] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
-  const [updateState, setUpdateState] = useState<UpdateState>({ kind: 'idle' });
+  const [updateState, setUpdateState] = useState<UpdateState & { revision?: number }>({ kind: 'idle' });
+  const latestUpdate = useRef<UpdateSnapshot | null>(null);
+  const [legacyUpdates, setLegacyUpdates] = useState(false);
   const updateActionRevision = useRef(0);
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -116,6 +138,27 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
   const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
+
+  const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
+    if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
+    latestUpdate.current = snapshot;
+    updateInvalidation.current += 1;
+    setLegacyUpdates(false);
+    setUpdateState({ ...updateFromSnapshot(snapshot), revision: snapshot.revision });
+  }, []);
+
+  const refreshSnapshot = useCallback(async () => {
+    const action = updateActionRevision.current;
+    try {
+      const snapshot = await invoke<UpdateSnapshot>('get_update_snapshot');
+      if (!snapshot) return false;
+      if (action === updateActionRevision.current) applySnapshot(snapshot);
+      return true;
+    } catch (error) {
+      if (latestUpdate.current) console.error('Could not load update status:', error);
+      return false;
+    }
+  }, [applySnapshot]);
 
   const measureMenu = useCallback(async () => {
     const content = menuRef.current;
@@ -171,12 +214,14 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       void measureMenu();
     }).catch(console.error);
     listen<number>('tray_menu_opened', (event) => {
+      if (!active) return;
       generationRef.current = Math.max(generationRef.current, event.payload);
       setMaxCssHeight(undefined);
+      void refreshSnapshot();
       void measureMenu();
-    }).then((fn) => { unlistenOpen = fn; }).catch(console.error);
+    }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error);
     currentWindow.onScaleChanged(() => { void updateScale(); })
-      .then((fn) => { unlistenScale = fn; }).catch(console.error);
+      .then((fn) => { if (active) unlistenScale = fn; else fn(); }).catch(console.error);
     void updateScale();
     document.fonts?.ready.then(() => { if (active) void measureMenu(); });
     return () => {
@@ -184,7 +229,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       unlistenOpen?.();
       unlistenScale?.();
     };
-  }, [measureMenu]);
+  }, [measureMenu, refreshSnapshot]);
 
   useEffect(() => {
     if (!menuRef.current || typeof ResizeObserver === 'undefined') return;
@@ -197,49 +242,73 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
 
   useEffect(() => {
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
+    let active = true;
+    let stop: (() => void) | undefined;
+    const subscribe = async () => {
+      try {
+        const unlisten = await listen<UpdateSnapshot>('update_snapshot', ({ payload }) => {
+          if (active) applySnapshot(payload);
+        });
+        if (!active) return unlisten();
+        stop = unlisten;
+      } catch (error) {
+        console.error('Could not listen for update status:', error);
+      }
+      if (!active) return;
+      const supported = await refreshSnapshot();
+      if (active && !supported && !latestUpdate.current) setLegacyUpdates(true);
+    };
+    void subscribe();
+    return () => { active = false; stop?.(); };
+  }, [applySnapshot, refreshSnapshot]);
+
+  // Older backends have no revisioned snapshot. Only use the separate reads
+  // and events when the new command is unavailable.
+  useEffect(() => {
+    if (!legacyUpdates) return;
+    let active = true;
     let eventSeen = false;
-    const snapshotRevision = updateActionRevision.current;
-    const updateAvailable = listen<UpdateInfo>('update_available', (event) => {
-      eventSeen = true;
+    const legacy = <T,>(name: string, handle: (event: { payload: T }) => void) =>
+      listen<T>(name, (event) => {
+        // A callback can already be queued when React tears down this effect.
+        if (!active || latestUpdate.current) return;
+        if (name !== 'update_progress') eventSeen = true;
+        handle(event);
+      });
+    const updateAvailable = legacy<UpdateInfo>('update_available', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'available', update: event.payload });
     });
-    const updateStarted = listen('update_install_started', () => {
-      eventSeen = true;
+    const updateStarted = legacy('update_install_started', () => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'installing', progress: { downloaded: 0, total: null } });
     });
-    const updateReady = listen<UpdateInfo>('update_ready', (event) => {
-      eventSeen = true;
+    const updateReady = legacy<UpdateInfo>('update_ready', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'ready', update: event.payload });
     });
-    const updateFailed = listen<UpdateInfo>('update_install_failed', (event) => {
-      eventSeen = true;
+    const updateFailed = legacy<UpdateInfo>('update_install_failed', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', update: event.payload });
     });
-    const updateBlocked = listen<string>('update_check_blocked', (event) => {
+    const updateBlocked = legacy<string>('update_check_blocked', (event) => {
       const reason = ownershipIssue(event.payload);
       if (!reason) return;
-      eventSeen = true;
       updateInvalidation.current += 1;
       setUpdateState({ kind: 'ownership', reason });
     });
-    const updateUnblocked = listen('update_check_unblocked', () => {
-      eventSeen = true;
+    const updateUnblocked = legacy('update_check_unblocked', () => {
       setUpdateState((current) => current.kind === 'ownership' ? { kind: 'idle' } : current);
     });
-    const channelChanged = listen('update_channel_changed', () => {
-      eventSeen = true;
+    const channelChanged = legacy('update_channel_changed', () => {
       updateInvalidation.current += 1;
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'idle' });
     });
-    const updateCheckFailed = listen<string>('update_check_failed', (event) => {
-      eventSeen = true;
+    const updateCheckFailed = legacy<string>('update_check_failed', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', message: event.payload });
     });
-    const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
+    const updateProgress = legacy<UpdateProgress>('update_progress', (event) => {
       setUpdateState((current) => current.kind === 'installing'
         ? { kind: 'installing', progress: event.payload } : current);
     });
-    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged])
+    const subscriptions = [updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged];
+    void Promise.all(subscriptions)
       .then(() => Promise.all([
         invoke<UpdateInfo | null>('get_available_update'),
         invoke<string | null>('get_update_error'),
@@ -247,7 +316,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         invoke<boolean>('get_update_ready'),
       ]))
       .then(([update, error, installing, ready]) => {
-        if (eventSeen || updateActionRevision.current !== snapshotRevision) return;
+        if (!active || eventSeen || latestUpdate.current || updateActionRevision.current !== 0) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
         else if (ownershipIssue(error)) setUpdateState({ kind: 'ownership', reason: ownershipIssue(error)! });
         else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
@@ -256,17 +325,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       })
       .catch((error) => console.error('Could not load update status:', error));
     return () => {
-      updateAvailable.then((unlisten) => unlisten());
-      updateStarted.then((unlisten) => unlisten());
-      updateReady.then((unlisten) => unlisten());
-      updateFailed.then((unlisten) => unlisten());
-      updateCheckFailed.then((unlisten) => unlisten());
-      updateProgress.then((unlisten) => unlisten());
-      updateBlocked.then((unlisten) => unlisten());
-      updateUnblocked.then((unlisten) => unlisten());
-      channelChanged.then((unlisten) => unlisten());
+      active = false;
+      for (const registered of subscriptions) void registered.then((unlisten) => unlisten()).catch(console.error);
     };
-  }, []);
+  }, [legacyUpdates]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -294,6 +356,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     try {
       const update = await invoke<UpdateInfo | null>('check_for_updates');
       if (updateInvalidation.current !== revision) return;
+      if (latestUpdate.current) {
+        await refreshSnapshot();
+        if (updateInvalidation.current === revision) setUpdateState({ kind: 'error' });
+        return;
+      }
       if (!update) setUpdateState({ kind: 'current' });
       else {
         const ready = await invoke<boolean>('get_update_ready');
@@ -303,7 +370,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     } catch (error) {
       console.error('Update check failed:', error);
       if (updateInvalidation.current !== revision) return;
-      const reason = ownershipIssue(error);
+      const reason = ownershipIssue(error) ?? ownershipIssue(latestUpdate.current?.error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', message: String(error) });
     }
   };
@@ -313,14 +380,19 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     const revision = updateInvalidation.current;
     const update = updateState.kind === 'available' || updateState.kind === 'ready' || updateState.kind === 'error'
       ? updateState.update : undefined;
+    // Bind the click to the offer that was actually rendered. An invalidation
+    // may have reached the listener while React is still rendering the change.
+    const expectedRevision = updateState.revision;
     setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
     try {
-      await invoke('install_update');
+      if (expectedRevision === undefined) await invoke('install_update');
+      else await invoke('install_update', { expectedRevision });
     } catch (error) {
       console.error('Update installation failed:', error);
+      if (latestUpdate.current) await refreshSnapshot();
       if (updateInvalidation.current !== revision) return;
       const reason = ownershipIssue(error);
-      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update, message: String(error) });
+      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update, message: String(error), revision: expectedRevision });
     }
   };
 

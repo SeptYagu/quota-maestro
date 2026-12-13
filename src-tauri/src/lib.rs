@@ -243,6 +243,7 @@ pub fn run() {
             commands::toggle_overlay_window,
             commands::show_overlay_window,
             commands::check_for_updates,
+            commands::get_update_snapshot,
             commands::get_available_update,
             commands::get_update_error,
             commands::get_update_installing,

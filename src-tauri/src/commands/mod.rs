@@ -35,13 +35,7 @@ pub struct AppServices {
     pub last_valid_settings_geometry: StdMutex<Option<crate::config::SettingsWindowGeometry>>,
     pub tray_menu_focus: StdMutex<crate::tray::TrayMenuFocusState>,
     pub autostart_update: Mutex<()>,
-    pub update_operation: Mutex<()>,
-    pub update_installing: AtomicBool,
-    pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
-    pub prepared_update: StdMutex<Option<PreparedUpdate>>,
-    pub available_update: Mutex<Option<AvailableUpdate>>,
-    pub update_error: Mutex<Option<String>>,
-    pub last_auto_notified_version: Mutex<Option<String>>,
+    updates: updater::UpdateService,
     #[cfg(windows)]
     pub audio: OnceLock<crate::audio::AudioHandle>,
     pub displayed_provider: std::sync::atomic::AtomicU8,
@@ -215,13 +209,7 @@ impl AppState {
             last_valid_settings_geometry: StdMutex::new(None),
             tray_menu_focus: StdMutex::new(crate::tray::TrayMenuFocusState::default()),
             autostart_update: Mutex::new(()),
-            update_operation: Mutex::new(()),
-            update_installing: AtomicBool::new(false),
-            pending_update: Mutex::new(None),
-            prepared_update: StdMutex::new(None),
-            available_update: Mutex::new(None),
-            update_error: Mutex::new(None),
-            last_auto_notified_version: Mutex::new(None),
+            updates: Default::default(),
             #[cfg(windows)]
             audio: OnceLock::new(),
             displayed_provider: std::sync::atomic::AtomicU8::new(settings.provider.index()),
@@ -280,12 +268,7 @@ pub struct AvailableUpdate {
     pub notes: Option<String>,
 }
 
-pub struct PreparedUpdate {
-    update: tauri_plugin_updater::Update,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProgress {
     downloaded: u64,
