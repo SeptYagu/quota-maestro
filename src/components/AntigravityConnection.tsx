@@ -167,7 +167,10 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
               {setup.auth === 'open' && <p role="status">{t('agySetup.signInOpened')}</p>}
             </div>}
             {setup.error && <p role="alert" className="text-xs">{t(`agySetup.error.${setup.error}`)}</p>}
-            <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
+            <details className="settings-disclosure" open={status?.cli?.settingMissing || undefined}>
+              <summary>{t('antigravityCliPathLabel')}</summary>
+              <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
+            </details>
           </>
         );
       }}

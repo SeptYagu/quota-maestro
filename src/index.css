@@ -227,7 +227,7 @@ html, body, #root {
   .settings-shell { gap:8px; padding:12px; }
   .source-header { padding:10px 12px 8px; gap:6px; }
   .settings-provider-body { padding:12px; }
-  .settings-group > :is(label, div) { padding-block:4px; }
+  .settings-group > :is(label, div):not([role]) { padding-block:4px; }
   .settings-group + .settings-group { margin-top:12px; padding-top:12px; }
 }
 @media (max-width: 740px) {

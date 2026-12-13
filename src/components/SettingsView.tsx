@@ -85,8 +85,13 @@ function Slider({ label, value, unit = '%', min, max, step, defaultValue, onChan
   return <div className="space-y-1.5">
     <div className="flex flex-wrap gap-y-1 justify-between items-center text-sm font-medium">
       <span>{label}</span>
-      <button type="button" className="ml-auto mr-3 text-xs font-normal text-slate-600 dark:text-slate-300 hover:underline disabled:opacity-60" disabled={value === defaultValue} aria-label={`${t('sliderReset')} · ${label} · ${marks[1]}`} onClick={() => onChange(defaultValue)}>{value === defaultValue ? marks[1] : t('sliderReset')}</button>
-      {value !== defaultValue && <span className="font-mono text-cyan-700 dark:text-cyan-300 text-sm">{value}{unit}</span>}
+      {value !== defaultValue && <button type="button"
+        className="ml-auto mr-3 text-xs font-normal text-cyan-700 dark:text-cyan-300 hover:underline"
+        aria-label={`${t('sliderReset')} · ${label} · ${marks[1]}`}
+        onClick={() => onChange(defaultValue)}>{t('sliderReset')}</button>}
+      <span className="font-mono text-cyan-700 dark:text-cyan-300 text-sm">
+        {value === defaultValue ? marks[1] : `${value}${unit}`}
+      </span>
     </div>
     <input aria-label={label} aria-describedby={hintText ? hintId : undefined} type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(parseInt(e.target.value, 10))} className={slider} />
     <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">{[marks[0], marks[2]].map(mark => <span key={mark}>{mark}</span>)}</div>
@@ -676,7 +681,10 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
         {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
         {provider !== 'claude' && weeklyEditor && <details ref={weeklyDetails} className="settings-disclosure">
-          <summary>{t('weeklyActivation.title')}</summary>
+          <summary>{t('weeklyActivation.title')}
+            {weeklyEditor.pending && !weeklyEditor.writeError && <span className="ml-2 text-xs">{t('weeklyActivation.saving')}</span>}
+            {(weeklyEditor.writeError || weeklyEditor.readError) && <span className="ml-2 text-amber-700 dark:text-amber-300">!</span>}
+          </summary>
           <WeeklyActivation provider={provider} editor={weeklyEditor} workspaces={antigravityWorkspaces}
             catalogAllowed={!dsh || dshBound}
             autoCatalog={dsh ? preference.monitorEnabled : antigravity && cliSetup.dataRevision > 0}
