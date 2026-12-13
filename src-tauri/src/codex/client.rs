@@ -842,6 +842,29 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn codex_and_hook_thresholds_use_whole_remaining_percent() {
+        use crate::config::{OverlaySettings, Provider};
+        let mut settings = OverlaySettings { provider: Provider::Codex, ..Default::default() };
+        let pref = settings.preference_mut(Provider::Codex);
+        pref.protection_enabled = true;
+        pref.five_hour_threshold_percent = 5;
+        let now = 1_794_700_800;
+        for (used, remaining, triggers) in [(95.1, 5, true), (95.0, 5, true), (94.6, 5, true), (94.5, 6, false)] {
+            let raw = parse_usage_result(&json!({
+                "account": { "id": "synthetic" },
+                "rateLimitsByLimitId": { "codex": { "primary": {
+                    "usedPercent": used, "resetsAt": now + 300, "windowDurationMins": 300
+                } } }
+            })).unwrap();
+            let ui = raw.to_ui(None, None);
+            assert_eq!(ui.five_hour_remaining_percent, Some(remaining));
+            let hook = agent_bridge::WindowSnapshot { used_percent: used, resets_at: Some(now + 300) };
+            assert_eq!(hook.remaining_percent(), remaining);
+            assert_eq!(!crate::pause_control::triggered_quotas(&settings, &ui, now).is_empty(), triggers);
+        }
+    }
+
+    #[test]
     fn parsing_preserves_raw_precision_metadata_and_account_identity() {
         let mock_result = json!({
             "account": { "id": "acct-123" },

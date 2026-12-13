@@ -332,6 +332,24 @@ it('keeps carousel participation separate and saves every slider second through 
 });
 
 describe('usage history settings', () => {
+  it('only rechecks disk usage for a retention change or a completed clear', async () => {
+    const view = await mount();
+    view.page('settingsPageHistory');
+    const previews = () => tauri.invoke.mock.calls.filter(([name]) => name === 'preview_usage_history_retention').length;
+    expect(previews()).toBe(1);
+    view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, historyShowUsed: true }} onPatchSettings={view.onPatchSettings} />);
+    expect(previews()).toBe(1);
+    view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, historyRetention: '3m' }} onPatchSettings={view.onPatchSettings} />);
+    expect(previews()).toBe(2);
+    const block = within(view.container.querySelector('[data-usage-history-settings]') as HTMLElement);
+    for (const count of [2, 3]) {
+      fireEvent.click(block.getByRole('button', { name: 'Clear history' }));
+      expect(previews()).toBe(count);
+      await act(async () => { fireEvent.click(block.getByRole('button', { name: 'Delete' })); });
+      expect(previews()).toBe(count + 1);
+    }
+  });
+
   it('toggles recording, opens the history window and clears only after confirmation', async () => {
     const view = await mount();
     view.page('settingsPageHistory');

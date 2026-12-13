@@ -116,10 +116,11 @@ export function seriesLabels(list: HistorySeriesInfo[], t: TFunction): Record<st
 /** Protection thresholds as used percent, for the kinds that are protected. */
 export function usedThresholds(settings: OverlaySettings, provider: Provider): Partial<Record<WindowKind, number>> {
   const pref = providerPreference(settings, provider);
-  if (!pref.protectionEnabled) return {};
+  if (!pref.monitorEnabled || !pref.protectionEnabled) return {};
   const out: Partial<Record<WindowKind, number>> = {};
-  if (pref.fiveHourThresholdPercent > 0) out.fiveHour = 100 - pref.fiveHourThresholdPercent;
-  if (pref.weeklyThresholdPercent > 0) out.weekly = 100 - pref.weeklyThresholdPercent;
+  const minimum = provider === 'dsh' ? 0 : 1;
+  if (pref.fiveHourThresholdPercent >= minimum) out.fiveHour = 100 - pref.fiveHourThresholdPercent;
+  if (pref.weeklyThresholdPercent >= minimum) out.weekly = 100 - pref.weeklyThresholdPercent;
   return out;
 }
 

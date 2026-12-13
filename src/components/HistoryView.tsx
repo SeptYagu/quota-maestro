@@ -146,7 +146,7 @@ export const HistoryView: React.FC<{
   const partial = view?.partial || seriesList?.some(item => item.partial);
   const loading = !hasList ? !seriesFailed : (selected !== null && !current);
   const labels = useMemo(() => seriesLabels(seriesList ?? [], t), [seriesList, t]);
-  const kinds = view ? presentKinds(view) : [];
+  const kinds = useMemo(() => view ? presentKinds(view) : [], [view]);
   const thresholds = view ? usedThresholds(settings, view.provider) : {};
   const locale = i18n.resolvedLanguage;
   const showUsed = settings.historyShowUsed ?? false;
@@ -222,6 +222,9 @@ export const HistoryView: React.FC<{
                 )}
               </div>
               <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t(showUsed ? 'historyTimelineHintUsed' : 'historyTimelineHint')}</p>
+              {kinds.some(kind => thresholds[kind] !== undefined) && (
+                <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t(view.provider === 'dsh' ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
+              )}
               <TimelineChart view={view} kinds={kinds} thresholds={thresholds} showUsed={showUsed} />
             </section>
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-daily-title">

@@ -283,10 +283,39 @@ describe('usage history window', () => {
     expect(view.queryByRole('tooltip')).toBeNull();
   });
 
+  it.each([false, true])('shows enabled DSH zero thresholds with fractional precision (used=%s)', async showUsed => {
+    const series = 'dsh-synthetic';
+    const data = { ...viewFor(series), provider: 'dsh' as const };
+    data.points = [
+      { t: DAY0, seg: 0, fiveHour: 99.6, weekly: 94.6, argon: null },
+      { t: DAY0 + H, seg: 0, fiveHour: 100, weekly: 95.1, argon: null },
+    ];
+    tauri.invoke.mockResolvedValueOnce([{ ...SERIES[0], series, provider: 'dsh' }]).mockResolvedValueOnce(data);
+    const prefs = { ...DEFAULT_SETTINGS.providerPreferences, dsh: {
+      ...DEFAULT_SETTINGS.providerPreferences.dsh, protectionEnabled: true, monitorEnabled: true,
+      fiveHourThresholdPercent: 0, weeklyThresholdPercent: 0,
+    } };
+    const view = await mount({ provider: 'dsh', providerPreferences: prefs, historyShowUsed: showUsed });
+    const lines = view.container.querySelectorAll('[data-threshold] line');
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(line.getAttribute('y1')).toBe(showUsed ? '12' : '232');
+    const chart = view.getByRole('img', { name: showUsed ? 'Usage over time' : 'Remaining quota over time' });
+    fireEvent.keyDown(chart, { key: 'Home' });
+    expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '99.6%' : '0.4%');
+    expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '94.6%' : '5.4%');
+    fireEvent.keyDown(chart, { key: 'End' });
+    expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '100%' : '0%');
+    expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '95.1%' : '4.9%');
+    expect(view.getByText(/DSH compares the unrounded/)).toBeTruthy();
+    view.rerender(<HistoryView settings={{ ...DEFAULT_SETTINGS, provider: 'dsh' }} />);
+    expect(view.container.querySelector('[data-threshold]')).toBeNull();
+  });
+
   it('draws protection thresholds at their remaining percentages', async () => {
     mockHistory();
     const prefs = { ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true } };
     const view = await mount({ providerPreferences: prefs });
+    expect(view.getByText(/rounded to the nearest whole percent/)).toBeTruthy();
     expect(view.container.querySelector('[data-threshold="fiveHour"] line')!.getAttribute('y1')).toBe('221'); // 5% remaining
     expect(view.container.querySelector('[data-threshold="weekly"] line')!.getAttribute('y1')).toBe('227.6'); // 2% remaining
     const axis = view.getByRole('img', { name: 'Remaining quota over time' });

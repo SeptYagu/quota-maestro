@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   HistoryViewData, KIND_COLOR, KIND_LABEL_KEY, WindowKind,
-  formatDateTime, formatPercent, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks,
+  formatDateTime, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks,
 } from '../../history';
 import { Legend } from './Legend';
 import { useChartWidth } from './useChartWidth';
@@ -30,10 +30,18 @@ export const TimelineChart: React.FC<{
   const shown = (used: number) => (showUsed ? used : 100 - used);
   const yShown = (used: number) => y(shown(used));
   const ticks = useMemo(() => timeTicks(view.from, view.to, locale, Math.max(3, Math.floor(plotW / 110))), [view.from, view.to, locale, plotW]);
-  const paths = kinds.map(kind => ({ kind, d: linePath(view.points, kind, x, yShown) }));
+  const paths = useMemo(() => kinds.map(kind => ({
+    kind,
+    d: linePath(view.points, kind, x, yShown),
+    isolated: isolatedPoints(view.points, kind),
+  })), [kinds, view.points, view.from, span, plotW, showUsed]);
+  // Keep the recorded precision near a threshold, including 99.6% used.
+  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }), [locale]);
   const point = active !== null ? view.points[active] : null;
   const thresholdKinds = kinds.filter(kind => thresholds[kind] !== undefined);
   const thresholdLabelY = stackLabels(thresholdKinds.map(kind => yShown(thresholds[kind]!)));
+  const shift = Math.max(0, M.top - Math.min(...thresholdLabelY))
+    - Math.max(0, Math.max(...thresholdLabelY) - (M.top + plotH - 4));
 
   const pick = (clientX: number, rect: DOMRect) => {
     const time = view.from + ((clientX - rect.left - M.left) / plotW) * span;
@@ -89,7 +97,7 @@ export const TimelineChart: React.FC<{
           {thresholdKinds.map((kind, index) => (
             <g key={`threshold-${kind}`} data-threshold={kind}>
               <line x1={M.left} x2={M.left + plotW} y1={yShown(thresholds[kind]!)} y2={yShown(thresholds[kind]!)} stroke={KIND_COLOR[kind]} strokeOpacity={0.55} strokeWidth={1} strokeDasharray="4 3" />
-              <text x={M.left + plotW - 4} y={thresholdLabelY[index]} textAnchor="end" fontSize={10} fill="var(--viz-ink-2)">
+              <text x={M.left + plotW - 4} y={thresholdLabelY[index] + shift} textAnchor="end" fontSize={10} fill="var(--viz-ink-2)">
                 {t(KIND_LABEL_KEY[kind])} · {t('historyThreshold')}
               </text>
             </g>
@@ -97,7 +105,7 @@ export const TimelineChart: React.FC<{
           {paths.map(({ kind, d }) => d && (
             <path key={kind} data-series={kind} d={d} fill="none" stroke={KIND_COLOR[kind]} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
           ))}
-          {kinds.flatMap(kind => isolatedPoints(view.points, kind).map(p => (
+          {paths.flatMap(({ kind, isolated }) => isolated.map(p => (
             <circle key={`dot-${kind}-${p.t}`} data-isolated={kind} cx={x(p.t)} cy={yShown(p[kind]!)} r={2.5} fill={KIND_COLOR[kind]} />
           )))}
           {point && (
@@ -123,7 +131,7 @@ export const TimelineChart: React.FC<{
                   <span aria-hidden className="inline-block h-0.5 w-3 rounded" style={{ background: KIND_COLOR[kind] }} />
                   {t(KIND_LABEL_KEY[kind])}
                 </span>
-                <strong>{formatPercent(point[kind] === null || point[kind] === undefined ? null : shown(point[kind]!))}</strong>
+                <strong>{point[kind] == null ? '—' : percent.format(shown(point[kind]) / 100)}</strong>
               </div>
             ))}
           </div>

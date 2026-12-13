@@ -25,6 +25,16 @@ pub struct Store {
     dir: PathBuf,
     inner: Mutex<Inner>,
     revision: AtomicU64,
+    #[cfg(all(test, windows))]
+    pub(crate) timing: std::sync::OnceLock<StoreTiming>,
+}
+
+// Per-store so an offline benchmark cannot intercept unrelated tests.
+#[cfg(all(test, windows))]
+#[derive(Debug)]
+pub(crate) struct StoreTiming {
+    pub preview_started: std::sync::mpsc::Sender<()>,
+    pub append_wait_us: AtomicU64,
 }
 
 #[derive(Default)]
@@ -177,7 +187,11 @@ impl Store {
     }
 
     pub fn with_retention(dir: PathBuf, retention: HistoryRetention) -> Self {
-        Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }), revision: AtomicU64::new(0) }
+        Self {
+            dir, inner: Mutex::new(Inner { retention, ..Inner::default() }), revision: AtomicU64::new(0),
+            #[cfg(all(test, windows))]
+            timing: Default::default(),
+        }
     }
 
     /// Process-local invalidations only. Ordinary appends use monitor_updated.
@@ -346,6 +360,8 @@ impl Store {
     pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
         let cutoff = target.cutoff(now);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(all(test, windows))]
+        if let Some(probe) = self.timing.get() { let _ = probe.preview_started.send(()); }
         if inner.cleanup_error.is_some() {
             self.prune_if_due(&mut inner, now);
         }
@@ -380,7 +396,13 @@ impl Store {
         }
         let latest = now.saturating_add(FUTURE_SKEW_SECS);
         if record.t > latest { return Ok(false); }
+        #[cfg(all(test, windows))]
+        let waiting = self.timing.get().map(|probe| (probe, std::time::Instant::now()));
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(all(test, windows))]
+        if let Some((probe, start)) = waiting {
+            probe.append_wait_us.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         self.prune_if_due(&mut inner, now);
         let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
         if let Err(error) = recover_month(&path) {

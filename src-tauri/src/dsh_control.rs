@@ -355,6 +355,19 @@ mod tests {
         raw.five_hour.used_percent = Some(100.0); raw.five_hour.resets_at = None;
         assert!(trigger_cycles(&settings, &raw, 1000).is_empty());
     }
+    #[test]
+    fn dsh_compares_unrounded_remaining_quota_including_the_zero_threshold() {
+        let (mut settings, mut raw) = setup();
+        for (threshold, used, triggers) in [
+            (5, 95.1, true), (5, 95.0, true), (5, 94.6, false),
+            (0, 100.0, true), (0, 99.6, false),
+        ] {
+            settings.preference_mut(Provider::Dsh).five_hour_threshold_percent = threshold;
+            raw.five_hour.used_percent = Some(used);
+            assert_eq!(!trigger_cycles(&settings, &raw, 1000).is_empty(), triggers);
+        }
+    }
+
     #[test] fn dsh_thresholds_are_independent_and_both_windows_can_trigger() {
         let (mut settings, mut raw) = setup();
         raw.five_hour.used_percent = Some(97.0);

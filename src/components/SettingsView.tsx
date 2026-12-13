@@ -335,6 +335,7 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
   const { t } = useTranslation();
   const [confirming, setConfirming] = useState(false);
   const [status, setStatus] = useState<'idle' | 'cleared' | 'failed'>('idle');
+  const [clearRevision, setClearRevision] = useState(0);
   const [storage, setStorage] = useState<HistoryStorageInfo | null>(null);
   const [storageError, setStorageError] = useState(false);
   const [pendingRetention, setPendingRetention] = useState<{ value: HistoryRetention; info: HistoryStorageInfo } | null>(null);
@@ -345,7 +346,7 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
       .then(info => { if (active) { setStorage(info); setStorageError(false); } })
       .catch(error => { console.error('Could not inspect usage history:', error); if (active) setStorageError(true); });
     return () => { active = false; };
-  }, [settings, status]);
+  }, [settings.historyRetention, clearRevision]);
   const changeRetention = async (value: HistoryRetention) => {
     if (value === settings.historyRetention) return;
     setRetentionBusy(true);
@@ -370,6 +371,9 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
     } catch (error) {
       console.error('Could not clear usage history:', error);
       setStatus('failed');
+    } finally {
+      // Some files may have been deleted even if a later one was locked.
+      setClearRevision(current => current + 1);
     }
   };
   return <>
@@ -552,7 +556,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
           ))}
         </div>
         <p className={`${hint} leading-relaxed`}>{t(claude ? 'claudeGuardHint' : antigravity ? 'antigravityGuardHint' : dsh ? 'dshPauseHint' : 'autoPauseHint')}</p>
-        {dsh && <p className={hint}>{t('quotaThresholdZeroHint')}</p>}
+        <p className={hint}>{t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
         {!claude && !antigravity && <ProtectionStatusView settings={settings} provider={provider} />}
         {provider === 'codex' && <CodexOptions settings={settings} disabled={autoPauseDisabled} onPatchSettings={onPatchSettings} />}
       </Section>

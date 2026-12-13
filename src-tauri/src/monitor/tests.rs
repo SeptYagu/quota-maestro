@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod history_timing;
 use super::*;
 use crate::{
     codex::{QuotaSnapshot, RawCodexUsage},

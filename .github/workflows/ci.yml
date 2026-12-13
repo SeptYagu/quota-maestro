@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      history_timing:
+        description: Measure synthetic history on Windows x64
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -27,6 +32,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          # Compare the whole push, even when it contains multiple commits.
+          fetch-depth: ${{ matrix.arch == 'x64' && github.event_name == 'push' && '0' || '1' }}
 
       - uses: actions/setup-node@v6
         with:
@@ -93,6 +100,31 @@ jobs:
       - name: Rust Unit & Integration Tests
         shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
+
+      - name: Offline history timings
+        if: matrix.arch == 'x64' && (github.event_name == 'push' || inputs.history_timing)
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          BASE_COMMIT: ${{ github.event.before }}
+          VITE_HISTORY_TIMING: '1'
+          RUST_TEST_NOCAPTURE: '1'
+        run: |
+          if ($env:BASE_COMMIT -and $env:BASE_COMMIT -notmatch '^0+$') {
+            $changed = git diff --name-only $env:BASE_COMMIT HEAD -- src-tauri/src/monitor/tests/history_timing.rs src/components/history/TimelineChart.timing.test.tsx
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot determine changed timing probes.' }
+            if (-not $changed) { Write-Output 'No timing probes changed.'; exit 0 }
+          }
+          # Timings are evidence only. Fail on missing data or violated invariants,
+          # never on absolute latencies from shared Windows runners.
+          npm test -- src/components/history/TimelineChart.timing.test.tsx --maxWorkers=1 --minWorkers=1
+          if ($LASTEXITCODE -ne 0) { throw 'Chart timing regression failed.' }
+          foreach ($days in 7, 90, 365) {
+            $env:QUOTA_HISTORY_DAYS = "$days"
+            $result = @(./scripts/Invoke-ExactNativeTest.ps1 -TestName monitor::tests::history_timing::offline_history_timings)
+            $result | Write-Output
+            if (-not ($result -match 'peakWorkingSetBytes')) { throw "Missing history timing data for $days days." }
+          }
 
       - name: Verify native test filter rejects missing tests
         shell: pwsh
