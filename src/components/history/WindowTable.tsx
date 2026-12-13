@@ -1,11 +1,17 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WindowKind, formatDateTime, formatDuration, formatPercent } from '../../history';
 
-export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind[] }> = ({ windows, kinds }) => {
+interface WindowTableProps {
+  windows: HistoryWindow[];
+  kinds: WindowKind[];
+  filter: WindowKind | 'all';
+  onFilterChange: (filter: WindowKind | 'all') => void;
+}
+
+export const WindowTable: React.FC<WindowTableProps> = ({ windows, kinds, filter, onFilterChange }) => {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage;
-  const [filter, setFilter] = useState<WindowKind | 'all'>('all');
   const shown = windows.filter(window => kinds.includes(window.kind) && (filter === 'all' || window.kind === filter));
   const filters: (WindowKind | 'all')[] = ['all', ...kinds];
 
@@ -17,7 +23,7 @@ export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind
             key={option}
             type="button"
             aria-pressed={filter === option}
-            onClick={() => setFilter(option)}
+            onClick={() => onFilterChange(option)}
             className={`text-xs rounded-full px-2.5 py-0.5 border ${filter === option ? 'border-cyan-600 text-cyan-700 dark:text-cyan-300' : 'border-slate-300 dark:border-slate-600'}`}
           >
             {option === 'all' ? t('historyFilterAll') : t(KIND_LABEL_KEY[option])}

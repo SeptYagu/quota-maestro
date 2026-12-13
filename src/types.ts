@@ -209,12 +209,6 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   historyShowUsed: false,
 };
 
-export interface UsageStatus {
-  state: 'reading' | 'ok' | 'error';
-  updatedAt: string;
-  error?: string;
-}
-
 export interface ProtectionStatus {
   revision: number;
   enabled: boolean;
@@ -264,12 +258,6 @@ export interface QuotaReadDiagnostic {
   cliVersion: string | null;
   stderr: { modelTimeouts: number; pluginFailures: number; otherLines: number; oversizedLines: number };
   cleanupFailed: boolean;
-}
-
-export interface DshBridgeInstance {
-  id: string;
-  label: string;
-  origin: string;
 }
 
 export interface DshConnectionStatus {

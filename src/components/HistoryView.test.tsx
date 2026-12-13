@@ -65,6 +65,25 @@ function mockHistory(series: HistorySeriesInfo[] = SERIES) {
   });
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function fiveHourOnly(series: string) {
+  const data = viewFor(series);
+  data.points = data.points.map(point => ({ ...point, weekly: null }));
+  data.days = data.days.map(day => ({ ...day, weekly: 0 }));
+  data.windows = data.windows.filter(window => window.kind === 'fiveHour');
+  return data;
+}
+
+async function refreshHistory() {
+  await act(async () => { tauri.listeners.get('monitor_updated')!({ payload: {} }); });
+}
+
 async function mount(settings: Partial<OverlaySettings> = {}, onPatchSettings?: (patch: SettingsPatch) => void) {
   const view = render(<HistoryView settings={{ ...DEFAULT_SETTINGS, ...settings }} onPatchSettings={onPatchSettings} />);
   await act(async () => {});
@@ -128,6 +147,100 @@ describe('usage history window', () => {
     fireEvent.click(filters.getByRole('button', { name: 'Weekly' }));
     expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(1);
     expect(view.container.querySelector('tr[data-window]')!.getAttribute('data-window')).toBe('weekly');
+  });
+
+  it.each(['series', 'range'])('hides all old results while changing %s and after failure', async change => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const read = deferred<HistoryViewData>();
+    tauri.invoke.mockReturnValueOnce(read.promise);
+    const target = change === 'series' ? view.getByRole('tab', { name: 'Claude' }) : view.getByRole('button', { name: '90 days' });
+    fireEvent.click(target);
+    expect(view.getByText('Loading usage history…')).toBeTruthy();
+    expect(view.container.querySelector('[data-series], [data-day], tr[data-window]')).toBeNull();
+    await act(async () => { read.reject(new Error('read failed')); });
+    expect(view.getByRole('alert')).toBeTruthy();
+    expect(view.container.querySelector('[data-series], [data-day], tr[data-window]')).toBeNull();
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Retry' })); });
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(tauri.invoke).toHaveBeenCalledWith('get_usage_history', {
+      series: change === 'series' ? 'claude' : 'codex', rangeSeconds: (change === 'range' ? 90 : 7) * 24 * H,
+    });
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
+  });
+
+  it('ignores old responses after switching away and back to the same series', async () => {
+    const first = deferred<HistoryViewData>();
+    const second = deferred<HistoryViewData>();
+    tauri.invoke.mockResolvedValueOnce(SERIES).mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise).mockResolvedValueOnce(fiveHourOnly('codex'));
+    const view = await mount({ provider: 'codex' });
+    fireEvent.click(view.getByRole('tab', { name: 'Claude' }));
+    await act(async () => { fireEvent.click(view.getByRole('tab', { name: 'Local Codex' })); });
+    await act(async () => { first.resolve(viewFor('codex')); second.reject(new Error('late failure')); });
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(2);
+  });
+
+  it('keeps same-query results with the last update time if a quiet refresh fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockHistory();
+    const view = await mount();
+    const read = deferred<HistoryViewData>();
+    tauri.invoke.mockResolvedValueOnce(SERIES).mockReturnValueOnce(read.promise);
+    await refreshHistory();
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
+    await act(async () => { read.reject(new Error('temporary')); });
+    expect(view.getByRole('alert').textContent).toMatch(/Last updated .+/);
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Retry' })); });
+    expect(view.queryByRole('alert')).toBeNull();
+  });
+
+  it('preserves list errors independently of successful detail refreshes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockHistory();
+    const view = await mount();
+    tauri.invoke.mockRejectedValueOnce(new Error('list unavailable')).mockResolvedValueOnce(fiveHourOnly('codex'));
+    await refreshHistory();
+    expect(view.getByRole('alert')).toBeTruthy();
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(2);
+  });
+
+  it('ignores a late initial list and a pending detail after a newer empty list', async () => {
+    const initial = deferred<HistorySeriesInfo[]>();
+    const detail = deferred<HistoryViewData>();
+    tauri.invoke.mockReturnValueOnce(initial.promise).mockResolvedValueOnce(SERIES)
+      .mockReturnValueOnce(detail.promise).mockResolvedValueOnce([]);
+    const view = await mount();
+    await refreshHistory();
+    expect(view.getByRole('tab', { name: 'Local Codex' })).toBeTruthy();
+    view.rerender(<HistoryView settings={{ ...DEFAULT_SETTINGS, provider: 'claude' }} />);
+    expect(await view.findByText(/No usage history yet/)).toBeTruthy();
+    await act(async () => { initial.resolve(SERIES); detail.resolve(viewFor('codex')); });
+    expect(view.queryByRole('tab')).toBeNull();
+    expect(view.container.querySelector('tr[data-window]')).toBeNull();
+    expect(view.getByText(/No usage history yet/)).toBeTruthy();
+  });
+
+  it.each(['series', 'range', 'refresh'])('preserves a valid filter and clears it when absent after a %s change', async change => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const filter = (name: string) => within(view.getByRole('group', { name: 'Window' })).getByRole('button', { name });
+    fireEvent.click(filter('Weekly'));
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: '90 days' })); });
+    expect(filter('Weekly').getAttribute('aria-pressed')).toBe('true');
+    if (change === 'refresh') tauri.invoke.mockResolvedValueOnce(SERIES);
+    tauri.invoke.mockResolvedValueOnce(fiveHourOnly(change === 'series' ? 'claude' : 'codex'));
+    if (change === 'refresh') await refreshHistory();
+    else await act(async () => {
+      fireEvent.click(change === 'series' ? view.getByRole('tab', { name: 'Claude' }) : view.getByRole('button', { name: '24 hours' }));
+    });
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(2);
+    expect(filter('All').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: '7 days' })); });
+    expect(filter('All').getAttribute('aria-pressed')).toBe('true');
   });
 
   it('shows the crosshair readout on hover and from the keyboard', async () => {

@@ -5,7 +5,6 @@ import { DshConnectionStatus, OverlaySettings, SettingsEnvelope } from '../types
 
 interface DshConnectionViewProps {
   settings: OverlaySettings;
-  onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
 }
 
 type Action = 'retry' | 'setup' | 'manual' | 'disconnect' | 'bind';

@@ -436,6 +436,61 @@ describe('Claude Code sign-in', () => {
 });
 
 describe('weekly activation persistence', () => {
+  it.each([
+    ['codex', 'retry'], ['codex', 'discard'], ['dsh', 'retry'], ['dsh', 'discard'],
+  ])('protects a pending and failed %s disable until %s', async (provider, resolution) => {
+    let saved = { enabled: true, model: '', target: null };
+    const status = () => ({ preferences: saved, session: null, last: null });
+    let rejectDisable!: (error: string) => void;
+    let attempts = 0;
+    tauri.invoke.mockImplementation(async (command: string, args?: { provider: string; preferences: typeof saved; model: string }) => {
+      if (command === 'weekly_activation_status' && args?.provider === provider) return status();
+      if (command === 'weekly_activation_models') return [{ id: 'new-model', label: 'New model', efforts: [] }];
+      if (command === 'configure_weekly_activation') {
+        if (++attempts === 1) return new Promise((_, reject) => { rejectDisable = reject; });
+        saved = args!.preferences;
+        return status();
+      }
+      if (command === 'set_local_weekly_model') {
+        saved = { ...saved, model: args!.model };
+        return status();
+      }
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel(provider);
+    await act(async () => {});
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
+    const enabled = panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' }) as HTMLInputElement;
+    const model = panel.getByRole('combobox', { name: 'Model' }) as HTMLSelectElement;
+    const changeModel = () => act(async () => { fireEvent.change(model, { target: { value: 'new-model' } }); });
+    const close = tauri.onCloseRequested.mock.calls.at(-1)![0];
+
+    await act(async () => { fireEvent.click(enabled); });
+    expect(model.disabled).toBe(true);
+    await changeModel();
+    await act(async () => { rejectDisable('storageUnavailable'); });
+    expect(model.disabled).toBe(true);
+    await changeModel();
+    expect(enabled.checked).toBe(false);
+    expect(panel.getByText(/Changes not saved/)).toBeTruthy();
+    expect(panel.getByText('The last confirmed rule is still active:')).toBeTruthy();
+    expect(tauri.invoke.mock.calls.some(([name]) => name === 'set_local_weekly_model')).toBe(false);
+    await act(async () => { await close({ preventDefault: vi.fn() }); });
+    expect(tauri.hide).not.toHaveBeenCalled();
+
+    const name = resolution === 'retry' ? 'Retry saving' : i18n.t('weeklyActivation.discard');
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name })); });
+    expect(attempts).toBe(resolution === 'retry' ? 2 : 1);
+    expect(model.disabled).toBe(false);
+    expect(panel.queryByText(/Changes not saved/)).toBeNull();
+    await changeModel();
+    expect(tauri.invoke).toHaveBeenCalledWith('set_local_weekly_model', { provider, model: 'new-model' });
+    expect(saved).toEqual({ enabled: resolution === 'discard', model: 'new-model', target: null });
+    await act(async () => { await close({ preventDefault: vi.fn() }); });
+    expect(tauri.hide).toHaveBeenCalledOnce();
+  });
+
   it('writes on toggle, then preserves the newly selected model when immediately disabled and reopened', async () => {
     let saved = { enabled: false, model: '', target: null };
     const writes: Array<typeof saved> = [];

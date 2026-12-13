@@ -43,6 +43,7 @@ async function openAdvanced() {
   fireEvent.click(screen.getByText('Advanced: manual connection link (CLI Web)'));
   return screen.findByLabelText('DSH connection link') as Promise<HTMLInputElement>;
 }
+function connectionActions() { return tauri.invoke.mock.calls.filter(([name]) => name !== 'dsh_connection_status'); }
 function sessionInput() { return screen.getByRole('checkbox', { name: 'Fixture session · Busy' }) as HTMLInputElement; }
 
 beforeEach(async () => {
@@ -66,8 +67,7 @@ afterEach(() => {
 
 it('mounts passively and polls only cached status every three seconds, with no manual prerequisites', async () => {
   vi.useFakeTimers();
-  const patch = vi.fn();
-  render(<DshConnectionView settings={settings} onPatchSettings={patch} />);
+  render(<DshConnectionView settings={settings} />);
   await settle();
   expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
@@ -79,7 +79,6 @@ it('mounts passively and polls only cached status every three seconds, with no m
   expect(tauri.invoke).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status']]);
-  expect(patch).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -92,7 +91,7 @@ it.each([
   ['error', 'Automatic connection failed'],
 ])('shows native automatic phase %s without starting work', async (autoPhase, label) => {
   cached = { ...disconnected, autoPhase };
-  render(<DshConnectionView settings={settings} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={settings} />);
   await settle();
   expect(screen.getByRole('status').textContent).toBe(label);
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
@@ -104,20 +103,18 @@ it.each([
 
 it.each(['ready', 'connected-unbound'])('shows %s as read-only and never automatically binds sessions or patches settings', async autoPhase => {
   cached = { ...connected, autoPhase };
-  const patch = vi.fn();
-  const view = render(<DshConnectionView settings={settings} onPatchSettings={patch} />);
+  const view = render(<DshConnectionView settings={settings} />);
   await settle();
   expect(screen.getByRole('status').textContent).toBe('Connected (quota read-only; no pause sessions bound)');
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('');
   // The native singleton selects the active account data-only and broadcasts
   // settings. Rendering that broadcast must not perform a second write.
-  view.rerender(<DshConnectionView settings={boundAccount} onPatchSettings={patch} />);
+  view.rerender(<DshConnectionView settings={boundAccount} />);
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('a');
   for (const input of screen.getAllByRole('checkbox') as HTMLInputElement[]) expect(input.checked).toBe(false);
   expect(screen.queryByRole('checkbox', { name: /Wrong local provider/ })).toBeNull();
   expect(screen.queryByRole('checkbox', { name: /Claude task/ })).toBeNull();
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
-  expect(patch).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -127,7 +124,7 @@ it.each([
   cached = { ...disconnected, autoPhase: 'error' };
   const pending = deferred<void>();
   tauri.invoke.mockImplementation(async (name: string) => name === command ? pending.promise : cached);
-  render(<DshConnectionView settings={settings} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={settings} />);
   await settle();
   expect(tauri.invoke).not.toHaveBeenCalledWith(command);
   fireEvent.click(screen.getByRole('button', { name: label }));
@@ -144,8 +141,7 @@ it.each([
 
 it('binds only explicit real openai-codex selections with atomic source guards and never replays patch_settings', async () => {
   cached = connected;
-  const patch = vi.fn();
-  const view = render(<DshConnectionView settings={boundAccount} onPatchSettings={patch} />);
+  const view = render(<DshConnectionView settings={boundAccount} />);
   await settle();
   fireEvent.click(sessionInput());
   await settle();
@@ -153,7 +149,7 @@ it('binds only explicit real openai-codex selections with atomic source guards a
     accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
   });
   expect(sessionInput().checked).toBe(false); // Await the authoritative broadcast, not optimistic consent.
-  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} onPatchSettings={patch} />);
+  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
   expect(sessionInput().checked).toBe(true);
   expect(screen.getByRole('status').textContent).toBe('Connected (pause sessions explicitly bound)');
   fireEvent.change(screen.getByLabelText('DSH subscription account'), { target: { value: 'b' } });
@@ -162,8 +158,9 @@ it('binds only explicit real openai-codex selections with atomic source guards a
   expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
     accountId: 'b', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
   });
-  expect(patch).not.toHaveBeenCalled();
-  expect(tauri.invoke.mock.calls.some(([name]) => ['patch_settings', 'resume_chat', 'fetch_usage', 'claude_connect'].includes(name))).toBe(false);
+  expect(connectionActions().map(([name]) => name)).toEqual([
+    'dsh_bind_targets', 'dsh_bind_targets',
+  ]);
 });
 
 it('fails closed on rejected binding, refreshes identity and permits a deliberate guarded retry', async () => {
@@ -172,7 +169,7 @@ it('fails closed on rejected binding, refreshes identity and permits a deliberat
     if (command === 'dsh_bind_targets') throw new Error('secret-binding-error');
     return cached;
   });
-  const { container } = render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  const { container } = render(<DshConnectionView settings={boundAccount} />);
   await settle();
   fireEvent.click(sessionInput());
   await settle();
@@ -180,14 +177,14 @@ it('fails closed on rejected binding, refreshes identity and permits a deliberat
   expect(sessionInput().checked).toBe(false);
   expect(sessionInput().disabled).toBe(false);
   expect(container.textContent).not.toContain('secret-binding-error');
+  expect(connectionActions().map(([name]) => name)).toEqual(['dsh_bind_targets']);
   expect(tauri.invoke.mock.calls.slice(-1)[0]).toEqual(['dsh_connection_status']);
 });
 
 it('does not mix old bindings with another instance even when it reuses session IDs', async () => {
   vi.useFakeTimers();
   cached = connected;
-  const patch = vi.fn();
-  const view = render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} onPatchSettings={patch} />);
+  const view = render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
   await settle();
   expect(sessionInput().checked).toBe(true);
   cached = { ...connected, instanceId: 'replacement-instance', origin: 'http://127.0.0.1:4321', connectionRevision: 5, autoRevision: 6 };
@@ -197,19 +194,18 @@ it('does not mix old bindings with another instance even when it reuses session 
   expect(screen.getByRole('status').textContent).toContain('no pause sessions bound');
   expect(screen.queryByText('http://127.0.0.1:3210')).toBeNull();
   // Native reconnect settings broadcast also contains no pause targets.
-  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshInstanceId: 'replacement-instance', dshSessionIds: [] }} onPatchSettings={patch} />);
+  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshInstanceId: 'replacement-instance', dshSessionIds: [] }} />);
   fireEvent.click(sessionInput());
   await settle();
   expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
     accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'replacement-instance', expectedConnectionRevision: 5,
   });
-  expect(patch).not.toHaveBeenCalled();
 });
 
 it('does not resurrect old selections after reconnecting to the same instance with a new connection revision', async () => {
   vi.useFakeTimers();
   cached = connected;
-  render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
   await settle();
   expect(sessionInput().checked).toBe(true);
   cached = { ...connected, connectionRevision: 5, autoRevision: 6 };
@@ -228,8 +224,7 @@ it('ignores a late binding result after the native source changes while binding 
   cached = connected;
   const pending = deferred<unknown>();
   tauri.invoke.mockImplementation(async (command: string) => command === 'dsh_bind_targets' ? pending.promise : cached);
-  const patch = vi.fn();
-  render(<DshConnectionView settings={boundAccount} onPatchSettings={patch} />);
+  render(<DshConnectionView settings={boundAccount} />);
   await settle();
   fireEvent.click(sessionInput());
   cached = { ...connected, instanceId: 'replacement-instance', connectionRevision: 5, autoRevision: 6 };
@@ -238,27 +233,26 @@ it('ignores a late binding result after the native source changes while binding 
   expect(sessionInput().checked).toBe(false);
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('');
   expect(screen.getByRole('status').textContent).toContain('no pause sessions bound');
-  expect(patch).not.toHaveBeenCalled();
-  expect(tauri.invoke.mock.calls.filter(([name]) => name === 'dsh_bind_targets')).toHaveLength(1);
+  expect(connectionActions()).toEqual([
+    ['dsh_bind_targets', { accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4 }],
+  ]);
 });
 
 it('does not refresh or apply a pending binding result after unmount', async () => {
   cached = connected;
   const pending = deferred<unknown>();
   tauri.invoke.mockImplementation(async (command: string) => command === 'dsh_bind_targets' ? pending.promise : cached);
-  const patch = vi.fn();
-  const view = render(<DshConnectionView settings={boundAccount} onPatchSettings={patch} />);
+  const view = render(<DshConnectionView settings={boundAccount} />);
   await settle();
   fireEvent.click(sessionInput());
   view.unmount();
   await act(async () => { pending.resolve({ revision: 9, settings: { ...boundAccount, dshSessionIds: [firstSession] } }); });
   expect(tauri.invoke.mock.calls.map(([name]) => name)).toEqual(['dsh_connection_status', 'dsh_bind_targets']);
-  expect(patch).not.toHaveBeenCalled();
 });
 
 it.each(['connecting', 'error'])('does not authorize binding during transitional native phase %s even if a stale connected flag remains', async autoPhase => {
   cached = { ...connected, autoPhase };
-  render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={boundAccount} />);
   await settle();
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(true);
   expect(sessionInput().closest('fieldset')?.disabled).toBe(true);
@@ -272,7 +266,7 @@ it('orders overlapping status responses by autoRevision and rejects a later requ
   const old = deferred<DshConnectionStatus>();
   tauri.invoke.mockImplementation(async () => cached);
   tauri.invoke.mockImplementationOnce(() => old.promise);
-  render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={boundAccount} />);
   cached = connected;
   await poll();
   expect(screen.getByRole('status').textContent).toContain('Connected');
@@ -289,7 +283,7 @@ it('orders overlapping status responses by autoRevision and rejects a later requ
 it('invalidates reads started before an explicit retry, even with a misleading higher revision', async () => {
   const old = deferred<DshConnectionStatus>();
   tauri.invoke.mockImplementationOnce(() => old.promise);
-  render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={boundAccount} />);
   fireEvent.click(screen.getByRole('button', { name: 'Retry connection' }));
   await settle();
   await act(async () => { old.resolve({ ...connected, autoRevision: 99 }); });
@@ -300,7 +294,7 @@ it('invalidates reads started before an explicit retry, even with a misleading h
 it('disables stale binding controls after status failure and recovers through polling', async () => {
   vi.useFakeTimers();
   cached = connected;
-  render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  render(<DshConnectionView settings={boundAccount} />);
   await settle();
   tauri.invoke.mockRejectedValueOnce(new Error('secret-status-error'));
   await poll();
@@ -317,7 +311,7 @@ it('cancels polling on unmount and ignores late status/action results without po
   const status = deferred<DshConnectionStatus>();
   const action = deferred<void>();
   tauri.invoke.mockImplementation((command: string) => command === 'dsh_connection_status' ? status.promise : action.promise);
-  const view = render(<DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} />);
+  const view = render(<DshConnectionView settings={boundAccount} />);
   fireEvent.click(screen.getByRole('button', { name: 'Set up connection automatically' }));
   view.unmount();
   await act(async () => { status.resolve(connected); action.resolve(); });
@@ -328,7 +322,7 @@ it('cancels polling on unmount and ignores late status/action results without po
 it('rejects an obsolete mount response when StrictMode replays the effect', async () => {
   const old = deferred<DshConnectionStatus>();
   tauri.invoke.mockImplementationOnce(() => old.promise);
-  render(<StrictMode><DshConnectionView settings={boundAccount} onPatchSettings={vi.fn()} /></StrictMode>);
+  render(<StrictMode><DshConnectionView settings={boundAccount} /></StrictMode>);
   await settle();
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status']]);
   await act(async () => { old.resolve({ ...connected, autoRevision: 99 }); });
@@ -338,8 +332,7 @@ it('rejects an obsolete mount response when StrictMode replays the effect', asyn
 it('keeps optional advanced pairing local, password-masked and cleared on success or collapse', async () => {
   const setItem = vi.fn();
   vi.stubGlobal('localStorage', { setItem });
-  const patch = vi.fn();
-  render(<DshConnectionView settings={settings} onPatchSettings={patch} />);
+  render(<DshConnectionView settings={settings} />);
   await settle();
   expect(screen.queryByLabelText('DSH connection link')).toBeNull();
   const input = await openAdvanced();
@@ -349,9 +342,8 @@ it('keeps optional advanced pairing local, password-masked and cleared on succes
   cached = connected;
   fireEvent.click(screen.getByRole('button', { name: 'Pair with link' }));
   await settle();
-  expect(tauri.invoke).toHaveBeenCalledWith('dsh_connect', { connectionUrl });
+  expect(connectionActions()).toEqual([['dsh_connect', { connectionUrl }]]);
   expect(input.value).toBe('');
-  expect(patch).not.toHaveBeenCalled();
   expect(setItem).not.toHaveBeenCalled();
   fireEvent.change(input, { target: { value: connectionUrl } });
   fireEvent.click(screen.getByText('Advanced: manual connection link (CLI Web)'));
@@ -362,7 +354,7 @@ it('keeps optional advanced pairing local, password-masked and cleared on succes
 it('never renders or logs raw errors/auto messages or secret URL components', async () => {
   cached = { ...disconnected, origin: 'http://user:secret@127.0.0.1:3210/connect?token=secret#secret', autoPhase: 'error', error: 'secret', autoMessage: 'secret' };
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const { container } = render(<DshConnectionView settings={settings} onPatchSettings={vi.fn()} />);
+  const { container } = render(<DshConnectionView settings={settings} />);
   await settle();
   expect(container.textContent).not.toContain('secret');
   expect(screen.getByText('http://127.0.0.1:3210')).toBeTruthy();

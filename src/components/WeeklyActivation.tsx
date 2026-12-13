@@ -100,7 +100,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
     <div className="flex flex-wrap items-end gap-2">
       <label className={label}>
         {t('weeklyActivation.model')}
-        <select className={field} value={draft.model}
+        <select className={field} value={draft.model} disabled={editor.modelDisabled}
           onChange={event => {
             const model = event.target.value;
             edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }), 'now', !antigravity);

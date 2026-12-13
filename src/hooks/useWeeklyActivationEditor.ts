@@ -66,6 +66,12 @@ type Pending = {
   modelOnly: boolean;
 };
 
+// A local model write preserves the saved switch, so it cannot replace a
+// pending or failed switch edit. Antigravity always saves the full draft.
+function blocksModelEdit(provider: WeeklySource, pending: Pending | null) {
+  return provider !== 'antigravity' && pending?.modelOnly === false;
+}
+
 export type WeeklyActivationEditor = ReturnType<typeof useWeeklyActivationEditor>;
 
 /** This hook lives in the settings window, not in the tab that presents its fields. */
@@ -132,6 +138,7 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
 
   const edit = useCallback((change: (value: WeeklyPreferences) => WeeklyPreferences,
     timing: 'now' | 'debounce' | 'compose' = 'now', modelOnly = false) => {
+    if (modelOnly && blocksModelEdit(provider, record.pending)) return;
     const current = record.pending?.preferences ?? record.confirmed?.preferences;
     if (!current) return;
     window.clearTimeout(record.pending?.timer);
@@ -162,6 +169,7 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     status: record.confirmed,
     draft: record.pending?.preferences ?? record.confirmed?.preferences,
     pending: !!record.pending,
+    modelDisabled: blocksModelEdit(provider, record.pending),
     readError: record.readError,
     writeError: record.writeError,
     edit,

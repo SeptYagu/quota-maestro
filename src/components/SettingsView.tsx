@@ -495,7 +495,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
         </p>
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
-        {dsh && <DshConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
+        {dsh && <DshConnectionView settings={settings} />}
         <div className={selectRow}>
           <span className="text-sm font-medium">{t('refreshInterval')}</span>
           <select aria-label={t('refreshInterval')} aria-describedby={`${provider}-refresh-interval-hint`} value={preference.refreshIntervalSeconds}
