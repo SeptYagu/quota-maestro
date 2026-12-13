@@ -476,7 +476,7 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     if parsed
         .background_transparency_percent
-        .is_some_and(|n| n > 80 || n % 5 != 0)
+        .is_some_and(|n| n > 80)
     {
         return Err("Invalid settings field: backgroundTransparencyPercent".into());
     }
@@ -638,6 +638,14 @@ mod settings_patch_tests {
         assert_eq!(settings.theme, crate::config::ThemePreference::Dark);
         assert_eq!(*settings, envelope.settings);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transparency_accepts_the_factory_default_and_whole_percent_steps() {
+        for n in 0..=81 {
+            let patch = serde_json::json!({"backgroundTransparencyPercent": n});
+            assert_eq!(validate_settings_patch(&patch, false).is_ok(), n <= 80);
+        }
     }
 
     #[test]

@@ -211,6 +211,25 @@ html, body, #root {
 .settings-content { flex:1; min-width:0; min-height:0; overflow-y:auto; overflow-x:hidden; overflow-wrap:anywhere; }
 .settings-provider-column { min-width:0; display:flex; flex-direction:column; }
 .settings-provider-body { overflow-wrap:anywhere; }
+.settings-content { scroll-padding-top: 112px; }
+.source-header { display:grid; gap:10px; padding:14px 16px 10px; }
+.settings-group + .settings-group { border-top:1px solid rgb(148 163 184 / .28); padding-top:16px; }
+.settings-group > h3 { margin-bottom:10px; }
+.settings-content p { line-height:1.55; }
+.settings-content button:focus-visible, .settings-nav button:focus-visible,
+.settings-content summary:focus-visible { outline:2px solid #0891b2; outline-offset:2px; }
+.settings-disclosure { border-top:1px solid rgb(148 163 184 / .26); padding-top:8px; }
+.settings-disclosure > summary { cursor:pointer; font-size:14px; font-weight:500; padding:5px 0; }
+.settings-disclosure[open] > summary { margin-bottom:8px; }
+.settings-content :is(select, input, textarea) { min-width:0; max-width:100%; }
+.settings-content select { text-overflow:ellipsis; }
+@media (max-height:560px) {
+  .settings-shell { gap:8px; padding:12px; }
+  .source-header { padding:10px 12px 8px; gap:6px; }
+  .settings-provider-body { padding:12px; }
+  .settings-group > :is(label, div) { padding-block:4px; }
+  .settings-group + .settings-group { margin-top:12px; padding-top:12px; }
+}
 @media (max-width: 740px) {
   .settings-shell { padding:10px; gap:8px; }
   .settings-nav { width:clamp(112px, 25vw, 170px); }

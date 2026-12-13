@@ -62,6 +62,41 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
   return { ...view, panel, page, onPatchSettings };
 }
 
+it('confirms disabling active protection and does not write on cancellation', async () => {
+  const { panel, onPatchSettings } = await mount({ providerPreferences: {
+    ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true },
+  } });
+  const source = panel('codex');
+  const monitor = source.getByRole('checkbox', { name: 'Monitor this provider' });
+  fireEvent.click(monitor);
+  fireEvent.click(source.getByRole('button', { name: 'Cancel' }));
+  expect(onPatchSettings).not.toHaveBeenCalled();
+  fireEvent.click(monitor);
+  fireEvent.click(source.getByRole('button', { name: 'Turn off both' }));
+  expect(onPatchSettings).toHaveBeenCalledExactlyOnceWith({
+    providerPreferences: { codex: { monitorEnabled: false, protectionEnabled: false } },
+  }, false);
+});
+
+it('restores the exact opacity default and keeps retention distinct from the chart range', async () => {
+  const view = await mount({ backgroundTransparencyPercent: 32 });
+  view.page('settingsPageOverlay');
+  const input = view.getByRole('slider', { name: i18n.t('transparency') }) as HTMLInputElement;
+  expect(input.step).toBe('1');
+  fireEvent.click(view.getByRole('button', { name: /Reset.*23%/ }));
+  expect(view.onPatchSettings).toHaveBeenCalledWith({ backgroundTransparencyPercent: 23 }, true);
+  view.page('settingsPageHistory');
+  expect(view.getByText(i18n.t('recordUsageHistoryHint')).textContent).not.toContain('90');
+});
+
+it('jumps to notifications without unmounting the monitoring controls', async () => {
+  const source = (await mount()).panel('codex');
+  const monitor = source.getByRole('checkbox', { name: 'Monitor this provider' });
+  fireEvent.click(source.getByRole('button', { name: i18n.t('notificationSection') }));
+  expect(document.activeElement?.id).toBe('codex-reset-notifications-title');
+  expect(monitor.isConnected).toBe(true);
+});
+
 it('opens the project repository from both the GitHub icon and version number', async () => {
   const view = await mount();
   const button = view.getByRole('button', { name: `Open the project repository on GitHub (v${APP_VERSION})` });

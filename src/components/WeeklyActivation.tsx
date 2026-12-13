@@ -98,7 +98,6 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, cat
   const targetReady = !!target.workspace && !!target.session && !!target.message.trim();
 
   return <section className="space-y-2 text-xs" aria-label={t('weeklyActivation.title')}>
-    <h4 className="text-sm font-semibold">{t('weeklyActivation.title')}</h4>
     <p className="text-slate-600 dark:text-slate-300">{t('weeklyActivation.experimental')}</p>
     <label className="flex items-center justify-between">
       {t('weeklyActivation.enabled')}

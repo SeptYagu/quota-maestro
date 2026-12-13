@@ -400,13 +400,13 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading }: {
     {quotas.map((quota,index)=><React.Fragment key={quota.key}>
       {index>0&&layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
       <div className="overlay-quota" role="group" aria-label={quota.name}>
-        <div className="overlay-reading"><span className="overlay-label">{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
+        <div className="overlay-reading"><span className="overlay-label" title={quota.name}>{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
         <div className="overlay-meta-row"><span className="overlay-countdown">{quota.countdown}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
       </div>
     </React.Fragment>)}
     {showCredits&&<>
       {layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}><div className="overlay-reading"><span className="overlay-label">{layout==='stacks'?t('creditsLabel'):t('creditsShort')}</span><span className="overlay-value">{credit}</span></div>{layout==='stacks'&&<span className="overlay-countdown">{t('balanceLabel')}</span>}</div>
+      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}><div className="overlay-reading"><span className="overlay-label" title={t('creditsLabel')}>{layout==='stacks'?t('creditsLabel'):t('creditsShort')}</span><span className="overlay-value">{credit}</span></div>{layout==='stacks'&&<span className="overlay-countdown">{t('balanceLabel')}</span>}</div>
     </>}
     {isLoading&&<span role="status" aria-label={t('refreshing')} className="overlay-loading"/>}
   </>;

@@ -341,7 +341,22 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') getCurrentWindow().hide().catch(console.error);
+      if (event.key === 'Escape') {
+        getCurrentWindow().hide().catch(console.error);
+        return;
+      }
+      if (event.altKey || event.metaKey || event.ctrlKey || !menuRef.current) return;
+      const items = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const index = items.findIndex(item => item === document.activeElement);
+      const last = items.length - 1;
+      if (last < 0) return;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+        : event.key === 'ArrowDown' ? (index + 1) % items.length
+        : event.key === 'ArrowUp' ? (index <= 0 ? last : index - 1) : -1;
+      if (next >= 0) {
+        event.preventDefault();
+        items[next].focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -487,6 +502,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
               <button
                 key={language}
                 role="menuitemradio"
+                autoFocus={settings.language === language}
                 aria-checked={settings.language === language}
                 className="tray-menu-item justify-between"
                 onClick={() => chooseLanguage(language)}
@@ -518,18 +534,15 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         </button>
 
         {isInstalled && (
-          <label className="tray-menu-item cursor-pointer justify-between">
+          <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
+            aria-checked={settings.autoStart} onClick={() => {
+              const enable = !settings.autoStart;
+              if (setAutostart) return setAutostart(enable);
+              invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
+            }}>
             <span>{t('menuAutoStart')}</span>
-            <input
-              type="checkbox"
-              checked={settings.autoStart}
-              onChange={(event) => {
-                if (setAutostart) return setAutostart(event.target.checked);
-                invoke('set_autostart', { enable: event.target.checked }).catch((error) => console.error('Autostart update failed:', error));
-              }}
-              className="h-4 w-4 accent-cyan-600"
-            />
-          </label>
+            <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
+          </button>
         )}
 
         </>}

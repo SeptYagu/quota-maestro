@@ -222,12 +222,21 @@ export const HistoryView: React.FC<{
         {loading && <p role="status" className="text-sm" style={{ color: 'var(--viz-ink-2)' }}>{t('historyLoading')}</p>}
         {view && (
           <>
+            <nav className="flex flex-wrap gap-2 text-xs" aria-label={t('historyTitle')}>
+              {(['timeline', 'daily', 'windows'] as const).map((key, i) =>
+                <button key={key} type="button" className="rounded-md border border-slate-300 dark:border-slate-600 px-2 py-1 hover:underline"
+                  onClick={() => {
+                    const heading = document.getElementById(`history-${key}-title`);
+                    heading?.focus({ preventScroll: true });
+                    heading?.parentElement?.closest('section')?.scrollIntoView?.({ block: 'start' });
+                  }}>{[t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle'), t('historyDailyTitle'), t('historyWindowsTitle')][i]}</button>)}
+            </nav>
             {view.recordingSince !== null && (
               <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyRecordingSince', { date: formatDay(view.recordingSince, locale) })}</p>
             )}
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-timeline-title">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 id="history-timeline-title" className="text-sm font-semibold">{t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle')}</h2>
+                <h2 tabIndex={-1} id="history-timeline-title" className="text-sm font-semibold">{t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle')}</h2>
                 {onPatchSettings && (
                   <label className="ml-auto flex flex-wrap items-center gap-2 text-xs font-medium">
                     <span>{t('historyTimelineModeLabel')}</span>
@@ -252,12 +261,12 @@ export const HistoryView: React.FC<{
               <TimelineChart view={view} kinds={kinds} thresholds={thresholds} showUsed={showUsed} />
             </section>
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-daily-title">
-              <h2 id="history-daily-title" className="text-sm font-semibold">{t('historyDailyTitle')}</h2>
+              <h2 tabIndex={-1} id="history-daily-title" className="text-sm font-semibold">{t('historyDailyTitle')}</h2>
               <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyDailyHint')}</p>
               <DailyBars days={view.days} kinds={kinds} />
             </section>
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-windows-title">
-              <h2 id="history-windows-title" className="text-sm font-semibold">{t('historyWindowsTitle')}</h2>
+              <h2 tabIndex={-1} id="history-windows-title" className="text-sm font-semibold">{t('historyWindowsTitle')}</h2>
               <WindowTable windows={view.windows} filter={filter} onFilterChange={setFilter} />
             </section>
           </>

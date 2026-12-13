@@ -93,7 +93,7 @@ it('measures a recovery menu, keeps normal actions unavailable, and retries once
   expect(screen.queryByRole('menuitemcheckbox')).toBeNull();
   fireEvent.click(screen.getByRole('menuitem', { name: 'Settings…' }));
   expect(tauri.invoke).toHaveBeenCalledWith('open_settings_window');
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Exit Overlay' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Exit QuotaMaestro' }));
   expect(tauri.invoke).toHaveBeenCalledWith('exit_app');
   fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' }));
   expect(retry).toHaveBeenCalledOnce();
@@ -179,6 +179,19 @@ it('shows the client version in the check-for-updates menu item', async () => {
   await i18n.changeLanguage('zh-CN');
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   expect(screen.getByRole('menuitem', { name: `检查更新 (当前版本: v${APP_VERSION})` })).toBeTruthy();
+});
+
+it('navigates enabled menu commands with arrows and Home/End', () => {
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} />);
+  const first = screen.getAllByRole('menuitem')[0];
+  first.focus();
+  fireEvent.keyDown(window, { key: 'End' });
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Exit QuotaMaestro' }));
+  fireEvent.keyDown(window, { key: 'ArrowDown' });
+  expect(document.activeElement).toBe(first);
+  fireEvent.keyDown(window, { key: 'ArrowUp' });
+  fireEvent.keyDown(window, { key: 'Home' });
+  expect(document.activeElement).toBe(first);
 });
 
 it('exposes auto edge hide as a synchronized checkbox menu item', () => {
