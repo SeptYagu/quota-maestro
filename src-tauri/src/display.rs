@@ -204,6 +204,10 @@ pub fn effective(state: &AppState) -> Provider {
     Provider::ALL[state.displayed_provider.load(Ordering::Acquire) as usize]
 }
 
+fn fresh_reading(fetched_at: i64, now: i64, interval: i64) -> bool {
+    fetched_at <= now + 5 && now.saturating_sub(fetched_at) <= (interval * 2).max(120)
+}
+
 fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Candidate> {
     let mut result = vec![];
     for state in owner.monitors.all() {
@@ -233,16 +237,10 @@ fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Ca
         if blocked {
             continue;
         }
-        let usage = state.last_usage();
-        let refresh_interval_seconds = settings.preference(provider).refresh_interval_seconds;
-        let valid = usage.as_ref().is_some_and(|u| {
-            u.fetched_at <= now + 5
-                && now.saturating_sub(u.fetched_at)
-                    <= (refresh_interval_seconds as i64 * 2).max(120)
-                && (u.five_hour_remaining_percent.is_some()
-                    || u.week_remaining_percent.is_some()
-                    || (u.has_credits && u.credits_balance.is_some()))
-        });
+        let interval = settings.preference(provider).refresh_interval_seconds;
+        let valid = state
+            .displayable_reading_at()
+            .is_some_and(|at| fresh_reading(at, now, interval as i64));
         if valid && state.has_reading.load(Ordering::Acquire) && state.is_current() {
             result.push(Candidate {
                 provider,
@@ -592,6 +590,16 @@ mod tests {
         advance(&mut c, now + Duration::from_secs(10));
         assert_eq!(c.snapshot.effective_provider, Provider::Claude);
     }
+    #[test]
+    fn candidate_freshness_retains_inclusive_time_boundaries() {
+        assert!(fresh_reading(1005, 1000, 30));
+        assert!(!fresh_reading(1006, 1000, 30));
+        assert!(fresh_reading(880, 1000, 30));
+        assert!(!fresh_reading(879, 1000, 30));
+        assert!(fresh_reading(400, 1000, 300));
+        assert!(!fresh_reading(399, 1000, 300));
+    }
+
     #[test]
     fn native_visibility_matches_the_pause_and_interaction_rules() {
         for visible in [None, Some(false), Some(true)] {

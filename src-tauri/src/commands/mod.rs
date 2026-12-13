@@ -147,6 +147,16 @@ impl ProviderRuntime {
         }
     }
 
+    /// Copy just the timestamp, never the balance strings, on carousel ticks.
+    pub(crate) fn displayable_reading_at(&self) -> Option<i64> {
+        let cache = self.presentation.lock().unwrap_or_else(|p| p.into_inner());
+        let usage = &cache.published.as_ref()?.usage;
+        (usage.five_hour_remaining_percent.is_some()
+            || usage.week_remaining_percent.is_some()
+            || (usage.has_credits && usage.credits_balance.is_some()))
+        .then_some(usage.fetched_at)
+    }
+
     /// Most recent successful reading, even if a later refresh failed.
     pub(crate) fn last_usage(&self) -> Option<CodexUsage> {
         self.presentation.lock().unwrap_or_else(|p| p.into_inner())
