@@ -86,7 +86,7 @@ Reads quota from the local Codex app through its `app-server` (`account/rateLimi
 ### Claude Code
 
 1. On the Claude page, click **Connect Claude Code**. This registers the bundled `claude-usage-bridge.exe` as Claude Code's statusline and adds two hooks to `~/.claude/settings.json` (honoring `CLAUDE_CONFIG_DIR`). The original file is backed up once as `settings.json.codex-overlay.bak`. Your existing statusline keeps working through the bridge, and **Disconnect** restores it.
-2. Limits then arrive whenever you use the **terminal `claude` CLI** (Claude Code 2.1.80 or later, on a Pro or Max plan). In this mode the overlay reads no credentials and makes no network requests.
+2. Limits then arrive whenever you use the **terminal `claude` CLI** (Claude Code 2.1.80 or later, on a Pro or Max plan). The overlay can receive these status line readings without reading Claude credentials or making a network request.
 3. To get readings while you use the desktop app or IDE extensions, turn on **Read limits live with your Claude login**. At most once a minute, the overlay asks the endpoint behind Claude Code's `/usage`, using the login the terminal CLI keeps in `~/.claude/.credentials.json`. The token is read for each request and never stored, logged or sent anywhere else. The endpoint is undocumented and may change. Sign in once in a terminal with `claude` → `/login`, because the desktop app keeps its own login to itself.
 
 Claude Code renews its login on its own. When the overlay finds it expired, it asks Claude Code to renew it, by running `claude plugin list` and then `claude doctor`, at most every ten minutes. This uses no quota, and the overlay never writes the credentials. Every sign-in also has a final end date, set when you sign in, after which only `/login` helps. The overlay warns about three days ahead. Once the date has passed, it marks the overlay with an amber badge, dims the last reading, and shows a notification telling you to run `/login`.
@@ -126,7 +126,12 @@ Readings stay on this computer. In Settings → Usage history you can stop recor
 
 All settings and state live in `%LOCALAPPDATA%\CodexUsageOverlay\`. Usage history is in its `history\` subfolder, with one file per provider per month. Custom sound files stay where you picked them.
 
-Over the network, the overlay contacts only Anthropic's usage endpoint (for Claude live reading) and this project's GitHub releases (for update checks). Everything else goes through the providers' own local tools. It sends no telemetry.
+The overlay sends no telemetry. These features may use the network.
+
+- **Local tools.** The overlay uses local tools such as Codex, the Antigravity CLI and DSH to read quota for enabled providers. Those tools may contact their own services. If you enable weekly activation, the corresponding tool sends the configured message to the selected session when the rule matches.
+- **Claude live reading.** This is off by default. When enabled, the overlay requests usage data from Anthropic.
+- **App updates.** Automatic checks are on by default. Both automatic and manual checks contact this project's GitHub Releases. Choosing to install an update or enabling automatic installation also downloads the update package.
+- **Antigravity CLI installation.** Opening settings or switching pages does not download the CLI. Only clicking the download button or retrying a failed installation requests Google's official manifest and downloads the CLI from Google Cloud Storage. The overlay verifies the digest and signature before installing it.
 
 ## Development
 

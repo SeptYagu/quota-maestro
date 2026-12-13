@@ -84,7 +84,7 @@
 ### Claude Code
 
 1. 在 Claude 页面点击“连接 Claude Code”。这会把附带的 `claude-usage-bridge.exe` 注册为 Claude Code 的状态栏，并在 `~/.claude/settings.json`（遵循 `CLAUDE_CONFIG_DIR`）中添加两个钩子。原文件会备份一次为 `settings.json.codex-overlay.bak`；原有状态栏通过助手继续显示，“断开连接”会恢复它。
-2. 之后，只要使用**终端 `claude` CLI**（Claude Code 2.1.80 或更高版本，Pro 或 Max 套餐），额度就会更新。此模式下浮窗不读取凭据，也不发起网络请求。
+2. 之后，只要使用**终端 `claude` CLI**（Claude Code 2.1.80 或更高版本，Pro 或 Max 套餐），额度就会更新。接收这些状态栏读数时，浮窗无需读取 Claude 凭据或联网。
 3. 如需在使用桌面版或 IDE 扩展时也能读取，开启“使用 Claude 登录实时读取额度”。浮窗最多每分钟请求一次 Claude Code `/usage` 背后的接口，使用终端 CLI 保存在 `~/.claude/.credentials.json` 中的登录。令牌每次请求时读取，不会保存、记录或发送到其他地方。该接口未公开，可能变化。桌面版的登录不会共享，请先在终端用 `claude` → `/login` 登录一次。
 
 Claude Code 会自行续期登录。浮窗发现登录已过期时，会请 Claude Code 续期（运行 `claude plugin list`，必要时再运行 `claude doctor`，最多每十分钟一次），不消耗额度，浮窗也从不写入凭据。每次登录还有一个在登录时设定的最终截止时间，过期后只能重新 `/login`：浮窗会提前约三天提醒；过期后在浮窗上显示琥珀色标记、调暗上次读数，并弹出通知提示运行 `/login`。
@@ -124,7 +124,12 @@ Claude Code 会自行续期登录。浮窗发现登录已过期时，会请 Clau
 
 所有设置和状态保存在 `%LOCALAPPDATA%\CodexUsageOverlay\`，用量历史位于其 `history\` 子目录，每个来源每月一个文件。自定义音效文件保留在你选择的位置。
 
-网络方面，浮窗只访问 Anthropic 的用量接口（Claude 实时读取时）和本项目的 GitHub 发布页（检查更新时）；其余都通过各来源的本机工具完成。不发送任何遥测数据。
+浮窗不发送遥测数据。以下操作可能联网。
+
+- **本机工具**。浮窗通过本机的 Codex、Antigravity CLI 和 DSH 等工具读取已启用来源的额度。工具本身可能连接各自的服务。开启周激活后，符合条件时会通过相应工具向所选会话发送配置的消息。
+- **Claude 实时读取**。此选项默认关闭。开启后，浮窗会向 Anthropic 请求用量。
+- **应用更新**。默认开启自动检查。自动或手动检查会访问本项目的 GitHub Releases。选择安装或开启自动安装后，还会下载更新包。
+- **Antigravity CLI 安装**。打开设置或切换页面不会下载 CLI。点击下载或在失败后点击重试，浮窗才会读取 Google 的官方清单，从 Google Cloud Storage 下载 CLI，并在安装前核验摘要和签名。
 
 ## 开发
 
