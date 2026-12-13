@@ -1,24 +1,17 @@
-const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const { chromium } = require(process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'playwright');
-const url = 'http://127.0.0.1:1427/scripts/display-controls-qa/index.html';
 const smoke = process.argv.includes('--smoke');
 const variants = values => smoke ? values.slice(0, 1) : values;
 
 async function run(directory, verify) {
     fs.mkdirSync(directory, { recursive: true });
-    const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--config', 'scripts/display-controls-qa/vite.config.mjs'], { windowsHide: true, stdio: 'pipe' });
-    let log = '';
-    server.stdout.on('data', b => log += b);
-    server.stderr.on('data', b => log += b);
+    const { createServer } = await import('vite');
+    const server = await createServer({ configFile: 'scripts/display-controls-qa/vite.config.mjs' });
     const errors = [];
     let browser;
     try {
-        for (let attempt = 0; ; attempt++) {
-            if (server.exitCode !== null || attempt > 40) throw new Error('QA server failed: ' + log);
-            try { if ((await fetch(url)).ok) break; } catch {}
-            await new Promise(resolve => setTimeout(resolve, 250));
-        }
+        await server.listen();
+        const url = new URL('/scripts/display-controls-qa/index.html', server.resolvedUrls.local[0]).href;
         browser = await chromium.launch({ channel: 'msedge', headless: true });
         const openPage = async context => {
             const page = await context.newPage();
@@ -37,8 +30,8 @@ async function run(directory, verify) {
         if (errors.length) console.error('Page errors:', errors);
         throw error;
     } finally {
-        try { await browser?.close(); } finally { server.kill(); }
+        try { await browser?.close(); } finally { await server.close(); }
     }
 }
 
-module.exports = { run, variants };
+module.exports = { run, variants, languages: ['en-US', 'zh-CN', 'zh-Hant', 'ru-RU'] };

@@ -1,7 +1,6 @@
 const fs = require('node:fs');
-const { run, variants } = require('./run.cjs');
+const { run, variants, languages } = require('./run.cjs');
 const boundsOnly = process.argv.includes('--bounds');
-const languages = ['en-US', 'zh-CN', 'zh-Hant', 'ru-RU'];
 const keyFor = row => [row.provider, row.overlayLayout, row.five, row.burn, row.credit].join('/');
 const reference = boundsOnly ? null : new Map(require('./overlay-bounds.json').map(row => [keyFor(row), row]));
 
@@ -70,18 +69,19 @@ run('output/display-qa', async (browser, openPage) => {
                             control.getAttribute('aria-describedby').split(' ').every(id => document.getElementById(id)?.textContent.length > 0));
                         return { rootScroll: document.documentElement.scrollHeight > innerHeight, accessible, descriptions,
                             horizontalOverflow: column.scrollWidth > column.clientWidth,
-                            gridVisible: Boolean(hint && /10%/.test(hint.textContent)),
+                            gridVisible: Boolean(hint),
+                            gridHintValid: !hint || (hint.textContent === window.qa.text('showPercentageGridHint') && /10\s*%/.test(hint.textContent)),
                             checks: column.querySelectorAll('input[type=checkbox]').length };
                     });
                     results.push({ language, dpr, edgeHide, size, settings: m });
-                    if (m.checks !== (edgeHide ? 7 : 6) || !m.accessible || m.horizontalOverflow || !m.descriptions || m.gridVisible !== edgeHide)
+                    if (m.checks !== (edgeHide ? 7 : 6) || !m.accessible || m.horizontalOverflow || !m.descriptions || !m.gridHintValid || m.gridVisible !== edgeHide)
                         failures.push({ language, dpr, edgeHide, size, settings: m });
                     if (dpr === 1) {
                         if (edgeHide) await page.locator('#percentage-grid-hint').scrollIntoViewIfNeeded();
                         await page.screenshot({ path: `output/display-qa/settings-${language}-${size.width}-${edgeHide ? 'edge' : 'free'}.png` });
                     }
                 }
-            for (const language of variants(['en-US', 'zh-CN', 'zh-Hant']))
+            for (const language of variants(languages))
               for (const [fixture, expected] of [
                   ['normal', 'armed'], ['protection-requested', 'pauseRequested'], ['protection-low', 'quotaLow'],
                   ...['error', 'retrying', 'quota-error', 'stale'].map(name => ['protection-' + name, 'needsAttention']),

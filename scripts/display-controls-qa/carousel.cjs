@@ -1,11 +1,11 @@
 const fs = require('node:fs');
-const { run, variants } = require('./run.cjs');
+const { run, variants, languages } = require('./run.cjs');
 
 run('output/carousel-qa', async (browser, openPage) => {
     let count=0;
     for(const dpr of variants([1,1.75]))for(const theme of variants(['light','dark'])){
       const context=await browser.newContext({viewport:{width:2200,height:1000},deviceScaleFactor:dpr,colorScheme:theme});const page = await openPage(context);
-      for(const language of variants(['en-US','zh-CN','zh-Hant']))for(const overlayLayout of variants(['grouped','stacks']))for(const showProviderLogo of variants([true,false])){
+      for(const language of variants(languages))for(const overlayLayout of variants(['grouped','stacks']))for(const showProviderLogo of variants([true,false])){
         for(const provider of ['codex','claude','dsh','antigravity']){
           const sizes=[];
           for(const quotaCarouselEnabled of [false,true]){
@@ -22,12 +22,27 @@ run('output/carousel-qa', async (browser, openPage) => {
         }
         if(dpr===1&&theme==='dark'&&language==='zh-CN'&&overlayLayout==='grouped'&&!showProviderLogo)await page.screenshot({path:'output/carousel-qa/no-logo-zh-dark.png'});
       }
-      for(const [width,height] of [[1320,800],[760,500]]){
-        await page.setViewportSize({width,height});await page.evaluate(()=>window.qa.render({language:'zh-CN',quotaCarouselEnabled:true},null,false,'settings'));
+      for (const language of variants(languages)) for (const [width, height] of [[1320, 800], [760, 500]]) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate(language => window.qa.render({ language, quotaCarouselEnabled: true }, null, false, 'settings'), language);
         await page.locator('#settings-tab-rotation').click();
-        const slider=page.getByRole('slider',{name:'轮播间隔'});if(await slider.getAttribute('min')!=='3'||await slider.getAttribute('max')!=='30'||await slider.getAttribute('step')!=='1')throw Error('Slider contract changed');
-        await slider.scrollIntoViewIfNeeded();if(!await slider.isVisible())throw Error('Slider unreachable');
-        if(width===1320&&dpr===1&&theme==='dark')await page.screenshot({path:'output/carousel-qa/settings-zh-dark.png'});count++;
+        const label = await page.evaluate(() => window.qa.text('quotaCarouselInterval'));
+        if (!label || label === 'quotaCarouselInterval') throw Error('Missing slider label in ' + language);
+        const slider = page.getByRole('slider', { name: label });
+        if (await slider.getAttribute('min') !== '3' || await slider.getAttribute('max') !== '30' || await slider.getAttribute('step') !== '1')
+          throw Error('Slider contract changed');
+        await slider.scrollIntoViewIfNeeded();
+        const fits = await slider.evaluate(el => {
+          const box = el.getBoundingClientRect();
+          const panel = el.closest('.settings-content');
+          const bounds = panel.getBoundingClientRect();
+          return panel.scrollWidth <= panel.clientWidth && box.left >= bounds.left - 1 && box.right <= bounds.right + 1
+            && box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1;
+        });
+        if (!fits || !await slider.isVisible()) throw Error('Slider unreachable ' + JSON.stringify({ language, width, height, theme, dpr }));
+        if (language === 'zh-CN' && width === 1320 && dpr === 1 && theme === 'dark')
+          await page.screenshot({ path: 'output/carousel-qa/settings-zh-dark.png' });
+        count++;
       }
       await context.close();
     }

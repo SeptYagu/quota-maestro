@@ -1,12 +1,12 @@
 const fs = require('node:fs');
-const { run, variants } = require('./run.cjs');
+const { run, variants, languages } = require('./run.cjs');
 
 run('output/multi-provider-qa', async (browser, openPage) => {
     const results = []; const failures = [];
         for (const colorScheme of variants(['light', 'dark'])) for (const dpr of variants([1, 1.75])) {
             const context = await browser.newContext({ colorScheme, deviceScaleFactor: dpr, viewport: { width: 1600, height: 1000 } });
             const page = await openPage(context);
-            for (const language of variants(['en-US', 'zh-CN', 'zh-Hant'])) {
+            for (const language of variants(languages)) {
                 for (const overlayLayout of variants(['grouped', 'stacks'])) for (const scalePercent of variants([100, 250])) {
                     await page.setViewportSize({ width: 1600, height: 1000 });
                     await page.evaluate(settings => window.qa.render(settings, null, false, 'overlay', 'multi'), { provider: 'codex', language, overlayLayout, scalePercent });
