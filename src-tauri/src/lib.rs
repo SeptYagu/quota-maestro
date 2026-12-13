@@ -18,6 +18,8 @@ mod presentation;
 mod display;
 mod polling;
 mod monitor;
+#[cfg(all(test, windows))]
+mod native_lifecycle;
 mod tray;
 mod update_channel;
 mod portable_update;
@@ -434,49 +436,34 @@ pub fn run() {
                 webview_recovery::note_exiting();
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                // The settings window is hidden (not destroyed) when the user closes
-                // it, so a user who resizes it and then quits straight from the tray
-                // never hits `CloseRequested`. Persist here as a fallback; the run
-                // loop invokes this before windows are torn down.
-                if let Some(window) = app.get_webview_window("settings") {
-                    // Only when it is actually on screen: a never-opened settings
-                    // window still reports the OS default placement, and persisting
-                    // that would override the centered-on-first-open default.
-                    //
-                    // A minimized window still reports `is_visible() == true` on
-                    // Windows while its client rect collapses to 0x0, so the live
-                    // reading is rejected inside `persist_settings_geometry` and the
-                    // last known-good geometry captured from `Moved`/`Resized` is
-                    // written instead — that is what makes "resize, minimize, quit
-                    // from the tray" restore correctly.
-                    if window.is_visible().unwrap_or(false) {
-                        let state = app.state::<Arc<AppState>>();
-                        let cached = cached_settings_geometry(state.inner());
-                        persist_settings_geometry(
-                            &state.config_manager,
-                            window.outer_position(),
-                            window.inner_size(),
-                            window.scale_factor().unwrap_or(1.0),
-                            window.is_minimized().unwrap_or(false),
-                            cached.as_ref(),
-                        );
-                    }
-                }
-                app.state::<Arc<AppState>>().monitors.shutdown();
-                commands::shutdown_audio(app);
-                // A WebView2 recovery restart relaunches this binary right after
-                // this event, and an update installed now would race that launch
-                // (the portable updater replaces the exe once this process is
-                // gone). With automatic checks on, the relaunched app prepares the
-                // update again at startup.
-                if !webview_recovery::restarting() {
-                    commands::install_prepared_update_on_exit(
-                        app,
-                        app.state::<Arc<AppState>>().inner(),
-                    );
-                }
+                finish_exit(app, webview_recovery::restarting(), commands::install_prepared_update_on_exit);
             }
         });
+}
+
+fn finish_exit(app: &AppHandle, restarting: bool, install: impl FnOnce(&AppHandle, &AppState)) {
+    let state = app.state::<Arc<AppState>>();
+    // A tray exit bypasses CloseRequested. Skip a never-opened window so it
+    // stays centered on first use. Minimized windows on Windows remain visible
+    // but report a collapsed client rect, so fall back to the last good size.
+    if let Some(window) = app.get_webview_window("settings").filter(|w| w.is_visible().unwrap_or(false)) {
+        let cached = cached_settings_geometry(state.inner());
+        persist_settings_geometry(
+            &state.config_manager,
+            window.outer_position(),
+            window.inner_size(),
+            window.scale_factor().unwrap_or(1.0),
+            window.is_minimized().unwrap_or(false),
+            cached.as_ref(),
+        );
+    }
+    state.monitors.shutdown();
+    commands::shutdown_audio(app);
+    // Recovery relaunches this executable immediately. An updater replacing
+    // it during that launch would race the new instance.
+    if !restarting {
+        install(app, state.inner());
+    }
 }
 
 fn abort_settings_startup(error: &str, directory: &std::path::Path) -> ! {

@@ -135,6 +135,11 @@ jobs:
         timeout-minutes: 5
         run: ./scripts/Invoke-ExactNativeTest.ps1 -TestName commands::settings::settings_patch_tests::native_window_settings_and_recovery
 
+      - name: Native Windows Minimized Exit and Recovery Restart
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/Invoke-ExactNativeTest.ps1 -TestName native_lifecycle::minimized_exit_and_recovery_restart
+
       - name: Native Windows Five-Hour Notification Replay
         shell: pwsh
         timeout-minutes: 5
