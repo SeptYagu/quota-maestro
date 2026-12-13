@@ -366,6 +366,46 @@ fn install_update_checked(
     staging: Option<&StagedUpdate<'_>>,
     expected_base: Option<[u8; 32]>,
 ) -> Result<(), Box<dyn Error>> {
+    install_with_restart(
+        current, staged, helper_target, restart_args, staging, expected_base,
+        |mut command, ready| {
+            let mut updated_app = command.spawn()?;
+            wait_for_startup(ready, || updated_app.try_wait(), thread::sleep)
+        },
+    )
+}
+
+fn wait_for_startup(
+    ready: Option<&Path>,
+    mut poll: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+    mut wait: impl FnMut(Duration),
+) -> Result<bool, Box<dyn Error>> {
+    for _ in 0..80 {
+        if let Some(status) = poll()? {
+            if !status.success() {
+                return Err(format!("Updated application exited with {status}").into());
+            }
+            return Ok(false);
+        }
+        if ready.is_some_and(|path| path.is_file()) {
+            return Ok(true);
+        }
+        wait(Duration::from_millis(100));
+    }
+    // A running process may be displaying a startup error. Leave the
+    // backups available unless the application actually completed setup.
+    Ok(false)
+}
+
+fn install_with_restart(
+    current: &Path,
+    staged: &Path,
+    helper_target: &Path,
+    restart_args: Option<&[std::ffi::OsString]>,
+    staging: Option<&StagedUpdate<'_>>,
+    expected_base: Option<[u8; 32]>,
+    restart: impl FnOnce(Command, Option<&Path>) -> Result<bool, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let _update_lock = acquire_update_lock(current)?;
     if let Some(expected) = expected_base {
         if portable_update_archive::executable_digest(current)? != expected {
@@ -407,22 +447,7 @@ fn install_update_checked(
         if let Some(name) = staging.and_then(|staging| staging.directory.file_name()) {
             command.env(STARTUP_STAGE_ENV, name);
         }
-        let mut updated_app = command.spawn()?;
-        for _ in 0..80 {
-            if let Some(status) = updated_app.try_wait()? {
-                if !status.success() {
-                    return Err(format!("Updated application exited with {status}").into());
-                }
-                return Ok(false);
-            }
-            if ready.as_ref().is_some_and(|path| path.is_file()) {
-                return Ok(true);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        // A running process may be displaying a startup error. Leave the
-        // backups available unless the application actually completed setup.
-        Ok(false)
+        restart(command, ready.as_deref())
     })();
 
     let healthy = match outcome {
@@ -901,6 +926,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn running_update_cleans_backups_only_after_confirming_startup() {
+        for report_ready in [false, true] {
+            let (fixture, original, staged) = Fixture::new();
+            let current = fixture.0.join(NEW_APP);
+            fs::rename(original, &current).unwrap();
+            fs::copy(&current, fixture.0.join(PORTABLE_APP)).unwrap();
+            fs::write(&staged, b"new executable").unwrap();
+            let staging = StagedUpdate::new(&staged, &current).unwrap();
+            let ready = staging.directory.join(STARTUP_READY_FILE);
+            let previous_stage = fixture.0.join(format!(".quota-maestro-update-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir(&previous_stage).unwrap();
+            let mut elapsed = Duration::ZERO;
+            install_with_restart(
+                &current, &staged, &fixture.0.join("helper.exe"), Some(&[]), Some(&staging),
+                Some(executable_digest(&current).unwrap()),
+                |command, marker| {
+                    assert_eq!(command.get_program(), current.as_os_str());
+                    assert!(command.get_envs().any(|(key, value)| {
+                        key == STARTUP_STAGE_ENV && value == staging.directory.file_name()
+                    }));
+                    assert_eq!(marker, Some(ready.as_path()));
+                    // The child stays alive for the whole observation period.
+                    // Advance a virtual clock instead of sleeping or starting an app.
+                    wait_for_startup(marker, || Ok(None), |delay| {
+                        elapsed += delay;
+                        if report_ready && elapsed == Duration::from_millis(300) {
+                            assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+                            fs::write(&ready, b"").unwrap();
+                        }
+                    })
+                },
+            ).unwrap();
+            assert_eq!(elapsed, if report_ready { Duration::from_millis(300) } else { Duration::from_secs(8) });
+            assert!(staging.directory.is_dir());
+            assert!(!ready.exists());
+            assert_eq!(previous_stage.is_dir(), !report_ready);
+            for name in [NEW_APP, PORTABLE_APP].into_iter().chain(BRIDGES) {
+                let entry = fixture.0.join(name);
+                let kind = if BRIDGES.contains(&name) { "bridge" } else { "executable" };
+                assert_eq!(fs::read_to_string(&entry).unwrap(), format!("new {kind}"));
+                if report_ready {
+                    assert!(retained_backups(&entry).is_empty());
+                } else {
+                    assert_eq!(fs::read_to_string(only_backup(&entry)).unwrap(), format!("old {kind}"));
+                }
+            }
+        }
     }
 
     #[test]
