@@ -69,6 +69,7 @@
   "hide": "Скрыть оверлей",
   "exit": "Закрыть оверлей",
   "windowSettings": "Настройки QuotaMaestro",
+  "openProjectRepository": "Открыть репозиторий проекта на GitHub",
   "settingsLoading": "Загрузка настроек…",
   "settingsLoadFailed": "Не удалось загрузить настройки. Попробуйте ещё раз.",
   "retry": "Повторить",

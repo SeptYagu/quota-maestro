@@ -155,6 +155,7 @@ pub fn run() {
             commands::resume_chat,
             commands::patch_settings,
             commands::open_settings_window,
+            commands::open_project_repository,
             commands::open_history_window,
             commands::get_usage_history_revision,
             commands::get_usage_history_series,

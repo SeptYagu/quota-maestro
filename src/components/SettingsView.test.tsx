@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
 import { DEFAULT_SETTINGS, OverlaySettings } from '../types';
+import { APP_VERSION } from '../version';
 import i18n from '../i18n';
 
 const tauri = vi.hoisted(() => ({
@@ -60,6 +61,19 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
   const page = (label: string) => fireEvent.click(view.getByRole('tab', { name: i18n.t(label) }));
   return { ...view, panel, page, onPatchSettings };
 }
+
+it('opens the project repository from both the GitHub icon and version number', async () => {
+  const view = await mount();
+  const button = view.getByRole('button', { name: `Open the project repository on GitHub (v${APP_VERSION})` });
+  expect(tauri.invoke).not.toHaveBeenCalledWith('open_project_repository');
+
+  fireEvent.click(button.querySelector('svg')!);
+  expect(tauri.invoke).toHaveBeenLastCalledWith('open_project_repository');
+
+  tauri.invoke.mockClear();
+  fireEvent.click(within(button).getByText(`v${APP_VERSION}`));
+  expect(tauri.invoke).toHaveBeenCalledExactlyOnceWith('open_project_repository');
+});
 
 describe('Antigravity CLI setup', () => {
   it('offers explicit setup when only a legacy polling shim is present', async () => {

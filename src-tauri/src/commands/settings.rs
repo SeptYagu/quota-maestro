@@ -12,6 +12,39 @@ use super::{
     AppState, SettingsEnvelope,
 };
 
+#[tauri::command]
+pub fn open_project_repository(window: tauri::Window) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("The project repository can only be opened from Settings.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        // SAFETY: The verb and URL are static null-terminated strings.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://github.com/SeptYagu/quota-maestro"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let status = result.0 as isize;
+        if status > 32 {
+            Ok(())
+        } else {
+            Err(format!("Could not open the project repository (ShellExecuteW: {status})."))
+        }
+    }
+    #[cfg(not(windows))]
+    Err("Opening the Windows default browser requires Windows.".into())
+}
+
 pub(crate) fn overlay_geometry_changed(previous: &OverlaySettings, next: &OverlaySettings) -> bool {
     previous.scale_percent != next.scale_percent
         || previous.show_provider_logo != next.show_provider_logo
