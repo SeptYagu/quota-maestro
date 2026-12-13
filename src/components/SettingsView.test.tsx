@@ -488,6 +488,129 @@ it('keeps carousel participation separate and saves every slider second through 
 });
 
 describe('usage history settings', () => {
+  const storage = { asOf: 1_800_000_100, totalBytes: 5000, firstAt: 1_700_000_000, lastAt: 1_800_000_000,
+    deleteBytesEstimate: 1250, deleteRecords: 12, deleteBefore: 1_790_000_000, cleanupError: null };
+
+  it('keeps shortening, clearing and retrying cleanup mutually exclusive, including across tab changes', async () => {
+    let finishPreview!: () => void;
+    let finishClear!: () => void;
+    let finishRetry!: () => void;
+    const preview = new Promise<void>(resolve => { finishPreview = resolve; });
+    const clear = new Promise<void>(resolve => { finishClear = resolve; });
+    const retry = new Promise<void>(resolve => { finishRetry = resolve; });
+    const reads = vi.fn();
+    tauri.invoke.mockImplementation(async (command: string, args?: { retention: string }) => {
+      if (command === 'preview_usage_history_retention') {
+        if (args?.retention === 'all') return { ...storage, cleanupError: 'locked' };
+        reads();
+        await preview;
+        return storage;
+      }
+      if (command === 'clear_usage_history') return clear;
+      if (command === 'retry_history_cleanup') return retry;
+      return null;
+    });
+    const view = await mount();
+    await act(async () => { view.page('settingsPageHistory'); });
+    const pick = () => view.getByRole('combobox', { name: 'Keep history' }) as HTMLSelectElement;
+    const button = (name: string) => view.getByRole('button', { name }) as HTMLButtonElement;
+    const locked = () => {
+      expect(pick().disabled).toBe(true);
+      expect(button('Clear history').disabled).toBe(true);
+      expect(button('Retry cleanup').disabled).toBe(true);
+    };
+    fireEvent.change(pick(), { target: { value: '3m' } });
+    locked();
+    await act(async () => { finishPreview(); });
+    expect(view.getByRole('group', { name: 'Confirm history retention' })).toBeTruthy();
+    locked();
+    fireEvent.click(button('Cancel'));
+    fireEvent.click(button('Clear history'));
+    expect(pick().disabled).toBe(true);
+    expect(button('Retry cleanup').disabled).toBe(true);
+    fireEvent.change(pick(), { target: { value: '6m' } });
+    expect(reads).toHaveBeenCalledTimes(1);
+    fireEvent.click(button('Delete'));
+    expect(pick().disabled).toBe(true);
+    expect(button('Clear history').disabled).toBe(true);
+    view.page('settingsPageGeneral');
+    view.page('settingsPageHistory');
+    expect(pick().disabled).toBe(true);
+    expect(button('Clear history').disabled).toBe(true);
+    await act(async () => { finishClear(); });
+    expect(pick().disabled).toBe(false);
+    expect(button('Clear history').disabled).toBe(false);
+    fireEvent.click(button('Retry cleanup'));
+    locked();
+    await act(async () => { finishRetry(); });
+    expect(pick().disabled).toBe(false);
+    expect(button('Clear history').disabled).toBe(false);
+    expect(view.queryByRole('group', { name: 'Confirm history retention' })).toBeNull();
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+  });
+
+  it('waits for the saved retention before inspecting or deleting history again', async () => {
+    const view = await mount();
+    await act(async () => { view.page('settingsPageHistory'); });
+    const pending = { ...DEFAULT_SETTINGS, historyRetention: '6m' as const };
+    const render = (savedSettings: OverlaySettings) => view.rerender(
+      <SettingsView settings={pending} savedSettings={savedSettings} onPatchSettings={view.onPatchSettings} />,
+    );
+    const clear = () => view.getByRole('button', { name: 'Clear history' }) as HTMLButtonElement;
+    const reads = () => tauri.invoke.mock.calls.filter(([name]) => name === 'preview_usage_history_retention');
+    await act(async () => { render(DEFAULT_SETTINGS); });
+    expect(clear().disabled).toBe(true);
+    expect(reads()).toHaveLength(1);
+    await act(async () => { render(pending); });
+    expect(clear().disabled).toBe(false);
+    expect(reads()).toHaveLength(2);
+  });
+
+  it('invalidates both destructive confirmations when another window changes retention', async () => {
+    tauri.invoke.mockImplementation(async name => name === 'preview_usage_history_retention' ? storage : null);
+    const view = await mount();
+    await act(async () => { view.page('settingsPageHistory'); });
+    const change = (historyRetention: OverlaySettings['historyRetention']) =>
+      view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, historyRetention }} onPatchSettings={view.onPatchSettings} />);
+    const confirmation = () => view.queryByRole('group', { name: 'Confirm history retention' });
+    const pick = view.getByRole('combobox', { name: 'Keep history' });
+    await act(async () => { fireEvent.change(pick, { target: { value: '3m' } }); });
+    expect(confirmation()?.textContent).toContain('12 readings');
+    await act(async () => { change('1y'); });
+    expect(confirmation()).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: 'Clear history' }));
+    await act(async () => { change('all'); });
+    expect(view.queryByRole('button', { name: 'Delete' })).toBeNull();
+    expect(confirmation()).toBeNull();
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+    expect(tauri.invoke).not.toHaveBeenCalledWith('clear_usage_history');
+  });
+
+  it('ignores a late retention result even when the original setting is restored', async () => {
+    let finish!: () => void;
+    const old = new Promise<void>(resolve => { finish = resolve; });
+    tauri.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'preview_usage_history_retention') return null;
+      if (args.retention === '3m') await old;
+      return { ...storage, deleteRecords: args.retention === '6m' ? 8 : 12 };
+    });
+    const view = await mount();
+    await act(async () => { view.page('settingsPageHistory'); });
+    const choose = (value: string) => fireEvent.change(view.getByRole('combobox', { name: 'Keep history' }), { target: { value } });
+    choose('3m');
+    for (const historyRetention of ['1y', 'all'] as const) {
+      await act(async () => {
+        view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, historyRetention }} onPatchSettings={view.onPatchSettings} />);
+      });
+    }
+    await act(async () => { choose('6m'); });
+    await act(async () => { finish(); });
+    const confirmation = view.getByRole('group', { name: 'Confirm history retention' });
+    expect(confirmation.textContent).toContain('8 readings');
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Delete older history' }));
+    expect(view.onPatchSettings.mock.calls).toEqual([[{ historyRetention: '6m' }]]);
+  });
+
   it('only rechecks disk usage for a retention change or a completed clear', async () => {
     const view = await mount();
     view.page('settingsPageHistory');

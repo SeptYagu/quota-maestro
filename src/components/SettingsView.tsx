@@ -1,6 +1,6 @@
 import type { SettingsQueue } from '../settingsQueue';
 import type { Drain } from '../hooks/useExitDrain';
-import { useState, useEffect, useRef, type ReactNode } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, OrdinarySetting, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
@@ -99,6 +99,9 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
   const [isInstalled, setIsInstalled] = useState(false);
   const [notificationStatus, setNotificationStatus] = useState<string>('loading');
   const [activePage, setActivePage] = useState<SettingsPage>('general');
+  // A clear or cleanup retry can outlive the history tab.
+  const [historyMutating, setHistoryMutating] = useState(false);
+  const savingRetention = (savedSettings.historyRetention ?? 'all') !== (settings.historyRetention ?? 'all');
   const reserve = useWeeklyActivationReservation();
   const codex = useWeeklyActivationEditor('codex', activePage === 'codex', reserve);
   const dsh = useWeeklyActivationEditor('dsh', activePage === 'dsh', reserve);
@@ -231,7 +234,8 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
             {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
             {page.id === 'overlay' && <OverlayPage settings={settings} savePatch={onPatchSettings} overlayHidden={overlayHidden} />}
             {page.id === 'rotation' && <RotationPage settings={settings} savePatch={onPatchSettings} display={display} />}
-            {page.id === 'history' && <HistoryPage cleanupRevision={cleanupRevision} onCleanup={queue?.cleanupSucceeded} settings={settings} savePatch={onPatchSettings} />}
+            {page.id === 'history' && <HistoryPage cleanupRevision={cleanupRevision} onCleanup={queue?.cleanupSucceeded}
+              mutating={historyMutating || savingRetention} setMutating={setHistoryMutating} settings={settings} savePatch={onPatchSettings} />}
           </div>}
       </main>
     </div>
@@ -348,25 +352,34 @@ function RotationPage({ settings, savePatch, display }: { settings: OverlaySetti
   </>;
 }
 
+type HistoryChoice = { kind: 'clear' | 'preview' } | { kind: 'retention'; value: HistoryRetention; info: HistoryStorageInfo };
+
 /** Local usage history: recording, display mode, open, and clear. */
-function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
+function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating, setMutating }: {
   settings: OverlaySettings; savePatch: SavePatch; cleanupRevision?: number; onCleanup?: (revision?: number) => void;
+  mutating: boolean; setMutating: (busy: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage;
   const historyDate = (seconds: number | null) => seconds === null
     ? t('historyStorageNone') : new Date(seconds * 1000).toLocaleString(locale);
-  const [confirming, setConfirming] = useState(false);
   const [status, setStatus] = useState<'idle' | 'cleared' | 'failed'>('idle');
   const [clearRevision, setClearRevision] = useState(0);
   const visible = useWindowVisible();
   const [storage, setStorage] = useState<HistoryStorageInfo | null>(null);
   const [storageBusy, setStorageBusy] = useState(false);
   const [storageError, setStorageError] = useState(false);
-  const [pendingRetention, setPendingRetention] = useState<{ value: HistoryRetention; info: HistoryStorageInfo } | null>(null);
-  const [retentionBusy, setRetentionBusy] = useState(false);
+  const [choice, setChoice] = useState<HistoryChoice | null>(null);
+  const pendingRetention = choice?.kind === 'retention' ? choice : null;
+  const locked = mutating || choice !== null;
+  const previewVersion = useRef(0);
+  useLayoutEffect(() => {
+    // Discard both the prompt and its in-flight estimate, even if retention changes back.
+    setChoice(null);
+    return () => { ++previewVersion.current; };
+  }, [settings.historyRetention, cleanupRevision, visible, mutating]);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || mutating) return;
     let active = true;
     setStorageBusy(true);
     setStorage(null);
@@ -375,9 +388,10 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
       .catch(error => { console.error('Could not inspect usage history:', error); if (active) setStorageError(true); })
       .finally(() => { if (active) setStorageBusy(false); });
     return () => { active = false; };
-  }, [settings.historyRetention, clearRevision, cleanupRevision, visible]);
+  }, [settings.historyRetention, clearRevision, cleanupRevision, visible, mutating]);
   const retryCleanup = async () => {
-    setRetentionBusy(true);
+    if (locked) return;
+    setMutating(true);
     try {
       await invoke('retry_history_cleanup');
       onCleanup?.(cleanupRevision);
@@ -385,31 +399,35 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
     } catch (error) {
       console.error('History cleanup is still incomplete:', error);
     } finally {
-      setRetentionBusy(false);
+      setMutating(false);
       setClearRevision(value => value + 1);
     }
   };
   const changeRetention = async (value: HistoryRetention) => {
-    if (value === settings.historyRetention) return;
+    if (locked || value === settings.historyRetention) return;
     const order: Record<HistoryRetention, number> = { '3m': 0, '6m': 1, '1y': 2, all: 3 };
     if (order[value] > order[settings.historyRetention]) {
       savePatch({ historyRetention: value });
       return;
     }
-    setRetentionBusy(true);
+    const request = ++previewVersion.current;
+    setChoice({ kind: 'preview' });
     try {
       const info = await invoke<HistoryStorageInfo>('preview_usage_history_retention', { retention: value });
-      setPendingRetention({ value, info });
+      if (request !== previewVersion.current) return;
+      setChoice({ kind: 'retention', value, info });
       setStorageError(false);
     } catch (error) {
+      if (request !== previewVersion.current) return;
       console.error('Could not inspect usage history:', error);
       setStorageError(true);
-    } finally {
-      setRetentionBusy(false);
+      setChoice(null);
     }
   };
   const clear = async () => {
-    setConfirming(false);
+    if (mutating || choice?.kind !== 'clear') return;
+    setChoice(null);
+    setMutating(true);
     try {
       await invoke('clear_usage_history');
       setStatus('cleared');
@@ -418,6 +436,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
       setStatus('failed');
     } finally {
       // Some files may have been deleted even if a later one was locked.
+      setMutating(false);
       setClearRevision(current => current + 1);
     }
   };
@@ -428,7 +447,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
           onChange={recordUsageHistory => savePatch({ recordUsageHistory })} />
         <label className={selectRow}>
           <span className="text-sm font-medium">{t('historyRetentionLabel')}</span>
-          <select value={settings.historyRetention ?? 'all'} disabled={retentionBusy || pendingRetention !== null}
+          <select value={settings.historyRetention ?? 'all'} disabled={locked}
             onChange={event => void changeRetention(event.target.value as HistoryRetention)} className={select}>
             <option value="3m">{t('historyRetention3m')}</option>
             <option value="6m">{t('historyRetention6m')}</option>
@@ -447,13 +466,13 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
           <div className="flex gap-2">
             <button type="button" className="rounded bg-red-600 px-2.5 py-1 text-white" onClick={() => {
               savePatch({ historyRetention: pendingRetention.value });
-              setPendingRetention(null);
+              setChoice(null);
             }}>{t('historyRetentionConfirmYes')}</button>
-            <button type="button" className={button} onClick={() => setPendingRetention(null)}>{t('clearUsageHistoryCancel')}</button>
+            <button type="button" className={button} onClick={() => setChoice(null)}>{t('clearUsageHistoryCancel')}</button>
           </div>
         </div>}
-        {(storageBusy || retentionBusy) && <p className={hint} role="status">{t('historyLoading')}</p>}
-        {storage && <p className={hint}>{t('historyStorageSummary', {
+        {(storageBusy || mutating || choice?.kind === 'preview') && <p className={hint} role="status">{t('historyLoading')}</p>}
+        {storage && !mutating && <p className={hint}>{t('historyStorageSummary', {
           asOf: historyDate(storage.asOf),
           bytes: storage.totalBytes.toLocaleString(locale),
           first: historyDate(storage.firstAt),
@@ -462,7 +481,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
         {(cleanupRevision !== undefined || storage?.cleanupError) && (
           <p role="alert" className="px-1 text-xs text-red-600">
             {t(cleanupRevision !== undefined ? 'historyRetentionSaved' : 'historyCleanupIncomplete')}{' '}
-            <button type="button" className="underline" disabled={retentionBusy} onClick={retryCleanup}>{t('retryHistoryCleanup')}</button>
+            <button type="button" className="underline" disabled={locked} onClick={retryCleanup}>{t('retryHistoryCleanup')}</button>
           </p>
         )}
         {storageError && <p role="alert" className="px-1 text-xs text-red-600">{t('historyStorageFailed')}</p>}
@@ -477,14 +496,14 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
           <button type="button" className={button} onClick={() => void invoke('open_history_window').catch(error => console.error('Could not open usage history:', error))}>
             {t('openUsageHistory')}
           </button>
-          {confirming ? (
+          {choice?.kind === 'clear' ? (
             <span role="group" aria-label={t('clearUsageHistory')} className="flex flex-wrap items-center gap-2 text-xs">
               <span>{t('clearUsageHistoryConfirm')}</span>
               <button type="button" className="rounded bg-red-600 px-2.5 py-1 text-white" onClick={() => void clear()}>{t('clearUsageHistoryYes')}</button>
-              <button type="button" className={button} onClick={() => setConfirming(false)}>{t('clearUsageHistoryCancel')}</button>
+              <button type="button" className={button} onClick={() => setChoice(null)}>{t('clearUsageHistoryCancel')}</button>
             </span>
           ) : (
-            <button type="button" className={button} onClick={() => { setStatus('idle'); setConfirming(true); }}>{t('clearUsageHistory')}</button>
+            <button type="button" className={button} disabled={locked} onClick={() => { setStatus('idle'); setChoice({ kind: 'clear' }); }}>{t('clearUsageHistory')}</button>
           )}
         </div>
         <p className={hint}>{t('historyOpenHint')}</p>
