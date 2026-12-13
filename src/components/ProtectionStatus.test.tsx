@@ -53,6 +53,23 @@ describe('protection status', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(message);
     expect(tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'resume_chat')).toHaveLength(1);
   });
+  it('keeps paused chats manageable with protection off and blocks resume while monitoring is off', async () => {
+    tauri.invoke.mockResolvedValue(snapshot({ enabled: false, summary: 'off', pausedThreads: ['chat-1'] }));
+    const off = { ...settings, providerPreferences: { ...settings.providerPreferences,
+      codex: { ...settings.providerPreferences.codex, protectionEnabled: false, monitorEnabled: false } } };
+    const view = render(<ProtectionStatusView settings={off} />);
+    await screen.findByText(/Chats awaiting manual review: 1/);
+    fireEvent.click(screen.getByText('Protection details'));
+    const resume = () => screen.getByRole('button', { name: 'Resume chat' }) as HTMLButtonElement;
+    expect(resume().disabled).toBe(true);
+    fireEvent.click(resume());
+    view.rerender(<ProtectionStatusView settings={{ ...off, providerPreferences: { ...off.providerPreferences,
+      codex: { ...off.providerPreferences.codex, monitorEnabled: true } } }} />);
+    expect(resume().disabled).toBe(false);
+    expect(tauri.invoke.mock.calls.some(([cmd]) => cmd === 'resume_chat')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear paused chats' }));
+    expect(tauri.invoke).toHaveBeenCalledWith('cancel_resume_plans', { provider: 'codex' });
+  });
   it('shows quota recovery in progress', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ summary: 'needsAttention', reason: 'quotaReadRetrying', quotaHealth: 'error',
       reader: { phase: 'retrying', attempt: 1, lastSuccess: null, lastFailure: null } }));

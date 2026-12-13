@@ -94,8 +94,14 @@ pub struct Trigger {
     pub resets_at: Option<i64>,
 }
 
+impl Trigger {
+    fn active_at(&self, now: i64) -> bool {
+        self.resets_at.is_none_or(|end| end > now)
+    }
+}
+
 /// Decides which quota windows crossed their threshold.
-pub fn triggered_quotas(settings: &OverlaySettings, usage: &CodexUsage) -> Vec<Trigger> {
+pub fn triggered_quotas(settings: &OverlaySettings, usage: &CodexUsage, now: i64) -> Vec<Trigger> {
     let pref = settings.preference(settings.provider);
     if !(pref.monitor_enabled && pref.protection_enabled) {
         return Vec::new();
@@ -118,6 +124,7 @@ pub fn triggered_quotas(settings: &OverlaySettings, usage: &CodexUsage) -> Vec<T
             });
         }
     }
+    triggers.retain(|trigger| trigger.active_at(now));
     triggers
 }
 
@@ -599,7 +606,7 @@ pub fn schedule(
         state.status_wake.notify_one();
         return;
     }
-    if triggered_quotas(&settings, &usage).is_empty() {
+    if triggered_quotas(&settings, &usage, unix_now()).is_empty() {
         lock_controller(state).clear_active_periods();
         probe_bridge_status(state);
         state.status_wake.notify_one();
@@ -748,7 +755,7 @@ pub(crate) async fn run_delivery_worker(state: Arc<ProviderRuntime>) {
 }
 
 async fn delivery_is_current(state: &Arc<ProviderRuntime>, sample: &PendingSample) -> bool {
-    if sample.received_at.elapsed() > Duration::from_secs(30) {
+    if sample.received_at.elapsed() > crate::codex::reader::ACTION_MAX_AGE {
         return false;
     }
     let settings = state.settings.lock().await;
@@ -770,8 +777,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
     if !delivery_is_current(state, sample).await {
         return;
     }
-    let triggers = triggered_quotas(&sample.settings, &sample.usage);
-    if triggers.is_empty() {
+    if triggered_quotas(&sample.settings, &sample.usage, unix_now()).is_empty() {
         return;
     }
 
@@ -851,6 +857,12 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
         if !delivery_is_current(state, sample).await {
             return;
         }
+        // Discovery and previous targets may have crossed a reset. Reserve
+        // only live windows and choose the prompt from that same set.
+        let triggers = triggered_quotas(&sample.settings, &sample.usage, unix_now());
+        if triggers.is_empty() {
+            return;
+        }
         let period_id = { lock_controller(state).period_id(&thread.id) };
         let Some(period_id) = period_id else {
             continue;
@@ -901,7 +913,15 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
         lock_controller(state)
             .telemetry
             .record(thread, &period_id, "requested", None);
-        let may_submit = || lock_controller(state).generation == sample.generation;
+        // Also called after the transport has waited to open the pipe.
+        let may_submit = || {
+            let now = unix_now();
+            state.is_current()
+                && state.monitor_enabled.load(Ordering::Acquire)
+                && sample.received_at.elapsed() <= crate::codex::reader::ACTION_MAX_AGE
+                && triggers.iter().all(|trigger| trigger.active_at(now))
+                && lock_controller(state).generation == sample.generation
+        };
         let result = transport::send_thread_message(
             transport.as_ref(),
             &candidate,
@@ -924,7 +944,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
                             .periods
                             .values()
                             .any(|period| period.period_id == key.thread_id)
-                            && triggered_quotas(&next.settings, &next.usage)
+                            && triggered_quotas(&next.settings, &next.usage, unix_now())
                                 .iter()
                                 .any(|trigger| {
                                     trigger.quota == key.quota && trigger.resets_at == key.resets_at
@@ -1231,12 +1251,29 @@ mod tests {
     }
 
     #[test]
+    fn each_window_expires_independently_before_submission() {
+        let current = settings();
+        let mut reading = usage(Some(1), Some(1_000), Some(1), Some(1_020), 990);
+        let initial = triggered_quotas(&current, &reading, 999);
+        assert_eq!(initial.len(), 2);
+        for now in [1_000, 1_001, 1_016] {
+            let triggers = triggered_quotas(&current, &reading, now);
+            assert_eq!(triggers.len(), 1);
+            assert_eq!(triggers[0].quota, QuotaKind::Weekly);
+            assert!(!initial.iter().all(|trigger| trigger.active_at(now)));
+        }
+        assert!(triggered_quotas(&current, &reading, 1_020).is_empty());
+        reading.five_hour_resets_at = None;
+        assert_eq!(triggered_quotas(&current, &reading, 1_020)[0].quota, QuotaKind::FiveHour);
+    }
+
+    #[test]
     fn the_switch_gates_every_trigger() {
         let mut disabled = OverlaySettings::default();
         disabled.preference_mut(crate::config::Provider::Codex).protection_enabled = false;
         let sample = usage(Some(0), Some(1_800), Some(0), Some(1_800), 1_000);
-        assert!(triggered_quotas(&disabled, &sample).is_empty());
-        assert_eq!(triggered_quotas(&settings(), &sample).len(), 2);
+        assert!(triggered_quotas(&disabled, &sample, 1_000).is_empty());
+        assert_eq!(triggered_quotas(&settings(), &sample, 1_000).len(), 2);
     }
 
     #[test]
@@ -1244,26 +1281,26 @@ mod tests {
         let current = settings();
 
         let five_hit = usage(Some(5), Some(1_800), Some(50), Some(1_800), 1_000);
-        let triggers = triggered_quotas(&current, &five_hit);
+        let triggers = triggered_quotas(&current, &five_hit, 1_000);
         assert_eq!(triggers.len(), 1);
         assert_eq!(triggers[0].quota, QuotaKind::FiveHour);
 
         let five_missed = usage(Some(6), Some(1_800), Some(50), Some(1_800), 1_000);
-        assert!(triggered_quotas(&current, &five_missed).is_empty());
+        assert!(triggered_quotas(&current, &five_missed, 1_000).is_empty());
 
         let weekly_hit = usage(Some(50), Some(1_800), Some(2), Some(1_800), 1_000);
-        let triggers = triggered_quotas(&current, &weekly_hit);
+        let triggers = triggered_quotas(&current, &weekly_hit, 1_000);
         assert_eq!(triggers.len(), 1);
         assert_eq!(triggers[0].quota, QuotaKind::Weekly);
 
         let weekly_missed = usage(Some(50), Some(1_800), Some(3), Some(1_800), 1_000);
-        assert!(triggered_quotas(&current, &weekly_missed).is_empty());
+        assert!(triggered_quotas(&current, &weekly_missed, 1_000).is_empty());
     }
 
     #[test]
     fn an_unknown_remaining_percentage_never_triggers() {
         let sample = usage(None, Some(1_800), None, Some(1_800), 1_000);
-        assert!(triggered_quotas(&settings(), &sample).is_empty());
+        assert!(triggered_quotas(&settings(), &sample, 1_000).is_empty());
     }
 
     #[test]
@@ -1338,6 +1375,33 @@ mod tests {
         thread.host_id = Some("host-b".into());
         controller.refresh_periods(std::slice::from_ref(&thread));
         assert_ne!(controller.period_id(&thread.id).unwrap(), first);
+    }
+
+    #[test]
+    fn a_mixed_batch_expiring_before_submission_leaves_the_weekly_window_available() {
+        let dir = std::env::temp_dir().join(format!("quota-unsubmitted-{}", uuid::Uuid::new_v4()));
+        let settings = settings();
+        let owner = crate::commands::AppState::new(
+            crate::config::ConfigManager::with_runtime_dir(dir.clone()), settings.clone(),
+        );
+        let runtime = owner.monitors.get(crate::config::Provider::Codex);
+        let sample = usage(Some(0), Some(1_001), Some(0), Some(1_900), 1_000);
+        let both = triggered_quotas(&settings, &sample, 1_000);
+        assert_eq!(both.len(), 2);
+        {
+            let Reservation::Send { keys } = lock_controller(&runtime)
+                .reserve_target("a", "t", "t#1", &both) else { panic!("not reserved") };
+            let mut guard = ReservationGuard::new(runtime.clone(), keys);
+            guard.cycles = AutoPauseController::cycle_keys("a", "t", &both);
+            assert!(!both.iter().all(|trigger| trigger.active_at(1_001)));
+        }
+        let weekly = triggered_quotas(&settings, &sample, 1_001);
+        assert_eq!(weekly.len(), 1);
+        assert_eq!(weekly[0].quota, QuotaKind::Weekly);
+        let mut controller = lock_controller(&runtime);
+        assert!(controller.pending.is_empty() && controller.cycle_attempts.is_empty());
+        assert!(matches!(controller.reserve_target("a", "t", "t#1", &weekly), Reservation::Send { .. }));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

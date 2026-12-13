@@ -18,6 +18,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   // Never render a previous provider's local resume actions after switching.
   const status = observedStatus?.provider === targetProvider ? observedStatus : null;
   const dsh = targetProvider === 'dsh';
+  const pending = targetProvider === 'codex' ? status?.pausedThreads ?? [] : [];
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [resumingThreadIds, setResumingThreadIds] = useState<Set<string>>(() => new Set());
   const generation = useRef(0);
@@ -86,6 +87,9 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
     {protectionEnabled && status?.lastSuccessfulSampleAt != null && <p className="text-[11px] text-slate-500 dark:text-slate-400">
       {t('protectionSampleAge', { seconds: Math.max(0, now - status.lastSuccessfulSampleAt), interval: status.effectiveIntervalSeconds })}
     </p>}
+    {!protectionEnabled && pending.length > 0 && <p role="status">
+      {t('pendingManualChats', { count: pending.length })}
+    </p>}
     <details className="text-slate-500 dark:text-slate-400">
       <summary className="cursor-pointer">{t('protectionDetails')}</summary>
       <div className="space-y-1 pt-1 break-words">
@@ -102,18 +106,18 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
           {t('protectionChat', { id: target.threadId.slice(0, 12) })}: {t(`protectionPhases.${dsh && target.phase === 'interrupted' ? 'accepted' : target.phase}`, { defaultValue: target.phase })}
           {!target.active && <> · {t('protectionHistorical')}</>}
         </p>)}
-        {!dsh && status?.pausedThreads.map(threadId => <div key={threadId} className="flex items-center justify-between gap-2 py-0.5">
+        {pending.map(threadId => <div key={threadId} className="flex items-center justify-between gap-2 py-0.5">
           <span title={threadId}>{t('protectionChat', { id: threadId.slice(0, 12) })}</span>
           <button
             type="button"
             onClick={() => resume(threadId)}
-            disabled={resumingThreadIds.has(threadId)}
+            disabled={!pref.monitorEnabled || resumingThreadIds.has(threadId)}
             className="px-2 py-0.5 text-[11px] font-medium bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded cursor-pointer transition-colors"
           >
             {resumingThreadIds.has(threadId) ? t('resumingChat') : t('resumeChat')}
           </button>
         </div>)}
-        {!dsh && (status?.pausedThreads.length ?? 0) > 0
+        {pending.length > 0
           && <button type="button" onClick={cancel} className="underline">{t('cancelResumePlans')}</button>}
         {resumeError && <p role="alert" className="text-amber-700 dark:text-amber-300">
           {t(resumeError)}

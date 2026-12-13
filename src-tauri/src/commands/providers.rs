@@ -373,7 +373,7 @@ async fn resume_codex_chat(
         (usage, settings.clone(), state.settings_revision.load(Ordering::Acquire),
             reader.observation.filter(|o| reader.failure.is_none() && o.action_eligible()))
     };
-    resume_quota_gate(&settings, &usage, observation.is_some())?;
+    resume_quota_gate(&settings, &usage, observation.is_some(), crate::codex::reader::unix_now())?;
     let prompt = crate::pause_control::resume_message_for_language(&settings.language);
     let outcome = crate::pause_control::send_resume_to_thread(
         transport.as_ref(),
@@ -392,6 +392,7 @@ async fn resume_codex_chat(
                 && state.monitor_enabled.load(Ordering::Acquire)
                 && state.source_generation.load(Ordering::Acquire) == source_generation
                 && state.settings_revision.load(Ordering::Acquire) == settings_revision
+                && resume_quota_gate(&settings, &usage, true, crate::codex::reader::unix_now()).is_ok()
                 && target_is_current()
         },
     )
@@ -409,11 +410,16 @@ async fn resume_codex_chat(
     outcome
 }
 
-fn resume_quota_gate(settings: &OverlaySettings, usage: &CodexUsage, fresh: bool) -> Result<(), String> {
+fn resume_quota_gate(settings: &OverlaySettings, usage: &CodexUsage, fresh: bool, now: i64) -> Result<(), String> {
     if settings.provider != Provider::Codex { return Err("Resume is only supported for the local Codex source".into()); }
     let (Some(five), Some(week)) = (usage.five_hour_remaining_percent, usage.week_remaining_percent) else { return Err("quotaStale".into()); };
-    if !fresh { return Err("quotaStale".into()); }
     let codex = settings.preference(Provider::Codex);
+    if !fresh || !codex.monitor_enabled
+        || usage.five_hour_resets_at.is_some_and(|end| end <= now)
+        || usage.week_resets_at.is_some_and(|end| end <= now)
+    {
+        return Err("quotaStale".into());
+    }
     if five <= codex.five_hour_threshold_percent || week <= codex.weekly_threshold_percent { return Err("quotaStillLow".into()); }
     Ok(())
 }
@@ -621,7 +627,9 @@ mod auto_pause_tests {
     use std::sync::{atomic::AtomicU64, Arc, Mutex as StdMutex};
     use std::time::Duration;
 
-    const FETCHED_AT: i64 = 1_700_000_000;
+    // Keep synthetic cycles stable between calls without pinning them to
+    // a historical Unix timestamp that has already expired.
+    static FETCHED_AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(reader::unix_now);
     const CALLER_THREAD: &str = "123e4567-e89b-12d3-a456-426614174000";
     const PIPE: &str = "codex-app-tools-123e4567-e89b-12d3-a456-426614174000";
     const SECOND_PIPE: &str = "codex-app-tools-223e4567-e89b-12d3-a456-426614174000";
@@ -668,7 +676,7 @@ mod auto_pause_tests {
 
     /// A sample whose 5-hour window is below the threshold.
     fn low_quota_usage(account_id: Option<&str>) -> RawCodexUsage {
-        quota_usage_at(account_id, FETCHED_AT, FETCHED_AT + 3_600)
+        quota_usage_at(account_id, *FETCHED_AT, *FETCHED_AT + 3_600)
     }
 
     /// A sample whose 5-hour window is below the threshold, taken at an
@@ -820,7 +828,7 @@ mod auto_pause_tests {
     /// The weekly window stays far above its threshold as well, so the sample
     /// never schedules a delivery.
     fn comfortable_quota_usage(account_id: Option<&str>) -> RawCodexUsage {
-        let mut usage = quota_usage_at(account_id, FETCHED_AT, FETCHED_AT + 3_600);
+        let mut usage = quota_usage_at(account_id, *FETCHED_AT, *FETCHED_AT + 3_600);
         usage.five_hour.used_percent = Some(20.0);
         usage
     }
@@ -1069,8 +1077,8 @@ mod auto_pause_tests {
         // hour.
         let first = OfflineSink::with_usage(quota_usage_at(
             Some("acct-1"),
-            FETCHED_AT,
-            FETCHED_AT + 3_600,
+            *FETCHED_AT,
+            *FETCHED_AT + 3_600,
         ));
         refresh_usage(&first, &state)
             .await
@@ -1088,8 +1096,8 @@ mod auto_pause_tests {
         // again.
         let second = OfflineSink::with_usage(quota_usage_at(
             Some("acct-1"),
-            FETCHED_AT + 3_601,
-            FETCHED_AT + 3_601 + 5_400,
+            *FETCHED_AT + 3_601,
+            *FETCHED_AT + 3_601 + 5_400,
         ));
         refresh_usage(&second, &state)
             .await
@@ -1874,7 +1882,7 @@ mod auto_pause_tests {
         assert!(!state.auto_pause.lock().unwrap().running_flag());
         assert_eq!(crate::pause_control::status::snapshot(&state).await.quota_health, "stale");
         assert_eq!(state.polling.lock().unwrap().effective_interval_seconds, 15);
-        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, false), Err("quotaStale".into()));
+        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, false, reader::unix_now()), Err("quotaStale".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1923,7 +1931,7 @@ mod auto_pause_tests {
         refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
             .await.unwrap();
         wait_for_prompts(&transport, 1).await;
-        let next = quota_usage_at(Some("acct-1"), FETCHED_AT + 1, FETCHED_AT + 3_600);
+        let next = quota_usage_at(Some("acct-1"), *FETCHED_AT + 1, *FETCHED_AT + 3_600);
         refresh_usage(&OfflineSink::with_usage(next), &state).await.unwrap();
         gate.notify_one();
         wait_for_pause_worker(&state).await;
@@ -1960,7 +1968,7 @@ mod auto_pause_tests {
         wait_for_prompts(&transport, 1).await;
 
         state.auto_pause.lock().unwrap().clear_paused_threads();
-        let repeated = quota_usage_at(Some("acct-1"), FETCHED_AT + 1, FETCHED_AT + 3_600);
+        let repeated = quota_usage_at(Some("acct-1"), *FETCHED_AT + 1, *FETCHED_AT + 3_600);
         refresh_usage(&OfflineSink::with_usage(repeated), &state).await.unwrap();
         gate.notify_one();
         wait_for_pause_worker(&state).await;
@@ -1970,7 +1978,7 @@ mod auto_pause_tests {
         assert!(status.paused_threads.is_empty());
         assert_eq!(transport.sent_prompts().len(), 1);
 
-        let new_window = quota_usage_at(Some("acct-1"), FETCHED_AT + 3_601, FETCHED_AT + 7_200);
+        let new_window = quota_usage_at(Some("acct-1"), *FETCHED_AT + 3_601, *FETCHED_AT + 7_200);
         refresh_usage(&OfflineSink::with_usage(new_window), &state).await.unwrap();
         wait_for_prompts(&transport, 2).await;
         gate.notify_one();
@@ -2034,7 +2042,66 @@ mod auto_pause_tests {
     }
 
     #[tokio::test]
+    async fn expired_windows_cannot_request_pause_or_authorize_a_manual_resume() {
+        let (state, transport, dir) = armed_state("expired-usage").await;
+        let now = reader::unix_now();
+        for at in [now - 15, now] {
+            let expired = quota_usage_at(Some("acct-1"), at, now - 15);
+            refresh_usage(&OfflineSink::with_usage(expired), &state).await.unwrap();
+            wait_for_pause_worker(&state).await;
+        }
+        assert!(transport.sent_prompts().is_empty());
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let mut recovered = comfortable_quota_usage(Some("acct-1"));
+        recovered.weekly.resets_at = Some(now);
+        let at = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: at, received: at,
+        });
+        let sink = OfflineSink::with_usage(recovered);
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("quotaStale".into()));
+        assert_eq!(transport.sent_prompts().len(), 1);
+        assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_protection_keeps_manual_targets_without_sending_anything() {
+        let (state, transport, dir) = armed_state("disabled-resume-list").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        for enabled in [true, false, true] {
+            let mut settings = state.settings.lock().await;
+            let pref = settings.preference_mut(Provider::Codex);
+            pref.protection_enabled = false;
+            pref.monitor_enabled = enabled;
+            state.monitor_enabled.store(enabled, Ordering::Release);
+            drop(settings);
+            crate::pause_control::clear_active_periods(&state);
+            let status = crate::pause_control::status::snapshot(&state).await;
+            assert_eq!(status.summary, "off");
+            assert_eq!(status.paused_threads, vec!["session-1"]);
+            if !enabled {
+                let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+                assert!(resume_codex_chat(&sink, &state, Some("session-1")).await.is_err());
+            }
+        }
+        state.auto_pause.lock().unwrap().clear_paused_threads();
+        assert!(crate::pause_control::status::snapshot(&state).await.paused_threads.is_empty());
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn manual_resume_uses_the_accepted_pause_route_and_rejects_a_concurrent_click() {
+        for enabled in [false, true] {
+            check_manual_resume(enabled).await;
+        }
+    }
+
+    async fn check_manual_resume(protection_enabled: bool) {
         let (state, transport, dir) = armed_state("resume-original-route").await;
         refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
             .await.unwrap();
@@ -2044,6 +2111,10 @@ mod auto_pause_tests {
             quota_started: now, received: now,
         });
 
+        if !protection_enabled {
+            state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = false;
+            crate::pause_control::clear_active_periods(&state);
+        }
         let release = transport.hold_sends();
         let first = tokio::spawn({
             let state = state.clone();

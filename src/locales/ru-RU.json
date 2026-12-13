@@ -272,6 +272,7 @@
   "protectionCounts": "Принято запросов: {{accepted}} · подтверждено остановок: {{stopped}}",
   "protectionChat": "Чат {{id}}",
   "protectionHistorical": "Предыдущий период активности",
+  "pendingManualChats": "Чаты для ручной проверки: {{count}}. Для продолжения нужны мониторинг и повторная проверка лимитов.",
   "cancelResumePlans": "Очистить список приостановленных чатов",
   "resumeChat": "Продолжить чат",
   "resumingChat": "Возобновление…",

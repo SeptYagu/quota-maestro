@@ -132,11 +132,8 @@ impl AutoPauseStatus {
                     target
                 })
                 .collect(),
-            paused_threads: if enabled {
-                controller.paused_threads()
-            } else {
-                Vec::new()
-            },
+            // Turning the guard off does not dismiss accepted requests.
+            paused_threads: controller.paused_threads(),
         }
     }
 
@@ -265,7 +262,10 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     .into();
     if settings.provider == Provider::Dsh {
         let control = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner());
-        status.targets.clear();
+        status.targets = control.targets(now);
+        if !status.enabled || status.quota_health != "success" {
+            for target in &mut status.targets { target.active = false; }
+        }
         status.paused_threads.clear();
         status.reader = None;
         status.mode = "cooperative".into();
@@ -283,9 +283,16 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
             else if !bound { status.reason = Some("dshBindingRequired".into()); "needsAttention" }
             else if status.quota_health == "error" { status.reason = Some("quotaReadFailed".into()); "needsAttention" }
             else if status.quota_health == "stale" { status.reason = Some("quotaStale".into()); "needsAttention" }
-            else if control.failed { status.reason = Some("deliveryFailed".into()); "needsAttention" }
-            else if control.running || control.accepted > 0 { "pauseRequested" }
-            else if usage.is_none() { "checking" } else { "armed" }.into();
+            else if usage.is_none() || status.quota_health == "pending" { "checking" }
+            else if control.ledger_full { status.reason = Some("ledgerFull".into()); "needsAttention" }
+            else if status.targets.iter().any(|t| t.active && t.phase == "unknown") {
+                status.reason = Some("submissionUnknown".into()); "needsAttention"
+            }
+            else if status.targets.iter().any(|t| t.active && t.phase == "failed") {
+                status.reason = Some("deliveryFailed".into()); "needsAttention"
+            }
+            else if status.targets.iter().any(|t| t.active && t.phase == "accepted") { "pauseRequested" }
+            else if control.running { "checking" } else { "armed" }.into();
     } else {
         derive_summary(&mut status, &settings, usage.as_ref(), running, account_known);
     }
@@ -325,7 +332,7 @@ fn derive_summary(
                 "needsAttention"
             }
             None => "checking",
-            Some(usage) if !triggered_quotas(settings, usage).is_empty() => "quotaLow",
+            Some(usage) if !triggered_quotas(settings, usage, unix_now()).is_empty() => "quotaLow",
             Some(_) => "armed",
         }
         .into();
@@ -358,7 +365,7 @@ fn derive_summary(
         return;
     }
     if let Some(usage) = usage {
-        if !triggered_quotas(settings, usage).is_empty() {
+        if !triggered_quotas(settings, usage, unix_now()).is_empty() {
             if status
                 .targets
                 .iter()

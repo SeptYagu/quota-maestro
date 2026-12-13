@@ -3,6 +3,7 @@ use super::*;
 const AUTO_ACCOUNT: &str = "51e9468d-0841-448a-9145-0d46e6319422";
 const AUTO_ACCOUNT_B: &str = "501509df-7561-441d-a98e-7a5c92680c93";
 const AUTO_SESSION: &str = "session-f5409f91-ec39-462d-9964-596e18e2a36c";
+const SECOND_SESSION: &str = "session-f5409f91-ec39-462d-9964-596e18e2a36d";
 use std::sync::atomic::AtomicUsize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -35,6 +36,10 @@ struct Fixture {
     status_started: Notify,
     status_release: Notify,
     sessions_read: Notify,
+    second_available: AtomicBool,
+    prompt_reply: StdMutex<Value>,
+    hang_prompt: AtomicBool,
+    prompt_started: Notify,
 }
 struct Server {
     origin: String,
@@ -62,6 +67,10 @@ impl Server {
             status_started: Notify::new(),
             status_release: Notify::new(),
             sessions_read: Notify::new(),
+            second_available: AtomicBool::new(false),
+            prompt_reply: StdMutex::new(json!({"accepted":true})),
+            hang_prompt: AtomicBool::new(false),
+            prompt_started: Notify::new(),
         });
         let shared = fixture.clone();
         let task = tokio::spawn(async move {
@@ -250,18 +259,26 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
         }
         "session/list" => {
             assert_eq!(body["payload"], json!({"args":{"_request":{}}}));
-            json!({"items":[{"sessionId":"session-f5409f91-ec39-462d-9964-596e18e2a36c","agentAvailable":true,"running":true,"blank":false,"formatStatus":"current","projections":{"kind":"cached","asOfSeq":1,"values":{"title":"Fixture session","modelSelection":{"lastUsed":{"provider":"openai-codex"},"next":{"provider":"other"}}}}}]})
+            let mut items = vec![json!({"sessionId":AUTO_SESSION,"agentAvailable":true,"running":true,"blank":false,"formatStatus":"current","projections":{"kind":"cached","asOfSeq":1,"values":{"title":"Fixture session","modelSelection":{"lastUsed":{"provider":"openai-codex"},"next":{"provider":"other"}}}}})];
+            if state.second_available.load(Ordering::Acquire) {
+                let mut second = items[0].clone();
+                second["sessionId"] = json!(SECOND_SESSION);
+                items.push(second);
+            }
+            json!({"items":items})
         }
         "session/prompt" => {
             let request = &body["payload"]["args"]["request"];
-            assert_eq!(
-                request["sessionId"],
-                "session-f5409f91-ec39-462d-9964-596e18e2a36c"
-            );
+            assert!(request["sessionId"] == AUTO_SESSION || request["sessionId"] == SECOND_SESSION);
             assert_eq!(request["mode"], "steer");
             assert_eq!(request["content"], json!([{"type":"text","text":"暂停"}]));
             assert!(Uuid::parse_str(request["requestId"].as_str().unwrap()).is_ok());
-            json!({"accepted":true})
+            if state.hang_prompt.swap(false, Ordering::AcqRel) {
+                state.requests.lock().await.push(body.clone());
+                state.prompt_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            state.prompt_reply.lock().unwrap().clone()
         }
         _ => panic!("Unexpected fixture method"),
     };
@@ -306,9 +323,9 @@ async fn pairing_owns_websocket_and_sends_exact_namespaced_http_envelopes() {
             "a",
             &["session-f5409f91-ec39-462d-9964-596e18e2a36c".into()],
             "暂停",
+            |_| true,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(result.accepted);
     assert!(!result.stopped);
     assert_eq!(result.sessions.len(), 1);
@@ -357,13 +374,17 @@ async fn invalid_targets_are_not_prompted_and_partial_results_are_explicit() {
                 "session-f5409f91-ec39-462d-9964-596e18e2a36c".into(),
             ],
             "暂停",
+            |_| true,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(result.accepted);
     assert!(!result.stopped);
     assert!(!result.sessions[0].accepted);
     assert!(result.sessions[1].accepted);
+    assert_eq!(result.sessions[0].outcome, PauseOutcome::NotSent);
+    assert_eq!(result.sessions[1].outcome, PauseOutcome::Accepted);
+    assert!(result.sessions[0].request_id.is_none());
+    assert!(result.sessions[1].request_id.is_some());
     assert_eq!(
         server
             .fixture
@@ -436,9 +457,9 @@ async fn companion_uses_bearer_and_record_rotation_invalidates_the_binding() {
             "a",
             &["session-f5409f91-ec39-462d-9964-596e18e2a36c".into()],
             "暂停",
+            |_| true,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(pause.accepted);
     assert!(!pause.stopped);
     assert!(!server.fixture.ws_alive.load(Ordering::Acquire));
@@ -475,16 +496,142 @@ async fn pause_total_budget_includes_waiting_for_another_operation() {
     let manager = Manager::default();
     let _held = manager.inner.lock().await;
     let started = tokio::time::Instant::now();
-    let error = manager
+    let result = manager
         .pause(
             "a",
-            &["session-f5409f91-ec39-462d-9964-596e18e2a36c".into()],
+            &[AUTO_SESSION.into(), SECOND_SESSION.into()],
             "暂停",
+            |_| panic!("the connection lock is still held"),
         )
-        .await
-        .unwrap_err();
+        .await;
     assert_eq!(started.elapsed(), Duration::from_secs(10));
-    assert!(error.contains("no request was sent"));
+    assert_eq!(result.sessions.len(), 2);
+    assert!(result.sessions.iter().all(|s| s.outcome == PauseOutcome::NotSent && s.request_id.is_none()));
+}
+
+#[tokio::test]
+async fn a_timeout_after_submission_does_not_consume_the_remaining_targets() {
+    let server = Server::start(Behavior::Good).await;
+    server.fixture.second_available.store(true, Ordering::Release);
+    server.fixture.hang_prompt.store(true, Ordering::Release);
+    let manager = Manager::default();
+    manager.connect(&server.link()).await.unwrap();
+    let ids = [AUTO_SESSION.into(), SECOND_SESSION.into()];
+    let pause = manager.pause("a", &ids, "暂停", |_| true);
+    tokio::pin!(pause);
+    tokio::select! {
+        _ = server.fixture.prompt_started.notified() => {},
+        _ = &mut pause => panic!("the fixture has not answered"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let result = pause.await;
+    tokio::time::resume();
+    assert_eq!(result.sessions[0].outcome, PauseOutcome::Unknown);
+    assert!(result.sessions[0].request_id.is_some());
+    assert_eq!(result.sessions[1].outcome, PauseOutcome::NotSent);
+    assert!(result.sessions[1].request_id.is_none());
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+}
+
+async fn prompted(server: &Server) -> Vec<String> {
+    server.fixture.requests.lock().await.iter()
+        .filter(|r| r["method"] == "session/prompt")
+        .map(|r| r["payload"]["args"]["request"]["sessionId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn pause_fixture(server: &Server, ids: &[&str]) -> (Arc<crate::commands::ProviderRuntime>, RawCodexUsage) {
+    use crate::config::{ConfigManager, OverlaySettings, Provider};
+    let directory = std::env::temp_dir().join(format!("quota-dsh-pause-{}", Uuid::new_v4()));
+    let mut settings = OverlaySettings {
+        provider: Provider::Dsh,
+        language: "zh-CN".into(),
+        dsh_base_url: server.origin.clone(),
+        dsh_session_ids: ids.iter().map(|s| s.to_string()).collect(),
+        dsh_account_id: "a".into(),
+        ..Default::default()
+    };
+    settings.preference_mut(Provider::Dsh).protection_enabled = true;
+    let app = Arc::new(crate::commands::AppState::new(
+        ConfigManager::with_runtime_dir(directory), settings.clone(),
+    ));
+    settings.dsh_instance_id = app.dsh.connect(&server.link()).await.unwrap().instance_id.unwrap();
+    app.monitors.synchronize(&app, &settings).await;
+    let state = app.monitors.get(Provider::Dsh);
+    let mut raw = state.dsh.read_usage("a").await.unwrap();
+    raw.five_hour.used_percent = Some(100.0);
+    (state, raw)
+}
+
+async fn observe_pause(
+    state: &Arc<crate::commands::ProviderRuntime>, sample: &RawCodexUsage,
+) -> crate::pause_control::status::AutoPauseStatus {
+    *state.last_usage.lock().await = Some(sample.to_ui(None, None));
+    *state.tray_read_status.lock().await = crate::tray::TrayReadStatus::Success;
+    let settings = state.settings.lock().await.clone();
+    crate::dsh_control::schedule(state, settings, sample.clone(), state.source_generation.load(Ordering::Acquire));
+    timeout(Duration::from_secs(5), async {
+        while state.dsh_control.lock().unwrap().running {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }).await.expect("the fixture should settle");
+    crate::pause_control::status::snapshot(state).await
+}
+
+#[tokio::test]
+async fn partial_success_only_requeues_the_unsent_session_and_recovery_retires_activity() {
+    let server = Server::start(Behavior::Good).await;
+    let (runtime, mut sample) = pause_fixture(&server, &[AUTO_SESSION, SECOND_SESSION]).await;
+    let partial = observe_pause(&runtime, &sample).await;
+    assert_eq!(partial.accepted_request_count, 1);
+    assert_eq!(partial.reason.as_deref(), Some("deliveryFailed"));
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+    server.fixture.second_available.store(true, Ordering::Release);
+    let complete = observe_pause(&runtime, &sample).await;
+    assert_eq!(complete.accepted_request_count, 2);
+    assert_eq!(complete.confirmed_interruption_count, 0);
+    assert_eq!(complete.summary, "pauseRequested");
+    assert_eq!(complete.targets.len(), 2);
+    assert!(complete.targets.iter().all(|t| t.phase == "accepted" && t.active));
+    sample.five_hour.used_percent = Some(90.0);
+    let recovered = observe_pause(&runtime, &sample).await;
+    assert_eq!(recovered.summary, "armed");
+    assert_eq!(recovered.accepted_request_count, 2);
+    assert!(recovered.targets.iter().all(|t| !t.active));
+    sample.five_hour.used_percent = Some(100.0);
+    assert_eq!(observe_pause(&runtime, &sample).await.summary, "armed");
+    assert_eq!(prompted(&server).await, [AUTO_SESSION, SECOND_SESSION]);
+    sample.five_hour.resets_at = Some(sample.fetched_at + 18_000);
+    let new_cycle = observe_pause(&runtime, &sample).await;
+    assert_eq!(new_cycle.accepted_request_count, 4);
+    assert_eq!(prompted(&server).await, [AUTO_SESSION, SECOND_SESSION, AUTO_SESSION, SECOND_SESSION]);
+    std::fs::remove_dir_all(runtime.config_manager.runtime_dir()).unwrap();
+}
+
+#[tokio::test]
+async fn refused_and_unconfirmed_submissions_are_never_replayed_or_reported_after_recovery() {
+    for (reply, phase, reason) in [
+        (json!({"accepted":false}), "failed", "deliveryFailed"),
+        (json!({}), "unknown", "submissionUnknown"),
+    ] {
+        let server = Server::start(Behavior::Good).await;
+        *server.fixture.prompt_reply.lock().unwrap() = reply;
+        let (runtime, mut sample) = pause_fixture(&server, &[AUTO_SESSION]).await;
+        for _ in 0..2 {
+            let status = observe_pause(&runtime, &sample).await;
+            assert_eq!(status.reason.as_deref(), Some(reason));
+            assert_eq!(status.targets[0].phase, phase);
+            assert_eq!(status.accepted_request_count, 0);
+        }
+        assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+        sample.five_hour.used_percent = Some(90.0);
+        let status = observe_pause(&runtime, &sample).await;
+        assert_eq!(status.summary, "armed");
+        assert!(status.reason.is_none());
+        assert!(!status.targets[0].active);
+        std::fs::remove_dir_all(runtime.config_manager.runtime_dir()).unwrap();
+    }
 }
 
 #[tokio::test]
