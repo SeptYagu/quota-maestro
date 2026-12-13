@@ -84,8 +84,17 @@ pub async fn preview_usage_history_retention(
     state: State<'_, Arc<AppState>>,
     retention: crate::config::HistoryRetention,
 ) -> Result<crate::history::store::StorageInfo, String> {
-    track_history_changes(Some(&app), &state.history, || state.history.storage_info(retention, unix_now()))
-        .map_err(|error| format!("Could not inspect usage history: {error}"))
+    // Only one disk scan at a time, even when a selector change overlaps
+    // the initial preview. Avoid filling the blocking pool with queued scans.
+    static SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(15), SCAN.lock())
+        .await.map_err(|_| "History preview is busy".to_string())?;
+    let owner = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        track_history_changes(Some(&app), &owner.history, || owner.history.storage_info(retention, unix_now()))
+            .map_err(|error| format!("Could not inspect usage history: {error}"))
+    }).await.map_err(|error| format!("History preview task failed: {error}"))?
 }
 
 /// Async, so it never runs on the main thread; the window itself is built on

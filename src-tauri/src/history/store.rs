@@ -17,6 +17,12 @@ use serde::Serialize;
 use super::{should_record, valid_series, Record, FUTURE_SKEW_SECS, RETENTION_SECS};
 use crate::config::HistoryRetention;
 
+struct Preview {
+    files: Vec<(PathBuf, u64)>,
+    revision: u64,
+    info: StorageInfo,
+}
+
 /// Files are pruned at most this often while the app runs.
 const PRUNE_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const PRUNE_RETRY_SECS: i64 = 60;
@@ -357,35 +363,75 @@ impl Store {
         inner.cleanup_error.as_ref().map_or(Ok(()), |error| Err(std::io::Error::other(error.clone())))
     }
 
-    pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
-        let cutoff = target.cutoff(now);
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+    fn preview_snapshot(&self, inner: &mut Inner, target: HistoryRetention, now: i64) -> std::io::Result<Preview> {
+        if inner.cleanup_error.is_some() {
+            self.prune_if_due(inner, now);
+        }
+        // Appends do not change the history revision. Bound every read by the
+        // original file length so a preview describes one point in time.
+        let mut files = Vec::new();
+        for (_, _, path) in self.files()? {
+            let len = fs::metadata(&path)?.len();
+            files.push((path, len));
+        }
+        Ok(Preview {
+            files, revision: self.revision(),
+            info: StorageInfo {
+                as_of: now, total_bytes: 0, first_at: None, last_at: None,
+                delete_bytes_estimate: 0, delete_records: 0, delete_before: target.cutoff(now),
+                cleanup_error: inner.cleanup_error.clone(),
+            },
+        })
+    }
+
+    fn scan_preview(&self, preview: Preview) -> std::io::Result<StorageInfo> {
         #[cfg(all(test, windows))]
         if let Some(probe) = self.timing.get() { let _ = probe.preview_started.send(()); }
-        if inner.cleanup_error.is_some() {
-            self.prune_if_due(&mut inner, now);
-        }
-        let mut info = StorageInfo {
-            as_of: now,
-            total_bytes: 0, first_at: None, last_at: None, delete_bytes_estimate: 0,
-            delete_records: 0, delete_before: cutoff,
-            cleanup_error: inner.cleanup_error.clone(),
-        };
-        for (_, _, path) in self.files()? {
+        let mut info = preview.info;
+        for (path, len) in preview.files {
             let file = fs::File::open(&path)?;
-            info.total_bytes += file.metadata()?.len();
-            for line in BufReader::new(file).split(b'\n') {
+            info.total_bytes += len;
+            let mut input = BufReader::new(file.take(len));
+            for line in input.by_ref().split(b'\n') {
                 let line = line?;
                 let Ok(record) = serde_json::from_slice::<Record>(&line) else { continue };
                 info.first_at = Some(info.first_at.map_or(record.t, |first| first.min(record.t)));
                 info.last_at = Some(info.last_at.map_or(record.t, |last| last.max(record.t)));
-                if cutoff.is_some_and(|cutoff| record.t < cutoff) {
+                if info.delete_before.is_some_and(|cutoff| record.t < cutoff) {
                     info.delete_records += 1;
                     info.delete_bytes_estimate += line.len() as u64 + 1;
                 }
             }
+            if input.get_ref().limit() > 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "History file was truncated"));
+            }
         }
         Ok(info)
+    }
+
+    fn inspect_if_current(&self, snapshot: Preview) -> Option<std::io::Result<StorageInfo>> {
+        let revision = snapshot.revision;
+        let result = self.scan_preview(snapshot);
+        // Pruning and clearing can also make open/read fail. Wait for any
+        // mutation to finish before deciding whether the result is current.
+        let _guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (self.revision() == revision).then_some(result)
+    }
+
+    pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
+        for _ in 0..2 {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshot = self.preview_snapshot(&mut inner, target, now)?;
+            drop(inner);
+            if let Some(result) = self.inspect_if_current(snapshot) { return result; }
+        }
+        Err(std::io::Error::other("Usage history changed during inspection"))
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn locked_preview_for_timing(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.scan_preview(self.preview_snapshot(&mut inner, target, now)?)
     }
 
     /// Appends `record` to `series` when it is new information. Returns whether
@@ -522,6 +568,29 @@ mod tests {
             wk: None,
             ar: None,
         }
+    }
+
+    #[test]
+    fn previews_ignore_later_appends_and_invalidate_on_clear_or_retention_change() {
+        let dir = temp_dir("preview-snapshot");
+        let store = Store::new(dir.clone());
+        let snapshot = || store.preview_snapshot(&mut store.inner.lock().unwrap(), HistoryRetention::All, NOW).unwrap();
+        store.append("codex", record(NOW - 1, 3.0), NOW).unwrap();
+        let before = snapshot();
+        let size = before.files[0].1;
+        store.append("codex", record(NOW, 4.0), NOW).unwrap();
+        let info = store.inspect_if_current(before).unwrap().unwrap();
+        assert_eq!(info.total_bytes, size);
+        assert_eq!(info.last_at, Some(NOW - 1));
+        let older = snapshot();
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert!(store.inspect_if_current(older).is_none());
+        let pending = snapshot();
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(store.inspect_if_current(pending).is_none());
+        assert_eq!(store.storage_info(HistoryRetention::All, NOW).unwrap().last_at, None);
+        assert_eq!(store.read("codex", NOW).rows.len(), 0);
+        cleanup_fixture(dir);
     }
 
     #[test]

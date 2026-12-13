@@ -133,6 +133,8 @@ async fn offline_history_timings() {
     let mut preview = Vec::new();
     let mut baseline = Vec::new();
     let mut concurrent = Vec::new();
+    let mut locked_samples = Vec::new();
+    let mut locked_preview = Vec::new();
     for round in 0..3 {
         let mut settings = OverlaySettings::default();
         settings.migrate();
@@ -169,21 +171,37 @@ async fn offline_history_timings() {
 
         let (preview_started, rx) = mpsc::channel();
         store.timing.set(StoreTiming { preview_started, append_wait_us: AtomicU64::new(0) }).unwrap();
-        let fetched_at = unix_now() - (6 - round * 2);
+        let fetched_at = unix_now() - 15 + round * 4;
         baseline.push(measure_refresh(&owner, fetched_at).await);
-        let other = owner.clone();
-        let worker = std::thread::spawn(move || {
-            let start = Instant::now();
-            let result = other.history.storage_info(HistoryRetention::ThreeMonths, now).unwrap();
-            (elapsed_us(start), result)
-        });
-        rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        concurrent.push(measure_refresh(&owner, fetched_at + 1).await);
-        let (duration, info) = worker.join().unwrap();
-        preview.push(duration);
-        assert_eq!(info.first_at, Some(now - days * MINUTES * 60));
-        assert_eq!(info.last_at, Some(fetched_at));
-        assert_eq!(store.read("codex", unix_now()).rows.last().unwrap().t, fetched_at + 1);
+        // Alternate the order within each scale and use the exact same scanner
+        // for both modes. Only the duration of the write lock differs.
+        for i in 0..2 {
+            let locked = (round + i) % 2 == 0;
+            let other = owner.clone();
+            let worker = std::thread::spawn(move || {
+                let start = Instant::now();
+                let result = if locked {
+                    other.history.locked_preview_for_timing(HistoryRetention::ThreeMonths, now)
+                } else {
+                    other.history.storage_info(HistoryRetention::ThreeMonths, now)
+                }.unwrap();
+                (elapsed_us(start), result)
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let after = fetched_at + i + 1;
+            let sample = measure_refresh(&owner, after).await;
+            let (duration, info) = worker.join().unwrap();
+            assert_eq!(info.first_at, Some(now - days * MINUTES * 60));
+            assert_eq!(info.last_at, Some(after - 1));
+            assert_eq!(store.read("codex", unix_now()).rows.last().unwrap().t, after);
+            if locked {
+                locked_preview.push(duration);
+                locked_samples.push(sample);
+            } else {
+                preview.push(duration);
+                concurrent.push(sample);
+            }
+        }
         if round == 2 {
             assert!(store.clear().unwrap() > 0);
             assert!(store.series().unwrap().is_empty());
@@ -194,7 +212,8 @@ async fn offline_history_timings() {
     report(days, "hot_store_read", &hot);
     report(days, "detail_including_json", &detail);
     report(days, "retention_preview", &preview);
-    for (suffix, rows) in [("alone", baseline), ("during_preview", concurrent)] {
+    report(days, "locked_preview", &locked_preview);
+    for (suffix, rows) in [("alone", baseline), ("under_lock", locked_samples), ("during_preview", concurrent)] {
         let (wait, publish): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
         report(days, &format!("append_wait_{suffix}"), &wait);
         report(days, &format!("sample_to_publish_{suffix}"), &publish);
