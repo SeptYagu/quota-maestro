@@ -700,12 +700,44 @@ describe('weekly activation persistence', () => {
 });
 
 describe('weekly activation receipts', () => {
+  it.each([false, undefined])('withholds replay for changed or legacy receipts (match=%s)', async retryMatches => {
+    const status = {
+      preferences: { enabled: true, model: '', target: null }, session: null, retryMatches,
+      last: { status: 'unknown', model: 'gemini', effort: 'low', requestId: 'original', recordedAt: 0 },
+    };
+    tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status' ? status : null);
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    expect(panel.getByText(i18n.t('weeklyActivation.retryChanged'))).toBeTruthy();
+    expect(panel.queryByRole('button', { name: 'Review manual retry' })).toBeNull();
+    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+  });
+
+  it('explains a changed model variant rejected after confirmation', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'weekly_activation_status') return {
+        preferences: { enabled: true, model: '', target: null }, session: null, retryMatches: true,
+        last: { status: 'unknown', model: 'gemini', effort: 'low', requestId: 'original', recordedAt: 0 },
+      };
+      if (command === 'retry_antigravity_weekly_activation') throw 'retryChanged';
+      return null;
+    });
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    fireEvent.click(panel.getByRole('button', { name: 'Review manual retry' }));
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send again' })); });
+    expect(panel.getByText(i18n.t('weeklyActivation.retryChanged'))).toBeTruthy();
+    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+  });
+
   it('does not let the confirmation for request A authorize request B', async () => {
     vi.useFakeTimers();
     try {
       let requestId = 'request-a';
       const status = () => ({
-        preferences: { enabled: true, model: '', target: null }, session: null,
+        preferences: { enabled: true, model: '', target: null }, session: null, retryMatches: true,
         last: { status: 'unknown', model: '', effort: '', requestId, recordedAt: 0 },
       });
       tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status' ? status() : null);

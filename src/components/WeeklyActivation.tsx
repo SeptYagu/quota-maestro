@@ -48,23 +48,27 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
   }, [loadModels, autoCatalog]);
   const models = catalog.models;
   const stale = catalog.scope !== modelScope || !!catalog.error;
-  const [error, setError] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<{ requestId: string; code: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [retryFor, setRetryFor] = useState<string | null>(null);
   const composing = useRef(false);
   const antigravity = provider === 'antigravity';
-  const retryable = antigravity && !pending && status?.preferences.enabled && status.last?.status === 'unknown'
+  const uncertain = antigravity && !pending && status?.preferences.enabled && status.last?.status === 'unknown'
     ? status.last.requestId : null;
+  const error = uncertain && !status?.retryMatches ? 'retryChanged'
+    : retryError?.requestId === uncertain ? retryError.code : null;
+  const retryable = error === 'retryChanged' ? null : uncertain;
   useEffect(() => { setRetryFor(null); }, [retryable]);
 
-  async function action(work: () => Promise<void>) {
+  async function retry(requestId: string) {
     setBusy(true);
-    setError(null);
+    setRetryError(null);
     try {
-      await work();
+      await invoke<WeeklyState>('retry_antigravity_weekly_activation', { requestId });
     } catch (failure) {
-      setError(weeklyError(failure));
+      setRetryError({ requestId, code: weeklyError(failure) });
     } finally {
+      void editor.refresh();
       setBusy(false);
     }
   }
@@ -188,10 +192,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
         <button type="button" className={button} disabled={busy} onClick={() => {
           const requestId = retryFor;
           setRetryFor(null);
-          void action(async () => {
-            try { await invoke<WeeklyState>('retry_antigravity_weekly_activation', { requestId }); }
-            finally { void editor.refresh(); }
-          });
+          void retry(requestId);
         }}>{t('weeklyActivation.retryConfirm')}</button>
       </div> : <button type="button" className={button} disabled={busy}
         onClick={() => setRetryFor(retryable)}>{t('weeklyActivation.retry')}</button>

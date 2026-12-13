@@ -627,7 +627,7 @@ async fn weekly_thread_membership(
 
 /// Read models and resolve the saved thread under the local login supplying quota.
 pub(crate) async fn weekly_activation_catalog(
-    account: Option<&str>,
+    preflight: Option<&(dyn Fn(Option<RawCodexUsage>) -> bool + Sync)>,
     target_thread: Option<&str>,
 ) -> Result<(Vec<Value>, Option<WeeklyThreadMembership>)> {
     use serde_json::json;
@@ -644,14 +644,14 @@ pub(crate) async fn weekly_activation_catalog(
         })).await?;
         read_response(&mut reader, 1, "initialize").await?;
         send_message(&mut writer, json!({"method":"initialized","params":{}})).await?;
-        if let Some(account) = account {
+        if let Some(preflight) = preflight {
             send_message(&mut writer, json!({
                 "id":2, "method":"account/rateLimits/read",
                 "params":{"excludeResetCreditDetails":true,"supportsLunaReserveFallback":false}
             })).await?;
             let quota = read_response(&mut reader, 2, "account/rateLimits/read").await?;
-            if parse_usage_result(&quota)?.account_id.as_deref() != Some(account) {
-                return Err(anyhow!("the Codex login changed"));
+            if !preflight(parse_usage_result(&quota).ok()) {
+                return Err(anyhow!("the Codex quota no longer confirms the weekly window"));
             }
         }
         let mut data = Vec::new();

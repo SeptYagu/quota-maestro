@@ -9,10 +9,12 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::codex::client::{weekly_activation_catalog, WeeklyThreadMembership};
+use crate::codex::reader::unix_now;
 use crate::pause_control::transport::{
     build_candidates, default_transport, discover_bridge, looks_like_thread_id,
     parse_thread_listing, request_thread_listing, thread_groups, BridgeCandidate, BridgeTransport,
 };
+use crate::weekly_window::{ActivationWindow, Tracker};
 
 use super::{
     choose_model, normalized_efforts, valid_text, Binding, Delivery, Model, ResultState, Rule,
@@ -22,8 +24,8 @@ use super::{
 const LOCAL_HOST: &str = "local";
 const TITLE: &str = "Codex 周额度激活";
 
-pub(super) async fn models(account: Option<&str>) -> Result<Vec<Model>, ResultState> {
-    let (values, _) = weekly_activation_catalog(account, None)
+pub(super) async fn models() -> Result<Vec<Model>, ResultState> {
+    let (values, _) = weekly_activation_catalog(None, None)
         .await
         .map_err(|_| ResultState::Unavailable)?;
     Ok(parse_models(&values))
@@ -75,7 +77,8 @@ pub(super) struct Prepared {
 }
 
 pub(super) async fn prepare(
-    account: &str,
+    tracker: &std::sync::Mutex<Tracker>,
+    window: &ActivationWindow,
     rule: &Rule,
     binding: Option<&Binding>,
 ) -> Result<Prepared, ResultState> {
@@ -84,8 +87,14 @@ pub(super) async fn prepare(
     }) {
         return Err(ResultState::TargetUnavailable);
     }
+    let preflight = |raw| {
+        tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .confirm_codex_preflight(window, raw, unix_now())
+    };
     let (values, membership) = weekly_activation_catalog(
-        Some(account),
+        Some(&preflight),
         binding.map(|binding| binding.session.as_str()),
     )
     .await

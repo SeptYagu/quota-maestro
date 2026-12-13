@@ -19,13 +19,14 @@ export interface WeeklyPreferences {
 
 export interface WeeklyState {
   preferences: WeeklyPreferences;
+  retryMatches?: boolean;
   session: string | null;
   last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
   verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
 }
 
 const errors = new Set(['accountUnavailable', 'catalogUnavailable', 'cliUnavailable', 'invalidTarget',
-  'modelUnavailable', 'targetUnavailable', 'sourceChanged', 'storageUnavailable']);
+  'modelUnavailable', 'targetUnavailable', 'sourceChanged', 'storageUnavailable', 'retryChanged']);
 export const weeklyError = (failure: unknown) =>
   typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable';
 

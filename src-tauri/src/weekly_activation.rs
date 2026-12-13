@@ -86,6 +86,37 @@ struct Attempt {
     status: ResultState,
     model: String,
     effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_proof: Option<RetryProof>,
+}
+
+/// Keep the original target and prompt out of receipts. The selected model and
+/// effort already live on Attempt, but one CLI model can have several variants.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct RetryProof {
+    rule_digest: String,
+    variant: String,
+}
+
+impl Rule {
+    fn retry_digest(&self) -> Result<String, &'static str> {
+        let payload = serde_json::to_vec(&(
+            &self.preferences,
+            &self.target_account,
+            &self.verified_target,
+        ))
+        .map_err(|_| "retryChanged")?;
+        Ok(format!("{:x}", Sha256::digest(payload)))
+    }
+}
+
+impl Attempt {
+    fn matches_rule(&self, rule: &Rule) -> bool {
+        self.retry_proof.as_ref().is_some_and(|proof| {
+            rule.retry_digest()
+                .is_ok_and(|digest| digest == proof.rule_digest)
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -103,6 +134,7 @@ pub(crate) struct View {
     preferences: Preferences,
     session: Option<String>,
     last: Option<Attempt>,
+    retry_matches: bool,
     verified_target: Option<VerifiedTarget>,
 }
 
@@ -321,7 +353,14 @@ impl Service {
                 .rules
                 .get(key)
                 .and_then(|rule| rule.verified_target.clone()),
+            retry_matches: provider == Provider::Antigravity
+                && saved
+                    .last
+                    .get(key)
+                    .zip(saved.rules.get(key))
+                    .is_some_and(|(attempt, rule)| attempt.matches_rule(rule)),
             last: saved.last.get(key).cloned().map(|mut attempt| {
+                attempt.retry_proof = None;
                 if attempt.status == ResultState::Submitted {
                     attempt.status = ResultState::Unknown;
                 }
@@ -440,18 +479,36 @@ impl Service {
     fn claim(
         &self,
         provider: Provider,
-        scope: &str,
         window: &ActivationWindow,
         rule: &Rule,
         selection: &Selection,
+        variant: Option<&str>,
         repeat: Option<Uuid>,
     ) -> Result<Option<Uuid>, String> {
         self.update(|saved| {
             let key = provider.key();
-            if saved.rules.get(key) != Some(rule)
-                || !can_claim(saved.attempts.get(scope), window.ends_at, repeat)
-            {
+            let scope = scope_key(provider, window);
+            let previous = saved.attempts.get(&scope);
+            if saved.rules.get(key) != Some(rule) || !can_claim(previous, window.ends_at, repeat) {
                 return Ok(None);
+            }
+            let retry_proof = if provider == Provider::Antigravity {
+                Some(RetryProof {
+                    rule_digest: rule.retry_digest()?,
+                    variant: variant.ok_or("retryChanged")?.to_owned(),
+                })
+            } else {
+                None
+            };
+            if repeat.is_some()
+                && !previous.is_some_and(|prior| {
+                    retry_proof.is_some()
+                        && prior.retry_proof == retry_proof
+                        && prior.model == selection.model
+                        && prior.effort == selection.effort
+                })
+            {
+                return Err("retryChanged");
             }
             let request_id = Uuid::new_v4();
             let attempt = Attempt {
@@ -461,11 +518,12 @@ impl Service {
                 status: ResultState::Submitted,
                 model: selection.model.clone(),
                 effort: selection.effort.clone(),
+                retry_proof,
             };
             saved
                 .attempts
                 .retain(|_, attempt| attempt.ends_at >= unix_now().saturating_sub(KEEP_SECONDS));
-            saved.attempts.insert(scope.into(), attempt.clone());
+            saved.attempts.insert(scope, attempt.clone());
             saved.last.insert(key.into(), attempt);
             Ok(Some(request_id))
         })
@@ -535,6 +593,7 @@ impl Service {
                     status,
                     model: rule.preferences.model.clone(),
                     effort: String::new(),
+                    retry_proof: None,
                 },
             );
             Ok(Some(()))
@@ -584,7 +643,7 @@ pub(crate) async fn weekly_activation_models(
     supported(provider)?;
     let monitor = state.monitors.get(provider);
     let models = match provider {
-        Provider::Codex => codex::models(None).await,
+        Provider::Codex => codex::models().await,
         Provider::Dsh => dsh::models(&monitor, None).await,
         Provider::Antigravity => return antigravity::models(&monitor).await,
         Provider::Claude => unreachable!(),
@@ -787,9 +846,7 @@ pub(crate) async fn retry_antigravity_weekly_activation(
         .current_activation(unix_now())
         .ok_or("unavailable")?;
     let generation = source.source_generation.load(Ordering::Acquire);
-    if !run(&source, generation, window, Some(request_id)).await {
-        return Err("unavailable".into());
-    }
+    run(&source, generation, window, Some(request_id)).await?;
     state.services.weekly_activation.view(Provider::Antigravity)
 }
 
@@ -830,17 +887,17 @@ async fn run(
     generation: u64,
     window: ActivationWindow,
     repeat: Option<Uuid>,
-) -> bool {
+) -> Result<(), String> {
     let provider = source.provider;
     let service = &source.services.weekly_activation;
     let Ok(_gate) = service.gates[usize::from(provider.index())].try_lock() else {
-        return false;
+        return Err("unavailable".into());
     };
     let Some(rule) = service
         .rule(provider)
         .filter(|rule| rule.preferences.enabled && rule.enabled_at <= window.prior_observed_at)
     else {
-        return false;
+        return Err("unavailable".into());
     };
     let may_submit = || {
         source.is_current()
@@ -855,26 +912,26 @@ async fn run(
                 .still_current(&window, unix_now())
     };
     if !may_submit() {
-        return false;
+        return Err("unavailable".into());
     }
     let scope = scope_key(provider, &window);
-    let Ok((binding, claimable)) = service.inspect(|saved| {
+    let (binding, previous) = service.inspect(|saved| {
         let binding = saved
             .bindings
             .get(provider.key())
             .filter(|value| value.scope == scope)
             .cloned();
-        let claimable = can_claim(saved.attempts.get(&scope), window.ends_at, repeat);
-        (binding, claimable)
-    }) else {
-        return false;
-    };
-    if !claimable {
-        return false;
+        (binding, saved.attempts.get(&scope).cloned())
+    })?;
+    if !can_claim(previous.as_ref(), window.ends_at, repeat) {
+        return Err("unavailable".into());
+    }
+    if repeat.is_some() && !previous.is_some_and(|attempt| attempt.matches_rule(&rule)) {
+        return Err("retryChanged".into());
     }
 
     let prepared = match provider {
-        Provider::Codex => codex::prepare(&window.account, &rule, binding.as_ref())
+        Provider::Codex => codex::prepare(&source.weekly_window, &window, &rule, binding.as_ref())
             .await
             .map(Prepared::Codex),
         Provider::Dsh => dsh::prepare(source, &window.account, &rule, binding.as_ref())
@@ -883,7 +940,7 @@ async fn run(
         Provider::Antigravity => antigravity::prepare(source, &window, &rule)
             .await
             .map(Prepared::Antigravity),
-        Provider::Claude => return false,
+        Provider::Claude => return Err("unavailable".into()),
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -891,21 +948,20 @@ async fn run(
             if repeat.is_none() && may_submit() {
                 service.report(provider, &window, &rule, status);
             }
-            return false;
+            return Err("unavailable".into());
         }
     };
     if !may_submit() {
-        return false;
+        return Err("unavailable".into());
     }
-    let selection = match &prepared {
-        Prepared::Codex(value) => &value.selection,
-        Prepared::Dsh(value) => &value.selection,
-        Prepared::Antigravity(value) => &value.selection,
+    let (selection, variant) = match &prepared {
+        Prepared::Codex(value) => (&value.selection, None),
+        Prepared::Dsh(value) => (&value.selection, None),
+        Prepared::Antigravity(value) => (&value.selection, Some(value.exact_id.as_str())),
     };
-    let Ok(Some(request_id)) = service.claim(provider, &scope, &window, &rule, selection, repeat)
-    else {
-        return false;
-    };
+    let request_id = service
+        .claim(provider, &window, &rule, selection, variant, repeat)?
+        .ok_or("unavailable")?;
     let mut delivery = match prepared {
         Prepared::Codex(value) => value.deliver(&may_submit).await,
         Prepared::Dsh(value) => value.deliver(source, request_id, &may_submit).await,
@@ -920,9 +976,9 @@ async fn run(
         .is_err()
     {
         eprintln!("Could not save weekly activation receipt");
-        return false;
+        return Err("storageUnavailable".into());
     }
-    true
+    Ok(())
 }
 
 enum Prepared {
@@ -1121,13 +1177,13 @@ mod tests {
         assert!(service
             .claim(
                 Provider::Codex,
-                &scope,
                 &window,
                 &rule,
                 &Selection {
                     model: "after".into(),
                     effort: "low".into()
                 },
+                None,
                 None
             )
             .unwrap()
@@ -1158,7 +1214,7 @@ mod tests {
         };
         let scope = scope_key(Provider::Codex, &window);
         let claim = service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .unwrap();
         drop(service);
@@ -1169,7 +1225,7 @@ mod tests {
             ResultState::Unknown
         );
         assert!(service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .is_none());
         service
@@ -1181,7 +1237,7 @@ mod tests {
             )
             .unwrap();
         let retry = service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .unwrap();
         // Older versions kept this pre-submission result in the claim table.
@@ -1192,7 +1248,7 @@ mod tests {
             })
             .unwrap();
         let legacy_retry = service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .unwrap();
         assert_ne!(legacy_retry, retry);
@@ -1205,7 +1261,7 @@ mod tests {
             )
             .unwrap();
         let retry = service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .unwrap();
         service
@@ -1217,9 +1273,150 @@ mod tests {
             )
             .unwrap();
         assert!(service
-            .claim(Provider::Codex, &scope, &window, &rule, &selection, None)
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn manual_retry_requires_the_original_target_message_and_resolved_variant_after_restart() {
+        let dir = temp();
+        let provider = Provider::Antigravity;
+        let window = ActivationWindow {
+            account: "account-a".into(),
+            pool: "gemini".into(),
+            ends_at: unix_now() + 86400,
+            prior_observed_at: unix_now() + 1,
+        };
+        let scope = scope_key(provider, &window);
+        let selection = Selection {
+            model: "gemini".into(),
+            effort: "low".into(),
+        };
+        let variant = Some("gemini-low");
+        let binding = Some((
+            account_key(&window.account),
+            VerifiedTarget {
+                pool: PoolKind::Gemini,
+                selection: selection.clone(),
+            },
+        ));
+        let original = Preferences {
+            enabled: true,
+            model: String::new(),
+            target: Some(Target {
+                workspace: "D:/fixture".into(),
+                session: "session-a".into(),
+                message: "original prompt".into(),
+                effort: String::new(),
+            }),
+        };
+        let service = Service::new(&dir);
+        service
+            .set_rule(provider, original.clone(), binding.clone())
+            .unwrap();
+        let rule = service.rule(provider).unwrap();
+        let id = service
+            .claim(provider, &window, &rule, &selection, variant, None)
+            .unwrap()
+            .unwrap();
+        service
+            .finish(provider, &scope, id, Delivery::new(ResultState::Unknown))
+            .unwrap();
+        drop(service);
+        let service = Service::new(&dir);
+        let view = service.view(provider).unwrap();
+        assert!(view.retry_matches);
+        let receipt = serde_json::to_string(&view.last).unwrap();
+        assert!(!receipt.contains("retryProof") && !receipt.contains("original prompt"));
+        for field in ["message", "model", "effort", "workspace", "session"] {
+            let mut changed = original.clone();
+            let target = changed.target.as_mut().unwrap();
+            match field {
+                "message" => target.message.push('!'),
+                "model" => changed.model = "gemini".into(),
+                "effort" => target.effort = "low".into(),
+                "workspace" => target.workspace.push("other"),
+                "session" => target.session.push('b'),
+                _ => unreachable!(),
+            }
+            let view = service
+                .set_rule(provider, changed, binding.clone())
+                .unwrap();
+            let edited = service.rule(provider).unwrap();
+            assert!(!view.retry_matches, "{field}");
+            assert_eq!(
+                service.claim(provider, &window, &edited, &selection, variant, Some(id)),
+                Err("retryChanged".into()),
+                "{field}"
+            );
+            assert_eq!(
+                service.claim(provider, &window, &edited, &selection, variant, None),
+                Ok(None)
+            );
+            assert_eq!(service.view(provider).unwrap().last.unwrap().request_id, id);
+            service
+                .set_rule(provider, original.clone(), binding.clone())
+                .unwrap();
+        }
+
+        let rule = service.rule(provider).unwrap();
+        for (model, effort, exact_id) in [
+            ("other", "low", "other-low"),
+            ("gemini", "high", "gemini-high"),
+            ("gemini", "low", "renamed-variant"),
+        ] {
+            let resolved = Selection {
+                model: model.into(),
+                effort: effort.into(),
+            };
+            assert_eq!(
+                service.claim(
+                    provider,
+                    &window,
+                    &rule,
+                    &resolved,
+                    Some(exact_id),
+                    Some(id)
+                ),
+                Err("retryChanged".into())
+            );
+        }
+        let retry = service
+            .claim(provider, &window, &rule, &selection, variant, Some(id))
+            .unwrap()
+            .unwrap();
+        assert_ne!(retry, id);
+        assert_eq!(
+            service.claim(provider, &window, &rule, &selection, variant, Some(id)),
+            Ok(None)
+        );
+        drop(service);
+
+        // A pre-upgrade unknown receipt still blocks automatic delivery but cannot prove a replay.
+        let path = dir.join("weekly-activation.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["attempts"][&scope]
+            .as_object_mut()
+            .unwrap()
+            .remove("retryProof");
+        saved["last"][provider.key()]
+            .as_object_mut()
+            .unwrap()
+            .remove("retryProof");
+        std::fs::write(path, saved.to_string()).unwrap();
+        let legacy = Service::new(&dir);
+        assert!(!legacy.view(provider).unwrap().retry_matches);
+        assert_eq!(
+            legacy.claim(provider, &window, &rule, &selection, variant, Some(retry)),
+            Err("retryChanged".into())
+        );
+        assert_eq!(
+            legacy.claim(provider, &window, &rule, &selection, variant, None),
+            Ok(None)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
