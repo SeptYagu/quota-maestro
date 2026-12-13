@@ -60,18 +60,18 @@ function quotaReadings(settings: OverlaySettings, provider: Provider, usage: Cod
   const antigravity = provider === 'antigravity';
   const argonPool = antigravity && usage?.weeklyIsArgon === true;
   const projected = {
-    percent: usage?.weekRemainingPercent, countdown: formatResetCountdown(usage?.weekResetsAt, true),
+    percent: usage?.weekRemainingPercent, reset: usage?.weekResetsAt,
     burn: formatBurnRate(usage?.weekBurnRatePerHour),
   };
   const weekly = argonPool ? {
-    percent: usage.geminiWeekRemainingPercent, countdown: formatResetCountdown(usage.geminiWeekResetsAt, true), burn: '',
+    percent: usage.geminiWeekRemainingPercent, reset: usage.geminiWeekResetsAt, burn: '',
   } : projected;
   const argon = argonPool ? projected : antigravity && usage?.argonWeekRemainingPercent != null
-    ? { percent: usage.argonWeekRemainingPercent, countdown: formatResetCountdown(usage.argonWeekResetsAt, true), burn: '' }
+    ? { percent: usage.argonWeekRemainingPercent, reset: usage.argonWeekResetsAt, burn: '' }
     : null;
   return [
     { key: 'five', name: t('fiveHourLabel'), label: stacked ? t('fiveHourLabel') : t('fiveHourShort'),
-      percent: usage?.fiveHourRemainingPercent, countdown: formatResetCountdown(usage?.fiveHourResetsAt),
+      percent: usage?.fiveHourRemainingPercent, reset: usage?.fiveHourResetsAt,
       burn: formatBurnRate(usage?.fiveHourBurnRatePerHour), projected: true },
     { key: 'week', name: t('weeklyLabel'), label: stacked ? t('weeklyLabel') : t('weeklyShort'),
       ...weekly, projected: !argonPool },
@@ -83,7 +83,8 @@ function quotaReadings(settings: OverlaySettings, provider: Provider, usage: Cod
 export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, usage, isLoading, dockState, monitors = {}, onCycleProvider }) => {
   const activeProvider = provider ?? settings.provider;
   const { t } = useTranslation();
-  const [, setTick] = useState(0);
+  const [, refreshTimezone] = useState(0);
+  const timezoneChanged = useCallback(() => refreshTimezone(n => n + 1), []);
   const rootRef = useRef<HTMLDivElement>(null);
   const lastSizeRef = useRef({ width: 0, height: 0 });
   // Tracks the dock state and backend size invalidations already accounted for,
@@ -164,12 +165,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
       if (unlisten) unlisten();
     };
   }, []);
-
-  useEffect(() => {
-    if (dockState?.hidden) return;
-    const timer = setInterval(() => setTick((tick) => tick + 1), 1000);
-    return () => clearInterval(timer);
-  }, [dockState?.hidden]);
 
   // The backend resizes the window programmatically (provisional expand size,
   // show/hide). The cached content measurement is stale afterwards, so force a
@@ -381,18 +376,46 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
             {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
           </>
         )}
-        <CapsuleReadings settings={settings} quotas={quotas} showCredits={showCredits} usage={usage} isLoading={isLoading} />
+        <CapsuleReadings hidden={!!dockState?.hidden} onTimezoneChange={timezoneChanged} settings={settings} quotas={quotas} showCredits={showCredits} usage={usage} isLoading={isLoading} />
         {attentionBadge}
       </div>
     </div>
   );
 };
 
-function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading }: {
+function countdowns(quotas: ReturnType<typeof quotaReadings>) {
+  return quotas.map(q => formatResetCountdown(q.reset, q.key !== 'five'));
+}
+
+function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidden, onTimezoneChange }: {
+  hidden: boolean;
+  onTimezoneChange: () => void;
   settings: OverlaySettings; quotas: ReturnType<typeof quotaReadings>; showCredits: boolean;
   usage: CodexUsage | null; isLoading: boolean;
 }) {
   const {t}=useTranslation();const layout=settings.overlayLayout;
+  // Render new props immediately. Only invalidate this subtree when the visible
+  // text changes, even for offset reset times, clock corrections and resume.
+  const [, refresh] = useState(0);
+  const labels = countdowns(quotas);
+  const latest = useRef({ quotas, labels });
+  useLayoutEffect(() => { latest.current = { quotas, labels }; });
+  useEffect(() => {
+    if (hidden) return;
+    let zone = new Date().getTimezoneOffset();
+    const timer = window.setInterval(() => {
+      const nextZone = new Date().getTimezoneOffset();
+      if (nextZone !== zone) {
+        zone = nextZone;
+        onTimezoneChange();
+      }
+      const next = countdowns(latest.current.quotas);
+      if (next.some((value, i) => value !== latest.current.labels[i])) {
+        refresh(n => n + 1);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hidden, onTimezoneChange]);
   const raw=usage?.creditsDisplay??'—';const numeric=Number(raw);
   const formattedCredit = raw.trim() !== '' && Number.isFinite(numeric) ? numeric.toFixed(2) : raw;
   const credit = i18n.resolvedLanguage === 'ru-RU' ? formattedCredit.replace('.', ',') : formattedCredit;
@@ -401,7 +424,7 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading }: {
       {index>0&&layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
       <div className="overlay-quota" role="group" aria-label={quota.name}>
         <div className="overlay-reading"><span className="overlay-label" title={quota.name}>{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
-        <div className="overlay-meta-row"><span className="overlay-countdown">{quota.countdown}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
+        <div className="overlay-meta-row"><span className="overlay-countdown">{labels[index]}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
       </div>
     </React.Fragment>)}
     {showCredits&&<>

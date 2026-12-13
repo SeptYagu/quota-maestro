@@ -1,3 +1,4 @@
+import { Profiler } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OverlayView } from './OverlayView';
@@ -658,4 +659,41 @@ describe('Claude Code sign-in', () => {
     expect(view.container.querySelector('.overlay-capsule')!.hasAttribute('data-attention')).toBe(false);
     expect(view.container.querySelector('.overlay-attention')).toBeNull();
   });
+});
+it.each([[18000,60],[17987,61]])('isolates timer commits with a %i second reset', async (offset, expected) => {
+  vi.useFakeTimers({ toFake: ['Date','setInterval','clearInterval'] });
+  vi.setSystemTime(now * 1000);
+  const fixture = { ...usage, fiveHourResetsAt: now + offset, weekResetsAt: now + 604800 };
+  const title = vi.spyOn(Date.prototype, 'toLocaleTimeString');
+  let commits = 0;
+  const view = render(<Profiler id="overlay" onRender={() => { commits++; }}>
+    <OverlayView settings={DEFAULT_SETTINGS} usage={fixture} isLoading={false} />
+  </Profiler>);
+  await act(async () => {});
+  commits = 0;
+  title.mockClear();
+
+  for (let t = 1; t <= 3600; t++) {
+    act(() => { vi.advanceTimersByTime(1000); });
+  }
+  expect(view.container.querySelector('.overlay-countdown')?.textContent).toBe('4h 00m');
+  expect(commits).toBe(expected);
+  expect(title).not.toHaveBeenCalled();
+}, 30000);
+
+it('stops the countdown while hidden or folded and catches up on expansion', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(now * 1000);
+  const draw = (hidden: boolean, expanded: boolean) => <OverlayView settings={DEFAULT_SETTINGS} usage={usage}
+    isLoading={false} dockState={{ docked: true, edge: 'left', expanded, hidden }} />;
+  const view = render(draw(false, true));
+  await act(async () => {});
+  const total = vi.getTimerCount();
+  view.rerender(draw(true, true));
+  expect(vi.getTimerCount()).toBeLessThan(total);
+  view.rerender(draw(false, false));
+  expect(vi.getTimerCount()).toBeLessThan(total);
+  vi.setSystemTime((now + 120) * 1000);
+  view.rerender(draw(false, true));
+  expect(screen.getByText('4h 27m')).toBeTruthy();
 });
