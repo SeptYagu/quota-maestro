@@ -1502,6 +1502,49 @@ mod independent_preferences_tests {
         assert_eq!(restored.preference(Provider::Dsh).five_hour_burn_rate_algorithm, FiveHourBurnRateAlgorithm::Weighted);
     }
     #[test]
+    fn provider_files_keep_their_existing_names_and_public_files_share_one_directory() {
+        let dir = std::env::temp_dir().join(format!("quota-paths-{}", uuid::Uuid::new_v4()));
+        let root = ConfigManager::with_runtime_dir(dir.clone());
+        // Literal prefixes pin the paths produced by previous versions, including the
+        // connection hash and the separate instance/account hash used for estimates.
+        let mut settings = OverlaySettings {
+            provider: Provider::Dsh,
+            dsh_base_url: "http://127.0.0.1:8000".into(),
+            dsh_instance_id: "instance-a".into(),
+            dsh_account_id: "account-a".into(),
+            antigravity_pool: AntigravityPool::Gemini,
+            ..Default::default()
+        };
+        for (provider, prefix, estimator) in [
+            (Provider::Codex, "", ""),
+            (Provider::Claude, "claude-", "claude-"),
+            (Provider::Antigravity, "antigravity-gemini-", "antigravity-gemini-"),
+            (Provider::Dsh, "dsh-5f8485875a9e667e-", "dsh-burn-33480ad0cd3e06bd-"),
+        ] {
+            let source = root.for_provider(provider, &settings);
+            assert_eq!(source.status_path(), dir.join(format!("{prefix}usage-status.json")));
+            assert_eq!(source.quota_history_path(), dir.join(format!("{prefix}quota-read-history.json")));
+            assert_eq!(source.reset_state_path(), dir.join(format!("{prefix}reset-state.json")));
+            assert_eq!(source.legacy_burn_rate_state_path(), dir.join(format!("{prefix}burn-rate-state.json")));
+            assert_eq!(source.burn_rate_state_path(), dir.join(format!("{estimator}burn-rate-state.json")));
+            assert_eq!(source.is_local_codex(), provider == Provider::Codex);
+            assert_eq!(source.settings_path(), dir.join("settings.json"));
+            assert_eq!(source.position_path(), dir.join("window-position.json"));
+            assert_eq!(source.settings_geometry_path(), dir.join("settings-window-geometry.json"));
+            assert_eq!(source.dock_state_path(), dir.join("dock-state.json"));
+        }
+        let first = root.for_source(&settings).clone();
+        settings.dsh_base_url = "http://127.0.0.1:9000".into();
+        assert_eq!(root.for_source(&settings).status_path(), dir.join("dsh-a8986effbe841889-usage-status.json"));
+        assert_eq!(first.status_path(), dir.join("dsh-5f8485875a9e667e-usage-status.json"));
+        settings.dsh_account_id = "account-b".into();
+        assert_eq!(root.for_source(&settings).burn_rate_state_path(), dir.join("dsh-burn-4d4481d0dbf60cf0-burn-rate-state.json"));
+        let unconfigured = root.for_provider(Provider::Dsh, &OverlaySettings::default());
+        assert_eq!(unconfigured.burn_rate_state_path(), dir.join("dsh-c1dc79ad61248901-burn-rate-state.json"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dsh_estimator_history_follows_account_across_transport_changes() {
         let dir = std::env::temp_dir().join(format!("overlay-estimator-path-{}", std::process::id()));
         let root = ConfigManager::with_runtime_dir(dir.clone());
