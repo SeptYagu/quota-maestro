@@ -9,7 +9,7 @@ r"""判定 QuotaMaestro 悬浮窗"看不见"时属于哪一类。
     python scripts/diagnose-overlay-visibility.py --watch --seconds 600 --log overlay-visibility.log
 
 判定结果（按优先级从高到低）：
-    NO-PROCESS    codex-usage-overlay.exe 没在运行
+    NO-PROCESS    安装版或便携版悬浮窗进程均未运行
     NO-WINDOW     进程还在，但悬浮窗已被销毁（v1.9.4 及以前主窗口收到 WM_CLOSE 就会这样：Alt+F4、不带 /F 的 taskkill 等）
     HIDDEN        窗口被 hide（托盘/菜单切换，或启动时沿用 dock-state.json 的 hidden=true）
     CLOAKED       窗口被 DWM cloak（例如属于另一个虚拟桌面），IsWindowVisible 仍为 true
@@ -36,7 +36,7 @@ if sys.platform != "win32":
 
 import ctypes.wintypes as w  # noqa: E402  只在 Windows 上导入
 
-PROCESS_NAME = "codex-usage-overlay.exe"
+PROCESS_NAMES = {"codex-usage-overlay.exe", "quotamaestro.exe", "codexusageoverlay.exe"}
 WEBVIEW_PROCESS_NAME = "msedgewebview2.exe"
 # src-tauri/tauri.conf.json 中 label="main" 的窗口标题；运行期不会改。
 OVERLAY_TITLES = {"QuotaMaestro", "Codex Usage Overlay"}
@@ -277,7 +277,7 @@ def find_overlay(names, cached=None):
     只认 OVERLAY_TITLES 中的新旧主窗标题。设置窗口和托盘弹窗（"Tray Menu"）属于同一个
     进程、同一个窗口类，靠尺寸猜会认错。
     """
-    app_pids = {pid for pid, name in names.items() if name == PROCESS_NAME}
+    app_pids = {pid for pid, name in names.items() if name.lower() in PROCESS_NAMES}
     if not app_pids:
         return None, app_pids, []
     if cached and _is_overlay(cached, app_pids):
@@ -334,7 +334,7 @@ def probe(cached_hwnd=None):
     if not app_pids:
         return {
             "verdict": "NO-PROCESS",
-            "detail": f"{PROCESS_NAME} 没在运行（已退出、崩溃、被结束，或正在自动更新重启）",
+            "detail": "安装版和便携版悬浮窗均未运行（已退出、崩溃、被结束，或正在自动更新重启）",
             "monitors": monitors,
         }
     if hwnd is None:

@@ -1093,7 +1093,12 @@ fn provisional_expanded_base_size(settings: &OverlaySettings) -> (f64, f64) {
     // Provider marks add 43px in grouped layout and 45px in stacks (including
     // divider/gaps). Reserve their space before the measured size arrives.
     let logo_width = if settings.show_provider_logo { 48.0 } else { 0.0 };
-    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width;
+    // Antigravity may have a second weekly reading. Only the projected
+    // weekly column has a burn rate. Rotation can show it over any manual pin.
+    let secondary = if settings.provider == crate::config::Provider::Antigravity || settings.quota_carousel_enabled {
+        120.0
+    } else { 0.0 };
+    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width + secondary;
     if settings.overlay_layout == crate::config::OverlayLayout::Stacks {
         (width + 40.0, 100.0)
     } else {
@@ -1644,43 +1649,58 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Composition {
+        provider: crate::config::Provider,
+        overlay_layout: crate::config::OverlayLayout,
+        five: bool,
+        burn: bool,
+        credit: bool,
+        groups: usize,
+        width: f64,
+        height: f64,
+    }
+
+    impl Composition {
+        fn fits(&self, available: (f64, f64)) -> bool {
+            self.width <= available.0 && self.height <= available.1
+        }
+    }
+
     #[test]
     fn display_compositions_cover_measured_content_and_pill_on_all_edges_and_scales() {
-        // Worst CSS dimensions measured in Edge across en-US/zh-CN/zh-Hant,
-        // default fixture plus 100% readings. These are content bounds, not a
-        // restatement of the provisional sizing formula.
-        let measured = [
-            (true, true, true, 324.74, 318.42),
-            (true, true, false, 225.27, 237.27),
-            (true, false, true, 308.47, 257.05),
-            (true, false, false, 209.0, 175.91),
-            (false, true, true, 210.05, 201.72),
-            (false, true, false, 110.58, 120.58),
-            (false, false, true, 208.05, 175.60),
-            (false, false, false, 108.58, 94.46),
-        ];
+        // Edge maxima from check.cjs --bounds, including logo, all four
+        // languages and a third Argon reading. No budget constants in JS.
+        let measured: Vec<Composition> = serde_json::from_str(include_str!(
+            "../../scripts/display-controls-qa/overlay-bounds.json"
+        )).unwrap();
+        assert_eq!(measured.len(), 32);
+        assert!(measured.iter().any(|row| row.groups == 3));
         let work = PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 };
         let anchor = (1920, 1080);
-        for (five, burn, credits, grouped, stacks) in measured {
-            for layout in [crate::config::OverlayLayout::Grouped, crate::config::OverlayLayout::Stacks] {
-                let settings = OverlaySettings {
-                    show_five_hour_quota: five, show_burn_rate: burn, show_credits: credits,
-                    overlay_layout: layout.clone(), ..Default::default()
-                };
-                let (width, height) = provisional_expanded_base_size(&settings);
-                let stacked = layout == crate::config::OverlayLayout::Stacks;
-                // Defaults include the provider logo: measured content grows by
-                // its 18px mark plus layout gaps and the grouped divider.
-                assert!(width >= if stacked { stacks + 45.0 } else { grouped + 43.0 });
-                assert!(height >= if stacked { 99.64 } else { 69.0 });
-                for scale_percent in [100, 250] {
-                    for monitor_scale in [1.0, 1.75, 2.5] {
-                        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                            let pill = pill_geometry(edge, work, monitor_scale, scale_percent, anchor);
-                            let size = provisional_size(PhysicalSize::new(pill.width, pill.height),
-                                monitor_scale * scale_percent as f64 / 100.0, &settings);
-                            assert!(contains(transition_rect(edge, work, size, anchor), pill));
-                        }
+        for row in measured {
+            let mut settings = OverlaySettings {
+                provider: row.provider, show_five_hour_quota: row.five,
+                show_burn_rate: row.burn, show_credits: row.credit,
+                overlay_layout: row.overlay_layout.clone(), ..Default::default()
+            };
+            assert!(row.fits(provisional_expanded_base_size(&settings)), "{row:?}");
+            assert!(!row.fits((row.width - 1.0, row.height)), "undersized budget went undetected");
+            if row.provider == crate::config::Provider::Antigravity {
+                settings.provider = crate::config::Provider::Codex;
+                settings.quota_carousel_enabled = true;
+                assert!(row.fits(provisional_expanded_base_size(&settings)), "carousel: {row:?}");
+            }
+            for scale_percent in [100, 250] {
+                for monitor_scale in [1.0, 1.75, 2.5] {
+                    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                        let pill = pill_geometry(edge, work, monitor_scale, scale_percent, anchor);
+                        let scale = monitor_scale * scale_percent as f64 / 100.0;
+                        let size = provisional_size(PhysicalSize::new(pill.width, pill.height), scale, &settings);
+                        assert!(size.width >= (row.width * scale).round() as u32);
+                        assert!(size.height >= (row.height * scale).round() as u32);
+                        assert!(contains(transition_rect(edge, work, size, anchor), pill));
                     }
                 }
             }

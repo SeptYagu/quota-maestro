@@ -5,13 +5,14 @@ import { SettingsView } from '/src/components/SettingsView';
 import { TrayMenuView } from '/src/components/TrayMenuView';
 import { setProtectionFixture } from './tauri-stub.js';
 import { DEFAULT_SETTINGS } from '/src/types';
+import { mergeSettingsPatch } from '/src/providerSettings';
 import i18n from '/src/i18n';
 import '/src/index.css';
 const root = createRoot(document.getElementById('root')!);
 const usage = { fiveHourRemainingPercent: 69, fiveHourBurnRatePerHour: 16.8, weekRemainingPercent: 62, weekBurnRatePerHour: 0.6, creditsDisplay: '12.50', creditsBalance: '12.50', hasCredits: true, fiveHourResetsAt: Date.now() / 1000 + 18000, weekResetsAt: Date.now() / 1000 + 604800, fetchedAt: Date.now() / 1000 };
-window.qa = { render: async (settings, edge = null, missing = false, view = 'overlay', fixture = 'normal') => {
+window.qa = { text: key => i18n.t(key), render: async (settings, edge = null, missing = false, view = 'overlay', fixture = 'normal') => {
         await i18n.changeLanguage(settings.language);
-        const s = { ...DEFAULT_SETTINGS, ...settings };
+        const s = mergeSettingsPatch(DEFAULT_SETTINGS, settings);
         const order = ['codex', 'claude', 'dsh', 'antigravity'];
         const samples = {
             codex: usage,
@@ -20,11 +21,13 @@ window.qa = { render: async (settings, edge = null, missing = false, view = 'ove
             antigravity: { ...usage, fiveHourRemainingPercent: 55, weekRemainingPercent: 48, hasCredits: false },
         };
         const monitors = Object.fromEntries(order.map(provider => [provider, {
-            provider, sourceKey: provider, sourceGeneration: 0, revision: 1, monitorEnabled: true,
+            provider, sourceKey: provider, sourceGeneration: 0, revision: 1, monitorEnabled: s.providerPreferences[provider].monitorEnabled,
             available: true, health: 'current', error: null, usage: {...samples[provider],sourceKey:provider,sourceGeneration:0},
         }]));
-        setProtectionFixture(fixture);
+        setProtectionFixture(fixture, s, monitors);
         const sample = fixture === 'full' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100 }
+            : fixture === 'argon' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100,
+                argonWeekRemainingPercent: 100, argonWeekResetsAt: usage.weekResetsAt, hasCredits: false }
             : fixture === 'empty' ? { ...usage, fiveHourRemainingPercent: 0, weekRemainingPercent: 0 }
             : ['multi','carousel'].includes(fixture) ? samples[s.provider] : usage;
         root.render(view === 'settings' ? <SettingsView settings={s} onPatchSettings={() => { }}/> : view === 'tray'

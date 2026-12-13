@@ -1,37 +1,17 @@
-const { spawn } = require('node:child_process');
-const { chromium } = require(process.argv[2] || 'playwright');
 const fs = require('node:fs');
+const { run, variants } = require('./run.cjs');
 
-// Use a real rendering engine: DOM-only tests cannot detect invalid resolved
-// colors or transforms that move the grid outside its native window bounds.
-(async () => {
+run('output/percentage-grid', async (browser, openPage) => {
     const output = 'output/percentage-grid';
-    fs.mkdirSync(output, { recursive: true });
-    const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--config', 'scripts/display-controls-qa/vite.config.mjs'], { windowsHide: true, stdio: 'pipe' });
-    let log = '';
-    server.stdout.on('data', b => log += b);
-    server.stderr.on('data', b => log += b);
-    let browser;
     const results = [];
-    try {
-        for (let attempt = 0; ; attempt++) {
-            if (server.exitCode !== null || attempt > 40) throw new Error('QA server failed: ' + log);
-            try {
-                if ((await fetch('http://127.0.0.1:1427/scripts/display-controls-qa/index.html')).ok) break;
-            } catch {}
-            await new Promise(resolve => setTimeout(resolve, 250));
-        }
-        browser = await chromium.launch({ channel: 'msedge', headless: true });
-        for (const theme of ['light', 'dark']) for (const dpr of [1, 1.75]) {
+        for (const theme of variants(['light', 'dark'])) for (const dpr of variants([1, 1.75])) {
             const context = await browser.newContext({ deviceScaleFactor: dpr, colorScheme: theme });
-            const page = await context.newPage();
-            await page.goto('http://127.0.0.1:1427/scripts/display-controls-qa/index.html');
-            await page.waitForFunction(() => window.qa);
-            for (const edge of ['left', 'right', 'top', 'bottom']) for (const scale of [100, 175, 250]) {
+            const page = await openPage(context);
+            for (const edge of variants(['left', 'right', 'top', 'bottom'])) for (const scale of variants([100, 175, 250])) {
                 const horizontal = edge === 'top' || edge === 'bottom';
                 // Match the backend's scaled logical window, including rounding.
                 await page.setViewportSize({ width: Math.round((horizontal ? 100 : 46) * scale / 100), height: Math.round((horizontal ? 46 : 100) * scale / 100) });
-                for (const dual of [true, false]) for (const grid of [true, false]) for (const fixture of ['normal', 'full', 'empty', 'missing']) {
+                for (const dual of variants([true, false])) for (const grid of variants([true, false])) for (const fixture of ['normal', 'full', 'empty', 'missing']) {
                     await page.evaluate(({ edge, scale, dual, grid, fixture }) => window.qa.render({ language: 'en-US', scalePercent: scale, showFiveHourQuota: dual, showPercentageGrid: grid }, edge, fixture === 'missing', 'overlay', fixture), { edge, scale, dual, grid, fixture });
                     // Let the fill-height transition settle before measuring it.
                     await page.evaluate(async () => {
@@ -83,8 +63,5 @@ const fs = require('node:fs');
         fs.writeFileSync(`${output}/results.json`, JSON.stringify({ cases: results.length, failures, results }, null, 2));
         console.log(JSON.stringify({ cases: results.length, failures: failures.length, examples: failures.slice(0, 3) }, null, 2));
         process.exitCode = failures.length ? 1 : 0;
-    } finally {
-        if (browser) await browser.close();
-        server.kill();
-    }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+    return results.length;
+}).catch(error => { console.error(error); process.exitCode = 1; });

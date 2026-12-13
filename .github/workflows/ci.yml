@@ -62,6 +62,11 @@ jobs:
         shell: pwsh
         run: npm ci
 
+      - name: Synthetic overlay window inventory
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: python -B scripts/test_overlay_diagnostics.py
+
       - name: Packaging Regression Tests
         shell: pwsh
         run: |

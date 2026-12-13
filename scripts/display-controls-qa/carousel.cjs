@@ -1,21 +1,11 @@
-const {spawn}=require('node:child_process');
-const fs=require('node:fs');
-const {chromium}=require(process.argv[2]||'playwright');
-(async()=>{
-  fs.mkdirSync('output/carousel-qa',{recursive:true});
-  const server=spawn(process.execPath,['node_modules/vite/bin/vite.js','--config','scripts/display-controls-qa/vite.config.mjs'],{windowsHide:true,stdio:'pipe'});
-  let log='',browser;server.stdout.on('data',b=>log+=b);server.stderr.on('data',b=>log+=b);
-  try {
-    for(let i=0;;i++){
-      if(server.exitCode!==null)throw Error(log);
-      try{if((await fetch('http://127.0.0.1:1427/scripts/display-controls-qa/index.html')).ok)break;}catch{}
-      if(i===40)throw Error('QA server timeout');await new Promise(r=>setTimeout(r,500));
-    }
-    browser=await chromium.launch({channel:'msedge',headless:true});let count=0;
-    for(const dpr of [1,1.75])for(const theme of ['light','dark']){
-      const context=await browser.newContext({viewport:{width:2200,height:1000},deviceScaleFactor:dpr,colorScheme:theme});const page=await context.newPage();
-      await page.goto('http://127.0.0.1:1427/scripts/display-controls-qa/index.html');await page.waitForFunction(()=>window.qa);
-      for(const language of ['en-US','zh-CN','zh-Hant'])for(const overlayLayout of ['grouped','stacks'])for(const showProviderLogo of [true,false]){
+const fs = require('node:fs');
+const { run, variants } = require('./run.cjs');
+
+run('output/carousel-qa', async (browser, openPage) => {
+    let count=0;
+    for(const dpr of variants([1,1.75]))for(const theme of variants(['light','dark'])){
+      const context=await browser.newContext({viewport:{width:2200,height:1000},deviceScaleFactor:dpr,colorScheme:theme});const page = await openPage(context);
+      for(const language of variants(['en-US','zh-CN','zh-Hant']))for(const overlayLayout of variants(['grouped','stacks']))for(const showProviderLogo of variants([true,false])){
         for(const provider of ['codex','claude','dsh','antigravity']){
           const sizes=[];
           for(const quotaCarouselEnabled of [false,true]){
@@ -34,6 +24,7 @@ const {chromium}=require(process.argv[2]||'playwright');
       }
       for(const [width,height] of [[1320,800],[760,500]]){
         await page.setViewportSize({width,height});await page.evaluate(()=>window.qa.render({language:'zh-CN',quotaCarouselEnabled:true},null,false,'settings'));
+        await page.locator('#settings-tab-rotation').click();
         const slider=page.getByRole('slider',{name:'轮播间隔'});if(await slider.getAttribute('min')!=='3'||await slider.getAttribute('max')!=='30'||await slider.getAttribute('step')!=='1')throw Error('Slider contract changed');
         await slider.scrollIntoViewIfNeeded();if(!await slider.isVisible())throw Error('Slider unreachable');
         if(width===1320&&dpr===1&&theme==='dark')await page.screenshot({path:'output/carousel-qa/settings-zh-dark.png'});count++;
@@ -41,5 +32,5 @@ const {chromium}=require(process.argv[2]||'playwright');
       await context.close();
     }
     fs.writeFileSync('output/carousel-qa/results.json',JSON.stringify({passed:count}));console.log(`Carousel QA: ${count} combinations passed`);
-  } finally {await browser?.close();server.kill();}
-})().catch(e=>{console.error(e);process.exitCode=1;});
+    return count;
+}).catch(error => { console.error(error); process.exitCode = 1; });
