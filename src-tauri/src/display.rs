@@ -253,10 +253,19 @@ fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Ca
     }
     result
 }
-fn pauses(owner: &AppState, app: Option<&tauri::AppHandle>) -> BTreeSet<String> {
+// Keep unknown distinct from hidden: failed native reads must not clear DOM interaction tokens.
+fn native_visibility(visible: Option<bool>, minimized: Option<bool>) -> Option<bool> {
+    match (visible, minimized) {
+        (Some(false), _) | (_, Some(true)) => Some(false),
+        (Some(true), Some(false)) => Some(true),
+        _ => None,
+    }
+}
+
+fn pauses(owner: &AppState, native_hidden: bool) -> BTreeSet<String> {
     let mut reasons = BTreeSet::new();
     let dock = owner.dock.info();
-    if dock.hidden {
+    if dock.hidden || native_hidden {
         reasons.insert("hidden".into());
     }
     if dock.docked && !dock.expanded {
@@ -264,20 +273,6 @@ fn pauses(owner: &AppState, app: Option<&tauri::AppHandle>) -> BTreeSet<String> 
     }
     if owner.dock.is_interacting() {
         reasons.insert("interaction".into());
-    }
-    if let Some(app) = app {
-        match app.get_webview_window("main") {
-            Some(window)
-                if window.is_minimized().unwrap_or(false)
-                    || !window.is_visible().unwrap_or(true) =>
-            {
-                reasons.insert("hidden".into());
-            }
-            None => {
-                reasons.insert("hidden".into());
-            }
-            _ => {}
-        }
     }
     reasons
 }
@@ -293,33 +288,31 @@ async fn update_locked<S: TrayPresentationSink>(
     now: Instant,
 ) -> Snapshot {
     let candidates = inputs(owner, settings, crate::codex::reader::unix_now());
-    let reasons = pauses(owner, sink.app_handle());
-    let native = sink
-        .app_handle()
-        .and_then(|app| app.get_webview_window("main"))
-        .map(|window| {
-            let visible = match (window.is_visible().ok(), window.is_minimized().ok()) {
-                (Some(false), _) | (_, Some(true)) => Some(false),
-                (Some(true), Some(false)) => Some(true),
-                _ => None,
-            };
-            let hovered = if visible == Some(false) || settings.mouse_passthrough {
-                Some(false)
-            } else {
-                window
-                    .cursor_position()
-                    .ok()
-                    .zip(window.outer_position().ok())
-                    .zip(window.outer_size().ok())
-                    .map(|((cursor, pos), size)| {
-                        cursor.x >= pos.x as f64
-                            && cursor.y >= pos.y as f64
-                            && cursor.x < (pos.x as f64 + size.width as f64)
-                            && cursor.y < (pos.y as f64 + size.height as f64)
-                    })
-            };
-            (hovered, window.is_focused().ok(), visible)
-        });
+    let app = sink.app_handle();
+    let window = app.and_then(|app| app.get_webview_window("main"));
+    let visible = window.as_ref().and_then(|window| {
+        native_visibility(window.is_visible().ok(), window.is_minimized().ok())
+    });
+    let native_hidden = (app.is_some() && window.is_none()) || visible == Some(false);
+    let reasons = pauses(owner, native_hidden);
+    let native = window.map(|window| {
+        let hovered = if visible == Some(false) || settings.mouse_passthrough {
+            Some(false)
+        } else {
+            window
+                .cursor_position()
+                .ok()
+                .zip(window.outer_position().ok())
+                .zip(window.outer_size().ok())
+                .map(|((cursor, pos), size)| {
+                    cursor.x >= pos.x as f64
+                        && cursor.y >= pos.y as f64
+                        && cursor.x < (pos.x as f64 + size.width as f64)
+                        && cursor.y < (pos.y as f64 + size.height as f64)
+                })
+        };
+        (hovered, window.is_focused().ok(), visible)
+    });
     let (snapshot, changed, selection_changed) = {
         let mut display = owner.display.lock().unwrap_or_else(|p| p.into_inner());
         let before = display.snapshot.clone();
@@ -599,6 +592,17 @@ mod tests {
         advance(&mut c, now + Duration::from_secs(10));
         assert_eq!(c.snapshot.effective_provider, Provider::Claude);
     }
+    #[test]
+    fn native_visibility_matches_the_pause_and_interaction_rules() {
+        for visible in [None, Some(false), Some(true)] {
+            for minimized in [None, Some(false), Some(true)] {
+                let result = native_visibility(visible, minimized);
+                assert_eq!(result == Some(false), minimized.unwrap_or(false) || !visible.unwrap_or(true));
+                assert_eq!(result == Some(true), visible == Some(true) && minimized == Some(false));
+            }
+        }
+    }
+
     #[test]
     fn failed_native_queries_preserve_dom_tokens_and_explicit_visibility_clears_them() {
         let (mut c, _) = controller(8);
