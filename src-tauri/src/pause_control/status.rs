@@ -72,7 +72,16 @@ impl Telemetry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GuardSync {
+    pub desired_revision: u64,
+    pub applied_revision: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoPauseStatus {
+    pub guard_sync: Option<GuardSync>,
     pub revision: u64,
     pub enabled: bool,
     /// Claude protection runs in Claude Code's hooks, so its status only
@@ -101,6 +110,7 @@ pub struct AutoPauseStatus {
 impl AutoPauseStatus {
     pub(super) fn from_controller(controller: &AutoPauseController, enabled: bool) -> Self {
         Self {
+            guard_sync: None,
             revision: 0,
             enabled,
             provider: Provider::Codex,
@@ -137,8 +147,20 @@ impl AutoPauseStatus {
         }
     }
 
+    pub fn guard_sync_failed(&self) -> bool {
+        self.guard_sync.as_ref().is_some_and(|sync| sync.error.is_some())
+    }
+
     pub fn tooltip(&self, language: &str) -> &'static str {
         let zh = crate::commands::resolve_locale(language);
+        if self.guard_sync_failed() {
+            return match zh {
+                "zh-CN" => "额度保护配置写入失败，请在设置中重试",
+                "zh-Hant" => "額度保護設定寫入失敗，請在設定中重試",
+                "ru-RU" => "Не удалось сохранить настройки защиты. Повторите попытку в настройках.",
+                _ => "Could not save quota guard settings. Retry in Settings.",
+            };
+        }
         if zh == "ru-RU" {
             return match self.summary.as_str() {
                 "off" => "Защита выключена",
@@ -204,6 +226,7 @@ impl AutoPauseStatus {
 
 #[derive(Default, Clone)]
 pub struct StatusCache {
+    pub(crate) guard_sync: Option<GuardSync>,
     latest: Option<AutoPauseStatus>,
     emitted_revision: u64,
 }
@@ -300,6 +323,12 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         .protection_status
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    status.guard_sync = cache.guard_sync.clone();
+    if status.guard_sync_failed() {
+        // A failed disarm can leave the last enabled file in force.
+        status.summary = "needsAttention".into();
+        status.reason = Some("guardConfigWriteFailed".into());
+    }
     if let Some(previous) = &cache.latest {
         status.revision = previous.revision;
         if *previous == status {

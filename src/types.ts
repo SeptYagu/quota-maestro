@@ -211,6 +211,11 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
 
 export interface ProtectionStatus {
   revision: number;
+  guardSync?: {
+    desiredRevision: number;
+    appliedRevision: number | null;
+    error: string | null;
+  } | null;
   enabled: boolean;
   provider: Provider;
   connection: 'unknown' | 'available' | 'unavailable';

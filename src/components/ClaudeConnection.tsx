@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ClaudeConnectionStatus, OverlaySettings } from '../types';
+import { OverlaySettings } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 
 interface ClaudeConnectionViewProps {
@@ -21,26 +21,11 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
   const formatTokens = (tokens: number) => tokens.toLocaleString(locale);
 
   return (
-    <BridgeConnectionCard<ClaudeConnectionStatus>
+    <BridgeConnectionCard
       settings={settings}
       provider="claude"
-      statusCommand="claude_connection_status"
-      connectCommand="claude_connect"
-      disconnectCommand="claude_disconnect"
       liveChecked={live}
       onToggleLive={(checked) => onPatchSettings({ claudeLivePolling: checked })}
-      titleKey="claudeConnection"
-      connectedKey="claudeConnected"
-      partlyConnectedKey="claudePartlyConnected"
-      notConnectedKey="claudeNotConnected"
-      bridgeMissingKey="claudeBridgeMissing"
-      workingKey="claudeWorking"
-      connectKey="claudeConnect"
-      disconnectKey="claudeDisconnect"
-      livePollingKey="claudeLivePolling"
-      livePollingHintKey="claudeLivePollingHint"
-      protectionSummariesPrefix="claudeProtectionSummaries"
-      blockedKey="claudeBlocked"
       renderConnectHint={(status) =>
         status.settingsPath ? (
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed break-all">
@@ -72,7 +57,6 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
             : t('claudeSnapshot', { time: formatTime(status.snapshotCapturedAt) })
           : t('claudeNoSnapshot')
       }
-      noSnapshotKey="claudeNoSnapshot"
     >
       {(status) => (
         <div className="space-y-1.5 border-t border-slate-200 dark:border-slate-700 pt-2">

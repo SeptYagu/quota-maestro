@@ -745,6 +745,7 @@ async fn automatic_dsh_connects_and_binds_in_background_without_resetting_other_
     assert!(Arc::ptr_eq(&codex, &registry.get(Provider::Codex)));
     assert!(Arc::ptr_eq(&claude, &registry.get(Provider::Claude)));
     let dsh = registry.get(Provider::Dsh);
+    assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 1);
     let usage = crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
     assert!(usage.five_hour_remaining_percent.is_some());
     assert!(codex.last_usage.lock().await.is_none());
@@ -752,6 +753,10 @@ async fn automatic_dsh_connects_and_binds_in_background_without_resetting_other_
     let status = runtime.state.dsh.cached_status();
     crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
         vec![AUTO_SESSION.into()], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
+    assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 2);
+    crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
+        vec![AUTO_SESSION.into()], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
+    assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 3);
     let generation = registry.get(Provider::Dsh).source_generation.load(Ordering::Acquire);
     crate::commands::apply_settings_patch(&NoWindow, &runtime.state, json!({"provider":"claude"}), false).await.unwrap();
     auto::reconcile(&NoWindow, &runtime.state, false).await;

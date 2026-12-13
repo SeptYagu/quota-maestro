@@ -803,3 +803,167 @@ async fn changing_the_antigravity_cli_path_drops_cached_failure_and_wakes_pollin
     tokio::time::timeout(std::time::Duration::from_secs(1), runtime.poll_wake.notified()).await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn failed_guard_writes_report_the_last_applied_revision_and_retry_only_the_latest() {
+    use crate::pause_control::status::snapshot;
+    use std::fs;
+    for (provider, other, file) in [
+        (Provider::Claude, Provider::Antigravity, crate::claude::shared::GUARD_FILE),
+        (Provider::Antigravity, Provider::Claude, crate::antigravity::shared::GUARD_FILE),
+    ] {
+        let (owner, dir) = owner();
+        let path = dir.join(file);
+        let runtime = owner.monitors.get(provider);
+        let mut settings = owner.settings.lock().await.clone();
+        fs::create_dir(&path).unwrap();
+        sync_guard(&runtime, &settings, 0);
+        let initial = snapshot(&runtime).await;
+        assert!(initial.guard_sync_failed());
+        assert_eq!(initial.guard_sync.unwrap().applied_revision, None);
+        fs::remove_dir(&path).unwrap();
+        retry_guard(&owner, provider).await.unwrap();
+        assert_eq!(snapshot(&runtime).await.guard_sync.unwrap().applied_revision, Some(0));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        for (revision, enabled) in [(1, true), (2, false), (3, true), (4, false)] {
+            let pref = settings.preference_mut(provider);
+            pref.monitor_enabled = true;
+            pref.protection_enabled = enabled;
+            pref.five_hour_threshold_percent = revision as u32;
+            *owner.settings.lock().await = settings.clone();
+            owner.settings_revision.store(revision, Ordering::Release);
+            owner.monitors.synchronize(&owner, &settings).await;
+
+            let status = snapshot(&runtime).await;
+            assert_eq!(status.enabled, enabled);
+            assert_eq!(status.summary, "needsAttention");
+            assert_eq!(status.reason.as_deref(), Some("guardConfigWriteFailed"));
+            assert!(status.tooltip("en-US").contains("Retry"));
+            let sync = status.guard_sync.unwrap();
+            assert_eq!(sync.desired_revision, revision);
+            assert_eq!(sync.applied_revision, Some(0));
+            assert!(sync.error.is_some());
+            let sibling = snapshot(&owner.monitors.get(other)).await.guard_sync.unwrap();
+            assert_eq!(sibling.applied_revision, Some(revision));
+            assert!(sibling.error.is_none());
+        }
+
+        fs::remove_dir(&path).unwrap();
+        retry_guard(&owner, provider).await.unwrap();
+        let status = snapshot(&runtime).await;
+        assert_eq!(status.summary, "off");
+        let sync = status.guard_sync.unwrap();
+        assert_eq!(sync.applied_revision, Some(4));
+        assert!(sync.error.is_none());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["fiveHourThresholdPercent"], 4);
+        assert!(retry_guard(&owner, Provider::Codex).await.is_err());
+        owner.monitors.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn guard_retry_waits_for_the_latest_pool_and_replacement_inherits_its_revision() {
+    let (owner, dir) = owner();
+    let provider = Provider::Antigravity;
+    let patch = owner.settings_patch.lock().await;
+    let mut retry = std::pin::pin!(retry_guard(&owner, provider));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    let mut next = owner.settings.lock().await.clone();
+    next.antigravity_pool = crate::config::AntigravityPool::Gemini;
+    *owner.settings.lock().await = next.clone();
+    owner.settings_revision.store(1, Ordering::Release);
+    owner.monitors.synchronize(&owner, &next).await;
+    drop(patch);
+    let status = retry.await.unwrap();
+    assert_eq!(status.guard_sync.unwrap().applied_revision, Some(1));
+    let saved: crate::antigravity::shared::GuardConfig = serde_json::from_slice(
+        &std::fs::read(dir.join(crate::antigravity::shared::GUARD_FILE)).unwrap()
+    ).unwrap();
+    assert_eq!(saved.pool, next.antigravity_pool);
+    next.antigravity_pool = crate::config::AntigravityPool::Argon;
+    owner.settings_revision.store(2, Ordering::Release);
+    owner.monitors.synchronize(&owner, &next).await;
+    let latest = crate::pause_control::status::snapshot(&owner.monitors.get(provider)).await;
+    assert!(latest.revision > status.revision);
+    assert_eq!(latest.guard_sync.unwrap().applied_revision, Some(2));
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn synchronization_distinguishes_global_scoped_display_and_frozen_changes() {
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let mut next = owner.settings.lock().await.clone();
+    let requests = || registry.all().into_iter().map(|s| s.polling.lock().unwrap().immediate_requests).sum::<usize>();
+    let initial = requests();
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    next.provider = Provider::Claude;
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    next.language = if next.language == "en-US" { "zh-CN" } else { "en-US" }.into();
+    assert_eq!(registry.synchronize(&owner, &next).await, Provider::ALL);
+    assert_eq!(requests(), initial);
+    next.preference_mut(Provider::Claude).refresh_interval_seconds = 83;
+    assert_eq!(registry.synchronize(&owner, &next).await, [Provider::Claude]);
+    assert_eq!(requests(), initial + 1);
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    let dsh = registry.get(Provider::Dsh);
+    drop(crate::commands::freeze_dsh_connection(&dsh).await);
+    assert_eq!(registry.synchronize(&owner, &next).await, [Provider::Dsh]);
+    assert_eq!(requests(), initial + 2);
+    assert!(dsh.monitor_enabled.load(Ordering::Acquire));
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dsh_replacement_and_target_changes_schedule_once_and_preserve_same_key_backoff() {
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let mut next = owner.settings.lock().await.clone();
+    let source = Source::default();
+    let old = registry.get(Provider::Dsh);
+    next.dsh_instance_id = "current-instance".into();
+    next.dsh_account_id = "current-account".into();
+    registry.synchronize(&owner, &next).await;
+    let current = registry.get(Provider::Dsh);
+    assert!(!old.is_current());
+    assert_eq!(old.polling.lock().unwrap().immediate_requests, 0);
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 1);
+    assert!(timeout(Duration::from_secs(1), registry.poll_once(&source, Provider::Dsh)).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+
+    current.polling.lock().unwrap().completed_with_recovery(
+        &next.preference(Provider::Dsh), None, Instant::now(),
+        crate::polling::ReadRecovery { retry_after_seconds: Some(30), ..Default::default() },
+    );
+    next.dsh_session_ids = vec!["target".into()];
+    registry.synchronize(&owner, &next).await;
+    assert!(Arc::ptr_eq(&current, &registry.get(Provider::Dsh)));
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 2);
+    let waiter = registry.poll_once(&source, Provider::Dsh);
+    tokio::pin!(waiter);
+    assert!(timeout(Duration::from_secs(25), &mut waiter).await.is_err());
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    assert!(timeout(Duration::from_secs(7), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 2);
+
+    // Same-key reconnect thaws the existing pipeline without replacing its
+    // ledger. Simulate a completed read with no outstanding server floor.
+    current.polling.lock().unwrap().completed(&next.preference(Provider::Dsh), None, Instant::now());
+    drop(crate::commands::freeze_dsh_connection(&current).await);
+    registry.synchronize(&owner, &next).await;
+    assert!(Arc::ptr_eq(&current, &registry.get(Provider::Dsh)));
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 3);
+    assert!(timeout(Duration::from_secs(1), registry.poll_once(&source, Provider::Dsh)).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 3);
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}

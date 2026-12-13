@@ -280,7 +280,7 @@ fn default_provider_preferences() -> std::collections::BTreeMap<String, Provider
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlaySettings {
     #[serde(default, deserialize_with = "recover_carousel_enabled")]

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct PollState {
+    #[cfg(test)]
+    pub(crate) immediate_requests: usize,
     fast: bool,
     recovery_samples: u8,
     failures: u32,
@@ -111,6 +113,8 @@ impl PollState {
     }
 
     pub fn request_now(&mut self, now: Instant) {
+        #[cfg(test)]
+        { self.immediate_requests += 1; }
         self.deadline = Some(now.max(self.server_not_before.unwrap_or(now)));
     }
 

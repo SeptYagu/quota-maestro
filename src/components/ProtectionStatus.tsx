@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { OverlaySettings, Provider } from '../types';
 import { providerPreference } from '../providerSettings';
 import { useProtectionStatus } from '../hooks/useProtectionStatus';
+import { GuardSyncNotice } from './GuardSyncNotice';
 
 export function ProtectionStatusView({ settings, provider, compact = false }: {
   settings: OverlaySettings;
@@ -14,9 +15,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const targetProvider = provider ?? settings.provider;
   const pref = providerPreference(settings, targetProvider);
   const protectionEnabled = pref.monitorEnabled && pref.protectionEnabled;
-  const { status: observedStatus, unavailable } = useProtectionStatus(targetProvider);
-  // Never render a previous provider's local resume actions after switching.
-  const status = observedStatus?.provider === targetProvider ? observedStatus : null;
+  const { status, unavailable, summary, pendingGuard, retryGuard } = useProtectionStatus(targetProvider, protectionEnabled);
   const dsh = targetProvider === 'dsh';
   const pending = targetProvider === 'codex' ? status?.pausedThreads ?? [] : [];
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -35,7 +34,9 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
     setResumeError(null);
     return () => { generation.current++; };
   }, [targetProvider]);
-  const summary = !protectionEnabled ? 'off' : unavailable ? 'needsAttention' : status?.summary ?? 'checking';
+  if (pendingGuard) {
+    return <GuardSyncNotice key={targetProvider} sync={pendingGuard} retry={retryGuard} compact={compact} />;
+  }
   const label = t(`protectionSummaries.${summary}`);
   if (compact) {
     return <div role="status" aria-label={t('protectionStatus')} className="tray-menu-item text-xs opacity-80">{label}</div>;

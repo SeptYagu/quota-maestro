@@ -507,11 +507,11 @@ async fn commit<S: TrayPresentationSink>(
         (next, source_changed, settings_changed)
     };
     drop(source_commit);
+    let revision = settings_changed.then(|| state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1);
     if source_changed || replacing_connection {
-        crate::commands::synchronize_dsh_runtime(state, &next).await;
+        state.monitors.synchronize(state, &next).await;
     }
-    if settings_changed {
-        let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(revision) = revision {
         if let Some(app) = sink.app_handle() {
             let _ = app.emit(
                 "settings_updated",
@@ -520,13 +520,6 @@ async fn commit<S: TrayPresentationSink>(
         }
     }
     if source_changed {
-        let runtime = state.monitors.get(Provider::Dsh);
-        runtime
-            .polling
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .request_now(std::time::Instant::now());
-        runtime.poll_wake.notify_one();
         crate::tray::repaint_tray(sink, state).await;
     }
     let restart_required = {
@@ -565,7 +558,7 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
         let frozen = crate::commands::freeze_dsh_connection(&runtime).await;
         state.dsh_auto.retry(&state.dsh);
         drop(frozen);
-        crate::commands::synchronize_dsh_runtime(state, &settings).await;
+        state.monitors.synchronize(state, &settings).await;
     }
     let Some(before) = state.dsh_auto.ticket() else {
         return;

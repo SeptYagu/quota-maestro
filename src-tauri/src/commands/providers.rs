@@ -66,7 +66,7 @@ pub async fn dsh_auto_retry(state: State<'_, Arc<AppState>>) -> Result<(), Strin
         .unwrap_or_else(|p| p.into_inner())
         .invalidate();
     drop(frozen);
-    synchronize_dsh_runtime(state.inner(), &settings).await;
+    state.monitors.synchronize(state.inner(), &settings).await;
     Ok(())
 }
 
@@ -147,20 +147,20 @@ pub(crate) async fn bind_dsh_targets<S: TrayPresentationSink>(
     *settings = next.clone();
     drop(settings);
     state.dsh_auto.source_changed();
-    if source_changed { synchronize_dsh_runtime(state, &next).await; }
-    let runtime = state.monitors.get(Provider::Dsh);
-    runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
     let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    if source_changed {
+        // Synchronization revokes the previous targets before scheduling.
+        state.monitors.synchronize(state, &next).await;
+    } else {
+        // An explicit confirmation also requests a read when nothing changed.
+        let runtime = state.monitors.get(Provider::Dsh);
+        runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+        runtime.poll_wake.notify_one();
+    }
     let envelope = SettingsEnvelope::new(state, revision, next);
     if let Some(app) = sink.app_handle() {
         let _ = app.emit("settings_updated", &envelope);
     }
-    runtime
-        .polling
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
     crate::tray::repaint_tray(sink, state).await;
     Ok(envelope)
 }
@@ -276,8 +276,8 @@ async fn publish_dsh_binding<S: TrayPresentationSink>(
     state: &Arc<AppState>,
     next: OverlaySettings,
 ) {
-    synchronize_dsh_runtime(state, &next).await;
     let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    state.monitors.synchronize(state, &next).await;
     if let Some(app) = sink.app_handle() {
         let _ = app.emit("settings_updated", SettingsEnvelope::new(state, revision, next));
     }
@@ -292,13 +292,6 @@ pub(crate) fn invalidate_dsh_runtime(runtime: &ProviderRuntime) {
     runtime.monitor_enabled.store(false, Ordering::Release);
     runtime.source_generation.fetch_add(1, Ordering::AcqRel);
     runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
-}
-
-pub(crate) async fn synchronize_dsh_runtime(state: &Arc<AppState>, settings: &OverlaySettings) {
-    state.monitors.synchronize(state, settings).await;
-    let runtime = state.monitors.get(Provider::Dsh);
-    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
 }
 
 // The shared transport must not change while an old provider action can dispatch.
@@ -324,6 +317,14 @@ pub async fn get_auto_pause_status(
     let provider = provider.unwrap_or_else(||crate::display::effective(&state));
     let runtime = state.monitors.get(provider);
     Ok(crate::pause_control::status::snapshot(&runtime).await)
+}
+
+#[tauri::command]
+pub async fn retry_guard_config(
+    provider: Provider,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::pause_control::AutoPauseStatus, String> {
+    crate::monitor::retry_guard(state.inner(), provider).await
 }
 
 #[tauri::command]

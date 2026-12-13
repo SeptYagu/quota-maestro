@@ -13,6 +13,50 @@ use std::sync::{
 };
 use tauri::AppHandle;
 
+/// Startup, settings commits and explicit retries all report the result of
+/// writing the actual file read by the hook. A failed write keeps the last
+/// successful process-local revision, even when the user turned protection off.
+pub(crate) fn sync_guard(runtime: &ProviderRuntime, settings: &OverlaySettings, revision: u64) {
+    let dir = runtime.config_manager.runtime_dir();
+    let result = match runtime.provider {
+        Provider::Claude => crate::claude::install::write_guard_config(dir, settings),
+        Provider::Antigravity => crate::antigravity::install::write_guard_config(dir, settings),
+        _ => return,
+    };
+    let mut cache = runtime.protection_status.lock().unwrap_or_else(|p| p.into_inner());
+    let applied_revision = if result.is_ok() {
+        Some(revision)
+    } else {
+        cache.guard_sync.as_ref().and_then(|last| last.applied_revision)
+    };
+    cache.guard_sync = Some(crate::pause_control::status::GuardSync {
+        desired_revision: revision,
+        applied_revision,
+        error: result.err(),
+    });
+}
+
+pub(crate) async fn retry_guard(
+    owner: &Arc<AppState>,
+    provider: Provider,
+) -> Result<crate::pause_control::AutoPauseStatus, String> {
+    if !matches!(provider, Provider::Claude | Provider::Antigravity) {
+        return Err("Unsupported hook provider".into());
+    }
+    // Read after taking the same lock as settings saves. No UI snapshot
+    // or earlier failed payload is eligible to overwrite a newer change.
+    let _patch = owner.settings_patch.lock().await;
+    let runtime = owner.monitors.get(provider);
+    let settings = owner.settings.lock().await;
+    sync_guard(&runtime, &settings, owner.settings_revision.load(Ordering::Acquire));
+    drop(settings);
+    // Snapshot before releasing settings_patch. A concurrent pool replacement
+    // must inherit this revision before it can publish its own status.
+    let status = crate::pause_control::status::snapshot(&runtime).await;
+    owner.services.status_wake.notify_one();
+    Ok(status)
+}
+
 pub struct Registry {
     runtimes: RwLock<Vec<Arc<ProviderRuntime>>>,
     tasks: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
@@ -116,32 +160,25 @@ impl Registry {
     }
 
     pub async fn synchronize(&self, owner: &Arc<AppState>, settings: &OverlaySettings) -> Vec<Provider> {
+        let revision = owner.settings_revision.load(Ordering::Acquire);
         let mut changed_providers = Vec::new();
         for provider in Provider::ALL {
             let previous = self.get(provider);
             let _commit = previous.source_commit.lock().await;
             let mut next = settings.clone();
             next.provider = provider;
-            let old = previous.settings.lock().await.clone();
+            let mut old = previous.settings.lock().await.clone();
             let old_pref = old.preference(provider);
             let next_pref = next.preference(provider);
             let enabled = next_pref.monitor_enabled;
-            let global_changed = {
-                let mut g_old = serde_json::to_value(&old).ok();
-                let mut g_next = serde_json::to_value(&next).ok();
-                if let (Some(o), Some(n)) = (
-                    g_old.as_mut().and_then(|v| v.as_object_mut()),
-                    g_next.as_mut().and_then(|v| v.as_object_mut()),
-                ) {
-                    o.remove("providerPreferences");
-                    n.remove("providerPreferences");
-                }
-                g_old != g_next
-            };
-            let changed = global_changed
+            // Each runtime has its own baseline. Ignore unrelated providers'
+            // preferences without depending on serialization or wire names.
+            old.provider_preferences.clone_from(&next.provider_preferences);
+            let changed = old != next
                 || old_pref != next_pref
                 || previous.monitor_enabled.load(Ordering::Acquire) != enabled;
             if !changed {
+                sync_guard(&previous, &next, revision);
                 continue;
             }
             changed_providers.push(provider);
@@ -167,7 +204,7 @@ impl Registry {
             }
             let dsh_sessions_changed =
                 provider == Provider::Dsh && old.dsh_session_ids != next.dsh_session_ids;
-            let urgent = message_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
+            let urgent = message_changed || dsh_sessions_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
                 || previous.monitor_enabled.load(Ordering::Acquire) != enabled
                 || claude_live_changed
                 || antigravity_live_changed
@@ -196,9 +233,14 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
+                sync_guard(&replacement, &next, revision);
                 // Retain the process-wide per-account/cycle attempt ledger across
                 // A -> B -> A. Only explicit re-pairing is allowed to reset it.
                 if provider == Provider::Dsh {
+                    // Set the new deadline before publishing the replacement.
+                    // Only the previous worker can be waiting at this point.
+                    replacement.polling.lock().unwrap_or_else(|p| p.into_inner())
+                        .request_now(std::time::Instant::now());
                     *replacement
                         .dsh_control
                         .lock()
@@ -222,7 +264,11 @@ impl Registry {
                         .unwrap_or_else(|p| p.into_inner())
                         .writer_running = false;
                 }
-                *previous.settings.lock().await = next.clone();
+                {
+                    let mut current = previous.settings.lock().await;
+                    sync_guard(&previous, &next, revision);
+                    *current = next.clone();
+                }
                 previous.monitor_enabled.store(enabled, Ordering::Release);
                 previous.settings_revision.fetch_add(1, Ordering::AcqRel);
                 previous.applied_settings_revision.store(owner.settings_revision.load(Ordering::Acquire), Ordering::Release);
@@ -256,26 +302,17 @@ impl Registry {
                 {
                     crate::pause_control::probe_bridge_status(&previous);
                 }
-                if urgent {previous.polling.lock().unwrap_or_else(|p|p.into_inner()).recalculate(&next_pref,std::time::Instant::now());}
+                if urgent {
+                    let now = std::time::Instant::now();
+                    let mut polling = previous.polling.lock().unwrap_or_else(|p| p.into_inner());
+                    polling.recalculate(&next_pref, now);
+                    polling.request_now(now);
+                }
             }
             // Wake the old worker even when its runtime was replaced.
-            if urgent {
-                previous
-                    .polling
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .request_now(std::time::Instant::now());
-            }
-            if urgent {previous.poll_wake.notify_one();}
+            if urgent { previous.poll_wake.notify_one(); }
         }
         owner.services.status_wake.notify_one();
-        if let Err(error) = crate::claude::install::write_guard_config(owner.config_manager.runtime_dir(), settings)
-        {
-            eprintln!("Could not update Claude guard preferences: {error}");
-        }
-        if let Err(error) = crate::antigravity::install::write_guard_config(owner.config_manager.runtime_dir(), settings) {
-            eprintln!("Could not update Antigravity guard preferences: {error}");
-        }
         changed_providers
     }
 

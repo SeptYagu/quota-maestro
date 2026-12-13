@@ -37,6 +37,51 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('protection status', () => {
+  it('waits for guard confirmation when the local setting changes first', async () => {
+    const provider = 'claude';
+    const current = snapshot({ provider, enabled: true, summary: 'armed', reason: null,
+      guardSync: { desiredRevision: 5, appliedRevision: 5, error: null } });
+    tauri.invoke.mockResolvedValue(current);
+    const on = { ...settings, providerPreferences: { ...settings.providerPreferences,
+      claude: { ...settings.providerPreferences.claude, protectionEnabled: true } } };
+    const view = render(<ProtectionStatusView settings={on} provider={provider} compact />);
+    await screen.findByText('Protection armed');
+    view.rerender(<ProtectionStatusView settings={DEFAULT_SETTINGS} provider={provider} compact />);
+    expect(screen.queryByText('Protection off')).toBeNull();
+    await act(async () => {
+      tauri.listeners.get('auto_pause_status_changed')!({ payload: {
+        ...current, revision: 2, enabled: false, summary: 'off',
+        guardSync: { desiredRevision: 6, appliedRevision: 5, error: null },
+      } });
+    });
+    expect(screen.getByText(/Guard settings are out of sync/)).toBeTruthy();
+    tauri.invoke.mockResolvedValueOnce({ ...current, revision: 3, enabled: false, summary: 'off',
+      guardSync: { desiredRevision: 6, appliedRevision: 6, error: null } });
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('retry_guard_config', { provider });
+    expect(screen.getByText('Protection off')).toBeTruthy();
+  });
+
+  it.each([true, false])('does not claim settings are applied before guard sync (enabled=%s)', async enabled => {
+    const provider = 'antigravity';
+    const preferences = { ...settings.providerPreferences, antigravity: {
+      ...settings.providerPreferences.antigravity, monitorEnabled: enabled, protectionEnabled: enabled,
+    } };
+    const current = snapshot({ provider, enabled, summary: enabled ? 'armed' : 'off',
+      guardSync: { desiredRevision: 12, appliedRevision: null, error: 'Write failed' } });
+    tauri.invoke.mockResolvedValue(current);
+    render(<ProtectionStatusView settings={{ ...settings, providerPreferences: preferences }} provider={provider} compact />);
+    const status = await screen.findByText(/Guard settings are out of sync/);
+    expect(status.textContent).toContain('12');
+    expect(status.textContent).toContain('unknown');
+    expect(screen.queryByText(enabled ? 'Protection armed' : 'Protection off')).toBeNull();
+    await act(async () => {
+      tauri.listeners.get('auto_pause_status_changed')!({ payload: {
+        ...current, revision: 2, guardSync: { desiredRevision: 12, appliedRevision: 12, error: null },
+      } });
+    });
+    expect(screen.getByText(enabled ? 'Protection armed' : 'Protection off')).toBeTruthy();
+  });
   it.each([
     ['resumeDeliveryUncertain', 'Check the chat before trying again.'],
     ['noResumePlanAvailable', 'Could not confirm the original chat to resume.'],

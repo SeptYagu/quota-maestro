@@ -47,12 +47,6 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     };
     // Before any provider-specific state is loaded below.
     config_manager.set_source(&initial_settings);
-    if let Err(error) = claude::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
-        eprintln!("Could not write the Claude guard preferences: {error}");
-    }
-    if let Err(error) = antigravity::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
-        eprintln!("Could not write the Antigravity guard preferences: {error}");
-    }
     if let (Some(settings_path), Some(hooks_path), Some(bridge)) = (
         antigravity::install::cli_settings_path(),
         antigravity::install::hooks_path(),
@@ -64,6 +58,9 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     }
 
     let app_state = Arc::new(AppState::new(config_manager, initial_settings.clone()));
+    for provider in [config::Provider::Claude, config::Provider::Antigravity] {
+        monitor::sync_guard(&app_state.monitors.get(provider), &initial_settings, 0);
+    }
     (app_state, initial_settings)
 }
 
@@ -213,6 +210,7 @@ pub fn run() {
             commands::dsh_auto_setup,
             commands::dsh_bind_targets,
             commands::get_auto_pause_status,
+            commands::retry_guard_config,
             pause_control::workspace::list_codex_workspaces,
             antigravity::workspace::list_antigravity_workspaces,
             commands::cancel_resume_plans,

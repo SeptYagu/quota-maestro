@@ -260,7 +260,7 @@ pub async fn repaint_runtime<S: TrayPresentationSink>(sink: &S, state: &crate::c
     let status = state.tray_read_status.lock().await;
     let usage = state.last_usage.lock().await;
     let mut presentation = runtime_presentation(state,&settings, usage.as_ref(), *status);
-    if protection.enabled {
+    if protection.enabled || protection.guard_sync_failed() {
         presentation.tooltip.push('\n');
         presentation.tooltip.push_str(protection.tooltip(&settings.language));
     }
