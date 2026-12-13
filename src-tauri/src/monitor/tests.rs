@@ -679,6 +679,109 @@ async fn source_specific_settings_only_reset_the_provider_that_owns_them() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test(start_paused = true)]
+async fn disabled_polling_waits_for_reenable_even_with_an_overdue_retry() {
+    use crate::polling::ReadRecovery;
+    use std::time::{Duration, Instant};
+
+    let (owner, dir) = owner();
+    let state = owner.monitors.get(Provider::Codex);
+    let mut settings = owner.settings.lock().await.clone();
+    for recovery in [
+        ReadRecovery::default(),
+        ReadRecovery { transient: true, ..Default::default() },
+        ReadRecovery { display_only: true, ..Default::default() },
+    ] {
+        let pref = settings.preference(Provider::Codex);
+        let reading = recovery.display_only.then(|| sample(Provider::Codex).to_ui(None, None));
+        {
+            let mut poll = state.polling.lock().unwrap();
+            let now = Instant::now();
+            poll.started(now);
+            poll.completed_with_recovery(&pref, reading.as_ref(), now, recovery);
+        }
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        owner.monitors.synchronize(&owner, &settings).await;
+        assert_eq!(crate::pause_control::status::snapshot(&state).await.next_poll_at, None);
+        let source = Source::default();
+        let waiter = owner.monitors.poll_once(&source, Provider::Codex);
+        tokio::pin!(waiter);
+        // Advance only the Tokio timer. Even a wake with a due deadline must
+        // keep the same waiter parked until the runtime can actually read.
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut waiter).await.is_err());
+        state.poll_wake.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut waiter).await.is_err());
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+        assert!(source.snapshot_events.lock().unwrap().is_empty());
+        settings.preference_mut(Provider::Codex).monitor_enabled = true;
+        owner.monitors.synchronize(&owner, &settings).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap());
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    }
+    owner.monitors.shutdown();
+    assert!(!owner.monitors.poll_once(&Source::default(), Provider::Codex).await);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reenable_does_not_shorten_a_server_retry_delay() {
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+
+    let (owner, dir) = owner();
+    let state = owner.monitors.get(Provider::Codex);
+    let mut settings = owner.settings.lock().await.clone();
+    state.polling.lock().unwrap().completed_with_recovery(
+        &settings.preference(Provider::Codex),
+        None,
+        Instant::now(),
+        crate::polling::ReadRecovery { transient: true, retry_after_seconds: Some(30), display_only: false },
+    );
+    let source = Source::default();
+    settings.preference_mut(Provider::Codex).monitor_enabled = false;
+    owner.monitors.synchronize(&owner, &settings).await;
+    let waiter = owner.monitors.poll_once(&source, Provider::Codex);
+    tokio::pin!(waiter);
+    assert!(timeout(Duration::from_secs(1), &mut waiter).await.is_err());
+    settings.preference_mut(Provider::Codex).monitor_enabled = true;
+    owner.monitors.synchronize(&owner, &settings).await;
+    assert!(timeout(Duration::from_secs(27), &mut waiter).await.is_err());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    assert!(timeout(Duration::from_secs(4), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_disabled_runtime_interrupts_its_wait_despite_server_backoff() {
+    use std::time::{Duration, Instant};
+
+    let (owner, dir) = owner();
+    let mut settings = owner.settings.lock().await.clone();
+    settings.preference_mut(Provider::Dsh).monitor_enabled = false;
+    owner.monitors.synchronize(&owner, &settings).await;
+    let old = owner.monitors.get(Provider::Dsh);
+    old.polling.lock().unwrap().completed_with_recovery(
+        &settings.preference(Provider::Dsh),
+        None,
+        Instant::now(),
+        crate::polling::ReadRecovery { retry_after_seconds: Some(300), ..Default::default() },
+    );
+    let source = Source::default();
+    let waiter = owner.monitors.poll_once(&source, Provider::Dsh);
+    tokio::pin!(waiter);
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err());
+    settings.dsh_instance_id = "replaced".into();
+    settings.dsh_account_id = "another".into();
+    owner.monitors.synchronize(&owner, &settings).await;
+    assert!(!old.is_current());
+    assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn changing_the_antigravity_cli_path_drops_cached_failure_and_wakes_polling() {
     let dir = std::env::temp_dir().join(format!("agy-path-refresh-{}", uuid::Uuid::new_v4()));

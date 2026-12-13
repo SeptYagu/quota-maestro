@@ -235,7 +235,9 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         } else {
             polling.effective_interval_seconds
         };
-        status.next_poll_at = polling.next_poll_at(std::time::Instant::now(), now);
+        if state.monitor_enabled.load(std::sync::atomic::Ordering::Acquire) {
+            status.next_poll_at = polling.next_poll_at(std::time::Instant::now(), now);
+        }
     }
     status.provider = settings.provider;
     if matches!(settings.provider, Provider::Claude | Provider::Antigravity) {

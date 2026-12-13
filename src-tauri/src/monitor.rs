@@ -321,6 +321,21 @@ impl Registry {
             sink.publish_snapshot(&snapshot);
         }
     }
+    async fn poll_once(&self, sink: &impl crate::commands::UsageSource, provider: Provider) -> bool {
+        let state = self.get(provider);
+        crate::polling::wait_until_due(&state).await;
+        if !state.is_current() {
+            // Synchronize holds the gate until the replacement is installed.
+            // If the revoked runtime still owns the slot, we are shutting down.
+            let _commit = state.source_commit.lock().await;
+            return !Arc::ptr_eq(&state, &self.get(provider));
+        }
+        if state.monitor_enabled.load(Ordering::Acquire) {
+            let _ = crate::commands::refresh_usage(sink, &state).await;
+        }
+        true
+    }
+
     pub fn track_task(&self, task:tauri::async_runtime::JoinHandle<()>) {self.tasks.lock().unwrap_or_else(|p|p.into_inner()).push(task);}
     pub fn shutdown(&self) {
         for state in self.all() {
@@ -451,22 +466,8 @@ pub fn start(app: &AppHandle, owner: &Arc<AppState>) {
                 let Some(owner) = weak.upgrade() else {
                     return;
                 };
-                let state = owner.monitors.get(provider);
-                crate::polling::wait_until_due(&state).await;
-                if !Arc::ptr_eq(&state, &owner.monitors.get(provider)) {
-                    continue;
-                }
-                if state.monitor_enabled.load(Ordering::Acquire) {
-                    crate::refresh_provider_background(&app, &state).await;
-                } else {
-                    let settings = state.settings.lock().await.clone();
-                    let pref = settings.preference(state.provider);
-                    {
-                        let mut polling = state.polling.lock().unwrap_or_else(|p| p.into_inner());
-                        polling.started(std::time::Instant::now());
-                        polling.recalculate(&pref, std::time::Instant::now());
-                    }
-                    owner.monitors.publish_one(&app, provider).await;
+                if !owner.monitors.poll_once(&app, provider).await {
+                    return;
                 }
             }
         });

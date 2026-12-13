@@ -1,5 +1,6 @@
 //! One polling policy for background, manual and reset-triggered reads.
 use crate::{codex::CodexUsage, config::ProviderPreference};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -160,6 +161,15 @@ pub async fn wait_until_due(state: &crate::commands::ProviderRuntime) {
         let wake = state.poll_wake.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
+        // Subscribe first: a replacement or re-enable must not be lost between
+        // checking the flags and parking. Disabled retries have no deadline.
+        if !state.is_current() {
+            return;
+        }
+        if !state.monitor_enabled.load(Ordering::Acquire) {
+            wake.await;
+            continue;
+        }
         let deadline = state
             .polling
             .lock()
