@@ -133,6 +133,13 @@ exit 0
     # Both architectures merge into one manifest and checksum list.
     $mergedOutput = Join-Path $fixtureRoot 'output-merged'
     $mergedParts = @((Join-Path $fixtureRoot 'output-valid'), $armOutput)
+    $dates = @('2025-01-02T03:04:05Z', '2025-01-02T04:05:06Z')
+    for ($i = 0; $i -lt $mergedParts.Count; $i++) {
+        $path = Join-Path $mergedParts[$i] 'latest.json'
+        $part = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+        $part.pub_date = $dates[$i]
+        [IO.File]::WriteAllText($path, ($part | ConvertTo-Json -Depth 8))
+    }
     & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts -OutputDirectory $mergedOutput | Out-Null
     $merged = Get-Content -LiteralPath (Join-Path $mergedOutput 'latest.json') -Raw | ConvertFrom-Json
     if (@($merged.platforms.PSObject.Properties).Count -ne 6 -or $merged.version -cne '1.2.1') { throw 'Merged manifest is incomplete' }
@@ -141,6 +148,53 @@ exit 0
     }).Count -gt 0) { throw 'The destination manifest must point to the release repository' }
     if (@(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt')).Count -ne 6) { throw 'Merged checksums are incomplete' }
     if (@(Get-ChildItem -LiteralPath $mergedOutput -File).Count -ne 14) { throw 'Expected fourteen merged assets' }
+
+    # A retry of the publish job can run later and enumerate the same parts in reverse.
+    Start-Sleep -Milliseconds 1100
+    $retryOutput = Join-Path $fixtureRoot 'output-retry'
+    & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts[1,0] -OutputDirectory $retryOutput | Out-Null
+    $existing = foreach ($name in 'latest.json', 'SHA256SUMS.txt') {
+        $digest = (Get-FileHash -LiteralPath (Join-Path $mergedOutput $name) -Algorithm SHA256).Hash
+        if ((Get-FileHash -LiteralPath (Join-Path $retryOutput $name) -Algorithm SHA256).Hash -cne $digest) {
+            throw "Repeated merge changed $name"
+        }
+        [pscustomobject]@{ name = $name; digest = 'sha256:' + $digest.ToLowerInvariant() }
+    }
+    if ($merged.pub_date -ne [datetime]::Parse($dates[1]).ToUniversalTime()) { throw 'Wrong merged publication date' }
+    . (Join-Path $PSScriptRoot 'ReleaseDraftPolicy.ps1')
+    $draft = [pscustomobject]@{ tagName = 'v1.2.1'; isDraft = $true; isPrerelease = $false; assets = $existing }
+    $retryFiles = @(Get-ChildItem -LiteralPath $retryOutput -File)
+    $pending = @(Get-DraftAssetsToUpload $draft 'v1.2.1' $retryFiles)
+    if ($pending.Count -ne 12 -or $pending.Name -ccontains 'latest.json' -or $pending.Name -ccontains 'SHA256SUMS.txt') {
+        throw 'Draft retry should upload only missing assets'
+    }
+    $retryManifest = Join-Path $retryOutput 'latest.json'
+    $bytes = [IO.File]::ReadAllBytes($retryManifest)
+    $bytes[0] = $bytes[0] -bxor 1
+    [IO.File]::WriteAllBytes($retryManifest, $bytes)
+    $failure = $null
+    try { Get-DraftAssetsToUpload $draft 'v1.2.1' $retryFiles | Out-Null }
+    catch { $failure = $_.Exception.Message }
+    if (-not $failure -or -not $failure.Contains('different digest: latest.json')) {
+        throw "Draft accepted changed manifest bytes: $failure"
+    }
+    Write-Output 'PASS: repeatable architecture merge and partial draft retry'
+
+    $partPath = Join-Path $armOutput 'latest.json'
+    $original = [IO.File]::ReadAllText($partPath)
+    foreach ($field in 'pub_date', 'notes') {
+        $invalid = $original | ConvertFrom-Json -AsHashtable
+        $invalid[$field] = 'invalid'
+        [IO.File]::WriteAllText($partPath, ($invalid | ConvertTo-Json -Depth 8))
+        $failure = $null
+        try {
+            & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot "output-invalid-$field") | Out-Null
+        } catch { $failure = $_.Exception.Message }
+        finally { [IO.File]::WriteAllText($partPath, $original) }
+        $expected = if ($field -eq 'pub_date') { 'invalid UTC publication date' } else { 'inconsistent release notes' }
+        if (-not $failure -or -not $failure.Contains($expected)) { throw "Merge accepted invalid ${field}: $failure" }
+    }
+
     $failure = $null
     try { & $mergeScript -Tag v1.2.1 -InputDirectory @($armOutput, $armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-duplicate') | Out-Null }
     catch { $failure = $_.Exception.Message }

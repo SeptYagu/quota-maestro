@@ -52,6 +52,16 @@ try {
     $release.isDraft = $true
     Must-Fail { Get-DraftAssetsToUpload $release 'v9.9.9' $files } 'a different tag'
     Must-Fail { Get-DraftAssetsToUpload $null 'v1.2.3' $files } 'a missing release'
+    $preview = [pscustomobject]@{ tagName = 'v1.2.3-preview.1'; isDraft = $true; assets = @() }
+    Must-Fail { Get-DraftAssetsToUpload $preview $preview.tagName $files } 'a preview without a prerelease flag'
+    $preview | Add-Member -NotePropertyName isPrerelease -NotePropertyValue $false
+    Must-Fail { Get-DraftAssetsToUpload $preview $preview.tagName $files } 'a preview marked as stable'
+    $preview.isPrerelease = 'true'
+    Must-Fail { Get-DraftAssetsToUpload $preview $preview.tagName $files } 'a non-boolean prerelease flag'
+    $preview.isPrerelease = $true
+    if (@(Get-DraftAssetsToUpload $preview $preview.tagName $files).Count -ne 2) {
+        throw 'An explicitly marked preview draft should accept missing assets.'
+    }
     $commit = 'a' * 40
     $run = [pscustomobject]@{ head_sha = $commit; head_branch = 'main'; event = 'push'; status = 'completed'; conclusion = 'success' }
     Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run)
@@ -98,6 +108,7 @@ try {
         }
         if ($args[0] -cne 'release') { throw 'Unexpected gh command.' }
         if ($args[1] -ceq 'view') {
+            if (($args[-1] -split ',') -cnotcontains 'isPrerelease') { throw 'Missing draft prerelease query.' }
             $global:LASTEXITCODE = 0
             return ($global:releaseFixture | ConvertTo-Json -Depth 5 -Compress)
         }

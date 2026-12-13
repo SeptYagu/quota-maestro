@@ -56,39 +56,78 @@ impl<'a> StagedUpdate<'a> {
 
 }
 
-struct ReplacedFile<'a> {
-    target: &'a Path,
-    staged: &'a Path,
+struct ReplacedFile {
+    target: PathBuf,
+    // The alternate name is a copy. Only the original payload goes back to staging.
+    staged: Option<PathBuf>,
     backup: Option<PathBuf>,
+    installed_digest: [u8; 32],
 }
 
-impl<'a> ReplacedFile<'a> {
-    fn install(target: &'a Path, staged: &'a Path) -> io::Result<Self> {
-        let backup = match fs::symlink_metadata(target) {
-            Ok(_) => {
-                let backup = target.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
-                move_with_retry(target, &backup)?;
-                Some(backup)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+impl ReplacedFile {
+    fn install(target: &Path, staged: &Path) -> io::Result<Self> {
+        let installed_digest = executable_digest(staged)?;
+        let replace = match fs::symlink_metadata(target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
-        if let Err(error) = move_with_retry(staged, target) {
-            if let Some(backup) = &backup {
-                restore_backup_if_absent(target, backup, &error)?;
-            }
-            return Err(error);
-        }
-        Ok(Self { target, staged, backup })
+        let backup = publish_with_backup(target, replace, |_| move_with_retry(staged, target))?;
+        Ok(Self {
+            target: target.to_owned(),
+            staged: Some(staged.to_owned()),
+            backup,
+            installed_digest,
+        })
     }
 
     fn rollback(&self) -> io::Result<()> {
-        move_with_retry(self.target, self.staged)?;
+        verify_contents(&self.target, self.installed_digest)?;
+        let destination = self.staged.clone().unwrap_or_else(|| {
+            self.target.with_extension(format!("exe.update-{}", uuid::Uuid::new_v4().simple()))
+        });
+        move_with_retry(&self.target, &destination)?;
+        // Another writer could replace the file between inspection and rename.
+        if let Err(error) = verify_contents(&destination, self.installed_digest) {
+            restore_backup_if_absent(&self.target, &destination, &error)?;
+            return Err(error);
+        }
         if let Some(backup) = &self.backup {
-            move_with_retry(backup, self.target)?;
+            move_with_retry(backup, &self.target)?;
+        }
+        if self.staged.is_none() {
+            fs::remove_file(destination)?;
         }
         Ok(())
     }
+}
+
+fn verify_contents(path: &Path, expected: [u8; 32]) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() || executable_digest(path)? != expected {
+        return Err(io::Error::other(format!("File changed during the update: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn publish_with_backup(
+    target: &Path,
+    replace: bool,
+    publish: impl FnOnce(Option<&Path>) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    let backup = if replace {
+        let path = target.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
+        move_with_retry(target, &path)?;
+        Some(path)
+    } else {
+        None
+    };
+    if let Err(error) = publish(backup.as_deref()) {
+        if let Some(backup) = &backup {
+            restore_backup_if_absent(target, backup, &error)?;
+        }
+        return Err(error);
+    }
+    Ok(backup)
 }
 
 fn move_with_retry(from: &Path, to: &Path) -> io::Result<()> {
@@ -128,7 +167,8 @@ fn publish_executable_copy(
 
 /// Keep the old standard entry usable and start the branded entry on future
 /// updates. A different executable at either name belongs to the user.
-fn sync_portable_names(current: &Path, backup: Option<&Path>) -> io::Result<PathBuf> {
+fn sync_portable_names(app: &ReplacedFile) -> io::Result<Option<ReplacedFile>> {
+    let current = &app.target;
     let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let from_legacy = name.eq_ignore_ascii_case(PORTABLE_APP);
     let alternate = if from_legacy {
@@ -136,25 +176,37 @@ fn sync_portable_names(current: &Path, backup: Option<&Path>) -> io::Result<Path
     } else if name.eq_ignore_ascii_case(NEW_APP) {
         current.with_file_name(PORTABLE_APP)
     } else {
-        return Ok(current.to_path_buf());
+        return Ok(None);
     };
-    let replace = match fs::symlink_metadata(&alternate) {
+    let previous_digest = match fs::symlink_metadata(&alternate) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Ok(current.to_path_buf());
+                return Ok(None);
             }
-            let Some(backup) = backup else { return Ok(current.to_path_buf()); };
-            if executable_digest(&alternate)? != executable_digest(backup)? {
-                return Ok(current.to_path_buf());
+            let Some(backup) = &app.backup else { return Ok(None); };
+            let previous = executable_digest(backup)?;
+            if executable_digest(&alternate)? != previous {
+                return Ok(None);
             }
-            true
+            Some(previous)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => false,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    publish_executable_copy(current, &alternate, replace)?;
-    Ok(if from_legacy { alternate } else { current.to_path_buf() })
+    let backup = publish_with_backup(&alternate, previous_digest.is_some(), |backup| {
+        if let (Some(path), Some(expected)) = (backup, previous_digest) {
+            verify_contents(path, expected)?;
+        }
+        // Never overwrite a file that appeared after the ownership check.
+        publish_executable_copy(current, &alternate, false)
+    })?;
+    Ok(Some(ReplacedFile {
+        target: alternate,
+        staged: None,
+        backup,
+        installed_digest: app.installed_digest,
+    }))
 }
 
 #[cfg(windows)]
@@ -325,11 +377,10 @@ fn install_update_checked(
     }
     // Keep enough evidence for recovery before starting the new version.
     if !current.is_file() { return Err("Could not locate the portable executable to replace".into()); }
-    let installed_app = ReplacedFile::install(current, staged)?;
+    let mut installed = vec![ReplacedFile::install(current, staged)?];
     let sources: Vec<_> = staging.into_iter().flat_map(|staging| {
         BRIDGES.map(|bridge| (staging.install_directory.join(bridge), staging.directory.join(bridge)))
     }).collect();
-    let mut installed_bridges = Vec::new();
     let outcome = (|| -> Result<bool, Box<dyn Error>> {
         for (target, source) in &sources {
             match fs::symlink_metadata(source) {
@@ -337,12 +388,18 @@ fn install_update_checked(
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
             }
-            let installed = ReplacedFile::install(target, source)
+            let bridge = ReplacedFile::install(target, source)
                 .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
-            installed_bridges.push(installed);
+            installed.push(bridge);
         }
 
-        let launch = sync_portable_names(current, installed_app.backup.as_deref())?;
+        let mut launch = current.to_owned();
+        if let Some(alternate) = sync_portable_names(&installed[0])? {
+            if alternate.target.file_name().and_then(|name| name.to_str()) == Some(NEW_APP) {
+                launch = alternate.target.clone();
+            }
+            installed.push(alternate);
+        }
         let Some(restart_args) = restart_args else { return Ok(false); };
         let mut command = Command::new(&launch);
         command.args(restart_args).env_remove(STARTUP_STAGE_ENV);
@@ -372,7 +429,7 @@ fn install_update_checked(
         Ok(healthy) => healthy,
         Err(error) => {
             let mut rollback_errors = Vec::new();
-            for file in installed_bridges.iter().rev().chain(std::iter::once(&installed_app)) {
+            for file in installed.iter().rev() {
                 if let Err(rollback) = file.rollback() {
                     let detail = format!("Could not roll back {}: {rollback}", file.target.display());
                     eprintln!("{detail}");
@@ -555,6 +612,97 @@ mod tests {
         install_update(&branded, &staged, &helper, None, None).unwrap();
         assert_eq!(fs::read(&legacy).unwrap(), b"other executable");
         assert_eq!(fs::read(&branded).unwrap(), b"newer build");
+    }
+
+    fn fixture_files(staging: &StagedUpdate<'_>) -> std::collections::BTreeMap<PathBuf, [u8; 32]> {
+        [staging.install_directory, staging.directory]
+            .into_iter()
+            .flat_map(|dir| fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), executable_digest(&path).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn failed_restarts_restore_both_portable_names_and_allow_a_retry() {
+        let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let args = ["/D".into(), "/C".into(), "exit 59".into()];
+        for (name, alternate, old_contents, sync) in [
+            (PORTABLE_APP, NEW_APP, Some("old executable"), true),
+            (NEW_APP, PORTABLE_APP, Some("old executable"), true),
+            (PORTABLE_APP, NEW_APP, None, true),
+            (NEW_APP, PORTABLE_APP, None, false),
+            (PORTABLE_APP, NEW_APP, Some("user file"), false),
+            (NEW_APP, PORTABLE_APP, Some("user file"), false),
+            ("CustomOverlay.exe", NEW_APP, Some("old executable"), false),
+        ] {
+            let (fixture, original, staged) = Fixture::new();
+            let current = fixture.0.join(name);
+            if original != current {
+                fs::rename(original, &current).unwrap();
+            }
+            let alternate = fixture.0.join(alternate);
+            if let Some(contents) = old_contents {
+                fs::write(&alternate, contents).unwrap();
+            }
+            let staging = StagedUpdate::new(&staged, &current).unwrap();
+            let helper = fixture.0.join("helper.exe");
+            fs::write(&helper, b"old helper").unwrap();
+            drop(acquire_update_lock(&current).unwrap());
+            for early_exit in [false, true] {
+                if early_exit {
+                    fs::copy(&cmd, &staged).unwrap();
+                } else {
+                    fs::write(&staged, b"invalid executable").unwrap();
+                }
+                let before = fixture_files(&staging);
+                let error = install_update(&current, &staged, &helper, Some(&args), Some(&staging))
+                    .unwrap_err();
+                if early_exit {
+                    assert!(error.to_string().contains("exit code: 59"), "{error}");
+                } else {
+                    assert!(error.downcast_ref::<io::Error>().is_some(), "{error}");
+                }
+                assert_eq!(fixture_files(&staging), before, "{name} {old_contents:?}");
+            }
+
+            fs::write(&staged, b"retry").unwrap();
+            install_update(&current, &staged, &helper, None, Some(&staging)).unwrap();
+            assert_eq!(fs::read(&current).unwrap(), b"retry");
+            if sync {
+                assert_eq!(fs::read(&alternate).unwrap(), b"retry");
+                if old_contents.is_some() {
+                    assert_eq!(fs::read(only_backup(&alternate)).unwrap(), b"old executable");
+                }
+            } else {
+                assert_eq!(fs::read_to_string(&alternate).ok().as_deref(), old_contents);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_remove_a_changed_alternate_or_lose_its_backup() {
+        for existed in [true, false] {
+            let (fixture, original, staged) = Fixture::new();
+            let legacy = fixture.0.join(PORTABLE_APP);
+            let branded = fixture.0.join(NEW_APP);
+            fs::rename(original, &legacy).unwrap();
+            if existed {
+                fs::copy(&legacy, &branded).unwrap();
+            }
+            fs::write(&staged, b"update").unwrap();
+            let app = ReplacedFile::install(&legacy, &staged).unwrap();
+            let alternate = sync_portable_names(&app).unwrap().unwrap();
+            fs::write(&branded, b"user replacement").unwrap();
+            assert!(alternate.rollback().is_err());
+            app.rollback().unwrap();
+            assert_eq!(fs::read(&branded).unwrap(), b"user replacement");
+            assert_eq!(fs::read(&legacy).unwrap(), b"old executable");
+            if existed {
+                assert_eq!(fs::read(only_backup(&branded)).unwrap(), b"old executable");
+            }
+        }
     }
 
     #[test]
