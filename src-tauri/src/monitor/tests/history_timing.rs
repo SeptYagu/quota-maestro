@@ -115,6 +115,82 @@ fn report(days: i64, metric: &str, samples: &[u64]) {
     }));
 }
 
+// Offline retention experiment only. A preview has no chart data. Keep
+// queries on JSONL and verify even equal-sized rewrites before reusing a month.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Month {
+    first: Option<i64>,
+    last: Option<i64>,
+    deleted: u64,
+    estimate: u64,
+    bytes: u64,
+}
+
+type Months = std::collections::HashMap<std::path::PathBuf, ([u8; 32], i64, Month)>;
+
+fn summarized_preview(dir: &Path, cutoff: i64, cache: &mut Months) -> (Month, usize) {
+    use sha2::{Digest, Sha256};
+
+    let mut all = Month::default();
+    let mut hits = 0;
+    for file in fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") { continue; }
+        let data = fs::read(&path).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&data).into();
+        let month = match cache.get(&path) {
+            Some(&(old, at, m)) if hash == old && (
+                m.last.is_some_and(|t| t < at.min(cutoff)) ||
+                m.first.is_some_and(|t| t >= at.max(cutoff))
+            ) => {
+                hits += 1;
+                m
+            }
+            _ => {
+                let mut m = Month { bytes: data.len() as u64, ..Month::default() };
+                for line in data.split(|b| *b == b'\n') {
+                    let Ok(r) = serde_json::from_slice::<Record>(line) else { continue };
+                    m.first = Some(m.first.map_or(r.t, |v| v.min(r.t)));
+                    m.last = Some(m.last.map_or(r.t, |v| v.max(r.t)));
+                    if r.t < cutoff {
+                        m.deleted += 1;
+                        m.estimate += line.len() as u64 + 1;
+                    }
+                }
+                cache.insert(path, (hash, cutoff, m));
+                m
+            }
+        };
+        if let Some(t) = month.first { all.first = Some(all.first.map_or(t, |v| t.min(v))); }
+        all.last = all.last.max(month.last);
+        all.deleted += month.deleted;
+        all.estimate += month.estimate;
+        all.bytes += month.bytes;
+    }
+    (all, hits)
+}
+
+#[test]
+fn month_probe_rechecks_rewritten_removed_and_boundary_files() {
+    let dir = std::env::temp_dir().join(format!("quota-month-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("codex-2026-01.jsonl");
+    let mut cache = Months::new();
+    fs::write(&file, b"{\"t\":1}\n{\"t\":2}\n{").unwrap();
+    let (original, hits) = summarized_preview(&dir, 3, &mut cache);
+    assert_eq!((original.deleted, hits), (2, 0));
+    assert_eq!(summarized_preview(&dir, 4, &mut cache), (original, 1));
+    fs::write(&file, b"{\"t\":3}\n{\"t\":2}\n{").unwrap();
+    let (changed, hits) = summarized_preview(&dir, 3, &mut cache);
+    assert_eq!(hits, 0);
+    assert_eq!((changed.first, changed.last, changed.deleted, changed.estimate), (Some(2), Some(3), 1, 8));
+    assert_eq!(summarized_preview(&dir, 2, &mut cache).0.deleted, 0);
+    assert_eq!(summarized_preview(&dir, 4, &mut cache).0.deleted, 2);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(summarized_preview(&dir, 4, &mut cache), (Month::default(), 0));
+    fs::remove_dir(&dir).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "synthetic history timing on Windows x64"]
 async fn offline_history_timings() {
@@ -131,6 +207,9 @@ async fn offline_history_timings() {
     let mut hot = Vec::new();
     let mut detail = Vec::new();
     let mut preview = Vec::new();
+    let mut direct = Vec::new();
+    let mut rebuild = Vec::new();
+    let mut reuse = Vec::new();
     let mut baseline = Vec::new();
     let mut concurrent = Vec::new();
     let mut locked_samples = Vec::new();
@@ -202,12 +281,36 @@ async fn offline_history_timings() {
                 concurrent.push(sample);
             }
         }
+        // No concurrent writes in this comparison. Rebuild then move the
+        // cutoff by a second to exercise boundary-month rescanning.
+        let mut cache = Months::new();
+        for (offset, timings) in [(0, &mut rebuild), (1, &mut reuse)] {
+            let cutoff = HistoryRetention::ThreeMonths.cutoff(now + offset).unwrap();
+            let start = Instant::now();
+            let (result, hits) = summarized_preview(&history, cutoff, &mut cache);
+            timings.push(elapsed_us(start));
+            assert_eq!(hits > 0, offset != 0);
+            println!("history_timing {}", serde_json::json!({
+                "days": days, "round": round, "cutoffOffset": offset,
+                "reusedMonths": hits, "rescannedMonths": cache.len() - hits
+            }));
+            let start = Instant::now();
+            let raw = store.storage_info(HistoryRetention::ThreeMonths, now + offset).unwrap();
+            direct.push(elapsed_us(start));
+            assert_eq!(result, Month {
+                first: raw.first_at, last: raw.last_at, deleted: raw.delete_records,
+                estimate: raw.delete_bytes_estimate, bytes: raw.total_bytes,
+            });
+        }
         if round == 2 {
             assert!(store.clear().unwrap() > 0);
             assert!(store.series().unwrap().is_empty());
             assert!(Store::new(history.clone()).series().unwrap().is_empty());
         }
     }
+    report(days, "month_raw", &direct);
+    report(days, "month_rebuild", &rebuild);
+    report(days, "month_reuse", &reuse);
     report(days, "cold_store_read", &cold);
     report(days, "hot_store_read", &hot);
     report(days, "detail_including_json", &detail);
