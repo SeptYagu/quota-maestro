@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { AntigravityConnectionStatus, ClaudeConnectionStatus, OverlaySettings } from '../types';
 import { providerPreference } from '../providerSettings';
 import { useProtectionStatus } from '../hooks/useProtectionStatus';
+import { useCoalescedRead, useWindowVisible } from '../hooks/useWindowActivity';
 import { GuardSyncNotice } from './GuardSyncNotice';
 
 const STATUS_POLL_MS = 10_000;
@@ -71,7 +72,8 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
   const activeAction = useRef<number | null>(null);
   const refreshAfterAction = useRef(false);
 
-  const refresh = useCallback(async () => {
+  const visible = useWindowVisible();
+  const read = useCallback(async () => {
     if (!mounted.current || activeAction.current !== null) return;
     const id = ++request.current;
     try {
@@ -83,30 +85,35 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
       if (mounted.current && id === request.current) setActionError(String(error));
     }
   }, [statusCommand]);
+  const refresh = useCoalescedRead(statusCommand, read);
 
   useEffect(() => {
     mounted.current = true;
     setBusy(false);
-    const timer = setInterval(() => { void refresh(); }, STATUS_POLL_MS);
     return () => {
       mounted.current = false;
       request.current++;
       activeAction.current = null;
       refreshAfterAction.current = false;
-      clearInterval(timer);
     };
   }, [refresh]);
+  useEffect(() => {
+    if (!visible) return;
+    const timer = setInterval(() => { void refresh(); }, STATUS_POLL_MS);
+    return () => clearInterval(timer);
+  }, [refresh, visible]);
 
   const cliPath = provider === 'antigravity' ? settings.antigravityCliPath : undefined;
   const pool = provider === 'antigravity' ? settings.antigravityPool : undefined;
   const observeCache = provider === 'claude' ? settings.claudeCacheObservation : undefined;
   useEffect(() => {
+    if (!visible) return;
     if (activeAction.current !== null) {
       refreshAfterAction.current = true;
     } else {
       void refresh();
     }
-  }, [refresh, cliPath, pool, liveChecked, observeCache, refreshRevision]);
+  }, [refresh, cliPath, pool, liveChecked, observeCache, refreshRevision, visible]);
 
   const run = async (command: string) => {
     if (activeAction.current !== null) return;

@@ -18,19 +18,24 @@ const field = 'rounded border border-slate-300 px-2 py-1 dark:border-slate-600 d
 const button = field + ' disabled:opacity-50';
 const label = 'flex flex-col gap-1';
 
-export function WeeklyActivation({ provider, editor, workspaces, modelScope, autoCatalog }: {
+export function WeeklyActivation({ provider, editor, workspaces, modelScope, catalogAllowed, autoCatalog, execution }: {
   provider: WeeklySource; editor: WeeklyActivationEditor; workspaces: CatalogState;
-  modelScope: string; autoCatalog: boolean;
+  modelScope: string; catalogAllowed: boolean; autoCatalog: boolean;
+  execution: 'saved' | 'waitingReading' | 'monitorOff' | 'liveOff';
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { status, draft, edit, flush, pending, readError, writeError } = editor;
   const [catalog, setCatalog] = useState<{ models: Model[] | null; loading: boolean; error: string | null; scope: string }>({
     models: null, loading: false, error: null, scope: modelScope,
   });
   const catalogRequest = useRef(0);
+  const catalogRequested = useRef(false);
   const loadModels = useCallback(async () => {
+    if (!catalogAllowed) return;
     const request = ++catalogRequest.current;
-    setCatalog(previous => ({ ...previous, loading: true }));
+    catalogRequested.current = true;
+    setCatalog(previous => ({ scope: modelScope, loading: true, error: null,
+      models: previous.scope === modelScope ? previous.models : null }));
     try {
       const models = await invoke<Model[]>('weekly_activation_models', { provider });
       if (!Array.isArray(models)) throw 'catalogUnavailable';
@@ -40,20 +45,25 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
         ...previous, loading: false, error: failure === 'cliUnavailable' ? failure : 'catalogUnavailable',
       }));
     }
-  }, [provider, modelScope]);
+  }, [provider, modelScope, catalogAllowed]);
   useEffect(() => {
-    if (autoCatalog) void loadModels();
-    else setCatalog(previous => previous.loading ? { ...previous, loading: false } : previous);
+    // DSH catalogs are requested explicitly. Revalidate an open catalog on
+    // reconnect without starting new requests just by visiting the settings.
+    if (catalogAllowed && autoCatalog && (provider !== 'dsh' || catalogRequested.current)) void loadModels();
+    else setCatalog(previous => !catalogAllowed || previous.scope !== modelScope
+      ? { scope: modelScope, loading: false, error: null, models: null }
+      : previous.loading ? { ...previous, loading: false } : previous);
     return () => { catalogRequest.current++; };
-  }, [loadModels, autoCatalog]);
-  const models = catalog.models;
-  const stale = catalog.scope !== modelScope || !!catalog.error;
+  }, [loadModels, catalogAllowed, autoCatalog, modelScope, provider]);
+  const models = catalogAllowed && catalog.scope === modelScope ? catalog.models : null;
+  const stale = !catalogAllowed || catalog.scope !== modelScope || !!catalog.error;
   const [retryError, setRetryError] = useState<{ requestId: string; code: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [retryFor, setRetryFor] = useState<string | null>(null);
   const composing = useRef(false);
   const antigravity = provider === 'antigravity';
-  const uncertain = antigravity && !pending && status?.preferences.enabled && status.last?.status === 'unknown'
+  const uncertain = antigravity && !pending && execution !== 'monitorOff' && execution !== 'liveOff'
+    && status?.preferences.enabled && status.last?.status === 'unknown'
     ? status.last.requestId : null;
   const error = uncertain && !status?.retryMatches ? 'retryChanged'
     : retryError?.requestId === uncertain ? retryError.code : null;
@@ -98,6 +108,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
           edit(value => ({ ...value, enabled }));
         }} />
     </label>
+    {!pending && !readError && status?.preferences.enabled && <p role="status">{t(`weeklyActivation.${execution}`)}</p>}
     <p className="text-slate-600 dark:text-slate-300">
       {t(antigravity ? 'weeklyActivation.antigravityHint' : 'weeklyActivation.codexHint')}
     </p>
@@ -107,6 +118,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
         <select className={field} value={draft.model} disabled={editor.modelDisabled}
           onChange={event => {
             const model = event.target.value;
+            if (model && (stale || catalog.loading || !models?.some(item => item.id === model && available(item)))) return;
             edit(value => ({ ...value, model, target: value.target && { ...value.target, effort: '' } }), 'now', !antigravity);
           }}>
           <option value="">{t('weeklyActivation.automatic')}</option>
@@ -118,7 +130,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
           </option>)}
         </select>
       </label>
-      <button type="button" className={button} disabled={catalog.loading} onClick={() => void loadModels()}>
+      <button type="button" className={button} disabled={!catalogAllowed || catalog.loading} onClick={() => void loadModels()}>
         {t(catalog.loading ? 'weeklyActivation.loadingModels' : 'weeklyActivation.loadModels')}
       </button>
     </div>
@@ -183,7 +195,7 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, aut
     </p>}
     {status?.last && <p role="status">
       {t('weeklyActivation.' + status.last.status)}
-      {status.last.recordedAt > 0 && ' · ' + new Date(status.last.recordedAt * 1000).toLocaleString()}
+      {status.last.recordedAt > 0 && ' · ' + new Date(status.last.recordedAt * 1000).toLocaleString(i18n.resolvedLanguage)}
       {status.last.model && <span> · {status.last.model}{status.last.effort && ' / ' + status.last.effort}</span>}
     </p>}
     {retryable && (

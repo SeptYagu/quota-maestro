@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AgyDiscovery, AntigravityPool, OverlaySettings } from '../types';
+import { AgyDiscovery, AntigravityPool, OverlaySettings, SettingsPatch } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 import type { AntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 
 interface AntigravityConnectionViewProps {
   settings: OverlaySettings;
-  onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
+  onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
   setup: AntigravityCliSetup;
 }
 
@@ -21,7 +21,7 @@ export const AGY_PROFILES_MIN_VERSION = '1.5.16';
 export function AgyCliPanel({ cli, setting, onPatchSettings }: {
   cli?: AgyDiscovery;
   setting: string;
-  onPatchSettings: (patch: Partial<OverlaySettings>) => void;
+  onPatchSettings: (patch: SettingsPatch) => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState(setting);

@@ -5,8 +5,10 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { CodexUsage, DockStateInfo, OverlaySettings, MonitorSnapshot, Provider } from '../types';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import i18n from '../i18n';
 import { ProviderLogo } from './ProviderLogo';
+import { nextAvailableProvider, PROVIDER_LABEL_KEY } from '../providers';
 
 interface OverlayViewProps {
   settings: OverlaySettings;
@@ -53,6 +55,31 @@ export function formatBurnRate(rate: number | null | undefined): string {
  */
 const PERCENTAGE_GRID_TICKS = [10, 20, 30, 40, 50, 60, 70, 80, 90];
 
+function quotaReadings(settings: OverlaySettings, provider: Provider, usage: CodexUsage | null, t: TFunction) {
+  const stacked = settings.overlayLayout === 'stacks';
+  const antigravity = provider === 'antigravity';
+  const argonPool = antigravity && usage?.weeklyIsArgon === true;
+  const projected = {
+    percent: usage?.weekRemainingPercent, countdown: formatResetCountdown(usage?.weekResetsAt, true),
+    burn: formatBurnRate(usage?.weekBurnRatePerHour),
+  };
+  const weekly = argonPool ? {
+    percent: usage.geminiWeekRemainingPercent, countdown: formatResetCountdown(usage.geminiWeekResetsAt, true), burn: '',
+  } : projected;
+  const argon = argonPool ? projected : antigravity && usage?.argonWeekRemainingPercent != null
+    ? { percent: usage.argonWeekRemainingPercent, countdown: formatResetCountdown(usage.argonWeekResetsAt, true), burn: '' }
+    : null;
+  return [
+    { key: 'five', name: t('fiveHourLabel'), label: stacked ? t('fiveHourLabel') : t('fiveHourShort'),
+      percent: usage?.fiveHourRemainingPercent, countdown: formatResetCountdown(usage?.fiveHourResetsAt),
+      burn: formatBurnRate(usage?.fiveHourBurnRatePerHour), projected: true },
+    { key: 'week', name: t('weeklyLabel'), label: stacked ? t('weeklyLabel') : t('weeklyShort'),
+      ...weekly, projected: !argonPool },
+    ...(argon ? [{ key: 'argon', name: t('argonLabel'), label: stacked ? t('argonLabel') : t('argonShort'),
+      ...argon, projected: argonPool }] : []),
+  ].filter(quota => quota.key !== 'five' || settings.showFiveHourQuota);
+}
+
 export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, usage, isLoading, dockState, monitors = {}, onCycleProvider }) => {
   const activeProvider = provider ?? settings.provider;
   const { t } = useTranslation();
@@ -69,19 +96,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
   const layout = settings.overlayLayout === 'stacks' ? 'stacks' : 'grouped';
   const collapsed = Boolean(dockState?.docked && !dockState.expanded);
   // Claude has no credit balance; Antigravity shows credits only when reported.
-  const claude = activeProvider === 'claude';
   const showCredits = settings.showCredits && ((activeProvider !== 'claude' && activeProvider !== 'antigravity') || Boolean(usage?.hasCredits));
   const showLogo = settings.showProviderLogo;
   const [switching, setSwitching] = useState(false);
-  const order: Provider[] = ['codex', 'claude', 'dsh', 'antigravity'];
-  const nextProvider = [1, 2, 3].map(offset => order[(order.indexOf(activeProvider) + offset) % 4])
-    .find(candidate => monitors[candidate]?.available && monitors[candidate]?.monitorEnabled);
-  const providerLabel = (target: Provider) => t(
-    target === 'claude' ? 'providerClaude'
-      : target === 'dsh' ? 'providerDsh'
-        : target === 'antigravity' ? 'providerAntigravity'
-          : 'providerCodex'
-  );
+  const nextProvider = nextAvailableProvider(activeProvider,
+    candidate => Boolean(monitors[candidate]?.available && monitors[candidate]?.monitorEnabled));
+  const providerLabel = (target: Provider) => t(PROVIDER_LABEL_KEY[target]);
   const logoHint = nextProvider ? t('switchProviderHint', { current: providerLabel(activeProvider), next: providerLabel(nextProvider) })
     : t('singleProviderHint', { current: providerLabel(activeProvider) });
   // An expired Claude Code login keeps the last reading on screen, dimmed and
@@ -146,9 +166,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
   }, []);
 
   useEffect(() => {
+    if (dockState?.hidden) return;
     const timer = setInterval(() => setTick((tick) => tick + 1), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [dockState?.hidden]);
 
   // The backend resizes the window programmatically (provisional expand size,
   // show/hide). The cached content measurement is stale afterwards, so force a
@@ -196,7 +217,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
       lastSizeRef.current = { width: 0, height: 0 };
     }
     void fitCapsuleSize();
-  }, [scale, layout, showCredits, claude, showLogo, settings.showFiveHourQuota, settings.showBurnRate, settings.language, usage, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
+  }, [scale, layout, showCredits, activeProvider, showLogo, settings.showFiveHourQuota, settings.showBurnRate, settings.language, usage, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -260,18 +281,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
     if (dockState?.docked) void invoke('dock_mouse_leave').catch((err) => console.error(err));
   };
 
-  const visibleQuotas = [
-    { key: 'five', label: layout === 'stacks' ? t('fiveHourLabel') : t('fiveHourShort'),
-      percent: usage?.fiveHourRemainingPercent,
-      countdown: formatResetCountdown(usage?.fiveHourResetsAt),
-      burnRate: formatBurnRate(usage?.fiveHourBurnRatePerHour) },
-    { key: 'week', label: layout === 'stacks' ? t('weeklyLabel') : t('weeklyShort'),
-      percent: usage?.weekRemainingPercent,
-      countdown: formatResetCountdown(usage?.weekResetsAt, true),
-      burnRate: formatBurnRate(usage?.weekBurnRatePerHour) },
-  ].filter((quota) => quota.key !== 'five' || settings.showFiveHourQuota);
-
+  const quotas = quotaReadings(settings, activeProvider, usage, t);
   if (collapsed) {
+    // The fixed-size pill has room for 5H and the projected weekly pool.
+    const visibleQuotas = quotas.filter(quota => quota.projected);
     const edge = dockState?.edge ?? 'left';
     return (
       <div className="overlay-shell overlay-shell-pill">
@@ -282,7 +295,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
           data-attention={signInExpired ? 'sign-in' : undefined}
           title={signInExpired ? surfaceTitle : undefined}
           role="group"
-          aria-label={visibleQuotas.map((quota) => quota.key === 'five' ? t('fiveHourLabel') : t('weeklyLabel')).join(' / ')}
+          aria-label={visibleQuotas.map(quota => quota.name).join(' / ')}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
           onContextMenu={handleContextMenu}
@@ -300,7 +313,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
                   key={quota.key}
                   className="overlay-pill-track"
                   role="progressbar"
-                  aria-label={quota.key === 'five' ? t('fiveHourLabel') : t('weeklyLabel')}
+                  aria-label={quota.name}
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={percent ?? undefined}
@@ -368,41 +381,30 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
             {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
           </>
         )}
-        <CapsuleReadings settings={settings} provider={activeProvider} usage={usage} isLoading={isLoading} />
+        <CapsuleReadings settings={settings} quotas={quotas} showCredits={showCredits} usage={usage} isLoading={isLoading} />
         {attentionBadge}
       </div>
     </div>
   );
 };
 
-function CapsuleReadings({settings,provider,usage,isLoading}:{settings:OverlaySettings;provider:Provider;usage:CodexUsage|null;isLoading:boolean}) {
+function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading }: {
+  settings: OverlaySettings; quotas: ReturnType<typeof quotaReadings>; showCredits: boolean;
+  usage: CodexUsage | null; isLoading: boolean;
+}) {
   const {t}=useTranslation();const layout=settings.overlayLayout;
   const raw=usage?.creditsDisplay??'—';const numeric=Number(raw);
   const formattedCredit = raw.trim() !== '' && Number.isFinite(numeric) ? numeric.toFixed(2) : raw;
   const credit = i18n.resolvedLanguage === 'ru-RU' ? formattedCredit.replace('.', ',') : formattedCredit;
-  // Antigravity always reads 5H | Gemini WK | Argon. When Argon is the projected
-  // pool, the usage's own weekly window (and its burn rate) belongs to Argon.
-  const antigravity=provider==='antigravity';
-  const argonPool=antigravity&&usage?.weeklyIsArgon===true;
-  const ownWeekly={percent:usage?.weekRemainingPercent,countdown:formatResetCountdown(usage?.weekResetsAt,true),burn:formatBurnRate(usage?.weekBurnRatePerHour)};
-  const weekly=argonPool?{percent:usage?.geminiWeekRemainingPercent,countdown:formatResetCountdown(usage?.geminiWeekResetsAt,true),burn:''}:ownWeekly;
-  const argon=argonPool?ownWeekly:antigravity&&usage?.argonWeekRemainingPercent!=null
-    ?{percent:usage.argonWeekRemainingPercent,countdown:formatResetCountdown(usage.argonWeekResetsAt,true),burn:''}:null;
-  const quotas=[
-    {key:'five',label:layout==='stacks'?t('fiveHourLabel'):t('fiveHourShort'),percent:usage?.fiveHourRemainingPercent,countdown:formatResetCountdown(usage?.fiveHourResetsAt),burn:formatBurnRate(usage?.fiveHourBurnRatePerHour)},
-    {key:'week',label:layout==='stacks'?t('weeklyLabel'):t('weeklyShort'),...weekly},
-    ...(argon?[{key:'argon',label:layout==='stacks'?t('argonLabel'):t('argonShort'),...argon}]:[]),
-  ].filter(q=>q.key!=='five'||settings.showFiveHourQuota);
-  const quotaName=(key:string)=>key==='five'?t('fiveHourLabel'):key==='argon'?t('argonLabel'):t('weeklyLabel');
   return <>
     {quotas.map((quota,index)=><React.Fragment key={quota.key}>
       {index>0&&layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-quota" role="group" aria-label={quotaName(quota.key)}>
+      <div className="overlay-quota" role="group" aria-label={quota.name}>
         <div className="overlay-reading"><span className="overlay-label">{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
         <div className="overlay-meta-row"><span className="overlay-countdown">{quota.countdown}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
       </div>
     </React.Fragment>)}
-    {settings.showCredits&&((provider!=='claude'&&provider!=='antigravity')||Boolean(usage?.hasCredits))&&<>
+    {showCredits&&<>
       {layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
       <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}><div className="overlay-reading"><span className="overlay-label">{layout==='stacks'?t('creditsLabel'):t('creditsShort')}</span><span className="overlay-value">{credit}</span></div>{layout==='stacks'&&<span className="overlay-countdown">{t('balanceLabel')}</span>}</div>
     </>}

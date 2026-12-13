@@ -4,8 +4,9 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
-import { OverlaySettings, DisplayState } from '../types';
+import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
 import { APP_VERSION } from '../version';
+import { PROVIDER_LABEL_KEY } from '../providers';
 import { ProtectionStatusView } from './ProtectionStatus';
 
 interface UpdateInfo {
@@ -30,9 +31,12 @@ interface UpdateSnapshot {
 }
 
 interface TrayMenuViewProps {
+  recovery?: { failed: boolean; retry: () => void };
+  notices?: React.ReactNode;
+  setAutostart?: (enable: boolean) => void;
   settings: OverlaySettings;
   display?: DisplayState;
-  onPatchSettings: (patch: Partial<OverlaySettings>) => void;
+  onPatchSettings: (patch: SettingsPatch) => void;
 }
 
 // Logical width bounds for the tray popup, mirroring `TRAY_MENU_MIN_WIDTH` /
@@ -122,7 +126,7 @@ const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
   return { kind: checked ? 'current' : 'idle' };
 };
 
-export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display }) => {
+export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, setAutostart, recovery }) => {
   const { t } = useTranslation();
   const [isInstalled, setIsInstalled] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -133,6 +137,8 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
+  const recoveryRef = useRef(recovery);
+  useLayoutEffect(() => { recoveryRef.current = recovery; }, [recovery]);
   const dprCompRef = useRef(1);
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
@@ -166,10 +172,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     if (!content || !generation || !scaleReadyRef.current) return;
     // 20px covers the outer `p-2.5` padding on both axes.
     const height = Math.ceil(content.getBoundingClientRect().height + 20);
+    if (height <= 20) return;
     // The popup width follows the longest label's *net* text width only, so it is
     // free to shrink again when the label gets shorter (see `trayMenuWidthForText`).
     const width = trayMenuWidthForText(measureLongestTextWidth(content));
-    if (height <= 20) return;
     const dprComp = dprCompRef.current;
     const key = `${generation}:${height}:${width}:${dprComp}`;
     if (lastLayoutKey.current === key) return;
@@ -208,18 +214,21 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       scaleReadyRef.current = true;
       void measureMenu();
     };
-    void invoke<number>('get_tray_menu_generation').then((generation) => {
-      if (!active) return;
-      generationRef.current = Math.max(generationRef.current, generation);
-      void measureMenu();
-    }).catch(console.error);
     listen<number>('tray_menu_opened', (event) => {
-      if (!active) return;
-      generationRef.current = Math.max(generationRef.current, event.payload);
+      if (!active || event.payload <= generationRef.current) return;
+      generationRef.current = event.payload;
+      recoveryRef.current?.retry();
       setMaxCssHeight(undefined);
       void refreshSnapshot();
       void measureMenu();
-    }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error);
+    }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
+      .then(async () => {
+        if (!active) return;
+        const generation = await invoke<number>('get_tray_menu_generation');
+        if (!active || generation <= generationRef.current) return;
+        generationRef.current = generation;
+        void measureMenu();
+      }).catch(console.error);
     currentWindow.onScaleChanged(() => { void updateScale(); })
       .then((fn) => { if (active) unlistenScale = fn; else fn(); }).catch(console.error);
     void updateScale();
@@ -410,7 +419,17 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   return (
     <div className="overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
       <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
-        {display?.carouselEnabled&&<div className="tray-menu-item text-xs text-slate-500" role="status">{t((display?.effectiveProvider??settings.provider)==='codex'?'providerCodex':(display?.effectiveProvider??settings.provider)==='claude'?'providerClaude':(display?.effectiveProvider??settings.provider)==='antigravity'?'providerAntigravity':'providerDsh')} · {t(`carouselStatus_${display.status}`)}</div>}
+        {notices}
+        {recovery ? <>
+          <p role={recovery.failed ? 'alert' : 'status'} className="px-2.5 py-1 text-xs">
+            {t(recovery.failed ? 'settingsLoadFailed' : 'settingsLoading')}
+          </p>
+          <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
+          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+            {t('menuSettings')}
+          </button>
+        </> : <>
+        {display?.carouselEnabled&&<div className="tray-menu-item text-xs text-slate-500" role="status">{t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · {t(`carouselStatus_${display.status}`)}</div>}
         <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
         <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
           {t('menuToggleOverlay')}
@@ -505,6 +524,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
               type="checkbox"
               checked={settings.autoStart}
               onChange={(event) => {
+                if (setAutostart) return setAutostart(event.target.checked);
                 invoke('set_autostart', { enable: event.target.checked }).catch((error) => console.error('Autostart update failed:', error));
               }}
               className="h-4 w-4 accent-cyan-600"
@@ -512,6 +532,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
           </label>
         )}
 
+        </>}
         <div className="tray-menu-separator" />
         <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
           {t('menuExit')}

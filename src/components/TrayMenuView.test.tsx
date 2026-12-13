@@ -85,6 +85,28 @@ it('uses the unique clamp(280, 500, ceil(textW) + 40) width formula', () => {
   expect(trayMenuWidthForText(260.4)).toBe(301);
 });
 
+it('measures a recovery menu, keeps normal actions unavailable, and retries once per reopen', async () => {
+  const retry = vi.fn();
+  const view = render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} recovery={{ failed: true, retry }} />);
+  await waitFor(() => expect(laidOutWidth(1)).toBe(300));
+  expect(screen.getByRole('alert').textContent).toContain('Unable to load settings');
+  expect(screen.queryByRole('menuitemcheckbox')).toBeNull();
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Settings…' }));
+  expect(tauri.invoke).toHaveBeenCalledWith('open_settings_window');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Exit Overlay' }));
+  expect(tauri.invoke).toHaveBeenCalledWith('exit_app');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' }));
+  expect(retry).toHaveBeenCalledOnce();
+  act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
+  act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
+  expect(retry).toHaveBeenCalledTimes(2);
+  expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', expect.objectContaining({ generation: 4 }));
+  view.rerender(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} />);
+  expect(screen.getByRole('menuitem', { name: 'Show / Hide Overlay' })).toBeTruthy();
+  act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 5 }));
+  expect(retry).toHaveBeenCalledTimes(2);
+});
+
 it('remeasures tray content when the language list opens and closes', async () => {
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {

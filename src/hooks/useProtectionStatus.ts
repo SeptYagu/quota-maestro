@@ -2,13 +2,16 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ProtectionStatus, Provider } from '../types';
+import { useWindowVisible } from './useWindowActivity';
 
 export function useProtectionStatus(provider: Provider, protectionEnabled: boolean) {
+  const visible = useWindowVisible();
   const [status, setStatus] = useState<ProtectionStatus | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const revision = useRef(-1);
   const accept = useRef<(next: ProtectionStatus) => void>(() => {});
   useEffect(() => {
+    if (!visible) return;
     revision.current = -1;
     setStatus(null);
     setUnavailable(false);
@@ -45,7 +48,7 @@ export function useProtectionStatus(provider: Provider, protectionEnabled: boole
       window.removeEventListener('focus', hydrate);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [provider]);
+  }, [provider, visible]);
   const retryGuard = async () => {
     // Capture this subscription. A late reply must use the same provider,
     // lifetime and revision checks as hydration and live events.

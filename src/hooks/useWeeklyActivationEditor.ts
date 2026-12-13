@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Provider } from '../types';
+import { useCoalescedRead, useWindowVisible } from './useWindowActivity';
 
 export type WeeklySource = Exclude<Provider, 'claude'>;
 
@@ -86,7 +87,8 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     readVersion: 0,
   }).current;
 
-  const refresh = useCallback(async () => {
+  const visible = useWindowVisible();
+  const read = useCallback(async () => {
     const version = ++record.readVersion;
     try {
       const view = await invoke<WeeklyState>('weekly_activation_status', { provider });
@@ -99,13 +101,14 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     }
     redraw();
   }, [provider, record]);
+  const refresh = useCoalescedRead('weekly_activation_status:' + provider, read);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !visible) return;
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 4_000);
     return () => { window.clearInterval(timer); };
-  }, [active, refresh]);
+  }, [active, refresh, visible]);
 
   const flush = useCallback((): Promise<boolean> => {
     const pending = record.pending;
@@ -164,6 +167,9 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     return false;
   }, [flush, record]);
 
+  const retry = useCallback(() => {
+    if (record.writeError && record.pending) edit(value => value, 'now', record.pending.modelOnly);
+  }, [edit, record]);
   const hasPending = useCallback(() => record.pending !== null, [record]);
 
   return {
@@ -178,7 +184,7 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     flushLatest,
     hasPending,
     refresh,
-    retry: () => edit(value => value, 'now', record.pending?.modelOnly),
+    retry,
     discard: () => {
       if (!record.writeError) return;
       record.pending = null;

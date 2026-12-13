@@ -155,6 +155,162 @@ describe('Antigravity weekly model catalog', () => {
   });
 });
 
+const verifiedDsh = {
+  connected: true, autoPhase: 'ready', autoRevision: 1, connectionRevision: 1,
+  instanceId: 'one', activeAccountId: 'a', sessions: [],
+  accounts: [{ id: 'a', label: 'First', active: true }, { id: 'b', label: 'Second', active: false }],
+};
+
+describe('weekly activation scope', () => {
+  it.each([
+    ['unverified', null],
+    ['disconnected', { ...verifiedDsh, connected: false }],
+    ['failed', { ...verifiedDsh, error: 'unavailable' }],
+    ['different instance', { ...verifiedDsh, instanceId: 'other' }],
+    ['different active account', { ...verifiedDsh, activeAccountId: 'b' }],
+  ] as const)('blocks manual DSH catalog requests while the binding is %s', async (_, connection) => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'weekly_activation_status') return { preferences: { enabled: true, model: 'saved' } };
+      if (command === 'dsh_connection_status') return connection;
+      if (command === 'weekly_activation_models') return [{ id: 'old', label: 'Old model', efforts: ['low'] }];
+      return null;
+    });
+    const view = await mount({ dshInstanceId: 'one', dshAccountId: 'a' });
+    const panel = view.panel('dsh');
+    await act(async () => {});
+    const load = panel.getByRole('button', { name: 'Load available models' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(load); });
+    expect(tauri.invoke.mock.calls.some(([name]) => name === 'weekly_activation_models')).toBe(false);
+    expect(load.disabled).toBe(true);
+    expect(panel.queryByRole('option', { name: 'Old model' })).toBeNull();
+    expect((panel.getByRole('option', { name: 'saved' }) as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it('withholds the DSH catalog through a rebind and permits verified manual loading with monitoring off', async () => {
+    const settings = { ...DEFAULT_SETTINGS, dshInstanceId: 'one', dshAccountId: 'a', providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences, dsh: { ...DEFAULT_SETTINGS.providerPreferences.dsh, monitorEnabled: false },
+    } };
+    let finishBind!: () => void;
+    let finishStatus!: () => void;
+    const binding = new Promise<void>(resolve => { finishBind = resolve; });
+    const refreshed = new Promise<void>(resolve => { finishStatus = resolve; });
+    const read = vi.fn().mockResolvedValueOnce(verifiedDsh).mockImplementation(async () => {
+      await refreshed;
+      return { ...verifiedDsh, autoRevision: 2, activeAccountId: 'b' };
+    });
+    const models = vi.fn().mockResolvedValueOnce([{ id: 'old', label: 'Old model', efforts: ['low'] }])
+      .mockResolvedValueOnce([{ id: 'current', label: 'Current model', efforts: ['low'] }]);
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'weekly_activation_status') return { preferences: { enabled: true, model: '' } };
+      if (command === 'dsh_connection_status') return read();
+      if (command === 'weekly_activation_models') return models();
+      if (command === 'dsh_bind_targets') return binding;
+      return null;
+    });
+    const view = await mount(settings);
+    const panel = view.panel('dsh');
+    await act(async () => {});
+    const load = () => panel.getByRole('button', { name: 'Load available models' }) as HTMLButtonElement;
+    const click = () => act(async () => { fireEvent.click(load()); });
+    await click();
+    expect(panel.getByRole('option', { name: 'Old model' })).toBeTruthy();
+    await act(async () => { fireEvent.change(panel.getByLabelText('DSH subscription account'), { target: { value: 'b' } }); });
+    expect(load().disabled).toBe(true);
+    expect(panel.queryByRole('option', { name: 'Old model' })).toBeNull();
+    await click();
+    await act(async () => { finishBind(); });
+    expect(load().disabled).toBe(true);
+    await click();
+    view.rerender(<SettingsView settings={{ ...settings, dshAccountId: 'b' }} onPatchSettings={view.onPatchSettings} />);
+    expect(load().disabled).toBe(true);
+    await act(async () => { finishStatus(); });
+    expect(models).toHaveBeenCalledTimes(1);
+    expect(load().disabled).toBe(false);
+    await click();
+    expect(panel.getByRole('option', { name: 'Current model' })).toBeTruthy();
+    expect(models).toHaveBeenCalledTimes(2);
+  });
+
+  it('reloads the DSH catalog after rebinding and ignores a late response from the old instance', async () => {
+    vi.useFakeTimers();
+    try {
+      let connectionRevision = 1;
+      const settings = { ...DEFAULT_SETTINGS, dshInstanceId: 'one', dshAccountId: 'account-a' };
+      let finish!: (models: unknown) => void;
+      const first = new Promise(resolve => { finish = resolve; });
+      const models = vi.fn().mockImplementationOnce(() => first).mockImplementation(async () => [
+        { id: 'current', label: `Current ${connectionRevision}`, efforts: ['low'] },
+      ]);
+      tauri.invoke.mockImplementation(async (command: string) => {
+        if (command === 'weekly_activation_status') return { preferences: { enabled: true, model: '', target: null }, last: null };
+        if (command === 'dsh_connection_status') return {
+          connected: true, autoRevision: connectionRevision, connectionRevision, autoPhase: 'ready',
+          instanceId: settings.dshInstanceId, activeAccountId: settings.dshAccountId, accounts: [], sessions: [],
+        };
+        if (command === 'weekly_activation_models') return models();
+        return null;
+      });
+      const view = await mount(settings);
+      const panel = view.panel('dsh');
+      await act(async () => {});
+      expect(models).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
+      expect(models).toHaveBeenCalledTimes(1);
+      settings.dshInstanceId = 'two';
+      settings.dshAccountId = 'account-b';
+      connectionRevision++;
+      view.rerender(<SettingsView settings={{ ...settings }} onPatchSettings={view.onPatchSettings} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(panel.getByRole('option', { name: 'Current 2' })).toBeTruthy();
+      await act(async () => { finish([{ id: 'old', label: 'Old model', efforts: ['low'] }]); });
+      expect(panel.queryByRole('option', { name: 'Old model' })).toBeNull();
+      connectionRevision++;
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(panel.queryByRole('option', { name: 'Current 2' })).toBeNull();
+      expect(panel.getByRole('option', { name: 'Current 3' })).toBeTruthy();
+      const calls = models.mock.calls.length;
+      await act(async () => {
+        tauri.listeners.get('monitor_updated')?.({ payload: { provider: 'dsh', sourceGeneration: 5,
+          sourceKey: 'dsh-new', revision: 7, monitorEnabled: true, usage: null, health: 'checking' } });
+      });
+      expect(models).toHaveBeenCalledTimes(calls + 1);
+      await act(async () => {
+        tauri.listeners.get('monitor_updated')?.({ payload: { provider: 'dsh', sourceGeneration: 5,
+          sourceKey: 'dsh-new', revision: 8, monitorEnabled: true, usage: null, health: 'checking' } });
+      });
+      expect(models).toHaveBeenCalledTimes(calls + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the saved rule while monitoring or live reading is off and shows when evidence is missing', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status'
+      ? { preferences: { enabled: true, model: '', target: null }, last: null } : null);
+    const view = await mount({ antigravityLivePolling: false });
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    const change = (monitorEnabled: boolean) => view.rerender(<SettingsView settings={{
+      ...DEFAULT_SETTINGS, antigravityLivePolling: true, providerPreferences: {
+        ...DEFAULT_SETTINGS.providerPreferences,
+        antigravity: { ...DEFAULT_SETTINGS.providerPreferences.antigravity, monitorEnabled },
+      },
+    }} onPatchSettings={view.onPatchSettings} />);
+    expect(panel.getByText(i18n.t('weeklyActivation.liveOff'))).toBeTruthy();
+    change(false);
+    expect(panel.getByText(i18n.t('weeklyActivation.monitorOff'))).toBeTruthy();
+    change(true);
+    expect(panel.getByText(i18n.t('weeklyActivation.waitingReading'))).toBeTruthy();
+    await act(async () => {
+      tauri.listeners.get('monitor_updated')?.({ payload: { provider: 'antigravity', sourceGeneration: 1,
+        sourceKey: 'antigravity-auto', revision: 4, monitorEnabled: true, health: 'current',
+        usage: { weekRemainingPercent: 0, weekResetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
+    });
+    expect(panel.getByText(i18n.t('weeklyActivation.saved'))).toBeTruthy();
+    expect(tauri.invoke.mock.calls.some(([name]) => name === 'configure_weekly_activation')).toBe(false);
+  });
+});
+
 describe('settings tabs', () => {
   it.each([
     ['en-US', 'QuotaMaestro Settings'],
@@ -463,6 +619,7 @@ describe('weekly activation persistence', () => {
     let attempts = 0;
     tauri.invoke.mockImplementation(async (command: string, args?: { provider: string; preferences: typeof saved; model: string }) => {
       if (command === 'weekly_activation_status' && args?.provider === provider) return status();
+      if (command === 'dsh_connection_status') return verifiedDsh;
       if (command === 'weekly_activation_models') return [{ id: 'new-model', label: 'New model', efforts: [] }];
       if (command === 'configure_weekly_activation') {
         if (++attempts === 1) return new Promise((_, reject) => { rejectDisable = reject; });
@@ -475,7 +632,7 @@ describe('weekly activation persistence', () => {
       }
       return null;
     });
-    const view = await mount();
+    const view = await mount(provider === 'dsh' ? { dshInstanceId: 'one', dshAccountId: 'a' } : {});
     const panel = view.panel(provider);
     await act(async () => {});
     await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
@@ -718,6 +875,34 @@ describe('weekly activation persistence', () => {
 });
 
 describe('weekly activation receipts', () => {
+  it.each(['zh-CN', 'zh-Hant', 'en-US', 'ru-RU'])('uses the chosen app locale for storage, deletion and receipts (%s)', async language => {
+    const recordedAt = 1_800_000_100;
+    const storage = { asOf: recordedAt, totalBytes: 1234567, firstAt: 1_700_000_000, lastAt: recordedAt,
+      deleteBytesEstimate: 12345, deleteRecords: 12, deleteBefore: 1_790_000_000, cleanupError: null };
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'preview_usage_history_retention') return storage;
+      if (command === 'weekly_activation_status') return {
+        preferences: { enabled: true, model: '', target: null }, session: null,
+        last: { status: 'unknown', model: 'gemini', effort: 'low', requestId: 'original', recordedAt },
+      };
+      return null;
+    });
+    await i18n.changeLanguage(language);
+    const view = await mount({ language });
+    await act(async () => { view.page('settingsPageHistory'); });
+    const date = new Date(recordedAt * 1000).toLocaleString(language);
+    expect(view.container.textContent).toContain(date);
+    expect(view.container.textContent).toContain(storage.totalBytes.toLocaleString(language));
+    const retention = view.container.querySelector('select:has(option[value="3m"])')!;
+    await act(async () => { fireEvent.change(retention, { target: { value: '3m' } }); });
+    const confirmation = view.getByRole('group', { name: i18n.t('historyRetentionConfirmTitle') });
+    expect(confirmation.textContent).toContain(storage.deleteBytesEstimate.toLocaleString(language));
+    expect(confirmation.textContent).toContain(new Date(storage.deleteBefore * 1000).toLocaleString(language));
+    view.panel('antigravity');
+    await act(async () => {});
+    expect(view.container.textContent).toContain(date);
+  });
+
   it.each([false, undefined])('withholds replay for changed or legacy receipts (match=%s)', async retryMatches => {
     const status = {
       preferences: { enabled: true, model: '', target: null }, session: null, retryMatches,

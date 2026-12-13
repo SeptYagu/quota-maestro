@@ -2,9 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { DshConnectionStatus, OverlaySettings, SettingsEnvelope } from '../types';
+import { useCoalescedRead, useWindowVisible } from '../hooks/useWindowActivity';
+
+export type DshCatalogBinding = Pick<DshConnectionStatus, 'instanceId' | 'activeAccountId' | 'connectionRevision'>;
 
 interface DshConnectionViewProps {
   settings: OverlaySettings;
+  onCatalogBinding?: (binding: DshCatalogBinding | null) => void;
 }
 
 type Action = 'retry' | 'setup' | 'manual' | 'disconnect' | 'bind';
@@ -28,7 +32,7 @@ const phaseLabels: Record<string, string> = {
   error: 'dshAutoFailed',
 };
 
-export function DshConnectionView({ settings }: DshConnectionViewProps) {
+export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionViewProps) {
   const { t } = useTranslation();
   const [connectionUrl, setConnectionUrl] = useState('');
   const [advanced, setAdvanced] = useState(false);
@@ -67,7 +71,8 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
     setFailed(current => current === 'binding' ? current : null);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const visible = useWindowVisible();
+  const read = useCallback(async () => {
     const epoch = lifecycle.current;
     const action = operation.current;
     const token = ++request.current;
@@ -83,20 +88,37 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
       }
     }
   }, [acceptStatus]);
+  const refresh = useCoalescedRead('dsh_connection_status', read);
 
   useEffect(() => {
     lifecycle.current++;
-    // The Rust singleton owns discovery, setup and reconnecting. Mount only
-    // reads its cache; opening settings must never start a second worker.
-    void refresh();
-    const timer = setInterval(() => { void refresh(); }, 3_000);
     return () => {
       lifecycle.current++;
       operation.current++;
       actionInFlight.current = false;
-      clearInterval(timer);
     };
-  }, [refresh]);
+  }, []);
+  useEffect(() => {
+    if (!visible) return;
+    // The Rust singleton owns discovery, setup and reconnecting. This only
+    // reads its cache and never starts a second worker.
+    void refresh();
+    const timer = setInterval(() => { void refresh(); }, 3_000);
+    return () => clearInterval(timer);
+  }, [refresh, visible]);
+
+  const finishAction = (recheck: boolean) => {
+    // A read started during the operation may still carry the previous
+    // binding. Only a fresh post-operation status can unlock the catalog.
+    operation.current++;
+    liveStatus.current = null;
+    setStatus(null);
+    actionInFlight.current = false;
+    setBusy(null);
+    // Slow polling can keep a follow-up queued indefinitely. The command
+    // has already completed, so do not keep the retry button locked.
+    if (recheck) void refresh();
+  };
 
   const run = async (mode: Exclude<Action, 'bind'>) => {
     if (actionInFlight.current || (mode === 'manual' && !connectionUrl.trim())) return;
@@ -108,6 +130,7 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
     setStatus(null);
     setBusy(mode);
     setFailed(null);
+    let completed = false;
     try {
       if (mode === 'retry' || mode === 'setup') {
         // No arguments: these commands idempotently wake the native worker.
@@ -120,24 +143,29 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
       }
       if (epoch !== lifecycle.current || action !== operation.current) return;
       setConnectionUrl('');
-      await refresh();
+      completed = true;
     } catch {
       // Even native error messages can contain the submitted link. Do not show
       // raw error/autoMessage text, tokens, paths or backend diagnostics.
       if (epoch === lifecycle.current && action === operation.current) {
-        liveStatus.current = null;
-        setStatus(null);
         setFailed('connection');
       }
     } finally {
       if (epoch === lifecycle.current && action === operation.current) {
-        actionInFlight.current = false;
-        setBusy(null);
+        finishAction(completed);
       }
     }
   };
 
   const connected = !!status?.connected;
+  const { instanceId, activeAccountId, connectionRevision } = status ?? {};
+  const verifiedConnection = connected && !!status?.instanceId && Number.isSafeInteger(status.connectionRevision)
+    && status.connectionRevision >= 0 && ['ready', 'connected-unbound'].includes(status.autoPhase)
+    && !status.error && !busy && failed !== 'connection';
+  useEffect(() => {
+    onCatalogBinding?.(verifiedConnection && instanceId && activeAccountId && connectionRevision !== undefined
+      ? { instanceId, activeAccountId, connectionRevision } : null);
+  }, [verifiedConnection, instanceId, activeAccountId, connectionRevision, onCatalogBinding]);
   const bindingMatches = connected && !!status?.instanceId && settings.dshInstanceId === status.instanceId;
   const accountId = bindingMatches ? settings.dshAccountId : '';
   const selectedSessions = bindingMatches && accountId && invalidBinding !== bindingSignature ? settings.dshSessionIds : [];
@@ -145,9 +173,7 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
   const sessions = (status?.sessions ?? []).filter(session => session.provider === 'openai-codex');
   const missingSessions = selectedSessions.filter(id => !sessions.some(session => session.id === id));
   const origin = publicOrigin(status?.origin ?? '');
-  const canBind = connected && !!status?.instanceId && Number.isSafeInteger(status.connectionRevision)
-    && status.connectionRevision >= 0 && ['ready', 'connected-unbound'].includes(status.autoPhase)
-    && !status.error && !status.sessionsError && !busy && failed !== 'connection';
+  const canBind = verifiedConnection && !status?.sessionsError;
 
   const bind = async (nextAccount: string, sessionIds: string[]) => {
     const snapshot = status;
@@ -178,10 +204,8 @@ export function DshConnectionView({ settings }: DshConnectionViewProps) {
       if (epoch === lifecycle.current && action === operation.current) setFailed('binding');
     } finally {
       if (epoch === lifecycle.current && action === operation.current) {
-        actionInFlight.current = false;
-        setBusy(null);
         // Refresh even on rejection: the source/account may have changed.
-        void refresh();
+        finishAction(true);
       }
     }
   };

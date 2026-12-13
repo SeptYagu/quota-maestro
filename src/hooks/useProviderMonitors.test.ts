@@ -41,6 +41,7 @@ describe('mergeMonitorSnapshot', () => {
 
   it('rejects out-of-order revisions and older usage within the same source identity', () => {
     const base = mergeMonitorSnapshot({}, snapshot);
+    expect(mergeMonitorSnapshot(base, { ...snapshot, provider: 'unknown' as MonitorSnapshot['provider'] })).toBe(base);
     expect(mergeMonitorSnapshot(base, { ...snapshot, revision: 4 })).toBe(base);
     const sameGenOlderUsage = mergeMonitorSnapshot(base, {
       ...snapshot,

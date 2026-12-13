@@ -1,9 +1,12 @@
+import type { SettingsQueue } from '../settingsQueue';
+import type { Drain } from '../hooks/useExitDrain';
 import { useState, useEffect, useRef, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
+import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, OrdinarySetting, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
 import { providerPreference } from '../providerSettings';
 import { useProviderMonitors } from '../hooks/useProviderMonitors';
+import { useWindowVisible } from '../hooks/useWindowActivity';
 import { useWeeklyActivationEditor, useWeeklyActivationReservation, type WeeklyActivationEditor } from '../hooks/useWeeklyActivationEditor';
 import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
@@ -12,18 +15,23 @@ import { CodexOptions } from './CodexOptions';
 import { type CatalogState, useWorkspaceCatalog, WorkspaceCatalogView, WorkspaceSessions } from './WorkspaceSessions';
 import { type AntigravityCliSetup, useAntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 import { WeeklyActivation } from './WeeklyActivation';
+import { PROVIDER_LABEL_KEY, PROVIDER_ORDER } from '../providers';
 import { BurnRateOptions } from './BurnRateOptions';
 import { SoundPicker } from './SoundPicker';
 import { ProtectionStatusView } from './ProtectionStatus';
 import { ClaudeConnectionView } from './ClaudeConnection';
 import { AntigravityConnectionView } from './AntigravityConnection';
-import { DshConnectionView } from './DshConnection';
+import { DshConnectionView, type DshCatalogBinding } from './DshConnection';
 
 interface SettingsViewProps {
   settings: OverlaySettings;
+  savedSettings?: OverlaySettings;
   display?: DisplayState;
   overlayHidden?: boolean;
-  saveErrors?: string[];
+  notices?: React.ReactNode;
+  queue?: SettingsQueue;
+  settingsDrain?: React.MutableRefObject<Drain | null>;
+  cleanupRevision?: number;
   onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
 }
 
@@ -35,12 +43,9 @@ const appPages = [
   { id: 'rotation', label: 'settingsPageRotation' },
   { id: 'history', label: 'settingsPageHistory' },
 ] as const;
-const providerPages = [
-  { id: 'codex', label: 'providerCodex', provider: 'codex' },
-  { id: 'claude', label: 'providerClaude', provider: 'claude' },
-  { id: 'dsh', label: 'providerDsh', provider: 'dsh' },
-  { id: 'antigravity', label: 'providerAntigravity', provider: 'antigravity' },
-] as const;
+const providerPages = PROVIDER_ORDER.map(provider => ({
+  id: provider, label: PROVIDER_LABEL_KEY[provider], provider,
+}));
 const settingsPages = [...appPages, ...providerPages];
 type SettingsPage = typeof settingsPages[number]['id'];
 
@@ -87,9 +92,10 @@ function Slider({ label, value, unit = '%', min, max, step, onChange, marks, hin
   </div>;
 }
 
-export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], display, overlayHidden }: SettingsViewProps) => {
+export const SettingsView = ({ settings, savedSettings = settings, onPatchSettings, notices, queue, settingsDrain, cleanupRevision, display, overlayHidden }: SettingsViewProps) => {
   const { t } = useTranslation();
-  const monitors = useProviderMonitors();
+  const visible = useWindowVisible();
+  const monitors = useProviderMonitors(visible);
   const [isInstalled, setIsInstalled] = useState(false);
   const [notificationStatus, setNotificationStatus] = useState<string>('loading');
   const [activePage, setActivePage] = useState<SettingsPage>('general');
@@ -100,9 +106,9 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
   const weekly = { codex, dsh, antigravity };
   const antigravityWorkspaces = useWorkspaceCatalog('antigravity');
   const cliSetup = useAntigravityCliSetup(antigravityWorkspaces.refresh);
-  const { flushLatest: flushCodex, hasPending: pendingCodex, refresh: refreshCodex } = codex;
-  const { flushLatest: flushDsh, hasPending: pendingDsh, refresh: refreshDsh } = dsh;
-  const { flushLatest: flushAntigravity, hasPending: pendingAntigravity } = antigravity;
+  const { retry: retryCodex, flushLatest: flushCodex, hasPending: pendingCodex, refresh: refreshCodex } = codex;
+  const { retry: retryDsh, flushLatest: flushDsh, hasPending: pendingDsh, refresh: refreshDsh } = dsh;
+  const { retry: retryAntigravity, flushLatest: flushAntigravity, hasPending: pendingAntigravity } = antigravity;
   const body = useRef<HTMLDivElement>(null);
   const codexEnabled = codex.status?.preferences.enabled;
   const dshEnabled = dsh.status?.preferences.enabled;
@@ -113,33 +119,42 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
     const native = getCurrentWindow();
     let disposed = false;
     let closing = false;
+    const drain: Drain = async retry => {
+      const blurInput = () => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      };
+      // Finalize any IME composition before reading the pending values.
+      blurInput();
+      if (retry) {
+        retryCodex();
+        retryDsh();
+        retryAntigravity();
+      }
+      while (!disposed) {
+        const results = await Promise.all([flushCodex(), flushDsh(), flushAntigravity(), queue?.drain(retry) ?? true]);
+        retry = false;
+        if (disposed) return false;
+        const failed = results.indexOf(false);
+        if (failed !== -1) {
+          if (failed < 3) setActivePage((['codex', 'dsh', 'antigravity'] as const)[failed]);
+          return false;
+        }
+        blurInput();
+        if (!pendingCodex() && !pendingDsh() && !pendingAntigravity() && !queue?.hasPending()) return true;
+      }
+      return false;
+    };
+    if (settingsDrain) settingsDrain.current = drain;
     const listener = native.onCloseRequested(async event => {
       event.preventDefault();
       if (closing || disposed) return;
       closing = true;
       const bodyAtClose = body.current;
-      const blurInput = () => {
-        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-      };
       try {
-        // Let the focused input finalize IME composition before flushing.
-        blurInput();
-        while (!disposed) {
-          const results = await Promise.all([flushCodex(), flushDsh(), flushAntigravity()]);
-          if (disposed) return;
-          const failed = results.indexOf(false);
-          if (failed !== -1) {
-            setActivePage((['codex', 'dsh', 'antigravity'] as const)[failed]);
-            return;
-          }
-          // A source that drained early may have received a new edit while
-          // another source was still validating. Check the whole window again.
-          blurInput();
-          if (pendingCodex() || pendingDsh() || pendingAntigravity()) continue;
-          if (bodyAtClose) bodyAtClose.inert = true;
-          await native.hide();
-          return;
-        }
+        if (!await drain(false) || disposed) return;
+        if (bodyAtClose) bodyAtClose.inert = true;
+        await native.hide();
+        window.dispatchEvent(new Event('settings-hidden'));
       } catch (failure) {
         console.error(failure);
       } finally {
@@ -152,9 +167,11 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
     }).catch(console.error);
     return () => {
       disposed = true;
+      if (settingsDrain?.current === drain) settingsDrain.current = null;
       void listener.then(unlisten => unlisten()).catch(() => {});
     };
-  }, [flushCodex, flushDsh, flushAntigravity, pendingCodex, pendingDsh, pendingAntigravity]);
+  }, [flushCodex, flushDsh, flushAntigravity, pendingCodex, pendingDsh, pendingAntigravity,
+    retryCodex, retryDsh, retryAntigravity, queue, settingsDrain]);
 
   function navigate(page: SettingsPage) {
     if (page === activePage) return;
@@ -170,9 +187,10 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
   // Each page opens at its top, not at the previous page's scroll position.
   useEffect(() => { content.current?.scrollTo?.({ top: 0 }); }, [activePage]);
   useEffect(() => {
+    if (!visible) return;
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => {});
     invoke<string>('get_notification_status').then(setNotificationStatus).catch(() => setNotificationStatus('unavailable'));
-  }, []);
+  }, [visible]);
   useEffect(() => { getCurrentWindow().setTitle(t('windowSettings')).catch(console.error); }, [t, settings.language]);
   const displayed = display?.effectiveProvider ?? settings.provider;
   const page = settingsPages.find(item => item.id === activePage)!;
@@ -207,23 +225,23 @@ export const SettingsView = ({ settings, onPatchSettings, saveErrors = [], displ
       </nav>
       <main ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`} tabIndex={0} className="settings-content rounded-xl border border-slate-200 dark:border-slate-700 bg-white/60 dark:bg-slate-800/30">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} />
           : <div className="space-y-5 p-4" data-app-settings={page.id}>
             <h3 className="text-sm font-semibold">{t(page.label)}</h3>
-            {page.id === 'general' && <GeneralPage settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
+            {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
             {page.id === 'overlay' && <OverlayPage settings={settings} savePatch={onPatchSettings} overlayHidden={overlayHidden} />}
             {page.id === 'rotation' && <RotationPage settings={settings} savePatch={onPatchSettings} display={display} />}
-            {page.id === 'history' && <HistoryPage settings={settings} savePatch={onPatchSettings} />}
+            {page.id === 'history' && <HistoryPage cleanupRevision={cleanupRevision} onCleanup={queue?.cleanupSucceeded} settings={settings} savePatch={onPatchSettings} />}
           </div>}
       </main>
     </div>
-    {saveErrors.length>0 && <div role="alert" className="text-xs text-rose-600 shrink-0">{saveErrors.join(' · ')}</div>}
+    {notices}
     <footer className="shrink-0 text-center text-xs text-slate-400">{t('feedback')} <span className="select-text">septwind@agent.qq.com</span></footer>
   </div>;
 };
 
-function GeneralPage({ settings, savePatch, isInstalled, notificationStatus }: {
-  settings: OverlaySettings; savePatch: SavePatch; isInstalled: boolean; notificationStatus: string;
+function GeneralPage({ setAutostart, settings, savePatch, isInstalled, notificationStatus }: {
+  settings: OverlaySettings; savePatch: SavePatch; setAutostart?: (enable: boolean) => void; isInstalled: boolean; notificationStatus: string;
 }) {
   const { t } = useTranslation();
   return <>
@@ -235,7 +253,7 @@ function GeneralPage({ settings, savePatch, isInstalled, notificationStatus }: {
         </select>
       </label>
       {/* Autostart is only meaningful for installed builds. */}
-      {isInstalled && <Toggle label={t('autoStart')} checked={settings.autoStart} onChange={enable => { invoke('set_autostart', { enable }).catch(console.error); }} />}
+      {isInstalled && <Toggle label={t('autoStart')} checked={settings.autoStart} onChange={setAutostart ?? (enable => { invoke('set_autostart', { enable }).catch(console.error); })} />}
     </Section>
     <Section id="settings-updates" title={t('sectionUpdates')}>
       <Toggle label={t('autoCheckUpdates')} checked={settings.autoCheckUpdates}
@@ -259,7 +277,7 @@ function OverlayPage({ settings, savePatch, overlayHidden }: {
     setShowFailed(false);
     invoke('show_overlay_window').catch(() => setShowFailed(true));
   };
-  const update = <K extends keyof OverlaySettings>(key: K, value: OverlaySettings[K]) =>
+  const update = <K extends OrdinarySetting>(key: K, value: OverlaySettings[K]) =>
     savePatch({ [key]: value }, key === 'scalePercent' || key === 'backgroundTransparencyPercent');
   return <>
     <Section id="settings-appearance" title={t('sectionAppearance')}>
@@ -331,30 +349,57 @@ function RotationPage({ settings, savePatch, display }: { settings: OverlaySetti
 }
 
 /** Local usage history: recording, display mode, open, and clear. */
-function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; savePatch: SavePatch }) {
-  const { t } = useTranslation();
+function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup }: {
+  settings: OverlaySettings; savePatch: SavePatch; cleanupRevision?: number; onCleanup?: (revision?: number) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage;
+  const historyDate = (seconds: number | null) => seconds === null
+    ? t('historyStorageNone') : new Date(seconds * 1000).toLocaleString(locale);
   const [confirming, setConfirming] = useState(false);
   const [status, setStatus] = useState<'idle' | 'cleared' | 'failed'>('idle');
   const [clearRevision, setClearRevision] = useState(0);
+  const visible = useWindowVisible();
   const [storage, setStorage] = useState<HistoryStorageInfo | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
   const [storageError, setStorageError] = useState(false);
   const [pendingRetention, setPendingRetention] = useState<{ value: HistoryRetention; info: HistoryStorageInfo } | null>(null);
   const [retentionBusy, setRetentionBusy] = useState(false);
   useEffect(() => {
+    if (!visible) return;
     let active = true;
+    setStorageBusy(true);
+    setStorage(null);
     void invoke<HistoryStorageInfo>('preview_usage_history_retention', { retention: 'all' })
       .then(info => { if (active) { setStorage(info); setStorageError(false); } })
-      .catch(error => { console.error('Could not inspect usage history:', error); if (active) setStorageError(true); });
+      .catch(error => { console.error('Could not inspect usage history:', error); if (active) setStorageError(true); })
+      .finally(() => { if (active) setStorageBusy(false); });
     return () => { active = false; };
-  }, [settings.historyRetention, clearRevision]);
+  }, [settings.historyRetention, clearRevision, cleanupRevision, visible]);
+  const retryCleanup = async () => {
+    setRetentionBusy(true);
+    try {
+      await invoke('retry_history_cleanup');
+      onCleanup?.(cleanupRevision);
+      setStorage(null);
+    } catch (error) {
+      console.error('History cleanup is still incomplete:', error);
+    } finally {
+      setRetentionBusy(false);
+      setClearRevision(value => value + 1);
+    }
+  };
   const changeRetention = async (value: HistoryRetention) => {
     if (value === settings.historyRetention) return;
+    const order: Record<HistoryRetention, number> = { '3m': 0, '6m': 1, '1y': 2, all: 3 };
+    if (order[value] > order[settings.historyRetention]) {
+      savePatch({ historyRetention: value });
+      return;
+    }
     setRetentionBusy(true);
     try {
       const info = await invoke<HistoryStorageInfo>('preview_usage_history_retention', { retention: value });
-      const order: Record<HistoryRetention, number> = { '3m': 0, '6m': 1, '1y': 2, all: 3 };
-      if (order[value] < order[settings.historyRetention]) setPendingRetention({ value, info });
-      else savePatch({ historyRetention: value });
+      setPendingRetention({ value, info });
       setStorageError(false);
     } catch (error) {
       console.error('Could not inspect usage history:', error);
@@ -394,10 +439,10 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
         {pendingRetention && <div role="group" aria-label={t('historyRetentionConfirmTitle')} className="px-1 space-y-2 text-xs">
           <p>{t('historyRetentionConfirm', {
             choice: t(`historyRetention${pendingRetention.value === '3m' ? '3m' : pendingRetention.value === '6m' ? '6m' : pendingRetention.value === '1y' ? '1y' : 'All'}`),
-            records: pendingRetention.info.deleteRecords,
-            bytes: pendingRetention.info.deleteBytesEstimate.toLocaleString(),
-            first: pendingRetention.info.firstAt ? new Date(pendingRetention.info.firstAt * 1000).toLocaleString() : t('historyStorageNone'),
-            before: pendingRetention.info.deleteBefore ? new Date(pendingRetention.info.deleteBefore * 1000).toLocaleString() : t('historyStorageNone'),
+            records: pendingRetention.info.deleteRecords.toLocaleString(locale),
+            bytes: pendingRetention.info.deleteBytesEstimate.toLocaleString(locale),
+            first: historyDate(pendingRetention.info.firstAt),
+            before: historyDate(pendingRetention.info.deleteBefore),
           })}</p>
           <div className="flex gap-2">
             <button type="button" className="rounded bg-red-600 px-2.5 py-1 text-white" onClick={() => {
@@ -407,13 +452,19 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
             <button type="button" className={button} onClick={() => setPendingRetention(null)}>{t('clearUsageHistoryCancel')}</button>
           </div>
         </div>}
+        {(storageBusy || retentionBusy) && <p className={hint} role="status">{t('historyLoading')}</p>}
         {storage && <p className={hint}>{t('historyStorageSummary', {
-          asOf: new Date(storage.asOf * 1000).toLocaleString(),
-          bytes: storage.totalBytes.toLocaleString(),
-          first: storage.firstAt ? new Date(storage.firstAt * 1000).toLocaleString() : t('historyStorageNone'),
-          last: storage.lastAt ? new Date(storage.lastAt * 1000).toLocaleString() : t('historyStorageNone'),
+          asOf: historyDate(storage.asOf),
+          bytes: storage.totalBytes.toLocaleString(locale),
+          first: historyDate(storage.firstAt),
+          last: historyDate(storage.lastAt),
         })}</p>}
-        {storage?.cleanupError && <p role="alert" className="px-1 text-xs text-red-600">{t('historyCleanupIncomplete')}: {storage.cleanupError}</p>}
+        {(cleanupRevision !== undefined || storage?.cleanupError) && (
+          <p role="alert" className="px-1 text-xs text-red-600">
+            {t(cleanupRevision !== undefined ? 'historyRetentionSaved' : 'historyCleanupIncomplete')}{' '}
+            <button type="button" className="underline" disabled={retentionBusy} onClick={retryCleanup}>{t('retryHistoryCleanup')}</button>
+          </p>
+        )}
         {storageError && <p role="alert" className="px-1 text-xs text-red-600">{t('historyStorageFailed')}</p>}
         <label className={selectRow}>
           <span className="text-sm font-medium">{t('historyTimelineModeLabel')}</span>
@@ -444,7 +495,8 @@ function HistoryPage({ settings, savePatch }: { settings: OverlaySettings; saveP
   </>;
 }
 
-function ProviderPage({ provider, label, settings, savePatch, monitors, displayed, weeklyEditor, antigravityWorkspaces, cliSetup }: {
+function ProviderPage({ provider, label, settings, savedSettings, savePatch, monitors, displayed, weeklyEditor, antigravityWorkspaces, cliSetup }: {
+  savedSettings: OverlaySettings;
   weeklyEditor?: WeeklyActivationEditor;
   antigravityWorkspaces: CatalogState;
   cliSetup: AntigravityCliSetup;
@@ -471,6 +523,21 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
   const antigravity = provider === 'antigravity';
   const dsh = provider === 'dsh';
   const monitor = monitors[provider];
+  const [dshBinding, setDshBinding] = useState<DshCatalogBinding | null>(null);
+  const dshBound = !!dshBinding && dshBinding.instanceId === settings.dshInstanceId
+    && dshBinding.activeAccountId === settings.dshAccountId;
+  const modelScope = dsh
+    ? JSON.stringify([monitor?.sourceKey, monitor?.sourceGeneration, settings.dshInstanceId,
+        settings.dshAccountId, settings.dshSessionIds, dshBinding, preference.monitorEnabled])
+    : antigravity
+      ? JSON.stringify([cliSetup.dataRevision, settings.antigravityPool, settings.antigravityCliPath, settings.antigravityLivePolling])
+      : provider;
+  const hasWeeklyReading = monitor?.health === 'current' && monitor.usage?.weekRemainingPercent != null
+    && (monitor.usage.weekResetsAt ?? 0) > Date.now() / 1000 && (!dsh || dshBound)
+    && (!antigravity || monitor.sourceKey === `antigravity-${settings.antigravityPool ?? 'auto'}`);
+  const weeklyState = !preference.monitorEnabled ? 'monitorOff'
+    : antigravity && settings.antigravityLivePolling === false ? 'liveOff'
+    : hasWeeklyReading ? 'saved' : 'waitingReading';
   const weeklyEvidence = preference.monitorEnabled && (!antigravity
     || (settings.antigravityLivePolling && monitor?.sourceKey === `antigravity-${settings.antigravityPool ?? 'auto'}`))
     ? monitor?.weeklyWindowEvidence : undefined;
@@ -499,7 +566,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
         </p>
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
-        {dsh && <DshConnectionView settings={settings} />}
+        {dsh && <DshConnectionView settings={settings} onCatalogBinding={setDshBinding} />}
         <div className={selectRow}>
           <span className="text-sm font-medium">{t('refreshInterval')}</span>
           <select aria-label={t('refreshInterval')} aria-describedby={`${provider}-refresh-interval-hint`} value={preference.refreshIntervalSeconds}
@@ -528,8 +595,9 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
         {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
         {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
         {provider !== 'claude' && weeklyEditor && <WeeklyActivation provider={provider} editor={weeklyEditor} workspaces={antigravityWorkspaces}
-          autoCatalog={antigravity && cliSetup.dataRevision > 0}
-          modelScope={antigravity ? JSON.stringify([cliSetup.dataRevision, settings.antigravityPool, settings.antigravityCliPath, settings.antigravityLivePolling]) : provider} />}
+          catalogAllowed={!dsh || dshBound}
+          autoCatalog={dsh ? preference.monitorEnabled : antigravity && cliSetup.dataRevision > 0}
+          modelScope={modelScope} execution={weeklyState} />}
       </Section>
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,
@@ -587,6 +655,7 @@ function ProviderPage({ provider, label, settings, savePatch, monitors, displaye
             </label>
             {preference[mode] === 'custom' && preference[enabled] && (
               <SoundPicker provider={provider} kind={enabled === 'fiveHourResetNotification' ? 'fiveHour' : 'week'} path={preference[path]}
+                savedPath={providerPreference(savedSettings, provider)[path]}
                 disabled={!preference[enabled]} onChangePath={(value) => patchPreference({ [path]: value })} />
             )}
           </div>

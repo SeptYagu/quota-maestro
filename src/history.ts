@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { OverlaySettings, Provider } from './types';
 import { providerPreference } from './providerSettings';
+import { PROVIDER_LABEL_KEY, PROVIDER_ORDER } from './providers';
 
 export type HistoryRange = '24h' | '7d' | '30d' | '90d';
 export const HISTORY_RANGES: HistoryRange[] = ['24h', '7d', '30d', '90d'];
@@ -85,14 +86,6 @@ export const KIND_COLOR: Record<WindowKind, string> = {
   fiveHour: 'var(--viz-series-1)',
   weekly: 'var(--viz-series-2)',
   argon: 'var(--viz-series-3)',
-};
-
-const PROVIDER_ORDER: Provider[] = ['codex', 'claude', 'dsh', 'antigravity'];
-const PROVIDER_LABEL_KEY: Record<Provider, string> = {
-  codex: 'providerCodex',
-  claude: 'providerClaude',
-  dsh: 'providerDsh',
-  antigravity: 'providerAntigravity',
 };
 
 export function sortSeries(list: HistorySeriesInfo[]): HistorySeriesInfo[] {

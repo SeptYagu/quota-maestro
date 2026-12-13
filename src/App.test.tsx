@@ -2,16 +2,22 @@ import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { createTauriEvents } from './test/tauriEvents';
+
 import { mergeSettingsPatch } from './providerSettings';
 import i18n from './i18n';
-import { CodexUsage, DEFAULT_SETTINGS, DockStateInfo, OverlaySettings, SettingsEnvelope, DisplayState, MonitorSnapshot, Provider } from './types';
+import { CodexUsage, DEFAULT_SETTINGS, DockStateInfo, OverlaySettings, SettingsPatch, SettingsEnvelope, DisplayState, MonitorSnapshot, Provider } from './types';
 
+const events = createTauriEvents();
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
-  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  settingsRegistration: null as Promise<void> | null,
+  failSubscription: false,
   setTitle: vi.fn(async () => {}),
   setSize: vi.fn(async () => {}),
   windowLabel: 'settings',
+  visible: true,
+  minimized: false,
   monitorRegistration: null as Promise<void> | null,
   dockRegistration: null as Promise<void> | null,
 }));
@@ -20,6 +26,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     label: tauri.windowLabel,
+    isVisible: async () => tauri.visible,
+    isMinimized: async () => tauri.minimized,
     setTitle: tauri.setTitle,
     setSize: tauri.setSize,
     scaleFactor: async () => 1,
@@ -31,9 +39,13 @@ vi.mock('@tauri-apps/api/window', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
     if (name === 'dock_state_changed' && tauri.dockRegistration) await tauri.dockRegistration;
-    tauri.listeners.set(name, callback);
+    if (name === 'settings_updated') {
+      if (tauri.settingsRegistration) await tauri.settingsRegistration;
+      if (tauri.failSubscription) throw new Error('registration failed');
+    }
+    const stop = await events.listen(name, callback);
     if (name === 'monitor_updated' && tauri.monitorRegistration) await tauri.monitorRegistration;
-    return () => { if(tauri.listeners.get(name)===callback)tauri.listeners.delete(name); };
+    return stop;
   },
 }));
 
@@ -67,13 +79,17 @@ let serverRevision: number;
 
 beforeEach(async () => {
   tauri.windowLabel = 'settings';
+  tauri.visible = true;
+  tauri.minimized = false;
   tauri.monitorRegistration = null;
   tauri.dockRegistration = null;
   tauri.invoke.mockReset();
-  tauri.listeners.clear();
+  events.clear();
+  tauri.settingsRegistration = null;
+  tauri.failSubscription = false;
   serverSettings = { ...savedSettings };
   serverRevision = 0;
-  tauri.invoke.mockImplementation(async (command: string, args?: { patch?: Partial<OverlaySettings> }) => {
+  tauri.invoke.mockImplementation(async (command: string, args?: { patch?: SettingsPatch }) => {
     if (command === 'get_settings') return { revision: serverRevision, settings: { ...serverSettings } };
     if (command === 'patch_settings') {
       serverSettings = mergeSettingsPatch(serverSettings, args?.patch ?? {});
@@ -98,6 +114,215 @@ async function openOverlayPage() {
 }
 
 describe('settings synchronization', () => {
+  it('stops hidden settings polling, rehydrates once per show and keeps exit and saves alive', async () => {
+    vi.useFakeTimers();
+    tauri.visible = false;
+    const calls = (name: string) => tauri.invoke.mock.calls.filter(([command]) => command === name).length;
+    const toggle = (visible: boolean) => act(async () => {
+      tauri.visible = visible;
+      window.dispatchEvent(new Event('focus'));
+    });
+    const view = render(<App />);
+    await act(async () => {});
+    expect(events.count('monitor_updated')).toBe(0);
+    expect(events.count('settings_exit_requested')).toBe(1);
+    expect(calls('get_monitor_snapshots')).toBe(0);
+    await toggle(true);
+    expect(events.count('monitor_updated')).toBe(1);
+    expect(calls('get_monitor_snapshots')).toBe(1);
+    fireEvent.click(screen.getByRole('tab', { name: i18n.t('providerDsh') }));
+    await act(async () => {});
+    expect(calls('dsh_connection_status')).toBe(1);
+    expect(calls('weekly_activation_status')).toBe(1);
+    for (let cycle = 0; cycle < 20; cycle++) {
+      await toggle(false);
+      expect(events.count('monitor_updated')).toBe(0);
+      expect(events.count('settings_updated')).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(calls('weekly_activation_status')).toBe(cycle + 1);
+      expect(calls('dsh_connection_status')).toBe(cycle + 1);
+      await toggle(true);
+      expect(events.count('monitor_updated')).toBe(1);
+      expect(calls('get_monitor_snapshots')).toBe(cycle + 2);
+      expect(calls('dsh_connection_status')).toBe(cycle + 2);
+      expect(calls('weekly_activation_status')).toBe(cycle + 2);
+    }
+    fireEvent.click(screen.getByRole('tab', { name: 'Overlay' }));
+    fireEvent.change(screen.getByRole('slider', { name: 'Overlay Size' }), { target: { value: '145' } });
+    await toggle(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(serverSettings.scalePercent).toBe(145);
+    await act(async () => events.emit('settings_exit_requested', { requestId: 1, retry: false }));
+    expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 1, saved: true });
+    view.unmount();
+    expect(events.count('monitor_updated')).toBe(0);
+    expect(events.count('settings_updated')).toBe(0);
+  });
+
+  it('coalesces slower bridge and weekly reads, also across tab remounts and minimization', async () => {
+    vi.useFakeTimers();
+    const first = deferred<void>();
+    const original = tauri.invoke.getMockImplementation()!;
+    const calls = (name: string) => tauri.invoke.mock.calls.filter(([command]) => command === name).length;
+    tauri.invoke.mockImplementation(async (name: string, args) => {
+      if (name === 'antigravity_connection_status' || name === 'weekly_activation_status') {
+        if (calls(name) === 1) await first.promise;
+        return name === 'weekly_activation_status'
+          ? { preferences: { enabled: false, model: '', target: null }, last: null }
+          : { statusLine: true, hooks: true, bridgeAvailable: true, cliAvailable: true, blockedCount: 0 };
+      }
+      return original(name, args);
+    });
+    render(<App />);
+    await act(async () => {});
+    const open = () => fireEvent.click(screen.getByRole('tab', { name: i18n.t('providerAntigravity') }));
+    open();
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    fireEvent.click(screen.getByRole('tab', { name: 'Overlay' }));
+    open();
+    expect(calls('antigravity_connection_status')).toBe(1);
+    expect(calls('weekly_activation_status')).toBe(1);
+    await act(async () => first.resolve());
+    expect(calls('antigravity_connection_status')).toBe(2);
+    expect(calls('weekly_activation_status')).toBe(2);
+    expect(screen.getByText(i18n.t('antigravityConnected'))).toBeTruthy();
+    tauri.minimized = true;
+    await act(async () => { window.dispatchEvent(new Event('resize')); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+    expect(calls('antigravity_connection_status')).toBe(2);
+    expect(calls('weekly_activation_status')).toBe(2);
+    tauri.minimized = false;
+    await act(async () => { window.dispatchEvent(new Event('resize')); });
+    expect(calls('antigravity_connection_status')).toBe(3);
+    expect(calls('weekly_activation_status')).toBe(3);
+  });
+
+  it('uses native show and close signals even without a DOM visibility change', async () => {
+    tauri.visible = false;
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    render(<StrictMode><App /></StrictMode>);
+    await act(async () => {});
+    expect(events.count('auxiliary_window_shown')).toBe(1);
+    expect(events.count('monitor_updated')).toBe(0);
+    tauri.visible = true;
+    await act(async () => events.emit('auxiliary_window_shown', 'history'));
+    expect(events.count('monitor_updated')).toBe(0);
+    await act(async () => events.emit('auxiliary_window_shown', 'settings'));
+    expect(events.count('monitor_updated')).toBe(1);
+    hidden.mockReturnValue(true);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(events.count('monitor_updated')).toBe(0);
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(events.count('monitor_updated')).toBe(1);
+    tauri.visible = false;
+    await act(async () => { window.dispatchEvent(new Event('settings-hidden')); });
+    expect(events.count('monitor_updated')).toBe(0);
+    expect(events.count('settings_exit_requested')).toBe(1);
+  });
+
+  it('uses one history listener without overlay hydration and refreshes only on restore', async () => {
+    tauri.windowLabel = 'history';
+    const original = tauri.invoke.getMockImplementation()!;
+    const calls = (name: string) => tauri.invoke.mock.calls.filter(([command]) => command === name).length;
+    tauri.invoke.mockImplementation(async (name: string, args) => {
+      if (name === 'get_usage_history_series') return [];
+      if (name === 'get_usage_history_revision') return 0;
+      return original(name, args);
+    });
+    const view = render(<App />);
+    await act(async () => {});
+    expect(events.count('monitor_updated')).toBe(1);
+    expect(events.count('display_updated')).toBe(0);
+    expect(events.count('dock_state_changed')).toBe(0);
+    expect(calls('get_monitor_snapshots')).toBe(0);
+    expect(calls('get_usage_history_series')).toBe(1);
+    tauri.minimized = true;
+    await act(async () => { window.dispatchEvent(new Event('resize')); });
+    expect(events.count('monitor_updated')).toBe(0);
+    await act(async () => events.emit('monitor_updated', {}));
+    expect(calls('get_usage_history_series')).toBe(1);
+    tauri.minimized = false;
+    await act(async () => events.emit('auxiliary_window_shown', 'history'));
+    expect(calls('get_usage_history_series')).toBe(2);
+    expect(events.count('monitor_updated')).toBe(1);
+    view.unmount();
+    await act(async () => {});
+    expect(events.count('monitor_updated')).toBe(0);
+    expect(events.count('auxiliary_window_shown')).toBe(0);
+  });
+
+  it('recomputes visible settings after a superseded acknowledgement leaves the queue', async () => {
+    const saving = deferred<SettingsEnvelope>();
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'patch_settings') return saving.promise;
+      if (command === 'get_settings') return { revision: 0, settings: savedSettings };
+      return null;
+    });
+    render(<App />);
+    await openOverlayPage();
+    const layout = screen.getByRole('combobox', { name: 'Overlay layout' }) as HTMLSelectElement;
+    fireEvent.change(layout, { target: { value: 'grouped' } });
+    await act(async () => events.emit('settings_updated', { revision: 2, settings: savedSettings }));
+    expect(layout.value).toBe('grouped');
+    await act(async () => saving.resolve({ revision: 1, settings: { ...savedSettings, overlayLayout: 'grouped' } }));
+    expect(layout.value).toBe('stacks');
+  });
+
+  it('never reverts a pending slider during another edit or its acknowledgement', async () => {
+    render(<App />);
+    await openOverlayPage();
+    const slider = screen.getByRole('slider', { name: 'Overlay Size' }) as HTMLInputElement;
+    vi.useFakeTimers();
+    fireEvent.change(slider, { target: { value: '205' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Credit Balance' }));
+    expect(slider.value).toBe('205');
+    await act(async () => { await vi.advanceTimersByTimeAsync(251); });
+    expect(slider.value).toBe('205');
+    expect(serverSettings.scalePercent).toBe(205);
+    expect(serverSettings.showCredits).toBe(true);
+  });
+
+  it('keeps a failed field retryable after another field succeeds', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let fail = true;
+    tauri.invoke.mockImplementation(async (command: string, args?: {patch?: Partial<OverlaySettings>}) => {
+      if (command === 'get_settings') return { revision: serverRevision, settings: serverSettings };
+      if (command !== 'patch_settings') return null;
+      if (fail) { fail = false; throw new Error('failed'); }
+      serverSettings = { ...serverSettings, ...args?.patch };
+      return { revision: ++serverRevision, settings: serverSettings };
+    });
+    render(<App />);
+    await openOverlayPage();
+    const checkbox = screen.getByRole('checkbox', { name: 'Show Credit Balance' }) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    await screen.findByRole('alert');
+    expect(checkbox.checked).toBe(false);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Overlay layout' }), { target: { value: 'grouped' } });
+    await waitFor(() => expect(serverSettings.overlayLayout).toBe('grouped'));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(serverSettings.showCredits).toBe(true));
+    expect(serverSettings.overlayLayout).toBe('grouped');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('subscribes before the initial read and offers a subscription retry after failure', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const registration = deferred<void>();
+    tauri.settingsRegistration = registration.promise;
+    render(<App />);
+    expect(tauri.invoke).not.toHaveBeenCalledWith('get_settings');
+    tauri.failSubscription = true;
+    await act(async () => registration.resolve());
+    await openOverlayPage();
+    expect(screen.getByRole('alert')).toBeTruthy();
+    tauri.failSubscription = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(events.count('settings_updated')).toBe(1));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('offers recovery when the tray hides the overlay during dock listener registration', async () => {
     const registration = deferred<void>();
     tauri.dockRegistration = registration.promise;
@@ -107,7 +332,7 @@ describe('settings synchronization', () => {
       if (command === 'get_dock_state') return dockState;
       if (command === 'show_overlay_window') {
         dockState = { ...dockState, hidden: false };
-        tauri.listeners.get('dock_state_changed')?.({ payload: dockState });
+        events.emit('dock_state_changed', dockState);
       }
       return null;
     });
@@ -143,9 +368,9 @@ describe('settings synchronization', () => {
       return null;
     });
     render(<App />);
-    await waitFor(() => expect(tauri.listeners.has('settings_updated')).toBe(true));
+    await waitFor(() => expect((events.count('settings_updated') > 0)).toBe(true));
     await act(async () => {
-      tauri.listeners.get('settings_updated')!({ payload: { revision: 2, settings: { ...savedSettings, scalePercent: 150 } } });
+      events.emit('settings_updated', { revision: 2, settings: { ...savedSettings, scalePercent: 150 } });
     });
     await openOverlayPage();
     expect((screen.getByRole('slider', { name: 'Overlay Size' }) as HTMLInputElement).value).toBe('150');
@@ -173,13 +398,96 @@ describe('settings synchronization', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'Show Credit Balance' }));
     await waitFor(() => expect(calls).toBe(1));
     await act(async () => {
-      tauri.listeners.get('settings_updated')!({ payload: { revision: 1, settings: savedSettings } });
+      events.emit('settings_updated', { revision: 1, settings: savedSettings });
     });
     expect((screen.getByRole('checkbox', { name: 'Show Credit Balance' }) as HTMLInputElement).checked).toBe(true);
     await act(async () => firstSave.resolve({ revision: 1, settings: { ...savedSettings, overlayLayout: 'grouped' } }));
     await waitFor(() => expect(calls).toBe(2));
     expect((screen.getByRole('combobox', { name: 'Overlay layout' }) as HTMLSelectElement).value).toBe('grouped');
     expect((screen.getByRole('checkbox', { name: 'Show Credit Balance' }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('waits for the last slider draft only once and cancels a stale exit before a later retry', async () => {
+    const saving = deferred<SettingsEnvelope>();
+    const original = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation((name, args) => name === 'patch_settings' ? saving.promise : original(name, args));
+    render(<StrictMode><App /></StrictMode>);
+    await openOverlayPage();
+    const slider = screen.getByRole('slider', { name: 'Overlay Size' });
+    fireEvent.change(slider, { target: { value: '185' } });
+    const request = (requestId: number) => events.emit('settings_exit_requested', { requestId, retry: false });
+    const acks = () => tauri.invoke.mock.calls.filter(([name]) => name === 'settings_exit_ack');
+    await act(async () => { request(1); request(1); });
+    expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', { patch: { scalePercent: 185 } });
+    expect(acks()).toHaveLength(0);
+    expect(document.body.inert).toBe(true);
+    await act(async () => events.emit('settings_exit_cancelled', 1));
+    expect(document.body.inert).toBeFalsy();
+    await act(async () => { request(2); events.emit('settings_exit_cancelled', 1); });
+    await act(async () => saving.resolve({ revision: 1, settings: { ...savedSettings, scalePercent: 185 } }));
+    expect(acks()).toEqual([['settings_exit_ack', { requestId: 2, saved: true }]]);
+    expect(document.body.inert).toBe(true);
+    expect(tauri.invoke.mock.calls.filter(([name]) => name === 'patch_settings')).toHaveLength(1);
+  });
+
+  it('reports an ordinary failure and retries it only after the explicit exit choice', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const original = tauri.invoke.getMockImplementation()!;
+    let attempts = 0;
+    tauri.invoke.mockImplementation(async (name, args) => {
+      if (name === 'patch_settings' && ++attempts === 1) throw new Error('disk busy');
+      return original(name, args);
+    });
+    render(<App />);
+    await openOverlayPage();
+    fireEvent.change(screen.getByRole('slider', { name: 'Overlay Size' }), { target: { value: '205' } });
+    await act(async () => events.emit('settings_exit_requested', { requestId: 11, retry: false }));
+    expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 11, saved: false });
+    expect(attempts).toBe(1);
+    await act(async () => events.emit('settings_exit_requested', { requestId: 12, retry: true }));
+    expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 12, saved: true });
+    expect(serverSettings.scalePercent).toBe(205);
+    expect(attempts).toBe(2);
+  });
+
+  it('queues a retention extension before exit even when the disk preview is still pending', async () => {
+    serverSettings.historyRetention = '3m';
+    const original = tauri.invoke.getMockImplementation()!;
+    const preview = deferred<unknown>();
+    tauri.invoke.mockImplementation((name, args) => name === 'preview_usage_history_retention'
+      ? preview.promise : original(name, args));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Usage history' }));
+    expect(screen.getByText('Loading usage history…')).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Keep history' }), { target: { value: 'all' } });
+    await act(async () => events.emit('settings_exit_requested', { requestId: 1, retry: false }));
+    expect(serverSettings.historyRetention).toBe('all');
+    expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 1, saved: true });
+    await act(async () => preview.resolve(null));
+    expect(screen.queryByText('Loading usage history…')).toBeNull();
+  });
+
+  it('keeps the saved retention and retries cleanup alone, even after an unrelated settings broadcast', async () => {
+    const original = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (name, args) => {
+      if (name === 'preview_usage_history_retention') return {
+        deleteBefore: null, totalBytes: 1, asOf: 1000, deleteBytesEstimate: 0, deleteRecords: 0,
+      };
+      return original(name, args);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Usage history' }));
+    const settings = { ...savedSettings, historyRetention: '3m' };
+    await act(async () => events.emit('settings_updated', {
+      revision: 1, settings, effects: { historyCleanupIncomplete: true },
+    }));
+    await act(async () => events.emit('settings_updated', { revision: 2, settings: { ...settings, theme: 'dark' } }));
+    expect((screen.getByRole('combobox', { name: 'Keep history' }) as HTMLSelectElement).value).toBe('3m');
+    expect(screen.getByRole('alert').textContent).toContain('Retention was saved');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry cleanup' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('retry_history_cleanup');
+    expect(tauri.invoke.mock.calls.some(([name]) => name === 'patch_settings')).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('coalesces fast slider edits and flushes on pagehide', async () => {
@@ -192,6 +500,25 @@ describe('settings synchronization', () => {
     expect(tauri.invoke).not.toHaveBeenCalledWith('patch_settings', expect.anything());
     await act(async () => window.dispatchEvent(new Event('pagehide')));
     expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', { patch: { scalePercent: 205 } });
+  });
+
+  it('recovers an existing tray from a failed initial settings read when reopened', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    tauri.windowLabel = 'tray-menu';
+    let attempts = 0;
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') {
+        if (++attempts === 1) throw new Error('Read failed');
+        return { revision: 0, settings: savedSettings };
+      }
+      return null;
+    });
+    render(<App />);
+    expect((await screen.findByRole('alert')).textContent).toContain('Unable to load settings');
+    expect(screen.getByRole('menuitem', { name: 'Retry' })).toBeTruthy();
+    await act(async () => events.emit('tray_menu_opened', 2));
+    expect(await screen.findByRole('menuitem', { name: 'Show / Hide Overlay' })).toBeTruthy();
+    expect(attempts).toBe(2);
   });
 
   it('keeps controls unavailable after a failed read and supports retry', async () => {
@@ -253,13 +580,29 @@ describe('main usage startup', () => {
         return { docked: false, edge: null, expanded: true, hidden: false };
       }
       if (command === 'get_monitor_snapshots') {
-        expect(tauri.listeners.has('monitor_updated')).toBe(true);
+        expect((events.count('monitor_updated') > 0)).toBe(true);
         return response;
       }
       if (command === 'fetch_usage') throw new Error('startup must not fetch');
       return null;
     });
   }
+
+  it('acknowledges the page once after the overlay is rendered, even in Strict Mode', async () => {
+    const dock = deferred<void>();
+    tauri.dockRegistration = dock.promise;
+    mockSnapshots([makeSnapshot('codex', cached, 1)]);
+    const reports = () => tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'webview_ready');
+    const { container } = render(<StrictMode><App /></StrictMode>);
+    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_settings'));
+    expect(container.childElementCount).toBe(0);
+    expect(reports()).toHaveLength(0);
+    await act(async () => dock.resolve());
+    await waitFor(() => expect(reports()).toHaveLength(1));
+    expect(container.childElementCount).toBeGreaterThan(0);
+    act(() => events.emit('dock_state_changed', { docked: false, expanded: true, hidden: false }));
+    expect(reports()).toHaveLength(1);
+  });
 
   it('switches to cached background readings immediately and never displays another provider’s late update', async () => {
     const codex = { ...cached, sourceKey: 'codex', sourceGeneration: 0 };
@@ -277,10 +620,10 @@ describe('main usage startup', () => {
     const logo = await screen.findByRole('button', { name: 'Showing Local Codex. Click to show Claude.' });
     fireEvent.click(logo);
     await screen.findByText('41%');
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...codex, fiveHourRemainingPercent: 12 }, 3) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...codex, fiveHourRemainingPercent: 12 }, 3)));
     expect(screen.queryByText('12%')).toBeNull();
     expect(screen.getByText('41%')).toBeTruthy();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('claude', { ...claude, fiveHourRemainingPercent: 40 }, 4) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('claude', { ...claude, fiveHourRemainingPercent: 40 }, 4)));
     expect(screen.getByText('40%')).toBeTruthy();
     expect(tauri.invoke).not.toHaveBeenCalledWith('fetch_usage');
   });
@@ -299,16 +642,16 @@ describe('main usage startup', () => {
     });
     const view = render(<App />);
     await screen.findByText('69%');
-    act(() => tauri.listeners.get('display_updated')!({ payload: selected }));
+    act(() => events.emit('display_updated', selected));
     expect(screen.queryByText('69%')).toBeNull();
     expect(screen.queryByText('41%')).toBeNull();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('claude', claude, 3, 'claude', 1) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('claude', claude, 3, 'claude', 1)));
     expect(screen.getByText('41%')).toBeTruthy();
-    act(() => tauri.listeners.get('settings_updated')!({ payload: { revision: 1, settings: { ...DEFAULT_SETTINGS, language: 'en-US' }, sourceKey: 'codex', sourceGeneration: 0 } }));
+    act(() => events.emit('settings_updated', { revision: 1, settings: { ...DEFAULT_SETTINGS, language: 'en-US' }, sourceKey: 'codex', sourceGeneration: 0 }));
     expect(screen.getByText('41%')).toBeTruthy();
     await act(async () => hydration.resolve({ ...selected, revision: 1, effectiveProvider: 'codex', sourceKey: 'codex', sourceGeneration: 0 }));
     expect(screen.getByText('41%')).toBeTruthy();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...codex, fetchedAt: 9999999999, fiveHourRemainingPercent: 12 }, 4) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...codex, fetchedAt: 9999999999, fiveHourRemainingPercent: 12 }, 4)));
     expect(screen.queryByText('12%')).toBeNull();
     expect(view.container.querySelector('.overlay-provider svg')?.getAttribute('data-provider')).toBe('claude');
     expect(tauri.invoke).not.toHaveBeenCalledWith('fetch_usage');
@@ -326,9 +669,9 @@ describe('main usage startup', () => {
     render(strict ? <StrictMode><App /></StrictMode> : <App />);
     await screen.findByText('69%');
     act(() => {
-      tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 22, sourceKey: 'dsh-old', sourceGeneration: 8 }, 2, 'dsh-old', 8) });
-      tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('claude', { ...cached, fiveHourRemainingPercent: 41, sourceKey: 'claude', sourceGeneration: 1 }, 3, 'claude', 1) });
-      tauri.listeners.get('display_updated')!({ payload: { ...selected, revision: 2, effectiveProvider: 'claude', sourceKey: 'claude', sourceGeneration: 1 } });
+      events.emit('monitor_updated', makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 22, sourceKey: 'dsh-old', sourceGeneration: 8 }, 2, 'dsh-old', 8));
+      events.emit('monitor_updated', makeSnapshot('claude', { ...cached, fiveHourRemainingPercent: 41, sourceKey: 'claude', sourceGeneration: 1 }, 3, 'claude', 1));
+      events.emit('display_updated', { ...selected, revision: 2, effectiveProvider: 'claude', sourceKey: 'claude', sourceGeneration: 1 });
     });
     expect(await screen.findByText('41%')).toBeTruthy();
     expect(screen.queryByText('22%')).toBeNull();
@@ -348,7 +691,7 @@ describe('main usage startup', () => {
     mockSnapshots(hydration.promise);
     render(<App />);
     await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_monitor_snapshots'));
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...cached, fiveHourRemainingPercent: 68 }, 2) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...cached, fiveHourRemainingPercent: 68 }, 2)));
     expect(await screen.findByText('68%')).toBeTruthy();
     await act(async () => hydration.resolve([makeSnapshot('codex', cached, 1)]));
     expect(screen.getByText('68%')).toBeTruthy();
@@ -359,11 +702,11 @@ describe('main usage startup', () => {
     mockSnapshots([makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 1 }, 1)]);
     render(<App />);
     await screen.findByText('69%');
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 2, fiveHourRemainingPercent: 68 }, 2) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 2, fiveHourRemainingPercent: 68 }, 2)));
     expect(screen.getByText('68%')).toBeTruthy();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 3, fiveHourRemainingPercent: 67 }, 3) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 3, fiveHourRemainingPercent: 67 }, 3)));
     expect(screen.getByText('67%')).toBeTruthy();
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 1, fiveHourRemainingPercent: 69 }, 4) }));
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...cached, sourceKey: 'codex', sourceGeneration: 0, presentationRevision: 1, fiveHourRemainingPercent: 69 }, 4)));
     expect(screen.getByText('67%')).toBeTruthy();
     expect(screen.queryByText('69%')).toBeNull();
   });
@@ -383,15 +726,11 @@ describe('main usage startup', () => {
     render(<App />);
     await screen.findByText('69%');
 
-    act(() => tauri.listeners.get('settings_updated')!({ payload: { revision: 1, settings, sourceKey, sourceGeneration } }));
+    act(() => events.emit('settings_updated', { revision: 1, settings, sourceKey, sourceGeneration }));
     expect(screen.queryByText('69%')).toBeNull();
-    act(() => tauri.listeners.get('monitor_updated')!({
-      payload: makeSnapshot('dsh', { ...oldUsage, fetchedAt: oldUsage.fetchedAt + 99_999 }, 2, 'old-source', 1),
-    }));
+    act(() => events.emit('monitor_updated', makeSnapshot('dsh', { ...oldUsage, fetchedAt: oldUsage.fetchedAt + 99_999 }, 2, 'old-source', 1)));
     expect(screen.queryByText('69%')).toBeNull();
-    act(() => tauri.listeners.get('monitor_updated')!({
-      payload: makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 68, fetchedAt: cached.fetchedAt - 100, sourceKey, sourceGeneration }, 3, sourceKey, sourceGeneration),
-    }));
+    act(() => events.emit('monitor_updated', makeSnapshot('dsh', { ...cached, fiveHourRemainingPercent: 68, fetchedAt: cached.fetchedAt - 100, sourceKey, sourceGeneration }, 3, sourceKey, sourceGeneration)));
     expect(screen.getByText('68%')).toBeTruthy();
   });
 
@@ -403,8 +742,8 @@ describe('main usage startup', () => {
       return null;
     });
     render(<App />);
-    await waitFor(() => expect(tauri.listeners.has('monitor_updated')).toBe(true));
-    act(() => tauri.listeners.get('monitor_updated')!({ payload: makeSnapshot('dsh', { ...cached, sourceKey: 'dsh-now', sourceGeneration: 4 }, 2, 'dsh-now', 4) }));
+    await waitFor(() => expect((events.count('monitor_updated') > 0)).toBe(true));
+    act(() => events.emit('monitor_updated', makeSnapshot('dsh', { ...cached, sourceKey: 'dsh-now', sourceGeneration: 4 }, 2, 'dsh-now', 4)));
     expect(screen.queryByText('69%')).toBeNull();
     await act(async () => initial.resolve({ revision: 3, settings: { ...DEFAULT_SETTINGS, provider: 'dsh' }, sourceKey: 'dsh-now', sourceGeneration: 4 }));
     expect(screen.getByText('69%')).toBeTruthy();
@@ -418,7 +757,7 @@ describe('main usage startup', () => {
     view.unmount();
     await act(async () => registration.resolve());
     expect(tauri.invoke).not.toHaveBeenCalledWith('get_monitor_snapshots');
-    expect(tauri.listeners.has('monitor_updated')).toBe(false);
+    expect((events.count('monitor_updated') > 0)).toBe(false);
   });
 
   it('allows a pending snapshot response to finish safely after cleanup', async () => {
@@ -428,7 +767,7 @@ describe('main usage startup', () => {
     await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_monitor_snapshots'));
     view.unmount();
     await act(async () => hydration.resolve([makeSnapshot('codex', cached, 1)]));
-    expect(tauri.listeners.has('monitor_updated')).toBe(false);
+    expect((events.count('monitor_updated') > 0)).toBe(false);
     expect(view.container.childElementCount).toBe(0);
     expect(tauri.invoke.mock.calls.filter(([command]) => command === 'get_monitor_snapshots')).toHaveLength(1);
   });

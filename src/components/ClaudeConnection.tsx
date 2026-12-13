@@ -1,11 +1,11 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { OverlaySettings } from '../types';
+import { OverlaySettings, SettingsPatch } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 
 interface ClaudeConnectionViewProps {
   settings: OverlaySettings;
-  onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
+  onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
 }
 
 /**

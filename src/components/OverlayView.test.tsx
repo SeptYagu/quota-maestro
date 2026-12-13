@@ -124,6 +124,28 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     rerender(<OverlayView settings={{ ...settings, provider: 'codex' }} usage={argonUsage} isLoading={false} />);
     expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
   });
+
+  it.each(['left', 'right', 'top', 'bottom'] as const)('names the projected weekly pool at the %s edge', edge => {
+    const dockState = { docked: true, edge, expanded: false, hidden: false };
+    const sample = { ...usage, weeklyIsArgon: true, weekRemainingPercent: 42, geminiWeekRemainingPercent: 77 };
+    const pill = (provider: 'antigravity' | 'codex', showFiveHourQuota: boolean, reading: CodexUsage) =>
+      <OverlayView settings={{ ...settings, showFiveHourQuota }} provider={provider} usage={reading}
+        isLoading={false} dockState={dockState} />;
+    const view = render(pill('antigravity', true, sample));
+    const bars = () => screen.getAllByRole('progressbar').map(bar => [
+      bar.getAttribute('aria-label'), bar.getAttribute('aria-valuenow'),
+    ]);
+    expect(bars()).toEqual([['5 HOUR', '69'], ['ARGON', '42']]);
+    expect(screen.getByRole('group', { name: '5 HOUR / ARGON' })).toBeTruthy();
+    view.rerender(pill('antigravity', false, { ...sample, geminiWeekRemainingPercent: null }));
+    expect(bars()).toEqual([['ARGON', '42']]);
+    view.rerender(pill('antigravity', false, { ...sample, weekRemainingPercent: null }));
+    expect(bars()).toEqual([['ARGON', null]]);
+    view.rerender(pill('antigravity', false, { ...usage, argonWeekRemainingPercent: 42 }));
+    expect(bars()).toEqual([['WEEKLY', '62']]);
+    view.rerender(pill('codex', false, sample));
+    expect(bars()).toEqual([['WEEKLY', '42']]);
+  });
 });
 
 const groupedSettings = { ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showProviderLogo: false } as const;

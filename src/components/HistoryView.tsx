@@ -11,6 +11,7 @@ import {
 import { TimelineChart } from './history/TimelineChart';
 import { DailyBars } from './history/DailyBars';
 import { WindowTable } from './history/WindowTable';
+import { useWindowVisible } from '../hooks/useWindowActivity';
 
 /** New readings arrive about once a minute; refetch at most this often. */
 const REFRESH_THROTTLE_MS = 15_000;
@@ -32,11 +33,13 @@ function presentKinds(view: HistoryViewData): WindowKind[] {
 
 export const HistoryView: React.FC<{
   settings: OverlaySettings;
+  notices?: React.ReactNode;
   onPatchSettings?: (patch: SettingsPatch) => void;
-}> = ({ settings, onPatchSettings }) => {
+}> = ({ settings, onPatchSettings, notices }) => {
   const { t, i18n } = useTranslation();
   const [seriesList, setSeriesList] = useState<HistorySeriesInfo[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const selectedTab = useRef<HTMLButtonElement>(null);
   const [range, setRange] = useState<HistoryRange>('7d');
   const [seriesFailed, setSeriesFailed] = useState(false);
   const [result, setResult] = useState<HistoryResult | null>(null);
@@ -45,6 +48,7 @@ export const HistoryView: React.FC<{
   const lastRefresh = useRef(0);
   const [revision, setRevision] = useState(0);
   const latestRevision = useRef(0);
+  const visible = useWindowVisible();
 
   useEffect(() => {
     document.title = t('historyTitle');
@@ -52,6 +56,7 @@ export const HistoryView: React.FC<{
   }, [t]);
 
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     const invalidate = (next: number) => {
@@ -79,10 +84,11 @@ export const HistoryView: React.FC<{
       unlisten?.();
       window.removeEventListener('focus', checkRevision);
     };
-  }, []);
+  }, [visible]);
 
   // Only the latest request of each kind can update its own data and error.
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     void invoke<HistorySeriesInfo[]>('get_usage_history_series').then(series => {
       if (!active || revision !== latestRevision.current) return;
@@ -99,12 +105,13 @@ export const HistoryView: React.FC<{
       setSeriesFailed(true);
     });
     return () => { active = false; };
-  }, [settings.provider, refresh, revision]);
+  }, [settings.provider, refresh, revision, visible]);
 
   // Retain the selection through a cleanup if it still exists, but only
   // request its detail after the new list has confirmed it.
   const hasList = seriesList !== null;
   useEffect(() => {
+    if (!visible) return;
     if (!hasList || !selected) {
       setResult(null);
       if (!selected) setFilter('all');
@@ -123,9 +130,10 @@ export const HistoryView: React.FC<{
       setResult(current => ({ series: selected, range, revision, data: current?.data ?? null, failed: true }));
     });
     return () => { active = false; };
-  }, [hasList, selected, range, refresh, revision]);
+  }, [hasList, selected, range, refresh, revision, visible]);
 
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void listen('monitor_updated', () => {
@@ -136,7 +144,7 @@ export const HistoryView: React.FC<{
       setRefresh(current => current + 1);
     }).then(fn => { if (active) unlisten = fn; else fn(); });
     return () => { active = false; unlisten?.(); };
-  }, []);
+  }, [visible]);
 
   // The render with a new tab or range precedes effect cleanup. Never show
   // the previous query's charts, even for that first render.
@@ -150,28 +158,44 @@ export const HistoryView: React.FC<{
   const thresholds = view ? usedThresholds(settings, view.provider) : {};
   const locale = i18n.resolvedLanguage;
   const showUsed = settings.historyShowUsed ?? false;
+  useEffect(() => {
+    selectedTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [selected, labels]);
 
   return (
-    <div className="viz-root h-screen flex flex-col bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-sans">
+    <div className="viz-root h-screen overflow-y-auto flex flex-col bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-sans">
+      {notices}
       <header className="shrink-0 flex flex-wrap items-center gap-3 px-5 pt-4 pb-3 border-b border-slate-200 dark:border-slate-700">
         <h1 className="text-base font-semibold mr-2">{t('historyTitle')}</h1>
         {seriesList && seriesList.length > 0 && (
-          <nav role="tablist" aria-label={t('historyProviders')} className="flex gap-1">
-            {seriesList.map(item => (
+          <nav role="tablist" aria-label={t('historyProviders')} className="flex min-w-0 max-w-full overflow-x-auto gap-1 py-1">
+            {seriesList.map((item, index) => (
               <button
                 key={item.series}
+                ref={selected === item.series ? selectedTab : undefined}
                 type="button"
                 role="tab"
+                tabIndex={selected === item.series ? 0 : -1}
                 aria-selected={selected === item.series}
                 onClick={() => setSelected(item.series)}
-                className={`rounded-lg px-3 py-1 text-sm font-medium ${selected === item.series ? 'bg-white dark:bg-slate-800 text-cyan-700 dark:text-cyan-300 border border-slate-200 dark:border-slate-700' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-100'}`}
+                onKeyDown={event => {
+                  const count = seriesList.length;
+                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+                    : event.key === 'ArrowRight' ? (index + 1) % count
+                      : event.key === 'ArrowLeft' ? (index + count - 1) % count : -1;
+                  if (next < 0) return;
+                  event.preventDefault();
+                  setSelected(seriesList[next].series);
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+                }}
+                className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1 text-sm font-medium ${selected === item.series ? 'bg-white dark:bg-slate-800 text-cyan-700 dark:text-cyan-300 border border-slate-200 dark:border-slate-700' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-100'}`}
               >
                 {labels[item.series]}
               </button>
             ))}
           </nav>
         )}
-        <div role="group" aria-label={t('historyRangeLabel')} className="ml-auto flex gap-1">
+        <div role="group" aria-label={t('historyRangeLabel')} className="ml-auto flex flex-wrap gap-1">
           {HISTORY_RANGES.map(option => (
             <button
               key={option}
@@ -185,7 +209,7 @@ export const HistoryView: React.FC<{
           ))}
         </div>
       </header>
-      <main className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+      <main className="min-h-36 flex-1 overflow-auto px-5 py-4 space-y-4">
         {!settings.recordUsageHistory && <p role="status" className="text-sm rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-3 py-2">{t('historyDisabled')}</p>}
         {(failed || partial) && (
           <div role="alert" className="text-sm space-y-2">

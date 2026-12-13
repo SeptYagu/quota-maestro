@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { CodexUsage, MonitorSnapshot, Provider } from '../types';
+import { isProvider } from '../providers';
 
 export function usageIsOlder(next: CodexUsage, current: CodexUsage): boolean {
   if (
@@ -17,7 +18,7 @@ export function usageIsOlder(next: CodexUsage, current: CodexUsage): boolean {
 }
 
 export function mergeMonitorSnapshot(current: Partial<Record<Provider, MonitorSnapshot>>, next: MonitorSnapshot) {
-  if (!next || !['codex', 'claude', 'dsh', 'antigravity'].includes(next.provider) || !Number.isSafeInteger(next.revision)
+  if (!next || !isProvider(next.provider) || !Number.isSafeInteger(next.revision)
     || !Number.isSafeInteger(next.sourceGeneration)) return current;
   const old = current[next.provider];
   if (old && (next.sourceGeneration < old.sourceGeneration || next.revision <= old.revision)) return current;
@@ -26,9 +27,10 @@ export function mergeMonitorSnapshot(current: Partial<Record<Provider, MonitorSn
   return { ...current, [next.provider]: safe };
 }
 
-export function useProviderMonitors() {
+export function useProviderMonitors(enabled = true) {
   const [monitors, setMonitors] = useState<Partial<Record<Provider, MonitorSnapshot>>>({});
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     const apply = (next: MonitorSnapshot) => { if (active) setMonitors(current => mergeMonitorSnapshot(current, next)); };
@@ -41,6 +43,6 @@ export function useProviderMonitors() {
       } catch { /* Existing usage delivery remains available during startup. */ }
     }).catch(() => {});
     return () => { active = false; unlisten?.(); };
-  }, []);
+  }, [enabled]);
   return monitors;
 }

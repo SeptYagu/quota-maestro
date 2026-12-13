@@ -30,6 +30,12 @@ const resources = {
       burnLearning_observationUnavailable: "New learning paused: no current observation",
 
       settingsSaveFailed: "{{target}} settings could not be saved. Saved values have been restored; please retry.",
+      settingsSubscriptionFailed: "Settings changes in other windows may be missing.",
+      settingsDiscard: "Discard edit",
+      settingsOptionReverted: "The window option could not be applied. Its previous value was restored.",
+      settingsRollbackFailed: "The window option was restored in memory only. It may change after restart.",
+      historyRetentionSaved: "Retention was saved. Cleanup is incomplete.",
+      retryHistoryCleanup: "Retry cleanup",
 
       codexOptions: "Codex options",
       pauseLiteral: "Pause",
@@ -465,6 +471,12 @@ const resources = {
       burnLearning_observationUnavailable: "新学习暂停：缺少有效观察",
 
       settingsSaveFailed: "{{target}} 设置保存失败，已恢复已保存的值，请重试。",
+      settingsSubscriptionFailed: "其他窗口的设置更改可能未同步。",
+      settingsDiscard: "放弃修改",
+      settingsOptionReverted: "窗口选项未生效，已恢复原值。",
+      settingsRollbackFailed: "窗口选项仅在本次运行中恢复原值，重启后可能改变。",
+      historyRetentionSaved: "保留期限已保存，清理尚未完成。",
+      retryHistoryCleanup: "重试清理",
 
       codexOptions: "Codex 专属设置",
       pauseLiteral: "暂停",
@@ -898,6 +910,12 @@ const resources = {
       burnLearning_observationUnavailable: "新學習暫停：缺少有效觀察",
 
       settingsSaveFailed: "{{target}} 設定儲存失敗，已恢復原值，請重試。",
+      settingsSubscriptionFailed: "其他視窗的設定變更可能尚未同步。",
+      settingsDiscard: "放棄修改",
+      settingsOptionReverted: "視窗選項未生效，已還原原值。",
+      settingsRollbackFailed: "視窗選項僅在本次執行期間還原，重新啟動後可能變更。",
+      historyRetentionSaved: "保留期限已儲存，清理尚未完成。",
+      retryHistoryCleanup: "重試清理",
 
       codexOptions: "Codex 專屬設定",
       pauseLiteral: "暫停",

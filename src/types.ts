@@ -79,7 +79,21 @@ export function defaultProviderPreference(provider: Provider): ProviderPreferenc
   };
 }
 
-export type SettingsPatch = Partial<Omit<OverlaySettings, 'providerPreferences'>> & {
+export type OrdinarySetting =
+  | 'quotaCarouselEnabled' | 'quotaCarouselIntervalSeconds' | 'provider'
+  | 'autoPauseFiveHourMessage' | 'autoPauseWeeklyMessage'
+  | 'claudeLivePolling' | 'claudeCacheObservation'
+  | 'antigravityLivePolling' | 'antigravityPool' | 'antigravityCliPath'
+  | 'showProviderLogo' | 'overlayLayout' | 'theme' | 'scalePercent'
+  | 'backgroundTransparencyPercent' | 'showCredits' | 'showFiveHourQuota'
+  | 'showBurnRate' | 'language' | 'autoCheckUpdates' | 'autoInstallUpdates'
+  | 'includePrereleaseUpdates' | 'autoEdgeHide' | 'mousePassthrough'
+  | 'showPercentageGrid' | 'recordUsageHistory' | 'historyRetention' | 'historyShowUsed';
+
+// Also reject non-literal snapshots containing a dedicated-command field.
+export type SettingsPatch = Partial<Pick<OverlaySettings, OrdinarySetting>> & {
+  [K in Exclude<keyof OverlaySettings, OrdinarySetting | 'providerPreferences'>]?: never;
+} & {
   providerPreferences?: Partial<Record<Provider, Partial<ProviderPreference>>>;
 };
 
@@ -153,6 +167,12 @@ export interface OverlaySettings {
 }
 
 export interface SettingsEnvelope {
+  effects?: {
+    rolledBack: ('autoEdgeHide' | 'mousePassthrough')[];
+    rollbackPersistenceFailed: boolean;
+    historyCleanupIncomplete: boolean;
+    guardSyncFailed: Provider[];
+  };
   revision: number;
   settings: OverlaySettings;
   sourceKey?: string;

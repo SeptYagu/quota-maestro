@@ -1,97 +1,36 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
-import i18n, { updateLanguage } from './i18n';
-import { DockStateInfo, OverlaySettings, SettingsEnvelope, DEFAULT_SETTINGS, SettingsPatch } from './types';
+import { useExitDrain } from './hooks/useExitDrain';
+import { useSettingsQueue } from './hooks/useSettingsQueue';
+import { DockStateInfo, SettingsEnvelope } from './types';
 import { OverlayView } from './components/OverlayView';
 import { SettingsView } from './components/SettingsView';
 import { TrayMenuView } from './components/TrayMenuView';
 import { HistoryView } from './components/HistoryView';
 import { useDisplayState } from './hooks/useDisplayState';
 import { useProviderMonitors } from './hooks/useProviderMonitors';
-import { mergeSettingsPatch, mergePendingPatches } from './providerSettings';
-
-function errorTargetsForPatch(patch: SettingsPatch): string[] {
-  const targets = new Set(Object.keys(patch.providerPreferences ?? {}));
-  if (patch.antigravityPool !== undefined || patch.antigravityCliPath !== undefined
-    || patch.antigravityLivePolling !== undefined) {
-    targets.add('antigravity');
-  }
-  if (patch.claudeLivePolling !== undefined || patch.claudeCacheObservation !== undefined) {
-    targets.add('claude');
-  }
-  if (patch.autoPauseFiveHourMessage !== undefined || patch.autoPauseWeeklyMessage !== undefined) {
-    targets.add('codex');
-  }
-  return targets.size ? [...targets] : ['common'];
-}
+import { WindowActivity, useWindowActivity } from './hooks/useWindowActivity';
 
 export const App: React.FC = () => {
   const { t } = useTranslation();
   const [windowLabel] = useState<string>(() => getCurrentWindow().label);
-  const [settings, setSettings] = useState<OverlaySettings>(DEFAULT_SETTINGS);
-  const [settingsLoadState, setSettingsLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [saveErrors,setSaveErrors]=useState<Record<string,string>>({});
-  const confirmedSettings=useRef<SettingsEnvelope|null>(null);
-  const settingsRevision = useRef(-1);
-  const settingsLoadToken = useRef(0);
-  const pendingPatches = useRef<SettingsPatch[]>([]);
-  const patchQueue = useRef<Promise<void>>(Promise.resolve());
-  const sliderPatch = useRef<SettingsPatch>({});
-  const sliderTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { settings, queue, confirmed: confirmedSource, receive: applySavedSettings,
+    failures, cleanupRevision, reload: loadSettings, subscriptionFailed, loadState: settingsLoadState } = useSettingsQueue();
+  const settingsDrain = useExitDrain(windowLabel, queue);
   const [dockState, setDockState] = useState<DockStateInfo | null>(null);
   const dockStateRevision = useRef(0);
-  const currentSettings = useRef(DEFAULT_SETTINGS);
-  const [confirmedSource, setConfirmedSource] = useState<{ sourceKey: string; sourceGeneration: number } | null>(null);
-  const monitors = useProviderMonitors();
-  const display=useDisplayState();
-
-  const applySavedSettings = useCallback((envelope: SettingsEnvelope) => {
-    if (envelope.revision < settingsRevision.current) return;
-    settingsRevision.current = envelope.revision;
-    confirmedSettings.current=envelope;
-    const serverSettings = { ...DEFAULT_SETTINGS, ...envelope.settings };
-    const merged = [...pendingPatches.current, sliderPatch.current].reduce<OverlaySettings>(mergeSettingsPatch, serverSettings);
-    if (
-      typeof envelope.sourceKey === 'string'
-      && envelope.sourceKey.length > 0
-      && Number.isSafeInteger(envelope.sourceGeneration)
-      && envelope.sourceGeneration! >= 0
-    ) {
-      setConfirmedSource({ sourceKey: envelope.sourceKey, sourceGeneration: envelope.sourceGeneration! });
-    }
-    currentSettings.current = merged;
-    setSettings(merged);
-    updateLanguage(merged.language);
-    setSettingsLoadState('ready');
-  }, []);
-
-  const loadSettings = useCallback(async () => {
-    const token = ++settingsLoadToken.current;
-    setSettingsLoadState('loading');
-    try {
-      const envelope = await invoke<SettingsEnvelope>('get_settings');
-      if (token !== settingsLoadToken.current || envelope.revision < settingsRevision.current) return;
-      applySavedSettings(envelope);
-    } catch (err) {
-      if (token !== settingsLoadToken.current) return;
-      if (settingsRevision.current >= 0) return;
-      console.error('Failed to get settings:', err);
-      setSettingsLoadState('error');
-    }
-  }, [applySavedSettings]);
+  const page = ['#settings', '#tray-menu', '#history'].includes(window.location.hash)
+    ? window.location.hash.slice(1) : windowLabel;
+  const activity = useWindowActivity(page);
+  const monitors = useProviderMonitors(page === 'main' && !dockState?.hidden);
+  const display = useDisplayState(page !== 'history' && activity.visible);
 
   useEffect(() => {
+    if (page !== 'main' && page !== 'settings') return;
     let active = true;
-    loadSettings();
-
-    // Listen to settings update from other windows or tray
-    const unlistenSettings = listen<SettingsEnvelope>('settings_updated', (event) => {
-      if (active) applySavedSettings(event.payload);
-    });
-
     // A tray toggle can land while the native listener is being registered.
     const unlistenDockState = listen<DockStateInfo>('dock_state_changed', (event) => {
       if (!active) return;
@@ -119,69 +58,31 @@ export const App: React.FC = () => {
 
     return () => {
       active = false;
-      settingsLoadToken.current++;
-      unlistenSettings.then((f) => f());
       void unlistenDockState.then((f) => f?.());
     };
-  }, [applySavedSettings, loadSettings, windowLabel]);
+  }, [windowLabel, page]);
 
-  const enqueuePatch = (patch: SettingsPatch, optimistic = true) => {
-    pendingPatches.current.push(patch);
-    if (optimistic) {
-      const merged = mergeSettingsPatch(currentSettings.current, patch);
-      currentSettings.current = merged;
-      setSettings(merged);
-      if (patch.language) updateLanguage(patch.language);
-    }
-    patchQueue.current = patchQueue.current.then(async () => {
-      try {
-        const envelope = await invoke<SettingsEnvelope>('patch_settings', { patch });
-        pendingPatches.current = pendingPatches.current.filter((item) => item !== patch);
-        applySavedSettings(envelope);
-        const targets = errorTargetsForPatch(patch);
-        setSaveErrors(current=>{const next={...current};for(const target of targets)delete next[target];return next;});
-      } catch (err) {
-        pendingPatches.current = pendingPatches.current.filter((item) => item !== patch);
-        console.error('Save settings error:', err);
-        const targets = errorTargetsForPatch(patch);
-        setSaveErrors(current=>({...current,...Object.fromEntries(targets.map(target=>[target,i18n.t('settingsSaveFailed',{target:target==='common'?i18n.t('commonSettings'):target})]))}));
-        if(confirmedSettings.current)applySavedSettings(confirmedSettings.current);
-        try {
-          applySavedSettings(await invoke<SettingsEnvelope>('get_settings'));
-        } catch (reloadError) {
-          console.error('Failed to reload settings:', reloadError);
-        }
-      }
-    });
-  };
-
-  const flushSliderPatch = (optimistic = true) => {
-    if (sliderTimer.current) clearTimeout(sliderTimer.current);
-    sliderTimer.current = null;
-    const patch = sliderPatch.current;
-    sliderPatch.current = {};
-    if (Object.keys(patch).length) enqueuePatch(patch, optimistic);
-  };
-
-  const handlePatchSettings = (patch: SettingsPatch, debounce = false) => {
-    if (debounce) {
-      sliderPatch.current = mergePendingPatches(sliderPatch.current, patch);
-      setSettings((current) => mergeSettingsPatch(current, patch));
-      if (sliderTimer.current) clearTimeout(sliderTimer.current);
-      sliderTimer.current = setTimeout(flushSliderPatch, 250);
-    } else {
-      enqueuePatch(patch);
-    }
-  };
-
+  // A navigation alone cannot prove that React has rendered the window.
+  // The overlay and history can still return null while bootstrapping.
+  const reportedReady = useRef(false);
+  const pageReady = settingsLoadState !== 'loading' && (windowLabel !== 'main' || dockState !== null);
   useEffect(() => {
-    const flush = () => flushSliderPatch();
-    window.addEventListener('pagehide', flush);
-    return () => {
-      window.removeEventListener('pagehide', flush);
-      flushSliderPatch(false);
-    };
-  }, []);
+    if (!pageReady || reportedReady.current) return;
+    reportedReady.current = true;
+    void invoke('webview_ready').catch((error) => console.error('Could not confirm page readiness', error));
+  }, [pageReady]);
+
+  const notices = (subscriptionFailed || failures.length > 0) && (
+    <div role="alert" className="shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
+      {subscriptionFailed && <div>{t('settingsSubscriptionFailed')} <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
+      {failures.map(({ path, target, reason }) => <div key={path}>
+        {t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
+          { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code>{' '}
+        <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
+        <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
+      </div>)}
+    </div>
+  );
 
   if (windowLabel === 'settings' || window.location.hash === '#settings') {
     if (settingsLoadState !== 'ready') {
@@ -202,24 +103,28 @@ export const App: React.FC = () => {
       );
     }
     return (
-      <SettingsView
+      <WindowActivity.Provider value={activity}><SettingsView
+        savedSettings={confirmedSource?.settings}
         settings={settings}
-        onPatchSettings={handlePatchSettings}
-        saveErrors={Object.values(saveErrors)}
+        onPatchSettings={queue.edit}
+        notices={notices}
+        settingsDrain={settingsDrain}
+        cleanupRevision={cleanupRevision}
+        queue={queue}
         display={display ?? undefined}
         overlayHidden={dockState?.hidden}
-      />
+      /></WindowActivity.Provider>
     );
   }
 
   if (windowLabel === 'history' || window.location.hash === '#history') {
     if (settingsLoadState === 'loading') return null;
-    return <HistoryView settings={settings} onPatchSettings={handlePatchSettings} />;
+    return <WindowActivity.Provider value={activity}><HistoryView notices={notices} settings={settings} onPatchSettings={queue.edit} /></WindowActivity.Provider>;
   }
 
   if (windowLabel === 'tray-menu' || window.location.hash === '#tray-menu') {
-    if (settingsLoadState !== 'ready') return null;
-    return <TrayMenuView display={display??undefined} settings={settings} onPatchSettings={handlePatchSettings} />;
+    const recovery = settingsLoadState === 'ready' ? undefined : { failed: settingsLoadState === 'error', retry: loadSettings };
+    return <TrayMenuView recovery={recovery} notices={notices} setAutostart={queue.setAutostart} display={display??undefined} settings={settings} onPatchSettings={queue.edit} />;
   }
 
   if (windowLabel === 'main' && (settingsLoadState === 'loading' || dockState === null)) return null;

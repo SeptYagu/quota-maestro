@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { OverlaySettings, Provider } from '../types';
 import { providerPreference } from '../providerSettings';
 import { useProtectionStatus } from '../hooks/useProtectionStatus';
+import { useWindowVisible } from '../hooks/useWindowActivity';
 import { GuardSyncNotice } from './GuardSyncNotice';
 
 export function ProtectionStatusView({ settings, provider, compact = false }: {
@@ -19,6 +20,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const dsh = targetProvider === 'dsh';
   const pending = targetProvider === 'codex' ? status?.pausedThreads ?? [] : [];
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  const visible = useWindowVisible();
   const [resumingThreadIds, setResumingThreadIds] = useState<Set<string>>(() => new Set());
   const generation = useRef(0);
   const [resumeError, setResumeError] = useState<
@@ -26,9 +28,11 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
     'noResumePlanAvailable' | 'resumeInProgress' | 'resumeFailed' | null
   >(null);
   useEffect(() => {
+    if (!visible || compact) return;
+    setNow(Math.floor(Date.now() / 1000));
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [visible, compact]);
   useEffect(() => {
     setResumingThreadIds(new Set());
     setResumeError(null);

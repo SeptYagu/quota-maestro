@@ -261,16 +261,17 @@ it.each(['connecting', 'error'])('does not authorize binding during transitional
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
 });
 
-it('orders overlapping status responses by autoRevision and rejects a later request with an older cache revision', async () => {
+it('coalesces 12 seconds of polls into one follow-up and rejects a later older cache revision', async () => {
   vi.useFakeTimers();
   const old = deferred<DshConnectionStatus>();
   tauri.invoke.mockImplementation(async () => cached);
   tauri.invoke.mockImplementationOnce(() => old.promise);
   render(<DshConnectionView settings={boundAccount} />);
   cached = connected;
-  await poll();
-  expect(screen.getByRole('status').textContent).toContain('Connected');
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+  expect(tauri.invoke).toHaveBeenCalledTimes(1);
   await act(async () => { old.resolve({ ...disconnected, autoRevision: 2 }); });
+  expect(tauri.invoke).toHaveBeenCalledTimes(2);
   expect(screen.getByRole('status').textContent).toContain('Connected');
   cached = { ...disconnected, autoRevision: 3 };
   await poll();
@@ -278,6 +279,28 @@ it('orders overlapping status responses by autoRevision and rejects a later requ
   cached = { ...disconnected, autoRevision: 6, autoPhase: 'setting-up' };
   await poll();
   expect(screen.getByRole('status').textContent).toBe('Configuring connection automatically…');
+});
+
+it('unlocks a completed retry while consecutive 12-second reads keep a follow-up queued', async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command !== 'dsh_connection_status') return;
+    const ordinal = ++reads;
+    await new Promise(resolve => setTimeout(resolve, 12_000));
+    return ordinal === 1 ? { ...connected, autoRevision: 99 } : disconnected;
+  });
+  const binding = vi.fn();
+  render(<DshConnectionView settings={boundAccount} onCatalogBinding={binding} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry connection' }));
+  await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(24_100); });
+  expect(reads).toBe(3);
+  expect(binding.mock.calls.every(([value]) => value === null)).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Working…' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry connection' }));
+  await settle();
+  expect(connectionActions()).toEqual([['dsh_auto_retry'], ['dsh_auto_retry']]);
 });
 
 it('invalidates reads started before an explicit retry, even with a misleading higher revision', async () => {
@@ -324,8 +347,9 @@ it('rejects an obsolete mount response when StrictMode replays the effect', asyn
   tauri.invoke.mockImplementationOnce(() => old.promise);
   render(<StrictMode><DshConnectionView settings={boundAccount} /></StrictMode>);
   await settle();
-  expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status']]);
+  expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
   await act(async () => { old.resolve({ ...connected, autoRevision: 99 }); });
+  expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status']]);
   expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
 });
 

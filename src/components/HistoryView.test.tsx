@@ -5,12 +5,14 @@ import { DEFAULT_SETTINGS, OverlaySettings, SettingsPatch } from '../types';
 import type { HistorySeriesInfo, HistoryViewData } from '../history';
 import { HistoryView } from './HistoryView';
 import { TimelineChart } from './history/TimelineChart';
+import { DailyBars } from './history/DailyBars';
+import { createTauriEvents } from '../test/tauriEvents';
 
+const events = createTauriEvents();
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
   revision: vi.fn(async () => 0),
   setTitle: vi.fn(async () => {}),
-  listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -19,10 +21,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ setTitle: tauri.setTitle }) }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
-    tauri.listeners.set(name, callback);
-    return () => { tauri.listeners.delete(name); };
-  },
+  listen: (...args: Parameters<typeof events.listen>) => events.listen(...args),
 }));
 
 const DAY0 = 1_794_700_800;
@@ -85,7 +84,7 @@ function fiveHourOnly(series: string) {
 }
 
 async function refreshHistory() {
-  await act(async () => { tauri.listeners.get('monitor_updated')!({ payload: {} }); });
+  await act(async () => { events.emit('monitor_updated', {}); });
 }
 
 async function mount(settings: Partial<OverlaySettings> = {}, onPatchSettings?: (patch: SettingsPatch) => void) {
@@ -98,7 +97,7 @@ async function mount(settings: Partial<OverlaySettings> = {}, onPatchSettings?: 
 beforeEach(async () => {
   tauri.invoke.mockReset();
   tauri.revision.mockReset().mockResolvedValue(0);
-  tauri.listeners.clear();
+  events.clear();
   await i18n.changeLanguage('en-US');
 });
 
@@ -108,6 +107,42 @@ afterEach(() => {
 });
 
 describe('usage history window', () => {
+  it('keeps a single keyboard entry in a 90-day chart and closes the tooltip with Escape', () => {
+    const sample = viewFor('codex').days[0];
+    const days = Array.from({ length: 90 }, (_, index) => ({
+      ...sample, day: String(index), start: DAY0 + index * 24 * H, weekly: index + 1,
+    }));
+    const view = render(<DailyBars days={days} kinds={['weekly']} />);
+    const bars = view.container.querySelectorAll<SVGGElement>('[data-day]');
+    expect([...bars].filter(bar => bar.tabIndex === 0)).toEqual([bars[0]]);
+    act(() => bars[0].focus());
+    for (const [key, index] of [['ArrowRight', 1], ['End', 89], ['ArrowLeft', 88], ['Home', 0]] as const) {
+      fireEvent.keyDown(document.activeElement!, { key });
+      expect(document.activeElement).toBe(bars[index]);
+      expect([...bars].filter(bar => bar.tabIndex === 0)).toEqual([bars[index]]);
+      expect(view.getByRole('tooltip').textContent).toContain(String(index + 1));
+    }
+    fireEvent.keyDown(bars[0], { key: 'Escape' });
+    expect(view.queryByRole('tooltip')).toBeNull();
+    expect(document.activeElement).toBe(bars[0]);
+  });
+
+  it('scrolls the selected source into view and moves between sources with the keyboard', async () => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const tabs = view.getAllByRole('tab');
+    const scroll = vi.fn();
+    tabs[1].scrollIntoView = scroll;
+    act(() => tabs[0].focus());
+    await act(async () => { fireEvent.keyDown(tabs[0], { key: 'End' }); });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    expect(tabs[0].tabIndex).toBe(-1);
+    expect(scroll).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    await act(async () => { fireEvent.keyDown(tabs[1], { key: 'ArrowRight' }); });
+    expect(document.activeElement).toBe(tabs[0]);
+  });
+
   it('opens on the displayed provider and draws all three views', async () => {
     mockHistory();
     const view = await mount({ provider: 'codex' });
@@ -408,7 +443,7 @@ describe('usage history window', () => {
     tauri.invoke.mockReturnValueOnce(oldList.promise).mockReturnValueOnce(oldDetail.promise)
       .mockReturnValueOnce(cleared.promise);
     await refreshHistory();
-    await act(async () => { tauri.listeners.get('usage_history_changed')!({ payload: 2 }); });
+    await act(async () => { events.emit('usage_history_changed', 2); });
     expect(view.queryByRole('tab')).toBeNull();
     expect(view.container.querySelector('[data-series], tr[data-window]')).toBeNull();
     expect(tauri.invoke).toHaveBeenLastCalledWith('get_usage_history_series');
@@ -418,7 +453,7 @@ describe('usage history window', () => {
       cleared.resolve([]);
     });
     expect(view.getByText(/No usage history yet/)).toBeTruthy();
-    await act(async () => { tauri.listeners.get('usage_history_changed')!({ payload: 1 }); });
+    await act(async () => { events.emit('usage_history_changed', 1); });
     expect(view.queryByRole('tab')).toBeNull();
     await refreshHistory();
     expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
@@ -454,7 +489,7 @@ describe('usage history window', () => {
     mockHistory();
     await mount();
     const calls = tauri.invoke.mock.calls.filter(([command]) => command === 'get_usage_history').length;
-    await act(async () => { tauri.listeners.get('monitor_updated')!({ payload: {} }); });
+    await act(async () => { events.emit('monitor_updated', {}); });
     expect(tauri.invoke.mock.calls.filter(([command]) => command === 'get_usage_history').length).toBe(calls + 1);
   });
 });

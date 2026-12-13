@@ -20,6 +20,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
   const locale = i18n.resolvedLanguage;
   const [ref, width] = useChartWidth();
   const [active, setActive] = useState<number | null>(null);
+  const [focusIndex, setFocusIndex] = useState(0);
   const [showTable, setShowTable] = useState(false);
   const plotW = Math.max(10, width - M.left - M.right);
   const plotH = HEIGHT - M.top - M.bottom;
@@ -34,14 +35,14 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
 
   return (
     <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Legend kinds={kinds} shape="bar" />
         <button type="button" className="ml-auto text-xs rounded border border-slate-300 dark:border-slate-600 px-2 py-0.5" aria-pressed={showTable} onClick={() => setShowTable(value => !value)}>
           {t(showTable ? 'historyHideTable' : 'historyShowTable')}
         </button>
       </div>
       <div ref={ref} className="relative">
-        <svg className="viz-chart block" width={width} height={HEIGHT} role="img" aria-label={t('historyDailyTitle')} onPointerLeave={() => setActive(null)}>
+        <svg className="viz-chart block" width={width} height={HEIGHT} role="group" aria-label={t('historyDailyTitle')} onPointerLeave={() => setActive(null)}>
           {yTicks.map(tick => (
             <g key={tick}>
               <line x1={M.left} x2={M.left + plotW} y1={y(tick)} y2={y(tick)} stroke={tick === 0 ? 'var(--viz-axis)' : 'var(--viz-grid)'} strokeWidth={1} />
@@ -54,11 +55,27 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
               <g
                 key={entry.day}
                 data-day={entry.day}
-                tabIndex={0}
+                role="img"
+                tabIndex={index === Math.min(focusIndex, days.length - 1) ? 0 : -1}
                 aria-label={`${formatDay(entry.start, locale)}: ${kinds.map(kind => `${t(KIND_LABEL_KEY[kind])} ${formatPercent(entry[kind])}`).join(', ')}`}
                 onPointerEnter={() => setActive(index)}
-                onFocus={() => setActive(index)}
+                onFocus={() => { setFocusIndex(index); setActive(index); }}
                 onBlur={() => setActive(null)}
+                onKeyDown={event => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    setActive(null);
+                    return;
+                  }
+                  const last = days.length - 1;
+                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+                    : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? Math.min(last, index + 1)
+                      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? Math.max(0, index - 1) : -1;
+                  if (next < 0) return;
+                  event.preventDefault();
+                  setActive(next);
+                  event.currentTarget.ownerSVGElement?.querySelectorAll<SVGGElement>('[data-day]')[next]?.focus();
+                }}
               >
                 <rect x={M.left + band * index} y={M.top} width={band} height={plotH} fill="transparent" />
                 {kinds.map((kind, k) => {

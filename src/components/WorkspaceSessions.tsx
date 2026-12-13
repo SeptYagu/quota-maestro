@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
+import { PROVIDER_LABEL_KEY } from '../providers';
 
 type Provider = 'codex' | 'antigravity';
 export interface WorkspaceSession {
@@ -115,7 +116,7 @@ export function WorkspaceCatalogView({ provider, state, selectWorkspace, selecte
 }) {
   const { t } = useTranslation();
   const label = selectWorkspace ? t('weeklyActivation.workspace')
-    : t('workspaceSessions.label', { provider: t(provider === 'codex' ? 'providerCodex' : 'providerAntigravity') });
+    : t('workspaceSessions.label', { provider: t(PROVIDER_LABEL_KEY[provider]) });
   const { busy, catalog, error, refresh } = state;
   const [opened, setOpened] = useState(false);
   const visible = opened || autoLoad;
