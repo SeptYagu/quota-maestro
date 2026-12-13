@@ -138,7 +138,8 @@ impl AudioHandle {
     }
 
     pub fn preview(&self, path: PathBuf, kind: QuotaKind, context: PlaybackContext) -> Result<(), AudioError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        // Rendezvous so success cannot be buffered after recv_timeout expires.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         self.0
             .sender
             .send(AudioCommand::Preview {
@@ -191,13 +192,31 @@ impl PlaybackQueue {
         });
     }
 
-    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind) {
+    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind, context: Option<PlaybackContext>) {
         self.previews.push_back(AudioJob {
             path,
             kind: Some(kind),
             preview: true,
-            context: None,
+            context,
         });
+    }
+
+    fn accept_preview(
+        &mut self,
+        path: PathBuf,
+        kind: QuotaKind,
+        context: PlaybackContext,
+        reply: mpsc::SyncSender<Result<(), AudioError>>,
+        on_stopped: impl FnMut(&Option<PlaybackContext>),
+    ) -> bool {
+        // Probing the file or opening the device may outlast the caller. Leave
+        // both queued and playing previews untouched if nobody accepts this one.
+        if reply.send(Ok(())).is_err() {
+            return false;
+        }
+        self.stop_previews(None, on_stopped);
+        self.push_preview(path, kind, Some(context));
+        true
     }
 
     fn pop_next(&mut self) -> Option<AudioJob> {
@@ -306,13 +325,14 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 });
                 match validation {
                     Ok(()) => {
-                        for job in queue.previews.drain(..) { let _ = app.emit("sound_preview_finished", &job.context); }
+                        if !queue.accept_preview(path, kind, context, reply, |context| {
+                            let _ = app.emit("sound_preview_finished", context);
+                        }) {
+                            continue;
+                        }
                         if current.as_ref().is_some_and(|p| p.job.preview) {
                             if let Some(old) = current.take() { old.player.stop(); let _ = app.emit("sound_preview_finished", &old.job.context); }
                         }
-                        queue.push_preview(path, kind);
-                        if let Some(job) = queue.previews.back_mut() { job.context = Some(context); }
-                        let _ = reply.send(Ok(()));
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -375,7 +395,7 @@ mod tests {
     #[test]
     fn notification_jobs_run_before_previews() {
         let mut queue = PlaybackQueue::default();
-        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour);
+        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour, None);
         queue.push_notification("first.wav".into(), QuotaKind::FiveHour);
         queue.push_notification("second.wav".into(), QuotaKind::Week);
         assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("first.wav"));
@@ -389,11 +409,10 @@ mod tests {
             let mut queue = PlaybackQueue::default();
             queue.push_notification("alert.wav".into(), QuotaKind::Week);
             for (id, file) in [("first", "first.wav"), ("second", "second.wav")] {
-                queue.push_preview(file.into(), QuotaKind::FiveHour);
-                queue.previews.back_mut().unwrap().context = Some(PlaybackContext {
+                queue.push_preview(file.into(), QuotaKind::FiveHour, Some(PlaybackContext {
                     provider: Provider::Codex,
                     playback_id: id.into(),
-                });
+                }));
             }
 
             let mut stopped = Vec::new();
@@ -409,6 +428,46 @@ mod tests {
             }
             assert!(queue.pop_next().is_none());
         }
+    }
+
+    #[test]
+    fn expired_preview_cannot_replace_an_accepted_preview_or_interrupt_notifications() {
+        let mut queue = PlaybackQueue::default();
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week);
+        queue.push_preview("accepted.wav".into(), QuotaKind::Week, Some(context("accepted")));
+        let (tx, rx) = mpsc::sync_channel(0);
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Err(mpsc::RecvTimeoutError::Timeout));
+        drop(rx);
+        let mut stopped = false;
+        let accepted = queue.accept_preview(
+            "expired.wav".into(), QuotaKind::Week, context("expired"), tx, |_| stopped = true,
+        );
+        assert!(!accepted);
+        assert!(!stopped);
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("accepted.wav"));
+        assert!(queue.pop_next().is_none());
+    }
+
+    #[test]
+    fn acknowledged_preview_replaces_only_the_previous_preview() {
+        let mut queue = PlaybackQueue::default();
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week);
+        queue.push_preview("old.wav".into(), QuotaKind::Week, Some(context("old")));
+        let (tx, rx) = mpsc::sync_channel(0);
+        let caller = std::thread::spawn(move || rx.recv());
+        let mut stopped = Vec::new();
+        assert!(queue.accept_preview(
+            "new.wav".into(), QuotaKind::Week, context("new"), tx,
+            |old| stopped.push(old.as_ref().unwrap().playback_id.clone()),
+        ));
+        assert_eq!(caller.join().unwrap().unwrap(), Ok(()));
+        assert_eq!(stopped, ["old"]);
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
+        assert_eq!(queue.pop_next().unwrap().context.unwrap().playback_id, "new");
+        assert!(queue.pop_next().is_none());
     }
 }
 
