@@ -657,7 +657,7 @@ async fn pause_fixture(server: &Server, ids: &[&str]) -> (Arc<crate::commands::P
 async fn observe_pause(
     state: &Arc<crate::commands::ProviderRuntime>, sample: &RawCodexUsage,
 ) -> crate::pause_control::status::AutoPauseStatus {
-    *state.last_usage.lock().await = Some(sample.to_ui(None, None));
+    state.seed_usage(sample.to_ui(None, None));
     *state.tray_read_status.lock().await = crate::tray::TrayReadStatus::Success;
     let settings = state.settings.lock().await.clone();
     crate::dsh_control::schedule(state, settings, sample.clone(), state.source_generation.load(Ordering::Acquire));
@@ -838,7 +838,7 @@ async fn automatic_dsh_connects_and_binds_in_background_without_resetting_other_
     assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 1);
     let usage = crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
     assert!(usage.five_hour_remaining_percent.is_some());
-    assert!(codex.last_usage.lock().await.is_none());
+    assert!(codex.last_usage().is_none());
     assert!(dsh.config_manager.burn_rate_state_path().is_file());
     let status = runtime.state.dsh.cached_status();
     crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
@@ -1218,7 +1218,7 @@ async fn actual_quota_read_is_discarded_when_provider_changes_during_rpc() {
         .unwrap()
         .unwrap_err();
     assert!(error.contains("source changed"));
-    assert!(dsh.last_usage.lock().await.is_none());
+    assert!(dsh.last_usage().is_none());
     assert_no_pause(&server).await;
     assert!(local.calls().is_empty());
 }

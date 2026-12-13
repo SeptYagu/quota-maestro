@@ -502,7 +502,7 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
                 crate::history::record_reading(&state.history, state.provider, &source_settings, &raw, reader::unix_now());
             });
             let (estimate,candidates)=estimate;
-            let mut usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
+            let usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
             // Smart Pause acts on Codex sessions only; the Claude
             // guard runs inside Claude Code's hooks instead.
             let pref = source_settings.preference(state.provider);
@@ -512,11 +512,14 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
                     .completed_with_recovery(&pref, Some(&usage), std::time::Instant::now(), crate::polling::ReadRecovery { display_only, ..Default::default() });
             }
             state.poll_wake.notify_one();
-            {
-                let mut cache=state.presentation.lock().unwrap_or_else(|p|p.into_inner());
-                cache.source=Some(crate::presentation::Sample{usage:usage.clone(),candidates});
-                usage=cache.project(pref.five_hour_burn_rate_algorithm,state.applied_settings_revision.load(Ordering::Acquire),state.polling.lock().unwrap_or_else(|p|p.into_inner()).healthy_interval_seconds(&pref)>90).expect("sample was just stored");
-            }
+            let slow = state.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref) > 90;
+            let usage = {
+                let mut cache = state.presentation.lock().unwrap_or_else(|p| p.into_inner());
+                cache.source = Some(crate::presentation::Sample { usage, candidates });
+                cache.project(pref.five_hour_burn_rate_algorithm,
+                    state.applied_settings_revision.load(Ordering::Acquire), slow)
+                    .expect("sample was just stored")
+            };
             state.config_manager.write_status("ok", None);
             *state.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(usage.clone()));
             crate::notify::process_usage_success(sink, state, &usage, &raw).await;
@@ -565,7 +568,7 @@ pub(crate) async fn process_usage_error<S: TrayPresentationSink>(sink: &S, state
     let settings = state.settings.lock().await;
     let mut status = state.tray_read_status.lock().await;
     *status = TrayReadStatus::Error;
-    let cached = state.last_usage.lock().await.clone();
+    let cached = state.last_usage();
     {
         let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
         if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, cached.as_ref(), *status)); }
@@ -616,7 +619,7 @@ mod refresh_coalescing_tests {
             let dir = std::env::temp_dir().join(format!("quota-coalescing-{}-{failed}", std::process::id()));
             let owner = AppState::for_test(ConfigManager::with_runtime_dir(dir.clone()));
             let state = owner.monitors.get(Provider::Codex);
-            *state.last_usage.lock().await = Some(sample().to_ui(None, None));
+            state.seed_usage(sample().to_ui(None, None));
             let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: if failed { Err("shared failure".into()) } else { Ok(sample()) } };
             let mut leader = Box::pin(refresh_usage(&source, &state));
             poll_fn(|cx| { assert!(leader.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
@@ -635,7 +638,7 @@ mod refresh_coalescing_tests {
         let dir = std::env::temp_dir().join(format!("quota-cancel-leader-{}", std::process::id()));
         let owner = AppState::for_test(ConfigManager::with_runtime_dir(dir.clone()));
         let state = owner.monitors.get(Provider::Codex);
-        *state.last_usage.lock().await = Some(sample().to_ui(None, None));
+        state.seed_usage(sample().to_ui(None, None));
         let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: Ok(sample()) };
         let mut leader = Box::pin(refresh_usage(&source, &state));
         poll_fn(|cx| { assert!(leader.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;

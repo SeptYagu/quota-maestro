@@ -258,7 +258,7 @@ pub async fn repaint_runtime<S: TrayPresentationSink>(sink: &S, state: &crate::c
     let protection = crate::pause_control::status::snapshot(state).await;
     let settings = state.settings.lock().await;
     let status = state.tray_read_status.lock().await;
-    let usage = state.last_usage.lock().await;
+    let usage = state.last_usage();
     let mut presentation = runtime_presentation(state,&settings, usage.as_ref(), *status);
     if protection.enabled || protection.guard_sync_failed() {
         presentation.tooltip.push('\n');
@@ -1342,7 +1342,7 @@ mod tests {
                 sink.assert_frame(initial_dual, None, None, "Failed to read Codex usage");
                 crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": !initial_dual, "language": "zh-CN"}), false).await.unwrap();
                 sink.assert_frame(!initial_dual, None, None, "Codex 用量读取失败");
-                assert!(state.last_usage.lock().await.is_none());
+                assert!(state.last_usage().is_none());
 
                 let raw = crate::codex::RawCodexUsage {
                     account_id: Some("offline-test-account".into()),
@@ -1377,7 +1377,7 @@ mod tests {
                             crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "showBurnRate": burn, "showCredits": credits}), false).await.unwrap();
                             let text = format!("{}WK 30%{}", if dual { "5H 80% | " } else { "" }, if credits { " | CR 12.50" } else { "" });
                             sink.assert_frame(dual, Some(80.0), Some(30.0), &text);
-                            assert_eq!(*state.last_usage.lock().await, Some(usage.clone()));
+                            assert_eq!(state.last_usage(), Some(usage.clone()));
                             state.burn_rate.lock().await.save(&config).unwrap();
                             assert_eq!(std::fs::read(config.burn_rate_state_path()).unwrap(), before);
                             assert_eq!(sink.reads.load(Ordering::SeqCst), reads_before);
@@ -1397,9 +1397,10 @@ mod tests {
                 for dual in [true, false] {
                     crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "language": "zh-Hant"}), false).await.unwrap();
                     sink.assert_frame(dual, Some(80.0), Some(30.0), "Codex 用量讀取失敗");
-                    assert_eq!(*state.last_usage.lock().await, Some(usage.clone()));
+                    assert_eq!(state.last_usage(), Some(usage.clone()));
                 }
                 let missing = CodexUsage { week_remaining_percent: None, ..usage };
+                state.seed_usage(missing.clone());
                 crate::notify::process_usage_success(&sink, &state, &missing, &raw).await;
                 sink.assert_frame(false, Some(80.0), None, "WK --%");
                 state.burn_rate.lock().await.save(&config).unwrap();

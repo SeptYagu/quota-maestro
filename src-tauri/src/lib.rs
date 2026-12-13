@@ -357,7 +357,7 @@ pub fn run() {
                     for runtime in status_state.monitors.all() {
                         let settings = runtime.settings.lock().await.clone();
                         let pref = settings.preference(runtime.provider);
-                        let fetched_at = runtime.last_usage.lock().await.as_ref().map(|usage| usage.fetched_at);
+                        let fetched_at = runtime.last_usage().map(|usage| usage.fetched_at);
                         if let Some(fetched_at) = fetched_at.filter(|_| pref.monitor_enabled) {
                             let healthy = runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref);
                             if let Some(wait) = polling::seconds_until_stale(

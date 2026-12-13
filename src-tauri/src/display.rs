@@ -204,7 +204,7 @@ pub fn effective(state: &AppState) -> Provider {
     Provider::ALL[state.displayed_provider.load(Ordering::Acquire) as usize]
 }
 
-async fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Candidate> {
+fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Candidate> {
     let mut result = vec![];
     for state in owner.monitors.all() {
         let provider = state.provider;
@@ -233,7 +233,7 @@ async fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> 
         if blocked {
             continue;
         }
-        let usage = state.last_usage.lock().await;
+        let usage = state.last_usage();
         let refresh_interval_seconds = settings.preference(provider).refresh_interval_seconds;
         let valid = usage.as_ref().is_some_and(|u| {
             u.fetched_at <= now + 5
@@ -292,7 +292,7 @@ async fn update_locked<S: TrayPresentationSink>(
     resumed: bool,
     now: Instant,
 ) -> Snapshot {
-    let candidates = inputs(owner, settings, crate::codex::reader::unix_now()).await;
+    let candidates = inputs(owner, settings, crate::codex::reader::unix_now());
     let reasons = pauses(owner, sink.app_handle());
     let native = sink
         .app_handle()

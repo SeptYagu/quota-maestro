@@ -235,7 +235,7 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     // Keep the same settings-first ordering as the presentation pipeline.
     let settings = state.settings.lock().await;
     let read = *state.tray_read_status.lock().await;
-    let usage = state.last_usage.lock().await.clone();
+    let usage = state.last_usage();
     let pref = settings.preference(settings.provider);
     let (mut status, running, account_known) = {
         let controller = state.auto_pause.lock().unwrap_or_else(|p| p.into_inner());
@@ -493,7 +493,7 @@ mod tests {
         // matters for the hook-based guard.
         let mut old = usage(Some(40));
         old.fetched_at = unix_now() - 6 * 3600;
-        *state.last_usage.lock().await = Some(old.clone());
+        state.seed_usage(old.clone());
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         let status = snapshot(&state).await;
         assert_eq!((status.provider, status.summary.as_str(), status.reason.as_deref()), (Provider::Claude, "armed", None));
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(status.tooltip("ru-RU"), "Защита включена");
 
         old.five_hour_remaining_percent = Some(3);
-        *state.last_usage.lock().await = Some(old);
+        state.seed_usage(old);
         assert_eq!(snapshot(&state).await.summary, "quotaLow");
 
         state.reader.lock().unwrap().failure = Some(crate::codex::reader::ReadFailure::new(
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(first.summary, "off");
         assert_eq!(snapshot(&state).await.revision, first.revision);
         state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = true;
-        *state.last_usage.lock().await = Some(usage(Some(3)));
+        state.seed_usage(usage(Some(3)));
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         {
             let mut controller = state.auto_pause.lock().unwrap();
@@ -565,18 +565,18 @@ mod tests {
             controller.connection = BridgeConnection::Available;
             controller.telemetry.account_known = true;
         }
-        *state.last_usage.lock().await = Some(usage(None));
+        state.seed_usage(usage(None));
         assert_eq!(
             snapshot(&state).await.reason.as_deref(),
             Some("quotaUnavailable")
         );
         let mut old = usage(Some(80));
         old.fetched_at -= 1000;
-        *state.last_usage.lock().await = Some(old);
+        state.seed_usage(old);
         assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaStale"));
         let mut future = usage(Some(80));
         future.fetched_at += 1000;
-        *state.last_usage.lock().await = Some(future);
+        state.seed_usage(future);
         assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaStale"));
         *state.tray_read_status.lock().await = TrayReadStatus::Error;
         assert_eq!(
@@ -589,7 +589,7 @@ mod tests {
     async fn delayed_response_and_retry_are_not_armed_even_with_recent_receipt() {
         let (_owner, state, dir) = state("delayed-health");
         state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = true;
-        *state.last_usage.lock().await = Some(usage(Some(80)));
+        state.seed_usage(usage(Some(80)));
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         {
             let mut controller = state.auto_pause.lock().unwrap();

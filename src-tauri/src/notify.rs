@@ -264,15 +264,13 @@ pub async fn process_usage_success<S: TrayPresentationSink>(sink: &S, state: &Ar
     let settings = {
         let settings = state.settings.lock().await;
         let mut status = state.tray_read_status.lock().await;
-        let mut cached = state.last_usage.lock().await;
-        *cached = Some(usage.clone());
         if usage.five_hour_remaining_percent.is_some() || usage.week_remaining_percent.is_some() || usage.has_credits {
             state.has_reading.store(true, std::sync::atomic::Ordering::Release);
         }
         *status = TrayReadStatus::Success;
         {
             let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
-            if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, cached.as_ref(), *status)); }
+            if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, Some(usage), *status)); }
         }
         settings.clone()
     };
@@ -778,6 +776,7 @@ mod tests {
 
         async fn replay(app: &AppHandle, runtime: &Arc<ProviderRuntime>, sample: &RawCodexUsage) {
             let usage = sample.to_ui(None, None);
+            runtime.seed_usage(usage.clone());
             process_usage_success(app, runtime, &usage, sample).await;
         }
 

@@ -368,7 +368,7 @@ async fn resume_codex_chat(
     // before bridge I/O. The dispatch guard rejects subsequent observations.
     let (usage, settings, settings_revision, observation) = {
         let _refresh = state.refresh_guard.lock().await;
-        let usage = state.last_usage.lock().await.clone().ok_or_else(|| "quotaStale".to_string())?;
+        let usage = state.last_usage().ok_or_else(|| "quotaStale".to_string())?;
         let settings = state.settings.lock().await;
         let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
         (usage, settings.clone(), state.settings_revision.load(Ordering::Acquire),
@@ -903,7 +903,7 @@ mod auto_pause_tests {
         assert!(dir.join("claude-burn-rate-state.json").is_file());
         assert!(!dir.join("burn-rate-state.json").exists());
 
-        assert!(codex.last_usage.lock().await.is_none());
+        assert!(codex.last_usage().is_none());
         assert_eq!(codex.config_manager.burn_rate_state_path(), dir.join("burn-rate-state.json"));
         refresh_usage(&sink, &codex).await.expect("the refresh must succeed");
         wait_for_prompts(&transport, 1).await;
@@ -2040,6 +2040,29 @@ mod auto_pause_tests {
             .paused_threads
             .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_display_only_recovery_is_visible_but_cannot_resume_a_paused_thread() {
+        let (state, transport, dir) = armed_state("display-only-recovery").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let now = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: now - Duration::from_secs(35),
+            received: now,
+        });
+        let raw = comfortable_quota_usage(Some("acct-1"));
+        let expected = raw.to_ui(None, None);
+        let sink = OfflineSink::with_usage(raw);
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("quotaStale".into()));
+        let shown = state.last_usage().unwrap();
+        assert_eq!(shown.five_hour_remaining_percent, expected.five_hour_remaining_percent);
+        assert_eq!(shown.week_remaining_percent, expected.week_remaining_percent);
+        assert_eq!(transport.sent_prompts().len(), 1);
+        assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

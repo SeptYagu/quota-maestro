@@ -76,15 +76,14 @@ pub struct SnapshotUsage {
 pub(crate) fn snapshot_usage(
     state: &ProviderRuntime,
     settings: &OverlaySettings,
-    usage: CodexUsage,
-) -> SnapshotUsage {
-    let cache = state.presentation.lock().unwrap_or_else(|p| p.into_inner());
-    SnapshotUsage {
-        usage: cache.current.clone().unwrap_or(usage),
+) -> Option<SnapshotUsage> {
+    let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone()?;
+    Some(SnapshotUsage {
+        usage: published.usage,
         source_key: crate::config::source_key_for(state.provider, settings),
         source_generation: state.source_generation.load(Ordering::Acquire),
-        presentation: cache.metadata.clone(),
-    }
+        presentation: published.metadata,
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -410,7 +409,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         return None;
     }
     let settings = state.settings.lock().await.clone();
-    let usage = state.last_usage.lock().await.clone();
+    let usage = snapshot_usage(state, &settings);
     let enabled = state.monitor_enabled.load(Ordering::Acquire);
     let available = enabled && state.has_reading.load(Ordering::Acquire);
     let (phase, error) = {
@@ -425,7 +424,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         .and_then(|r| r.as_ref().err().cloned());
     let now = crate::codex::reader::unix_now();
     let stale = usage.as_ref().is_some_and(|u| {
-        now.saturating_sub(u.fetched_at)
+        now.saturating_sub(u.usage.fetched_at)
             > (settings.preference(state.provider).refresh_interval_seconds as i64 * 2).max(120)
     });
     let sign_in = state.claude_sign_in(&settings);
@@ -460,7 +459,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         available,
         health: health.into(),
         error: error.or(last_error),
-        usage: usage.map(|usage| snapshot_usage(state, &settings, usage)),
+        usage,
         sign_in,
         weekly_window_evidence: enabled.then(|| {
             state.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).evidence()

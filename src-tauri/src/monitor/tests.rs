@@ -26,6 +26,7 @@ fn owner() -> (Arc<AppState>, std::path::PathBuf) {
 
 #[derive(Default)]
 struct Source {
+    fail: std::sync::atomic::AtomicBool,
     display_events:StdMutex<Vec<crate::display::Snapshot>>,
     snapshot_events:StdMutex<Vec<crate::monitor::Snapshot>>,
     frames: StdMutex<Vec<Frame>>,
@@ -74,6 +75,7 @@ fn sample(provider: Provider) -> RawCodexUsage {
 impl UsageSource for Source {
     async fn read_usage(&self, state: &ProviderRuntime) -> Result<RawCodexUsage, String> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) { return Err("offline".into()); }
         Ok(sample(state.provider))
     }
 }
@@ -334,7 +336,7 @@ async fn reconnect_freezes_old_context_before_transport_changes_and_cancels_queu
     drop(frozen);
     assert!(queued_read.await.is_err());
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
-    assert!(dsh.last_usage.lock().await.is_none());
+    assert!(dsh.last_usage().is_none());
     assert!(!dsh.config_manager.burn_rate_state_path().exists());
     // Even reconnecting to the same instance restores the user's preference.
     let settings = owner.settings.lock().await.clone();
@@ -485,7 +487,7 @@ async fn disabling_during_a_read_discards_the_result_and_does_not_train_or_repai
     .unwrap();
     source.release.add_permits(1);
     assert!(pending.await.unwrap().is_err());
-    assert!(codex.last_usage.lock().await.is_none());
+    assert!(codex.last_usage().is_none());
     assert!(!codex.config_manager.burn_rate_state_path().exists());
     registry.shutdown();
     drop(codex);
@@ -540,24 +542,80 @@ async fn provider_preference_patch_is_persisted_and_only_reconfigures_its_runtim
 }
 
 #[tokio::test]
+async fn algorithm_changes_during_a_refresh_publish_the_matching_value_and_revision() {
+    use crate::config::FiveHourBurnRateAlgorithm as Algorithm;
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let codex = registry.get(Provider::Codex);
+    let source = Source::default();
+    refresh_usage(&source, &codex).await.unwrap();
+    let before = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    let memory = codex.burn_rate.lock().await.test_snapshot();
+    let slow = Arc::new(SlowSource {
+        started: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let pending = {
+        let slow = slow.clone();
+        let codex = codex.clone();
+        tokio::spawn(async move { refresh_usage(slow.as_ref(), &codex).await })
+    };
+    slow.started.acquire().await.unwrap().forget();
+    crate::commands::apply_settings_patch(
+        &source, &owner,
+        serde_json::json!({"providerPreferences":{"codex":{"fiveHourBurnRateAlgorithm":"weighted"}}}), false,
+    ).await.unwrap();
+    let interim = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    assert_eq!(codex.last_usage().unwrap(), interim.usage);
+    assert_eq!(interim.usage.fetched_at, before.usage.fetched_at);
+    assert_eq!(interim.presentation.presentation_revision, before.presentation.presentation_revision + 1);
+    assert_eq!(interim.presentation.requested_algorithm, Some(Algorithm::Weighted));
+    assert_eq!(interim.presentation.settings_revision, owner.settings_revision.load(Ordering::Acquire));
+    assert_eq!(codex.burn_rate.lock().await.test_snapshot(), memory);
+    assert!(codex.last_refresh_result.lock().unwrap().is_none());
+
+    slow.release.add_permits(1);
+    let refreshed = pending.await.unwrap().unwrap();
+    let after = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    assert_eq!(codex.last_usage().unwrap(), refreshed);
+    assert_eq!(after.usage, refreshed);
+    assert_eq!(after.presentation.presentation_revision, interim.presentation.presentation_revision + 1);
+    assert_eq!(after.presentation.requested_algorithm, Some(Algorithm::Weighted));
+    assert_eq!(after.presentation.settings_revision, interim.presentation.settings_revision);
+    registry.shutdown();
+    drop(codex);
+    drop(owner);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn algorithm_selection_reprojects_cache_without_reading_training_or_clearing_an_error() {
     use crate::config::FiveHourBurnRateAlgorithm as Algorithm;
     let (owner,dir)=owner();let registry=&owner.monitors;let codex=registry.get(Provider::Codex);let source=Source::default();
-    refresh_usage(&source,&codex).await.unwrap();
-    crate::commands::process_usage_error(&source,&codex).await;
+    let last = refresh_usage(&source,&codex).await.unwrap();
+    let before = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    source.fail.store(true, Ordering::SeqCst);
+    assert_eq!(refresh_usage(&source, &codex).await, Err("offline".into()));
+    let failed = registry.snapshot(Provider::Codex).await.unwrap();
+    assert_eq!(failed.error.as_deref(), Some("offline"));
+    let retained = failed.usage.unwrap();
+    assert_eq!(retained.usage, last);
+    assert_eq!(retained.presentation.presentation_revision, before.presentation.presentation_revision);
+    assert_eq!(codex.last_usage(), Some(last.clone()));
     let memory=codex.burn_rate.lock().await.test_snapshot();
     let file=std::fs::read(codex.config_manager.burn_rate_state_path()).unwrap();
-    let fetched=codex.last_usage.lock().await.as_ref().unwrap().fetched_at;
-    let revision=codex.presentation.lock().unwrap().metadata.presentation_revision;
+    let revision = before.presentation.presentation_revision;
     let count=source.snapshot_events.lock().unwrap().len();
     crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"providerPreferences":{"codex":{"fiveHourBurnRateAlgorithm":"weighted"}}}),false).await.unwrap();
-    assert_eq!(source.reads.load(Ordering::SeqCst),1);
+    assert_eq!(source.reads.load(Ordering::SeqCst),2);
+    assert_eq!(*codex.last_refresh_result.lock().unwrap(), Some(Err("offline".into())));
     assert_eq!(codex.burn_rate.lock().await.test_snapshot(),memory);
     assert_eq!(std::fs::read(codex.config_manager.burn_rate_state_path()).unwrap(),file);
-    assert_eq!(codex.last_usage.lock().await.as_ref().unwrap().fetched_at,fetched);
+    assert_eq!(codex.last_usage().unwrap().fetched_at,last.fetched_at);
     assert!(matches!(*codex.tray_read_status.lock().await,crate::tray::TrayReadStatus::Error));
     let events=source.snapshot_events.lock().unwrap();assert_eq!(events.len(),count+1);
     let event=events.last().unwrap().usage.as_ref().unwrap();assert_eq!(event.presentation.presentation_revision,revision+1);
+    assert_eq!(codex.last_usage().unwrap(), event.usage);
     assert_eq!(event.presentation.requested_algorithm,Some(Algorithm::Weighted));
     assert_eq!(event.presentation.settings_revision,owner.settings_revision.load(Ordering::Acquire));drop(events);
     registry.shutdown();drop(codex);drop(owner);std::fs::remove_dir_all(dir).unwrap();
@@ -580,15 +638,15 @@ async fn fast_protection_cadence_does_not_report_learning_paused_from_the_normal
     refresh_usage(&source,&codex).await.unwrap();
     {let _commit=codex.source_commit.lock().await;
         let settings={let mut s=codex.settings.lock().await;let p=s.preference_mut(Provider::Codex);p.refresh_interval_seconds=120;p.protection_enabled=true;p.five_hour_burn_rate_algorithm=crate::config::FiveHourBurnRateAlgorithm::Personalized;s.clone()};
-        let mut usage=codex.last_usage.lock().await.clone().unwrap();usage.five_hour_remaining_percent=Some(5);
+        let mut usage=codex.last_usage().unwrap();usage.five_hour_remaining_percent=Some(5);
         let pref = settings.preference(Provider::Codex);
         codex.polling.lock().unwrap().completed(&pref,Some(&usage),std::time::Instant::now());
         codex.presentation.lock().unwrap().source.as_mut().unwrap().candidates.learning="active";
         crate::presentation::reproject_locked(&source,&codex).await;
-        assert_eq!(codex.presentation.lock().unwrap().metadata.personal_learning_status,Some("active"));
+        assert_eq!(codex.presentation.lock().unwrap().published.as_ref().unwrap().metadata.personal_learning_status,Some("active"));
         codex.presentation.lock().unwrap().source.as_mut().unwrap().candidates.learning="observationGap";
         crate::presentation::reproject_locked(&source,&codex).await;
-        assert_eq!(codex.presentation.lock().unwrap().metadata.personal_learning_status,Some("observationGap"));
+        assert_eq!(codex.presentation.lock().unwrap().published.as_ref().unwrap().metadata.personal_learning_status,Some("observationGap"));
     }
     assert_eq!(source.reads.load(Ordering::SeqCst),1);
     registry.shutdown();drop(codex);drop(owner);std::fs::remove_dir_all(dir).unwrap();
@@ -625,9 +683,9 @@ async fn carousel_filters_selected_fresh_identity_bound_sources_and_retains_tran
     let now=std::time::Instant::now();let snapshot=crate::display::tick(&source,&owner,now,false).await;assert_eq!(snapshot.candidates.len(),2);
     claude.reader.lock().unwrap().failure=Some(crate::codex::reader::ReadFailure::new(crate::codex::reader::ReadStage::Quota,crate::codex::reader::FailureKind::Authentication));
     assert_eq!(crate::display::tick(&source,&owner,now,false).await.candidates.len(),1);
-    claude.reader.lock().unwrap().failure=None;claude.last_usage.lock().await.as_mut().unwrap().fetched_at-=121;
+    claude.reader.lock().unwrap().failure=None;claude.presentation.lock().unwrap().published.as_mut().unwrap().usage.fetched_at-=121;
     assert_eq!(crate::display::tick(&source,&owner,now,false).await.candidates.len(),1);
-    let codex=registry.get(Provider::Codex);codex.last_usage.lock().await.as_mut().unwrap().fetched_at-=121;
+    let codex=registry.get(Provider::Codex);codex.presentation.lock().unwrap().published.as_mut().unwrap().usage.fetched_at-=121;
     let snapshot=crate::display::tick(&source,&owner,now,false).await;assert!(snapshot.candidates.is_empty());assert_eq!(snapshot.effective_provider,Provider::Codex);assert_eq!(snapshot.status,"waiting");
     assert_eq!(source.reads.load(Ordering::Acquire),4);let _=std::fs::remove_dir_all(dir);
 }

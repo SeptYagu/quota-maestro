@@ -69,7 +69,6 @@ pub struct ProviderRuntime {
     pub burn_rate: Mutex<BurnRateTracker>,
     pub source_commit: Mutex<()>,
     pub config_manager: ProviderConfig,
-    pub last_usage: Mutex<Option<CodexUsage>>,
     pub presentation: StdMutex<crate::presentation::Cache>,
     pub applied_settings_revision: AtomicU64,
     pub claude_live: StdMutex<crate::claude::live::LiveState>,
@@ -134,7 +133,6 @@ impl ProviderRuntime {
             burn_rate: Mutex::new(BurnRateTracker::load(&scoped_config)),
             source_commit: Mutex::new(()),
             config_manager: scoped_config.clone(),
-            last_usage: Mutex::new(None),
             presentation: StdMutex::new(Default::default()),
             applied_settings_revision: AtomicU64::new(applied_settings_revision),
             claude_live: StdMutex::new(Default::default()),
@@ -147,6 +145,20 @@ impl ProviderRuntime {
             pending_reset_fetches: Mutex::new(PendingResetFetches::default()),
             auto_pause: StdMutex::new(crate::pause_control::AutoPauseController::new()),
         }
+    }
+
+    /// Most recent successful reading, even if a later refresh failed.
+    pub(crate) fn last_usage(&self) -> Option<CodexUsage> {
+        self.presentation.lock().unwrap_or_else(|p| p.into_inner())
+            .published.as_ref().map(|p| p.usage.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_usage(&self, usage: CodexUsage) {
+        self.presentation.lock().unwrap().published = Some(crate::presentation::Published {
+            usage,
+            metadata: Default::default(),
+        });
     }
 
     pub(crate) fn is_displayed(&self) -> bool {
