@@ -42,22 +42,6 @@ pub struct ResetStateFile {
     pub last_notify_error: Option<String>,
 }
 
-impl ResetStateFile {
-    fn slot(&self, kind: QuotaKind) -> &QuotaCycleState {
-        match kind {
-            QuotaKind::FiveHour => &self.five_hour,
-            QuotaKind::Week => &self.weekly,
-        }
-    }
-
-    fn slot_mut(&mut self, kind: QuotaKind) -> &mut QuotaCycleState {
-        match kind {
-            QuotaKind::FiveHour => &mut self.five_hour,
-            QuotaKind::Week => &mut self.weekly,
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NotificationStatus {
@@ -106,10 +90,11 @@ fn save_reset_state(config: &ConfigManager, state: &ResetStateFile) -> Result<()
         .map_err(|error| error.to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CycleTransition {
     changed: bool,
     notify_boundary: Option<i64>,
+    cancel_timer: bool,
 }
 
 fn advance_cycle(
@@ -118,27 +103,18 @@ fn advance_cycle(
     now: i64,
 ) -> CycleTransition {
     let Some(new_resets_at) = new_resets_at.filter(|timestamp| *timestamp > 0) else {
-        return CycleTransition {
-            changed: false,
-            notify_boundary: None,
-        };
+        return CycleTransition::default();
     };
 
     let Some(old_resets_at) = cycle.last_seen_resets_at else {
         cycle.last_seen_resets_at = Some(new_resets_at);
-        return CycleTransition {
-            changed: true,
-            notify_boundary: None,
-        };
+        return CycleTransition { changed: true, ..Default::default() };
     };
 
     // Ignore timestamp regressions. A later valid response can still advance from
     // the last trustworthy boundary without turning clock/server drift into a reset.
     if new_resets_at <= old_resets_at {
-        return CycleTransition {
-            changed: false,
-            notify_boundary: None,
-        };
+        return CycleTransition::default();
     }
 
     cycle.last_seen_resets_at = Some(new_resets_at);
@@ -151,14 +127,60 @@ fn advance_cycle(
     CycleTransition {
         changed: true,
         notify_boundary: (crossed && !already_handled).then_some(old_resets_at),
+        cancel_timer: false,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FiveHourTransition {
-    changed: bool,
-    notify_boundary: Option<i64>,
-    cancel_timer: bool,
+// Both windows must agree on which observations can replace an identity.
+// Keep their actual reset rules separate (idle recovery vs. weekly rollover).
+fn verified_identity<'a>(
+    cycle: &QuotaCycleState,
+    raw: &'a RawCodexUsage,
+    now: i64,
+    max_age: i64,
+    display_only: bool,
+) -> Option<(&'a str, bool)> {
+    let account = raw.account_id.as_deref().filter(|id| !id.trim().is_empty())?;
+    let at = raw.fetched_at;
+    let pool_missing = cycle.quota_pool.is_some() && raw.quota_pool.is_none();
+    let superseded = cycle.last_observed_at.is_some_and(|previous| at <= previous);
+    if display_only || at <= 0 || at > now.saturating_add(5) || now.saturating_sub(at) > max_age
+        || pool_missing || superseded {
+        return None;
+    }
+    let changed = cycle.account_id.as_deref()
+        .map_or(cycle.last_seen_resets_at.is_some(), |old| old != account)
+        || raw.quota_pool != cycle.quota_pool.as_deref();
+    Some((account, changed))
+}
+
+fn advance_weekly(
+    cycle: &mut QuotaCycleState,
+    raw: &RawCodexUsage,
+    now: i64,
+    max_age: i64,
+    display_only: bool,
+) -> CycleTransition {
+    let Some((account, changed)) = verified_identity(cycle, raw, now, max_age, display_only) else {
+        return CycleTransition::default();
+    };
+    let boundary = raw.weekly.resets_at.filter(|at| *at > 0);
+    if changed {
+        // A verified switch retires the old timer even if the new account
+        // does not yet report a weekly window.
+        *cycle = QuotaCycleState::default();
+    } else if boundary.is_none() {
+        return CycleTransition::default();
+    }
+    cycle.account_id = Some(account.into());
+    cycle.quota_pool = raw.quota_pool.map(str::to_owned);
+    cycle.last_observed_at = Some(raw.fetched_at);
+    let transition = advance_cycle(cycle, boundary, now.min(raw.fetched_at));
+    CycleTransition {
+        changed: true, // Persist the observation time even within the same week.
+        notify_boundary: transition.notify_boundary,
+        cancel_timer: changed,
+    }
 }
 
 fn advance_five_hour(
@@ -167,22 +189,13 @@ fn advance_five_hour(
     now: i64,
     max_age: i64,
     display_only: bool,
-) -> FiveHourTransition {
-    let skipped = FiveHourTransition { changed: false, notify_boundary: None, cancel_timer: false };
-    let Some(account) = raw.account_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+) -> CycleTransition {
+    let skipped = CycleTransition::default();
+    let Some((account, identity_changed)) = verified_identity(cycle, raw, now, max_age, display_only) else {
         return skipped;
     };
     let window = raw.notification_five_hour.as_ref().unwrap_or(&raw.five_hour);
     let at = raw.fetched_at;
-    let identity_changed = cycle.account_id.as_deref()
-        .map_or(cycle.last_seen_resets_at.is_some(), |old| old != account)
-        || (raw.quota_pool.is_some() && raw.quota_pool != cycle.quota_pool.as_deref());
-    let pool_missing = cycle.quota_pool.is_some() && raw.quota_pool.is_none();
-    let superseded = cycle.last_observed_at.is_some_and(|previous| at <= previous);
-    if display_only || at <= 0 || at > now.saturating_add(5) || now.saturating_sub(at) > max_age
-        || pool_missing || superseded {
-        return skipped;
-    }
     if window.resets_at.is_some_and(|boundary| boundary <= 0) {
         return skipped;
     }
@@ -194,7 +207,7 @@ fn advance_five_hour(
                 last_observed_at: Some(at),
                 ..Default::default()
             };
-            return FiveHourTransition { changed: true, notify_boundary: None, cancel_timer: true };
+            return CycleTransition { changed: true, notify_boundary: None, cancel_timer: true };
         }
         return skipped;
     };
@@ -237,7 +250,7 @@ fn advance_five_hour(
         }
         _ => {}
     }
-    FiveHourTransition { changed: true, notify_boundary, cancel_timer: identity_changed }
+    CycleTransition { changed: true, notify_boundary, cancel_timer: identity_changed }
 }
 
 pub async fn process_usage_success<S: TrayPresentationSink>(sink: &S, state: &Arc<ProviderRuntime>, usage: &CodexUsage, raw: &RawCodexUsage) {
@@ -264,103 +277,84 @@ pub async fn process_usage_success<S: TrayPresentationSink>(sink: &S, state: &Ar
             }
         }
 
-        let pref = settings.preference(state.provider);
-        if let Err(error) = maybe_notify_cycle(
-            app,
-            state,
-            QuotaKind::FiveHour,
-            usage.five_hour_resets_at,
-            raw,
-            pref.five_hour_reset_notification,
-            pref.five_hour_sound_mode,
-            pref.five_hour_sound_path.clone(),
-            &settings.language,
-        )
-        .await
-        {
-            record_notify_error(app, state, QuotaKind::FiveHour, error).await;
-        }
-        if let Err(error) = maybe_notify_cycle(
-            app,
-            state,
-            QuotaKind::Week,
-            usage.week_resets_at,
-            raw,
-            pref.weekly_reset_notification,
-            pref.weekly_sound_mode,
-            pref.weekly_sound_path.clone(),
-            &settings.language,
-        )
-        .await
-        {
-            record_notify_error(app, state, QuotaKind::Week, error).await;
-        }
+        maybe_notify_cycles(app, state, raw, settings.preference(state.provider), &settings.language).await;
     }
 }
 
-async fn maybe_notify_cycle(
+async fn maybe_notify_cycles(
     app: &AppHandle,
     state: &Arc<ProviderRuntime>,
-    kind: QuotaKind,
-    new_resets_at: Option<i64>,
     raw: &RawCodexUsage,
-    enabled: bool,
-    sound_mode: SoundMode,
-    sound_path: Option<String>,
+    pref: crate::config::ProviderPreference,
     language: &str,
-) -> Result<(), String> {
-    if kind == QuotaKind::Week && new_resets_at.is_none_or(|boundary| boundary <= 0) {
-        return Ok(());
-    }
-    if kind == QuotaKind::FiveHour && state.provider == Provider::Antigravity
-        && raw.notification_five_hour.is_none()
-    {
-        return Ok(());
-    }
+) {
     let now = unix_now();
     let mut current = state.reset_state.lock().await;
     let mut next = current.clone();
-    let (changed, notify_boundary, cancel_timer) = if kind == QuotaKind::FiveHour {
-        let display_only = state.provider == Provider::Codex
-            && state.reader.lock().unwrap_or_else(|p| p.into_inner()).display_only();
-        let max_age = match state.provider {
-            Provider::Claude => agent_bridge::SNAPSHOT_FRESH_SECS,
-            Provider::Dsh => 300,
-            Provider::Codex | Provider::Antigravity => 30,
-        };
-        let transition = advance_five_hour(next.slot_mut(kind), raw, now, max_age, display_only);
-        (transition.changed, transition.notify_boundary, transition.cancel_timer)
-    } else {
-        let transition = advance_cycle(next.slot_mut(kind), new_resets_at, now);
-        (transition.changed, transition.notify_boundary, false)
+    let display_only = state.provider == Provider::Codex
+        && state.reader.lock().unwrap_or_else(|p| p.into_inner()).display_only();
+    let max_age = match state.provider {
+        Provider::Claude => agent_bridge::SNAPSHOT_FRESH_SECS,
+        Provider::Dsh => 300,
+        Provider::Codex | Provider::Antigravity => 30,
     };
-    if changed {
-        save_reset_state(&state.config_manager, &next)?;
-        *current = next;
+    let five = if state.provider == Provider::Antigravity && raw.notification_five_hour.is_none() {
+        CycleTransition::default()
+    } else {
+        advance_five_hour(&mut next.five_hour, raw, now, max_age, display_only)
+    };
+    let week = advance_weekly(&mut next.weekly, raw, now, max_age, display_only);
+    if !five.changed && !week.changed {
+        return;
     }
-    // Only the boundary accepted into (and persisted with) the cycle state may
-    // arm the post-reset timer. Feeding the raw response here would let a stale
-    // or clock-regressed timestamp abort the timer of the current cycle.
-    let accepted_boundary = current.slot(kind).last_seen_resets_at;
+
+    // Both windows share one file. Commit the two observation times together
+    // before scheduling a timer or emitting a notification for either window.
+    if let Err(error) = save_reset_state(&state.config_manager, &next) {
+        drop(current);
+        for (kind, transition) in [(QuotaKind::FiveHour, five), (QuotaKind::Week, week)] {
+            if transition.changed {
+                record_notify_error(app, state, kind, error.clone()).await;
+            }
+        }
+        return;
+    }
+    let five_boundary = next.five_hour.last_seen_resets_at;
+    let week_boundary = next.weekly.last_seen_resets_at;
+    *current = next;
     drop(current);
 
-    if kind == QuotaKind::FiveHour && !changed {
-        return Ok(());
-    }
-    if cancel_timer {
-        state.pending_reset_fetches.lock().await.cancel_kind(kind);
-    }
-    schedule_post_reset_fetch(app, state, kind, accepted_boundary).await;
-    if enabled {
-        if let Some(boundary) = notify_boundary {
-            show_quota_reset(app, state, kind, sound_mode, sound_path, language)?;
-            let mut reset_state = state.reset_state.lock().await;
-            reset_state.last_notify_error = None;
-            let _ = save_reset_state(&state.config_manager, &reset_state);
-            let _ = app.emit("quota_reset", QuotaResetEvent { kind, boundary });
+    for (kind, transition, accepted) in [
+        (QuotaKind::FiveHour, five, five_boundary),
+        (QuotaKind::Week, week, week_boundary),
+    ] {
+        if !transition.changed {
+            continue;
         }
+        if transition.cancel_timer {
+            state.pending_reset_fetches.lock().await.cancel_kind(kind);
+        }
+        // Never arm a timer from a raw, potentially regressed timestamp.
+        schedule_post_reset_fetch(app, state, kind, accepted).await;
+        let Some(boundary) = transition.notify_boundary else { continue };
+        let (enabled, mode, path) = match kind {
+            QuotaKind::FiveHour => (pref.five_hour_reset_notification, pref.five_hour_sound_mode, pref.five_hour_sound_path.clone()),
+            QuotaKind::Week => (pref.weekly_reset_notification, pref.weekly_sound_mode, pref.weekly_sound_path.clone()),
+        };
+        if !enabled {
+            continue;
+        }
+        if let Err(error) = show_quota_reset(app, state, kind, mode, path, language) {
+            record_notify_error(app, state, kind, error).await;
+            continue;
+        }
+        let mut reset_state = state.reset_state.lock().await;
+        if reset_state.last_notify_error.take().is_some() {
+            let _ = save_reset_state(&state.config_manager, &reset_state);
+        }
+        drop(reset_state);
+        let _ = app.emit("quota_reset", QuotaResetEvent { kind, boundary });
     }
-    Ok(())
 }
 
 #[derive(Clone, Serialize)]
@@ -854,7 +848,10 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), vec![expected.clone()]);
         let saved = load_reset_state(&runtime.config_manager);
         assert_eq!(saved.five_hour.last_handled_boundary, Some(recovery_end));
-        assert_eq!(saved.weekly.last_handled_boundary, Some(old_end));
+        assert_eq!(saved.weekly.account_id.as_deref(), Some("fixture-recovery-account"));
+        assert_eq!(saved.weekly.last_handled_boundary, None);
+        assert_eq!(saved.weekly.last_seen_resets_at, None);
+        assert!(runtime.pending_reset_fetches.lock().await.weekly.is_none());
         assert!(saved.last_notify_error.is_none());
         runtime.pending_reset_fetches.lock().await.cancel_all();
         drop(runtime);
@@ -1059,6 +1056,90 @@ mod tests {
         assert_eq!(cycle.last_seen_resets_at, None);
     }
 
+    fn week_sample(at: i64, account: &str, boundary: Option<i64>) -> RawCodexUsage {
+        let mut raw = five_hour_sample(at, None, None, account);
+        raw.weekly.resets_at = boundary;
+        raw
+    }
+
+    #[test]
+    fn weekly_account_pool_and_legacy_changes_silently_replace_the_baseline() {
+        for boundary in [Some(1_500), Some(3_000), None] {
+            for (account, pool) in [("b", "gemini"), ("a", "argon")] {
+                let mut cycle = QuotaCycleState::default();
+                let mut first = week_sample(1_900, "a", Some(2_000));
+                first.quota_pool = Some("gemini");
+                advance_weekly(&mut cycle, &first, 1_900, 30, false);
+                let mut next = week_sample(2_001, account, boundary);
+                next.quota_pool = Some(pool);
+                let switched = advance_weekly(&mut cycle, &next, 2_001, 30, false);
+                assert_eq!(switched.notify_boundary, None);
+                assert!(switched.cancel_timer);
+                assert_eq!(cycle.last_seen_resets_at, boundary);
+                assert_eq!(cycle.last_handled_boundary, None);
+                assert_eq!(cycle.account_id.as_deref(), Some(account));
+                assert_eq!(cycle.quota_pool.as_deref(), Some(pool));
+            }
+        }
+
+        let mut legacy = QuotaCycleState {
+            last_seen_resets_at: Some(1_000),
+            ..Default::default()
+        };
+        let restored = week_sample(1_001, "a", Some(2_000));
+        let transition = advance_weekly(&mut legacy, &restored, 1_001, 30, false);
+        assert_eq!(transition.notify_boundary, None);
+        assert!(transition.cancel_timer);
+        assert_eq!(legacy.last_seen_resets_at, Some(2_000));
+    }
+
+    #[test]
+    fn weekly_requires_fresh_ordered_identified_readings_and_notifies_once() {
+        let mut cycle = QuotaCycleState::default();
+        let mut first = week_sample(990, "a", Some(1_000));
+        first.quota_pool = Some("gemini");
+        advance_weekly(&mut cycle, &first, 990, 30, false);
+        let before = cycle.clone();
+        for (at, account, pool, display_only) in [
+            (1_001, "b", Some("argon"), true),
+            (989, "b", Some("argon"), false),
+            (990, "b", Some("argon"), false),
+            (970, "b", Some("argon"), false),
+            (1_010, "b", Some("argon"), false),
+            (1_001, " ", Some("gemini"), false),
+            (1_001, "a", None, false),
+        ] {
+            let mut invalid = week_sample(at, account, Some(2_000));
+            invalid.quota_pool = pool;
+            let rejected = advance_weekly(&mut cycle, &invalid, 1_001, 30, display_only);
+            assert!(!rejected.changed && !rejected.cancel_timer);
+            assert_eq!(rejected.notify_boundary, None);
+            assert_eq!(cycle, before);
+        }
+        let mut next = week_sample(1_001, "a", Some(2_000));
+        next.quota_pool = Some("gemini");
+        assert_eq!(advance_weekly(&mut cycle, &next, 1_001, 30, false).notify_boundary, Some(1_000));
+        assert_eq!(cycle.last_handled_boundary, Some(1_000));
+        next.fetched_at += 1;
+        assert_eq!(advance_weekly(&mut cycle, &next, 1_002, 30, false).notify_boundary, None);
+        assert_eq!(cycle.last_seen_resets_at, Some(2_000));
+    }
+
+    #[test]
+    fn weekly_persists_the_latest_observation_even_when_the_boundary_does_not_move() {
+        let mut cycle = QuotaCycleState::default();
+        for at in [900, 980] {
+            let same = week_sample(at, "a", Some(1_000));
+            assert!(advance_weekly(&mut cycle, &same, at, 30, false).changed);
+        }
+        let mut restored: QuotaCycleState = serde_json::from_slice(&serde_json::to_vec(&cycle).unwrap()).unwrap();
+        let late = week_sample(975, "b", Some(2_000));
+        assert!(!advance_weekly(&mut restored, &late, 990, 30, false).changed);
+        let stale = week_sample(981, "b", Some(2_000));
+        assert!(!advance_weekly(&mut restored, &stale, 1_012, 30, false).changed);
+        assert_eq!(restored, cycle);
+    }
+
     #[test]
     fn initial_observation_only_establishes_baseline() {
         let mut cycle = QuotaCycleState::default();
@@ -1067,7 +1148,8 @@ mod tests {
             transition,
             CycleTransition {
                 changed: true,
-                notify_boundary: None
+                notify_boundary: None,
+                cancel_timer: false,
             }
         );
         assert_eq!(cycle.last_seen_resets_at, Some(1_000));
