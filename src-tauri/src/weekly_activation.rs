@@ -1279,6 +1279,50 @@ mod tests {
     }
 
     #[test]
+    fn a_dsh_timeout_after_submission_blocks_automatic_retry_across_restart() {
+        let dir = temp();
+        let provider = Provider::Dsh;
+        let window = ActivationWindow {
+            account: "account-a".into(),
+            pool: "codex".into(),
+            ends_at: unix_now() + 86400,
+            prior_observed_at: unix_now(),
+        };
+        let selection = Selection {
+            model: "fixture".into(),
+            effort: "low".into(),
+        };
+        let service = Service::new(&dir);
+        let preferences = Preferences {
+            enabled: true,
+            ..Default::default()
+        };
+        service.set_rule(provider, preferences, None).unwrap();
+        let rule = service.rule(provider).unwrap();
+        let scope = scope_key(provider, &window);
+        for status in [ResultState::Unavailable, ResultState::Unknown] {
+            let id = service
+                .claim(provider, &window, &rule, &selection, None, None)
+                .unwrap()
+                .unwrap();
+            service
+                .finish(provider, &scope, id, Delivery::new(status))
+                .unwrap();
+        }
+        drop(service);
+        let restarted = Service::new(&dir);
+        assert_eq!(
+            restarted.view(provider).unwrap().last.unwrap().status,
+            ResultState::Unknown
+        );
+        assert_eq!(
+            restarted.claim(provider, &window, &rule, &selection, None, None),
+            Ok(None)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn manual_retry_requires_the_original_target_message_and_resolved_variant_after_restart() {
         let dir = temp();
         let provider = Provider::Antigravity;

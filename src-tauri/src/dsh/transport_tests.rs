@@ -40,6 +40,8 @@ struct Fixture {
     prompt_reply: StdMutex<Value>,
     hang_prompt: AtomicBool,
     prompt_started: Notify,
+    weekly_started: Notify,
+    weekly_release: Notify,
 }
 struct Server {
     origin: String,
@@ -71,6 +73,8 @@ impl Server {
             prompt_reply: StdMutex::new(json!({"accepted":true})),
             hang_prompt: AtomicBool::new(false),
             prompt_started: Notify::new(),
+            weekly_started: Notify::new(),
+            weekly_release: Notify::new(),
         });
         let shared = fixture.clone();
         let task = tokio::spawn(async move {
@@ -280,6 +284,15 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
             }
             state.prompt_reply.lock().unwrap().clone()
         }
+        WEEKLY_MODELS | WEEKLY_ACTIVATE => {
+            state.weekly_started.notify_one();
+            state.weekly_release.notified().await;
+            if method == WEEKLY_ACTIVATE {
+                json!({"status":"sent","sessionId":AUTO_SESSION,"profileId":"a".repeat(64)})
+            } else {
+                json!({"models":[],"profileId":"a".repeat(64)})
+            }
+        }
         _ => panic!("Unexpected fixture method"),
     };
     let rpc_id = if state.behavior == Behavior::BadRpcId {
@@ -470,6 +483,12 @@ async fn companion_uses_bearer_and_record_rotation_invalidates_the_binding() {
     tokio::fs::write(&record.path, value.to_string())
         .await
         .unwrap();
+    assert_eq!(
+        manager.weekly_rpc(status.instance_id.as_deref().unwrap(), WEEKLY_ACTIVATE, json!({}), &|| {
+            panic!("discovery changed before submission")
+        }).await,
+        Err(WeeklyFailure::NotSent)
+    );
     assert!(!manager.status().await.connected);
     assert!(manager.read_usage("a").await.is_err());
     assert_eq!(requests_before, server.fixture.requests.lock().await.len());
@@ -491,6 +510,77 @@ async fn discovery_records_cannot_escape_the_selected_directory_or_filename_iden
         .await
         .is_err());
 }
+#[tokio::test]
+async fn ordinary_dsh_reads_keep_the_five_second_http_budget() {
+    let server = Server::start(Behavior::Good).await;
+    let manager = Manager::default();
+    manager.connect(&server.link()).await.unwrap();
+    server.fixture.hold_status.store(true, Ordering::Release);
+    let reading = manager.read_usage("a");
+    tokio::pin!(reading);
+    tokio::select! {
+        _ = server.fixture.status_started.notified() => {}
+        _ = &mut reading => panic!("ordinary read did not reach the fixture"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(timeout(Duration::from_millis(100), reading).await.unwrap().is_err());
+    tokio::time::resume();
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_the_weekly_connection_times_out_before_submission() {
+    let manager = Manager::default();
+    let _held = manager.inner.lock().await;
+    let started = tokio::time::Instant::now();
+    let result = manager.weekly_rpc("fixture", WEEKLY_ACTIVATE, json!({}), &|| {
+        panic!("still waiting for the connection")
+    }).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(result, Err(WeeklyFailure::NotSent));
+}
+
+#[tokio::test]
+async fn weekly_operations_allow_bridge_replies_beyond_the_poll_budget_and_bound_late_replies() {
+    let server = Server::start(Behavior::Bridge).await;
+    let record = fixture_record(&server.origin).await;
+    let manager = Manager::default();
+    let prepared = manager.prepare_bridge_in_directory(&record.path, &record.directory).await.unwrap();
+    let instance = manager.installation().await.install(prepared).instance_id.unwrap();
+    let payload = || json!({"accountId":AUTO_ACCOUNT,"requestId":Uuid::new_v4(),
+        "model":"fixture","effort":"low"});
+    let start_count = server.fixture.requests.lock().await.len();
+    assert_eq!(manager.weekly_rpc(&instance, WEEKLY_ACTIVATE, payload(), &|| false).await,
+        Err(WeeklyFailure::NotSent));
+    assert_eq!(server.fixture.requests.lock().await.len(), start_count);
+    assert_eq!(HTTP_BUDGET, Duration::from_secs(5));
+    for (method, seconds) in [(WEEKLY_ACTIVATE, 4), (WEEKLY_MODELS, 6), (WEEKLY_ACTIVATE, 6), (WEEKLY_ACTIVATE, 18)] {
+        let body = if method == WEEKLY_ACTIVATE { payload() } else { json!({"accountId":AUTO_ACCOUNT}) };
+        let rpc = manager.weekly_rpc(&instance, method, body, &|| true);
+        tokio::pin!(rpc);
+        tokio::select! {
+            _ = server.fixture.weekly_started.notified() => {}
+            result = &mut rpc => panic!("fixture did not receive the request: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        if seconds > 17 {
+            assert_eq!(rpc.await, Err(WeeklyFailure::Unknown));
+            tokio::time::resume();
+        } else {
+            assert!(timeout(Duration::from_millis(100), &mut rpc).await.is_err());
+            tokio::time::resume();
+            server.fixture.weekly_release.notify_one();
+            let response = rpc.await.unwrap();
+            if method == WEEKLY_ACTIVATE {
+                assert_eq!(response["status"], "sent");
+            } else {
+                assert!(response["models"].is_array());
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn pause_total_budget_includes_waiting_for_another_operation() {
     let manager = Manager::default();

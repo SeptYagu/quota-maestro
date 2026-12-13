@@ -45,7 +45,18 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 const HTTP_BUDGET: Duration = Duration::from_secs(5);
+// The bridge allows 15 seconds for each weekly operation. Allow another
+// two seconds for its reply without changing the timeout on ordinary reads.
+const WEEKLY_RPC_BUDGET: Duration = Duration::from_secs(17);
+pub(crate) const WEEKLY_MODELS: &str = "quota-maestro/weekly/models";
+pub(crate) const WEEKLY_ACTIVATE: &str = "quota-maestro/weekly/activate";
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WeeklyFailure {
+    NotSent,
+    Unknown,
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -379,14 +390,29 @@ impl Manager {
     pub(crate) async fn weekly_rpc(
         &self, instance: &str, method: &str, payload: Value,
         may_submit: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<Value, bool> {
-        let state = timeout(Duration::from_secs(5), self.inner.lock()).await.map_err(|_| false)?;
-        let connection = live_connection(&state).map_err(|_| false)?;
-        if connection.instance_id != instance || !matches!(connection.auth, Auth::Bridge { .. }) || !may_submit() {
-            return Err(false);
+    ) -> Result<Value, WeeklyFailure> {
+        // Up to five seconds to acquire the connection, then a bounded RPC.
+        let state = timeout(HTTP_BUDGET, self.inner.lock()).await.map_err(|_| WeeklyFailure::NotSent)?;
+        let connection = live_connection(&state).map_err(|_| WeeklyFailure::NotSent)?;
+        if connection.instance_id != instance || !matches!(connection.auth, Auth::Bridge { .. })
+            || !matches!(method, WEEKLY_MODELS | WEEKLY_ACTIVATE)
+        {
+            return Err(WeeklyFailure::NotSent);
         }
-        timeout(Duration::from_secs(17), connection.rpc(method, payload)).await
-            .map_err(|_| true)?.map_err(|_| true)
+        let deadline = tokio::time::Instant::now() + WEEKLY_RPC_BUDGET;
+        let mut failure = WeeklyFailure::NotSent;
+        let request = connection.rpc_if(method, payload, || {
+            if tokio::time::Instant::now() >= deadline || !may_submit() {
+                return false;
+            }
+            // Discovery is complete. From here the bridge might have received it.
+            failure = WeeklyFailure::Unknown;
+            true
+        });
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(response)) => Ok(response),
+            _ => Err(failure),
+        }
     }
 
     /// Sends a normal public session collaboration request only. Acceptance is
@@ -637,8 +663,8 @@ impl Connection {
                 | "codex-subscription/usage/accounts"
                 | "session/list"
                 | "session/prompt"
-                | "quota-maestro/weekly/models"
-                | "quota-maestro/weekly/activate"
+                | WEEKLY_MODELS
+                | WEEKLY_ACTIVATE
         ) {
             return Err("DSH RPC method is outside the integration allowlist".into());
         }
@@ -647,7 +673,10 @@ impl Connection {
             .origin
             .join(&format!("api/{method}"))
             .map_err(|_| "Invalid DSH RPC endpoint")?;
-        let request = self.client.post(endpoint);
+        let mut request = self.client.post(endpoint);
+        if matches!(method, WEEKLY_MODELS | WEEKLY_ACTIVATE) {
+            request = request.timeout(WEEKLY_RPC_BUDGET);
+        }
         let request = match &self.auth {
             Auth::Cookie(cookie) => request.header(COOKIE, cookie.clone()),
             Auth::Bridge {
