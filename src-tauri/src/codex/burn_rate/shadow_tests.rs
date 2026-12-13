@@ -31,7 +31,7 @@ fn usage(at: i64, five: f64, week: f64) -> RawCodexUsage {
 
 struct Harness {
     dir: PathBuf,
-    config: ConfigManager,
+    config: ProviderConfig,
     tracker: BurnRateTracker,
 }
 
@@ -48,7 +48,7 @@ impl Harness {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let config = ConfigManager::with_runtime_dir(dir.clone()).for_source(&Default::default());
         let tracker = BurnRateTracker::load(&config);
         Self { dir, config, tracker }
     }

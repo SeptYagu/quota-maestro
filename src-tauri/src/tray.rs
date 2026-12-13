@@ -1325,8 +1325,9 @@ mod tests {
                 let config = ConfigManager::with_runtime_dir(dir.clone());
                 let initial = OverlaySettings { show_five_hour_quota: initial_dual, language: "en-US".into(), ..Default::default() };
                 config.save_settings_checked(&initial).unwrap();
-                let owner = Arc::new(crate::commands::AppState::for_test(config.clone()));
+                let owner = Arc::new(crate::commands::AppState::for_test(config));
                 let state = owner.monitors.get(crate::config::Provider::Codex);
+                let config = state.config_manager.clone();
                 let sink = OfflineTray::default();
                 // This is the actual startup entry, including persisted false.
                 sink.present(startup_tray_presentation(&config.load_settings()));

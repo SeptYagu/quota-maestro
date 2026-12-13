@@ -7,7 +7,9 @@ use tauri::{async_runtime::JoinHandle, AppHandle, Emitter, Manager};
 
 use crate::codex::{CodexUsage, RawCodexUsage};
 use crate::commands::{AppState, ProviderRuntime};
-use crate::config::{ConfigManager, Provider, SoundMode};
+use crate::config::{Provider, ProviderConfig, SoundMode};
+#[cfg(test)]
+use crate::config::ConfigManager;
 use crate::tray::{TrayPresentationSink, TrayReadStatus};
 
 const POST_RESET_GRACE_SECS: i64 = 30;
@@ -78,14 +80,14 @@ impl PendingResetFetches {
     }
 }
 
-pub fn load_reset_state(config: &ConfigManager) -> ResetStateFile {
+pub fn load_reset_state(config: &ProviderConfig) -> ResetStateFile {
     fs::read_to_string(config.reset_state_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-fn save_reset_state(config: &ConfigManager, state: &ResetStateFile) -> Result<(), String> {
+fn save_reset_state(config: &ProviderConfig, state: &ResetStateFile) -> Result<(), String> {
     agent_bridge::write_json_atomic(&config.reset_state_path(), state)
         .map_err(|error| error.to_string())
 }
@@ -1290,7 +1292,7 @@ mod tests {
         state.five_hour.last_seen_resets_at = Some(1_000);
         state.weekly.last_seen_resets_at = Some(8_000);
         let dir = std::env::temp_dir().join(format!("quota-reset-state-{}", uuid::Uuid::new_v4()));
-        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let config = ConfigManager::with_runtime_dir(dir.clone()).for_source(&Default::default());
         save_reset_state(&config, &state).unwrap();
 
         let wire: serde_json::Value =

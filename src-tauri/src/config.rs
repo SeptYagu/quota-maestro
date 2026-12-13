@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -709,71 +708,52 @@ pub struct DockPersistence {
 #[derive(Clone)]
 pub struct ConfigManager {
     runtime_dir: PathBuf,
-    /// Shared by every clone. DSH uses a source/connection/account namespace,
-    /// never the original Codex files, even before it has been configured.
-    namespace: Arc<Mutex<String>>,
-    /// Provider runtimes bind this once; cloning or changing a legacy root
-    /// manager cannot redirect an in-flight provider write.
-    bound_namespace: Option<String>,
-    bound_estimator_namespace: Option<String>,
+}
+
+/// Only a bound runtime can access source files. Clones keep their original
+/// source, even when the app switches accounts while a write is in flight.
+#[derive(Clone)]
+pub struct ProviderConfig {
+    root: ConfigManager,
+    namespace: String,
+    estimator_namespace: String,
+}
+
+impl std::ops::Deref for ProviderConfig {
+    type Target = ConfigManager;
+
+    fn deref(&self) -> &Self::Target {
+        &self.root
+    }
 }
 
 impl ConfigManager {
     pub fn new(runtime_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        Self { runtime_dir }
     }
 
     #[cfg(test)]
     pub fn with_runtime_dir(runtime_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        Self::new(runtime_dir)
     }
 
-    pub fn for_provider(&self, provider: Provider, settings: &OverlaySettings) -> Self {
-        let key = if provider == Provider::Codex { String::new() } else { source_key_for(provider, settings) };
-        let estimator_key = if provider == Provider::Codex { String::new() } else { estimator_source_key_for(provider, settings) };
-        Self { runtime_dir: self.runtime_dir.clone(), namespace: Arc::default(), bound_namespace: Some(key), bound_estimator_namespace: Some(estimator_key) }
+    pub fn for_provider(&self, provider: Provider, settings: &OverlaySettings) -> ProviderConfig {
+        // Local Codex retains its original, unprefixed file names.
+        let (namespace, estimator_namespace) = if provider == Provider::Codex {
+            (String::new(), String::new())
+        } else {
+            (source_key_for(provider, settings), estimator_source_key_for(provider, settings))
+        };
+        ProviderConfig { root: self.clone(), namespace, estimator_namespace }
     }
 
-    pub fn for_source(&self, settings: &OverlaySettings) -> Self {
+    pub fn for_source(&self, settings: &OverlaySettings) -> ProviderConfig {
         self.for_provider(settings.provider, settings)
     }
 
-    pub fn is_local_codex(&self) -> bool {
-        self.bound_namespace.clone().unwrap_or_else(||self.namespace.lock().unwrap_or_else(|p|p.into_inner()).clone()).is_empty()
-    }
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
-    }
-
-    pub fn set_source(&self, settings: &OverlaySettings) {
-        let key = source_key(settings);
-        if let Some(bound) = &self.bound_namespace {
-            debug_assert_eq!(bound, &if settings.provider == Provider::Codex { String::new() } else { key });
-            return;
-        }
-        *self.namespace.lock().unwrap_or_else(|p| p.into_inner()) =
-            if settings.provider == Provider::Codex {
-                String::new()
-            } else {
-                key
-            };
-    }
-
-    /// Local Codex retains its original names for backwards compatibility.
-    fn provider_path(&self, name: &str) -> PathBuf {
-        let namespace = self.bound_namespace.clone().unwrap_or_else(|| self.namespace.lock().unwrap_or_else(|p| p.into_inner()).clone());
-        if namespace.is_empty() { self.runtime_dir.join(name) }
-        else { self.runtime_dir.join(format!("{namespace}-{name}")) }
-    }
-
-    fn estimator_path(&self, name: &str) -> PathBuf {
-        match &self.bound_estimator_namespace {
-            Some(namespace) if namespace.is_empty() => self.runtime_dir.join(name),
-            Some(namespace) => self.runtime_dir.join(format!("{namespace}-{name}")),
-            None => self.provider_path(name),
-        }
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -790,26 +770,6 @@ impl ConfigManager {
 
     pub fn dock_state_path(&self) -> PathBuf {
         self.runtime_dir.join("dock-state.json")
-    }
-
-    pub fn status_path(&self) -> PathBuf {
-        self.provider_path("usage-status.json")
-    }
-
-    pub fn quota_history_path(&self) -> PathBuf {
-        self.provider_path("quota-read-history.json")
-    }
-
-    pub fn reset_state_path(&self) -> PathBuf {
-        self.provider_path("reset-state.json")
-    }
-
-    pub fn burn_rate_state_path(&self) -> PathBuf {
-        self.estimator_path("burn-rate-state.json")
-    }
-
-    pub fn legacy_burn_rate_state_path(&self) -> PathBuf {
-        self.provider_path("burn-rate-state.json")
     }
 
     /// A missing settings file is a fresh install; an existing but unreadable
@@ -967,6 +927,40 @@ impl ConfigManager {
 
     pub fn save_dock_state(&self, state: &DockPersistence) {
         let _ = agent_bridge::write_json_atomic(&self.dock_state_path(), state);
+    }
+}
+
+impl ProviderConfig {
+    pub fn is_local_codex(&self) -> bool {
+        self.namespace.is_empty()
+    }
+
+    fn scoped_path(&self, namespace: &str, name: &str) -> PathBuf {
+        if namespace.is_empty() {
+            self.runtime_dir().join(name)
+        } else {
+            self.runtime_dir().join(format!("{namespace}-{name}"))
+        }
+    }
+
+    pub fn status_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "usage-status.json")
+    }
+
+    pub fn quota_history_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "quota-read-history.json")
+    }
+
+    pub fn reset_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "reset-state.json")
+    }
+
+    pub fn burn_rate_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.estimator_namespace, "burn-rate-state.json")
+    }
+
+    pub fn legacy_burn_rate_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "burn-rate-state.json")
     }
 
     pub fn write_status(&self, state: &str, error_msg: Option<&str>) {

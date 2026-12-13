@@ -45,8 +45,6 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
         Ok(settings) => settings,
         Err(error) => abort_settings_startup(&error, config_manager.runtime_dir()),
     };
-    // Before any provider-specific state is loaded below.
-    config_manager.set_source(&initial_settings);
     if let (Some(settings_path), Some(hooks_path), Some(bridge)) = (
         antigravity::install::cli_settings_path(),
         antigravity::install::hooks_path(),

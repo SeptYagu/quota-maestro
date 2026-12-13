@@ -142,8 +142,9 @@ async fn source_switch_advances_generation_and_clears_cached_observation() {
 async fn dsh_account_namespaces_are_distinct_from_local_and_each_other() {
     let fixture = Fixture::new();
     let state = &fixture.state;
-    let local = state.config_manager.status_path();
-    state.config_manager.write_status("local-only", None);
+    let codex = state.monitors.get(Provider::Codex);
+    let local = codex.config_manager.status_path();
+    codex.config_manager.write_status("local-only", None);
     let original = std::fs::read(&local).unwrap();
 
     let first_runtime = select_source(state, Provider::Dsh, ACCOUNT).await;

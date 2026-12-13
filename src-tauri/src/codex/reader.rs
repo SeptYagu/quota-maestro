@@ -390,7 +390,7 @@ pub struct ReaderState {
     pub writer_running: bool,
 }
 impl ReaderState {
-    pub fn load(config: &crate::config::ConfigManager) -> Self {
+    pub fn load(config: &crate::config::ProviderConfig) -> Self {
         Self {
             history: ReadHistory::load(&config.quota_history_path()),
             phase: "idle",

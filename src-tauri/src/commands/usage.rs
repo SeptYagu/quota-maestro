@@ -725,22 +725,20 @@ mod shadow_refresh_tests {
             .collect()
     }
 
-    fn temp_state(tag: &str) -> (Arc<ProviderRuntime>, ConfigManager, std::path::PathBuf) {
+    fn temp_state(tag: &str) -> (Arc<ProviderRuntime>, crate::config::ProviderConfig, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "codex-usage-overlay-shadow-refresh-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let config = ConfigManager::with_runtime_dir(dir.clone());
-        let owner = Arc::new(AppState::for_test(config.clone()));
-        (
-            owner.monitors.get(Provider::Codex),
-            config,
-            dir,
-        )
+        let owner = AppState::for_test(config);
+        let runtime = owner.monitors.get(Provider::Codex);
+        let scoped = runtime.config_manager.clone();
+        (runtime, scoped, dir)
     }
 
-    fn shadow_state(config: &ConfigManager) -> serde_json::Value {
+    fn shadow_state(config: &crate::config::ProviderConfig) -> serde_json::Value {
         let raw = std::fs::read_to_string(config.burn_rate_state_path()).unwrap();
         let state: serde_json::Value =
             serde_json::from_str(&raw).expect("the state must be JSON");

@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::codex::{BurnRateTracker, CodexClient, CodexUsage};
 use crate::codex::reader::ReaderState;
-use crate::config::{ConfigManager, OverlaySettings, Provider};
+use crate::config::{ConfigManager, OverlaySettings, Provider, ProviderConfig};
 use crate::notify::{PendingResetFetches, ResetStateFile};
 use crate::tray::{open_settings_window as show_settings_win, TrayReadStatus};
 
@@ -68,7 +68,7 @@ pub struct ProviderRuntime {
     pub protection_status: StdMutex<crate::pause_control::status::StatusCache>,
     pub burn_rate: Mutex<BurnRateTracker>,
     pub source_commit: Mutex<()>,
-    pub config_manager: ConfigManager,
+    pub config_manager: ProviderConfig,
     pub last_usage: Mutex<Option<CodexUsage>>,
     pub presentation: StdMutex<crate::presentation::Cache>,
     pub applied_settings_revision: AtomicU64,
@@ -235,7 +235,6 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn for_test(config_manager: ConfigManager) -> Self {
         let settings = config_manager.load_settings();
-        config_manager.set_source(&settings);
         Self::new(config_manager, settings)
     }
 }
