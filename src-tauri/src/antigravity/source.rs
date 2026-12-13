@@ -65,10 +65,13 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             window_duration_mins: Some(minutes),
         })
     };
+    // Check age again on every projection, including cache hits and file
+    // fallback. The quota may be newer than the balance displayed alongside it.
+    let has_credits = snapshot.credits_fresh(now);
     let credits_display = snapshot
         .credits_display
         .as_deref()
-        .filter(|_| snapshot.has_credits)
+        .filter(|_| has_credits)
         .unwrap_or("—")
         .to_string();
     AntigravitySample {
@@ -80,12 +83,12 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             five_hour: map_window(windows.five_hour, FIVE_HOUR_MINS),
             weekly: map_window(windows.weekly, SEVEN_DAY_MINS),
             credits_display,
-            credits_balance: if snapshot.has_credits {
+            credits_balance: if has_credits {
                 snapshot.credits_balance.clone()
             } else {
                 None
             },
-            has_credits: snapshot.has_credits,
+            has_credits,
             fetched_at: snapshot.captured_at,
             antigravity_weekly: antigravity_weeklies(snapshot, effective_pool, &map_window),
             quota_pool: Some(effective_pool.key()), notification_five_hour,

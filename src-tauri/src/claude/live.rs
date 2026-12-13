@@ -168,14 +168,15 @@ const RENEW_COMMANDS: [&[&str]; 2] = [&["plugin", "list"], &["doctor"]];
 
 /// Asks Claude Code to renew its login. Returns whether the stored login is
 /// valid afterwards.
-pub async fn renew_login() -> bool {
+pub async fn renew_login(current: impl Fn() -> bool) -> bool {
+    if !current() { return false; }
     let Some(cli) = claude_cli() else { return false };
     let Some(credentials) = credentials_path() else { return false };
     // The bridge owns a Windows job containing itself and the CLI. Closing the
     // bridge also closes the job and reaps any CLI descendants, including the
     // ones a .cmd shim can leave behind after its direct child has exited.
     let Some(bridge) = super::install::bridge_path().filter(|path| path.is_file()) else { return false };
-    renew_with(&credentials, |args| {
+    renew_with(&credentials, current, |args| {
         let mut command = tokio::process::Command::new(&bridge);
         command
             .arg("renew")
@@ -193,13 +194,16 @@ pub async fn renew_login() -> bool {
     .await
 }
 
-async fn renew_with<F, Fut>(credentials: &Path, mut run: F) -> bool
+async fn renew_with<F, Fut>(credentials: &Path, current: impl Fn() -> bool, mut run: F) -> bool
 where
     F: FnMut(&'static [&'static str]) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     for args in RENEW_COMMANDS {
+        // A mode switch during the first command must not launch the next.
+        if !current() { return false; }
         run(args).await;
+        if !current() { return false; }
         if access_token(credentials, crate::codex::reader::unix_now()).is_ok() {
             return true;
         }
@@ -434,6 +438,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_change_cancels_the_remaining_renewal_commands() {
+        let current = std::cell::Cell::new(true);
+        let mut ran = Vec::new();
+        let path = std::env::temp_dir().join(format!("quota-renew-{}", uuid::Uuid::new_v4()));
+        let renewed = renew_with(&path, || current.get(), |args| {
+            ran.push(args.join(" "));
+            current.set(false);
+            async {}
+        }).await;
+        assert!(!renewed);
+        assert_eq!(ran, ["plugin list"]);
+    }
+
+    #[tokio::test]
     async fn renewal_tries_each_command_until_the_login_is_valid() {
         let now = crate::codex::reader::unix_now();
         let expired = format!(r#"{{"claudeAiOauth":{{"accessToken":"old","expiresAt":{}}}}}"#, (now - 60) * 1000);
@@ -442,7 +460,7 @@ mod tests {
         // The first command leaves the login expired; the doctor renews it.
         let path = credentials("renew", &expired);
         let mut ran = Vec::new();
-        let valid = renew_with(&path, |args| {
+        let valid = renew_with(&path, || true, |args| {
             ran.push(args.join(" "));
             if args == ["doctor"] {
                 std::fs::write(&path, &renewed).unwrap();
@@ -456,7 +474,7 @@ mod tests {
         // A login renewed by the first command needs no second one.
         std::fs::write(&path, &expired).unwrap();
         ran.clear();
-        assert!(renew_with(&path, |args| {
+        assert!(renew_with(&path, || true, |args| {
             ran.push(args.join(" "));
             std::fs::write(&path, &renewed).unwrap();
             async {}
@@ -466,7 +484,7 @@ mod tests {
 
         // A login nothing renews is reported as still expired.
         std::fs::write(&path, &expired).unwrap();
-        assert!(!renew_with(&path, |_| async {}).await);
+        assert!(!renew_with(&path, || true, |_| async {}).await);
         let _ = std::fs::remove_file(path);
     }
 

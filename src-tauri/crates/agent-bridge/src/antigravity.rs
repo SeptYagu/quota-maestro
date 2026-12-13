@@ -92,6 +92,10 @@ pub struct Snapshot {
     pub credits_balance: Option<String>,
     #[serde(default)]
     pub has_credits: bool,
+    // Credits can come from an earlier reading. A legacy snapshot's quota
+    // timestamp does not prove when (or for whom) its balance was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_captured_at: Option<i64>,
     pub captured_at: i64,
     #[serde(default)]
     pub account_id: Option<String>,
@@ -134,6 +138,30 @@ impl WeeklyStatusLine {
 }
 
 impl Snapshot {
+    pub fn credits_fresh(&self, now: i64) -> bool {
+        self.has_credits && self.credits_captured_at.is_some_and(|at| {
+            at > 0 && (0..=SNAPSHOT_FRESH_SECS).contains(&now.saturating_sub(at))
+        })
+    }
+
+    /// A missing balance may borrow only from an identified, matching account.
+    /// An explicit zero is already a reading and must not be replaced.
+    pub fn reuse_credits_from(&mut self, previous: &Self, now: i64) {
+        if self.has_credits || !previous.credits_fresh(now) {
+            return;
+        }
+        let Some(account) = self.account_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if previous.account_id.as_deref().map(str::trim) != Some(account) {
+            return;
+        }
+        self.has_credits = true;
+        self.credits_display.clone_from(&previous.credits_display);
+        self.credits_balance.clone_from(&previous.credits_balance);
+        self.credits_captured_at = previous.credits_captured_at;
+    }
+
     pub fn age(&self, now: i64) -> i64 {
         now.saturating_sub(self.captured_at).max(0)
     }
@@ -504,6 +532,7 @@ pub fn parse_statusline(input: &Value, now: i64) -> Option<Snapshot> {
         credits_display,
         credits_balance,
         has_credits,
+        credits_captured_at: has_credits.then_some(now),
         captured_at: now,
         account_id,
         cli_version,
@@ -556,13 +585,17 @@ pub fn parse_usage_command(input: &Value, now: i64) -> Option<Snapshot> {
         credits_display: None,
         credits_balance: None,
         has_credits: false,
+        credits_captured_at: None,
         captured_at: now,
         account_id,
         cli_version,
     })
 }
 
-pub fn parse_credits_command(input: &Value) -> Option<(Option<String>, Option<String>)> {
+pub fn parse_credits_command(
+    input: &Value,
+    usage_account: Option<&str>,
+) -> Option<(Option<String>, Option<String>)> {
     if input.get("num_turns").and_then(Value::as_u64) != Some(0) {
         return None;
     }
@@ -570,6 +603,14 @@ pub fn parse_credits_command(input: &Value) -> Option<(Option<String>, Option<St
         return None;
     }
     let data = input.pointer("/command/data")?;
+    // The CLI can switch accounts between /usage and /credits. Older
+    // versions may omit identity, but explicit disagreement is conclusive.
+    if let Some(expected) = usage_account {
+        let account = extract_account_id(data).or_else(|| extract_account_id(input));
+        if account.as_deref().is_some_and(|id| id != expected) {
+            return None;
+        }
+    }
     let (has_credits, display, balance) = parse_credit_value(data);
     has_credits.then_some((display, balance))
 }
@@ -638,7 +679,9 @@ pub fn should_write(previous: Option<&Snapshot>, next: &Snapshot) -> bool {
             || previous.active_model_name != next.active_model_name
             || previous.active_model_from_sample != next.active_model_from_sample
             || previous.credits_display != next.credits_display
+            || previous.credits_balance != next.credits_balance
             || previous.has_credits != next.has_credits
+            || (next.has_credits && !previous.credits_fresh(next.captured_at))
             || previous.cli_version != next.cli_version
             || previous.account_id != next.account_id
             || next.captured_at.saturating_sub(previous.captured_at) >= REWRITE_SECS
@@ -886,6 +929,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_credits_do_not_inherit_the_quota_capture_time() {
+        let old: Snapshot = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION, "capturedAt": NOW,
+            "accountId": "same", "hasCredits": true, "creditsDisplay": "99"
+        })).unwrap();
+        assert!(!old.credits_fresh(NOW));
+        let mut input = sample_input();
+        input["accountId"] = json!("same");
+        let fresh = parse_statusline(&input, NOW).unwrap();
+        assert!(fresh.credits_fresh(NOW));
+        assert_eq!(fresh.credits_captured_at, Some(NOW));
+        let mut same = fresh.clone();
+        same.credits_captured_at = None;
+        assert!(should_write(Some(&same), &fresh));
+    }
+
+    #[test]
     fn parses_all_buckets_model_and_credits() {
         let snap = parse_statusline(&sample_input(), NOW).unwrap();
         assert_eq!(snap.gemini.five_hour, Some(WindowSnapshot { used_percent: 22.5, resets_at: Some(NOW + 3600) }));
@@ -1116,8 +1176,8 @@ mod tests {
             "num_turns": 0,
             "command": { "name": "credits", "data": { "remaining_credits": 420 } }
         });
-        assert_eq!(parse_credits_command(&credits), Some((Some("420".into()), Some("420".into()))));
-        assert!(parse_credits_command(&json!({ "num_turns": 1, "command": credits["command"] })).is_none());
+        assert_eq!(parse_credits_command(&credits, None), Some((Some("420".into()), Some("420".into()))));
+        assert!(parse_credits_command(&json!({ "num_turns": 1, "command": credits["command"] }), None).is_none());
     }
 
     #[test]

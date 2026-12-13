@@ -9,6 +9,9 @@ use crate::tray::{TrayPresentationSink, TrayReadStatus};
 
 use super::{AppState, ProviderRuntime};
 
+#[cfg(test)]
+mod live_tests;
+
 /// Inject only the usage fetch at the production refresh boundary. The guard,
 /// acceptance, persistence, error and success paths remain the real pipeline.
 pub(crate) trait UsageSource: TrayPresentationSink {
@@ -21,8 +24,10 @@ impl UsageSource for AppHandle {
         let settings = state.settings.lock().await.clone();
         match state.provider {
             Provider::Claude => {
-                let result = read_claude_usage(state, generation).await;
-                crate::notify::announce_claude_sign_in(self, state).await;
+                let result = read_claude_usage(state, generation, settings.claude_live_polling).await;
+                if let Ok(_commit) = claude_live_commit(state, generation).await {
+                    crate::notify::announce_claude_sign_in(self, state).await;
+                }
                 return result;
             }
             Provider::Antigravity => return read_antigravity_usage(self, state, &settings, generation).await,
@@ -101,19 +106,25 @@ impl UsageSource for AppHandle {
 /// the answer is also stored in that file so the guard hooks see it. While the
 /// endpoint fails or asks to wait, that file still holds the last reading; it
 /// is shown with its age and Settings reports the live failure.
-async fn read_claude_usage(state: &ProviderRuntime, generation: u64) -> Result<RawCodexUsage, String> {
+async fn read_claude_usage(state: &ProviderRuntime, generation: u64, live_enabled: bool) -> Result<RawCodexUsage, String> {
+    use crate::claude::live;
     let now = reader::unix_now();
     let dir = state.config_manager.runtime_dir();
-    let result = if state.settings.lock().await.claude_live_polling {
-        match read_claude_live(state, now).await {
+    let result = if live_enabled {
+        let login = || live::credentials_path().as_deref().and_then(live::stored_login);
+        let renew = || live::renew_login(move || claude_read_current(state, generation));
+        match read_claude_live(state, generation, now, live::fetch, login, renew).await {
             Ok(snapshot) => Ok(crate::claude::source::sample(&snapshot, now)),
+            Err(failure) if failure.kind == FailureKind::Cancelled => {
+                return Err("Usage source changed during the read".into());
+            }
             Err(failure) => crate::claude::source::read_usage(dir, now).map_err(|_| failure),
         }
     } else {
         crate::claude::source::read_usage(dir, now)
     };
     let _source_commit = state.source_commit.lock().await;
-    if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
+    if !claude_read_current(state, generation) { return Err("Usage source changed during the read".into()); }
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     status.observation = None;
     match result {
@@ -135,12 +146,13 @@ async fn read_antigravity_usage(app: &AppHandle, state: &ProviderRuntime, settin
     let dir = state.config_manager.runtime_dir();
     let mut fresh_weekly = None;
     let result = if settings.antigravity_live_polling {
-        match read_antigravity_live(state, settings, now, generation).await {
+        let fetch = crate::antigravity::live::fetch(now, settings.show_credits, &settings.antigravity_cli_path);
+        match read_antigravity_live(state, settings, generation, fetch).await {
             Ok(live) => {
                 fresh_weekly = live.weekly;
-                Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, now))
+                Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, reader::unix_now()))
             }
-            Err(failure) => crate::antigravity::source::read_usage(dir, settings.antigravity_pool, now).map_err(|_| failure),
+            Err(failure) => crate::antigravity::source::read_usage(dir, settings.antigravity_pool, reader::unix_now()).map_err(|_| failure),
         }
     } else {
         crate::antigravity::source::read_usage(dir, settings.antigravity_pool, now)
@@ -194,10 +206,10 @@ struct AntigravityLiveRead {
 async fn read_antigravity_live(
     state: &ProviderRuntime,
     settings: &OverlaySettings,
-    now: i64,
     generation: u64,
+    fetch: impl std::future::Future<Output = Result<crate::antigravity::shared::Snapshot, ReadFailure>>,
 ) -> Result<AntigravityLiveRead, ReadFailure> {
-    use crate::antigravity::live::{self, LiveStep};
+    use crate::antigravity::live::LiveStep;
     use crate::antigravity::shared;
     let dir = state.config_manager.runtime_dir();
     let cancelled = || ReadFailure::new(ReadStage::Quota, FailureKind::Cancelled);
@@ -226,37 +238,37 @@ async fn read_antigravity_live(
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let result = live::fetch(now, settings.show_credits, &settings.antigravity_cli_path).await;
+    let mut result = fetch.await;
     let _commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation {
         return Err(cancelled());
     }
+    // Determine weekly evidence on the raw response, before adding any
+    // display-only fields from the bridge. Publish the same enriched reading
+    // to the throttle cache, the file and the first caller.
+    let weekly = result.as_mut().ok().map(|snapshot| {
+        let reading = crate::weekly_window::Reading::antigravity(snapshot, settings.antigravity_pool);
+        if let Some(previous) = shared::read_snapshot(dir) {
+            if snapshot.active_model_id.is_none() && snapshot.active_model_name.is_none() {
+                snapshot.copy_display_model_from(&previous);
+            }
+            snapshot.reuse_credits_from(&previous, reader::unix_now());
+            if snapshot.cli_version.is_none() {
+                snapshot.cli_version = previous.cli_version;
+            }
+        }
+        (snapshot.captured_at, reading)
+    });
     state
         .antigravity_live
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .record(std::time::Instant::now(), &result);
-    let mut stored = result?;
-    // Older local snapshots can fill display fields below. Keep them out of
-    // the live observation's account and pool identity.
-    let weekly = crate::weekly_window::Reading::antigravity(&stored, settings.antigravity_pool);
-    if let Some(previous) = shared::read_snapshot(dir) {
-        if stored.active_model_id.is_none() && stored.active_model_name.is_none() {
-            stored.copy_display_model_from(&previous);
-        }
-        if stored.cli_version.is_none() {
-            stored.cli_version = previous.cli_version;
-        }
-        if !stored.has_credits && previous.has_credits {
-            stored.has_credits = true;
-            stored.credits_display = previous.credits_display;
-            stored.credits_balance = previous.credits_balance;
-        }
-    }
+    let stored = result?;
     if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Antigravity limits: {error}");
     }
-    Ok(AntigravityLiveRead { weekly: Some((stored.captured_at, weekly)), snapshot: stored })
+    Ok(AntigravityLiveRead { weekly, snapshot: stored })
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
@@ -277,27 +289,65 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
     result
 }
 
-async fn read_claude_live(state: &ProviderRuntime, now: i64) -> Result<crate::claude::shared::Snapshot, ReadFailure> {
+// A mode change increments source_generation even if the user switches back.
+fn claude_read_current(state: &ProviderRuntime, generation: u64) -> bool {
+    state.is_current()
+        && state.monitor_enabled.load(Ordering::Acquire)
+        && state.source_generation.load(Ordering::Acquire) == generation
+}
+
+async fn claude_live_commit(
+    state: &ProviderRuntime,
+    generation: u64,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, ReadFailure> {
+    let commit = state.source_commit.lock().await;
+    if !claude_read_current(state, generation) || !state.settings.lock().await.claude_live_polling {
+        return Err(ReadFailure::new(ReadStage::Quota, FailureKind::Cancelled));
+    }
+    Ok(commit)
+}
+
+// Only the I/O is injectable. The real generation checks protect both the
+// renewal reservation and the final live state / bridge-file publication.
+async fn read_claude_live<F, R>(
+    state: &ProviderRuntime,
+    generation: u64,
+    now: i64,
+    mut fetch: impl FnMut(i64) -> F,
+    login: impl Fn() -> Option<crate::claude::live::StoredLogin>,
+    renew: impl FnOnce() -> R,
+) -> Result<crate::claude::shared::Snapshot, ReadFailure>
+where
+    F: std::future::Future<Output = Result<crate::claude::shared::Snapshot, ReadFailure>>,
+    R: std::future::Future<Output = bool>,
+{
     use crate::claude::live::{self, LiveStep};
     use crate::claude::shared;
-    let step = state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).step(std::time::Instant::now());
+    let step = {
+        let _commit = claude_live_commit(state, generation).await?;
+        state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).step(std::time::Instant::now())
+    };
     match step {
         LiveStep::Answer(snapshot) => return Ok(snapshot),
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let mut result = live::fetch(now).await;
-    let credentials = live::credentials_path();
-    let login = || credentials.as_deref().and_then(live::stored_login);
+    let mut result = fetch(now).await;
+    let mut commit = claude_live_commit(state, generation).await?;
     let mut renewal_failed = false;
     if let Err(failure) = &result {
         // Past the login's renewal end date only `/login` helps, so Claude
         // Code is not started every ten minutes for nothing.
-        let renew = live::renewable(login(), now) && state.claude_live.lock().unwrap_or_else(|p| p.into_inner())
+        let can_renew = live::renewable(login(), reader::unix_now()) && state.claude_live.lock().unwrap_or_else(|p| p.into_inner())
             .take_renewal(std::time::Instant::now(), failure);
-        if renew {
-            if live::renew_login().await {
-                result = live::fetch(reader::unix_now()).await;
+        if can_renew {
+            drop(commit);
+            let renewed = renew().await;
+            commit = claude_live_commit(state, generation).await?;
+            if renewed {
+                drop(commit);
+                result = fetch(reader::unix_now()).await;
+                commit = claude_live_commit(state, generation).await?;
             }
             renewal_failed = result.is_err();
         }
@@ -317,6 +367,7 @@ async fn read_claude_live(state: &ProviderRuntime, now: i64) -> Result<crate::cl
     if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Claude limits: {error}");
     }
+    drop(commit);
     Ok(snapshot)
 }
 
