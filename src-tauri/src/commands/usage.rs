@@ -498,7 +498,9 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
                 let candidates=tracker.candidates(&estimate);
                 (estimate,candidates)
             };
-            crate::history::record_reading(&state.history, state.provider, &source_settings, &raw, reader::unix_now());
+            super::history::track_history_changes(sink.app_handle(), &state.history, || {
+                crate::history::record_reading(&state.history, state.provider, &source_settings, &raw, reader::unix_now());
+            });
             let (estimate,candidates)=estimate;
             let mut usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
             // Smart Pause acts on Codex sessions only; the Claude

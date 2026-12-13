@@ -946,8 +946,9 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
     };
 
     let retention_cleanup_error = retention_changed.and_then(|retention| {
-        state.history.set_retention(retention, crate::codex::reader::unix_now())
-            .err().map(|error| format!("History retention saved, but cleanup is incomplete: {error}"))
+        super::history::track_history_changes(sink.app_handle(), &state.history, || {
+            state.history.set_retention(retention, crate::codex::reader::unix_now())
+        }).err().map(|error| format!("History retention saved, but cleanup is incomplete: {error}"))
     });
 
     let next_dsh_enabled = dsh_monitor_enabled(&envelope.settings);

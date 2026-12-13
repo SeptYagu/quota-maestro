@@ -18,6 +18,7 @@ const REFRESH_THROTTLE_MS = 15_000;
 interface HistoryResult {
   series: string;
   range: HistoryRange;
+  revision: number;
   data: HistoryViewData | null;
   failed: boolean;
 }
@@ -42,17 +43,49 @@ export const HistoryView: React.FC<{
   const [filter, setFilter] = useState<WindowKind | 'all'>('all');
   const [refresh, setRefresh] = useState(0);
   const lastRefresh = useRef(0);
+  const [revision, setRevision] = useState(0);
+  const latestRevision = useRef(0);
 
   useEffect(() => {
     document.title = t('historyTitle');
     void getCurrentWindow().setTitle(t('historyTitle')).catch(() => {});
   }, [t]);
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const invalidate = (next: number) => {
+      if (!active || !Number.isSafeInteger(next) || next <= latestRevision.current) return;
+      // Invalidate in-flight work before scheduling the next React render.
+      latestRevision.current = next;
+      lastRefresh.current = 0;
+      setResult(null);
+      setSeriesList(null);
+      setSeriesFailed(false);
+      setRevision(next);
+    };
+    const checkRevision = () => {
+      void invoke<number>('get_usage_history_revision').then(invalidate)
+        .catch(error => console.error('Could not check history revision:', error));
+    };
+    void listen<number>('usage_history_changed', event => invalidate(event.payload)).then(fn => {
+      if (!active) { fn(); return; }
+      unlisten = fn;
+      checkRevision();
+    }).catch(error => console.error('Could not subscribe to history changes:', error));
+    window.addEventListener('focus', checkRevision);
+    return () => {
+      active = false;
+      unlisten?.();
+      window.removeEventListener('focus', checkRevision);
+    };
+  }, []);
+
   // Only the latest request of each kind can update its own data and error.
   useEffect(() => {
     let active = true;
     void invoke<HistorySeriesInfo[]>('get_usage_history_series').then(series => {
-      if (!active) return;
+      if (!active || revision !== latestRevision.current) return;
       const list = sortSeries(series);
       setSeriesFailed(false);
       setSeriesList(list);
@@ -61,33 +94,36 @@ export const HistoryView: React.FC<{
         return list.find(item => item.provider === settings.provider)?.series ?? list[0]?.series ?? null;
       });
     }).catch(error => {
-      if (!active) return;
+      if (!active || revision !== latestRevision.current) return;
       console.error('Could not list usage history:', error);
       setSeriesFailed(true);
     });
     return () => { active = false; };
-  }, [settings.provider, refresh]);
+  }, [settings.provider, refresh, revision]);
 
+  // Retain the selection through a cleanup if it still exists, but only
+  // request its detail after the new list has confirmed it.
+  const hasList = seriesList !== null;
   useEffect(() => {
-    if (!selected) {
+    if (!hasList || !selected) {
       setResult(null);
-      setFilter('all');
+      if (!selected) setFilter('all');
       return;
     }
     let active = true;
-    setResult(current => current?.series === selected && current.range === range ? current : null);
+    setResult(current => current?.series === selected && current.range === range && current.revision === revision ? current : null);
     void invoke<HistoryViewData>('get_usage_history', { series: selected, rangeSeconds: RANGE_SECONDS[range] }).then(data => {
-      if (!active) return;
+      if (!active || revision !== latestRevision.current) return;
       if (data.series !== selected) throw new Error('Unexpected history series');
-      setResult({ series: selected, range, data, failed: false });
+      setResult({ series: selected, range, revision, data, failed: false });
       setFilter(current => current === 'all' || data.windows.some(row => row.kind === current) ? current : 'all');
     }).catch(error => {
-      if (!active) return;
+      if (!active || revision !== latestRevision.current) return;
       console.error('Could not load usage history:', error);
-      setResult(current => ({ series: selected, range, data: current?.data ?? null, failed: true }));
+      setResult(current => ({ series: selected, range, revision, data: current?.data ?? null, failed: true }));
     });
     return () => { active = false; };
-  }, [selected, range, refresh]);
+  }, [hasList, selected, range, refresh, revision]);
 
   useEffect(() => {
     let active = true;
@@ -95,7 +131,7 @@ export const HistoryView: React.FC<{
     void listen('monitor_updated', () => {
       if (!active) return;
       const now = Date.now();
-      if (now - lastRefresh.current < REFRESH_THROTTLE_MS) return;
+      if (now >= lastRefresh.current && now - lastRefresh.current < REFRESH_THROTTLE_MS) return;
       lastRefresh.current = now;
       setRefresh(current => current + 1);
     }).then(fn => { if (active) unlisten = fn; else fn(); });
@@ -104,10 +140,11 @@ export const HistoryView: React.FC<{
 
   // The render with a new tab or range precedes effect cleanup. Never show
   // the previous query's charts, even for that first render.
-  const current = result && result.series === selected && result.range === range ? result : null;
+  const current = result && result.series === selected && result.range === range && result.revision === revision ? result : null;
   const view = current?.data;
   const failed = seriesFailed || current?.failed;
-  const loading = (!seriesList && !seriesFailed) || (selected !== null && !current);
+  const partial = view?.partial || seriesList?.some(item => item.partial);
+  const loading = !hasList ? !seriesFailed : (selected !== null && !current);
   const labels = useMemo(() => seriesLabels(seriesList ?? [], t), [seriesList, t]);
   const kinds = view ? presentKinds(view) : [];
   const thresholds = view ? usedThresholds(settings, view.provider) : {};
@@ -150,9 +187,9 @@ export const HistoryView: React.FC<{
       </header>
       <main className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
         {!settings.recordUsageHistory && <p role="status" className="text-sm rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-3 py-2">{t('historyDisabled')}</p>}
-        {failed && (
+        {(failed || partial) && (
           <div role="alert" className="text-sm space-y-2">
-            <p>{t('historyLoadFailed')}</p>
+            <p>{t(failed ? 'historyLoadFailed' : 'historyPartial')}</p>
             {view && current?.failed && <p>{t('historyLastUpdated', { time: new Date(view.to * 1000).toLocaleString(locale) })}</p>}
             <button type="button" className="rounded-md bg-cyan-600 px-3 py-1 text-white" onClick={() => setRefresh(value => value + 1)}>{t('retry')}</button>
           </div>

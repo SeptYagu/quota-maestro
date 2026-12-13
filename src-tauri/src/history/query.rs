@@ -19,6 +19,7 @@ const LIMIT_PERCENT: f64 = 99.95;
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SeriesInfo {
+    pub partial: bool,
     pub series: String,
     pub provider: Provider,
     pub first_at: Option<i64>,
@@ -95,6 +96,7 @@ pub struct WindowSummary {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryView {
+    pub partial: bool,
     pub series: String,
     pub provider: Provider,
     pub from: i64,
@@ -110,6 +112,7 @@ pub struct HistoryView {
 
 pub fn series_info(series: &str, records: &[Record]) -> Option<SeriesInfo> {
     Some(SeriesInfo {
+        partial: false,
         series: series.to_string(),
         provider: provider_of(series)?,
         first_at: records.first().map(|r| r.t),
@@ -238,8 +241,11 @@ fn daily<Tz: TimeZone>(records: &[Record], from: i64, to: i64, tz: &Tz) -> Vec<D
                     Continuity::Break => 0.0,
                 };
                 if used > 0.0 && record.t >= from && record.t <= to {
-                    let day = local_date(tz, record.t).map(|d| d.format("%Y-%m-%d").to_string());
-                    if let Some(entry) = days.iter_mut().find(|entry| Some(&entry.day) == day.as_ref()) {
+                    // Calendar days stay consecutive across DST even when
+                    // neighboring local midnights are 23 or 25 hours apart.
+                    let index = local_date(tz, record.t)
+                        .and_then(|day| usize::try_from((day - first_day).num_days()).ok());
+                    if let Some(entry) = index.and_then(|i| days.get_mut(i)) {
                         match kind {
                             WindowKind::FiveHour => entry.five_hour += used,
                             WindowKind::Weekly => entry.weekly += used,
@@ -421,6 +427,7 @@ pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, 
     }
     let (windows, resets) = windows(records, from, to, now);
     Some(HistoryView {
+        partial: false,
         series: series.to_string(),
         provider,
         from,
@@ -438,7 +445,7 @@ pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::FixedOffset;
+    use chrono::{FixedOffset, LocalResult, NaiveDateTime};
 
     // 2026-11-15T00:00:00Z
     const DAY0: i64 = 1_794_700_800;
@@ -629,6 +636,70 @@ mod tests {
         // Both later steps span hours without a line: gaps, so approximate.
         assert!(view.days[0].approximate && view.days[1].approximate);
         assert_eq!(view.gaps, vec![Gap { from: DAY0 + H, to: DAY0 + 6 * H }, Gap { from: DAY0 + 6 * H, to: DAY0 + 24 * H + 60 }]);
+    }
+
+    #[test]
+    fn daily_uses_local_calendar_days_across_short_and_long_days() {
+        // An offset change at 02:00 UTC. The only local times daily() asks
+        // this test zone to resolve are unambiguous local midnights.
+        #[derive(Clone, Copy)]
+        struct Shift<const SECONDS: i32>;
+        impl<const SECONDS: i32> TimeZone for Shift<SECONDS> {
+            type Offset = FixedOffset;
+            fn from_offset(_: &Self::Offset) -> Self { Self }
+            fn offset_from_utc_datetime(&self, instant: &NaiveDateTime) -> Self::Offset {
+                if instant.and_utc().timestamp() < DAY0 + 2 * H { utc() }
+                else { FixedOffset::east_opt(SECONDS).unwrap() }
+            }
+            fn offset_from_utc_date(&self, date: &NaiveDate) -> Self::Offset {
+                self.offset_from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+            }
+            fn offset_from_local_date(&self, date: &NaiveDate) -> LocalResult<Self::Offset> {
+                LocalResult::Single(self.offset_from_utc_date(date))
+            }
+            fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+                self.offset_from_local_date(&local.date())
+            }
+        }
+
+        fn check<Tz: TimeZone>(tz: Tz, hours: i64) {
+            let from = DAY0 - 45 * 24 * H + H;
+            let to = from + 90 * 24 * H;
+            let reset = to + H;
+            let next = DAY0 + hours * H;
+            let mut pool = rec(next + 60, Some((80.0, reset)), None);
+            pool.pool = Some("argon".into());
+            pool.ar = Some(WindowReading { u: 10.0, r: Some(reset) });
+            let mut later = pool.clone();
+            later.t += 60;
+            later.ar.as_mut().unwrap().u = 15.0;
+            let rows = [
+                rec(from - 60, Some((1.0, reset)), None),
+                rec(from, Some((4.0, reset)), None),
+                rec(DAY0, None, Some((10.0, reset))),
+                rec(next - 60, Some((8.0, reset)), Some((12.0, reset))),
+                rec(next, Some((9.0, reset)), Some((15.0, reset))),
+                pool, later,
+            ];
+            let expected: Vec<_> = (-45_i64..=45).map(|day| {
+                let midnight = DAY0 + day * 24 * H;
+                let date = chrono::DateTime::from_timestamp(midnight, 0).unwrap().date_naive();
+                let (five_hour, weekly, argon, approximate) = match day {
+                    -45 => (3.0, 0.0, 0.0, false),
+                    0 => (4.0, 2.0, 0.0, true),
+                    1 => (1.0, 3.0, 5.0, false),
+                    _ => (0.0, 0.0, 0.0, false),
+                };
+                DayUsage {
+                    day: date.to_string(),
+                    start: if day > 0 { midnight + (hours - 24) * H } else { midnight },
+                    five_hour, weekly, argon, approximate,
+                }
+            }).collect();
+            assert_eq!(daily(&rows, from, to, &tz), expected);
+        }
+        check(Shift::<3600>, 23);
+        check(Shift::<-3600>, 25);
     }
 
     #[test]

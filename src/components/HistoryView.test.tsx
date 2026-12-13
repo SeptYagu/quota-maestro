@@ -8,11 +8,15 @@ import { TimelineChart } from './history/TimelineChart';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
+  revision: vi.fn(async () => 0),
   setTitle: vi.fn(async () => {}),
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (command: string, ...args: unknown[]) => command === 'get_usage_history_revision'
+    ? tauri.revision() : tauri.invoke(command, ...args),
+}));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ setTitle: tauri.setTitle }) }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
@@ -93,6 +97,7 @@ async function mount(settings: Partial<OverlaySettings> = {}, onPatchSettings?: 
 
 beforeEach(async () => {
   tauri.invoke.mockReset();
+  tauri.revision.mockReset().mockResolvedValue(0);
   tauri.listeners.clear();
   await i18n.changeLanguage('en-US');
 });
@@ -363,6 +368,57 @@ describe('usage history window', () => {
     expect(await view.findByRole('img', { name: 'Remaining quota over time' })).toBeTruthy();
     expect(view.queryByRole('alert')).toBeNull();
     expect(tauri.invoke.mock.calls.filter(([command]) => command === 'get_usage_history_series')).toHaveLength(2);
+  });
+
+  it('invalidates immediately without a monitor event, ignores late replies and shows later recordings', async () => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const oldList = deferred<HistorySeriesInfo[]>();
+    const oldDetail = deferred<HistoryViewData>();
+    const cleared = deferred<HistorySeriesInfo[]>();
+    tauri.invoke.mockReturnValueOnce(oldList.promise).mockReturnValueOnce(oldDetail.promise)
+      .mockReturnValueOnce(cleared.promise);
+    await refreshHistory();
+    await act(async () => { tauri.listeners.get('usage_history_changed')!({ payload: 2 }); });
+    expect(view.queryByRole('tab')).toBeNull();
+    expect(view.container.querySelector('[data-series], tr[data-window]')).toBeNull();
+    expect(tauri.invoke).toHaveBeenLastCalledWith('get_usage_history_series');
+    await act(async () => {
+      oldList.resolve(SERIES);
+      oldDetail.resolve(viewFor('codex'));
+      cleared.resolve([]);
+    });
+    expect(view.getByText(/No usage history yet/)).toBeTruthy();
+    await act(async () => { tauri.listeners.get('usage_history_changed')!({ payload: 1 }); });
+    expect(view.queryByRole('tab')).toBeNull();
+    await refreshHistory();
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
+  });
+
+  it('checks missed revisions after subscribing and on focus, refetching only after changes', async () => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    expect(tauri.revision).toHaveBeenCalledTimes(1);
+    const before = tauri.invoke.mock.calls.length;
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(tauri.invoke).toHaveBeenCalledTimes(before);
+    tauri.revision.mockResolvedValue(3);
+    tauri.invoke.mockResolvedValueOnce([SERIES[0]]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(view.queryByRole('tab', { name: 'Local Codex' })).toBeNull();
+    expect(view.getByRole('tab', { name: 'Claude' }).getAttribute('aria-selected')).toBe('true');
+    expect(tauri.invoke).toHaveBeenLastCalledWith('get_usage_history', { series: 'claude', rangeSeconds: 7 * 24 * H });
+  });
+
+  it.each(['list', 'detail'])('warns about a partial %s without discarding readable points and retries it', async source => {
+    mockHistory();
+    const list = SERIES.map(item => ({ ...item, partial: source === 'list' }));
+    tauri.invoke.mockResolvedValueOnce(list).mockResolvedValueOnce({ ...viewFor('codex'), partial: source === 'detail' });
+    const view = await mount({ provider: 'codex' });
+    expect(view.getByRole('alert').textContent).toContain('Some usage history could not be read.');
+    expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Retry' })); });
+    expect(view.queryByRole('alert')).toBeNull();
   });
 
   it('refreshes quietly when a monitor publishes a new reading', async () => {

@@ -15,6 +15,7 @@ export type WindowKind = 'fiveHour' | 'weekly' | 'argon';
 export const WINDOW_KINDS: WindowKind[] = ['fiveHour', 'weekly', 'argon'];
 
 export interface HistorySeriesInfo {
+  partial?: boolean;
   series: string;
   provider: Provider;
   firstAt: number | null;
@@ -59,6 +60,7 @@ export interface HistoryWindow {
 }
 
 export interface HistoryViewData {
+  partial?: boolean;
   series: string;
   provider: Provider;
   from: number;

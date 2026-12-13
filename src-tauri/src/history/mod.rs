@@ -25,6 +25,8 @@ pub const HEARTBEAT_SECS: i64 = 30 * 60;
 /// A reading captured longer ago than this is a stale snapshot (an idle
 /// statusline or bridge file), not a fresh observation, and is not recorded.
 pub const MAX_READING_AGE_SECS: i64 = 10 * 60;
+/// Allow the same small clock skew as reset notifications.
+const FUTURE_SKEW_SECS: i64 = 5;
 
 /// One quota window as recorded: used percent and, when known, its reset time.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -209,7 +211,8 @@ fn window_reading(snapshot: Option<&QuotaSnapshot>) -> Option<WindowReading> {
 /// Builds the line a successful read would record, or `None` when the reading
 /// is too old to count as an observation or carries no window at all.
 pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<Record> {
-    if raw.fetched_at <= 0 || now.saturating_sub(raw.fetched_at) > MAX_READING_AGE_SECS {
+    if raw.fetched_at <= 0 || raw.fetched_at > now.saturating_add(FUTURE_SKEW_SECS)
+        || now.saturating_sub(raw.fetched_at) > MAX_READING_AGE_SECS {
         return None;
     }
     // Claude's five-hour window is projected to 0% once its reset passes; the
@@ -298,6 +301,8 @@ mod tests {
         assert_eq!(acct.len(), 16);
         assert!(!acct.contains("account"));
         assert!(record_for(Provider::Codex, &raw(NOW - MAX_READING_AGE_SECS - 1, 1.0, 1.0), NOW).is_none());
+        assert!(record_for(Provider::Codex, &raw(NOW + 5, 1.0, 1.0), NOW).is_some());
+        assert!(record_for(Provider::Codex, &raw(NOW + 6, 1.0, 1.0), NOW).is_none());
     }
 
     #[test]
