@@ -533,7 +533,8 @@ mod tests {
                 path.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with(&prefix)
+                    .strip_prefix(&prefix)
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
             })
             .collect()
     }
@@ -944,6 +945,61 @@ mod tests {
         assert_eq!(fs::read(lock).unwrap(), b"unrecognized user data");
         assert_eq!(fs::read(&current).unwrap(), b"old executable");
         assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+    }
+
+    #[test]
+    fn bound_portable_upgrade_preserves_local_data_through_rollback_retry_and_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (fixture, original, staged) = Fixture::new();
+        let current = fixture.0.join(NEW_APP);
+        let legacy = fixture.0.join(PORTABLE_APP);
+        fs::rename(original, &current).unwrap();
+        fs::copy(&current, &legacy).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let helper = fixture.0.join("CodexUsageUpdater.exe");
+        let settings = fixture.0.join("settings.json");
+        let history = fixture.0.join("history");
+        fs::create_dir(&history).unwrap();
+        let month = history.join("codex-2001-01.jsonl");
+        let unrelated = fixture.0.join("QuotaMaestro.exe.previous-personal");
+        let data = [(&settings, "settings"), (&month, "history"), (&unrelated, "user file")];
+        for (path, value) in data { fs::write(path, value).unwrap(); }
+        let check_data = || {
+            for (path, value) in data { assert_eq!(fs::read_to_string(path).unwrap(), value); }
+        };
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        let install = |digest| install_update_checked(&current, &staged, &helper, None, Some(&staging), Some(digest));
+        let base = executable_digest(&current).unwrap();
+        let mut stale = base;
+        stale[0] ^= 1;
+        drop(acquire_update_lock(&current).unwrap());
+        let before = fixture_files(&staging);
+        assert!(retained_backups(&current).is_empty());
+        assert!(install(stale).unwrap_err().to_string().contains("program changed"));
+        assert_eq!(fixture_files(&staging), before);
+        check_data();
+
+        // Fail after publishing both the main program and the first bridge.
+        let busy = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(fixture.0.join(BRIDGES[1])).unwrap();
+        assert!(install(base).unwrap_err().to_string().contains(BRIDGES[1]));
+        drop(busy);
+        assert_eq!(fixture_files(&staging), before);
+        check_data();
+
+        install(base).unwrap();
+        for entry in [&current, &legacy] {
+            assert_eq!(fs::read(entry).unwrap(), b"new executable");
+            assert_eq!(fs::read(only_backup(entry)).unwrap(), b"old executable");
+        }
+        for bridge in BRIDGES {
+            assert_eq!(fs::read(fixture.0.join(bridge)).unwrap(), b"new bridge");
+        }
+        check_data();
+        portable_update::cleanup_previous_updates(&current);
+        assert!(!portable_update::has_previous_updates(&current));
+        check_data();
     }
 
     #[test]

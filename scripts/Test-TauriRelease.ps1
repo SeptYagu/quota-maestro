@@ -9,7 +9,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Build-TauriRelease.ps1') -Destination $buildScript
     $mergeScript = Join-Path $fixtureRoot 'scripts\Merge-TauriRelease.ps1'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Merge-TauriRelease.ps1') -Destination $mergeScript
-    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'src-tauri\tauri.conf.json'), '{"version":"1.2.1"}')
+    # First branded version in release-verifier. Earlier versions use legacy asset names.
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'src-tauri\tauri.conf.json'), '{"version":"1.12.2"}')
     foreach ($relative in @('README.md', 'README.en.md')) {
         [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), "test fixture: $relative")
     }
@@ -26,10 +27,38 @@ try {
             [IO.File]::WriteAllBytes((Join-Path $fixtureRoot "src-tauri\target\release\$name"), $bytes)
         }
     }
+    function Assert-PortableFixture([string]$ArchivePath) {
+        # Independent contract: in particular, don't let the packager and its
+        # own archive check both omit a bridge or map it to the other helper.
+        $expected = [ordered]@{
+            'QuotaMaestro.exe' = 'src-tauri\target\release\QuotaMaestro.exe'
+            'CodexUsageOverlay.exe' = 'src-tauri\target\release\QuotaMaestro.exe'
+            'CodexUsageUpdater.exe' = 'src-tauri\target\release\codex-usage-updater.exe'
+            'claude-usage-bridge.exe' = 'src-tauri\target\release\claude-usage-bridge.exe'
+            'antigravity-usage-bridge.exe' = 'src-tauri\target\release\antigravity-usage-bridge.exe'
+            'README.md' = 'README.md'
+            'README.en.md' = 'README.en.md'
+        }
+        $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        try {
+            if ($archive.Entries.Count -ne $expected.Count) { throw 'Unexpected portable entry count' }
+            foreach ($name in $expected.Keys) {
+                $entry = $archive.GetEntry($name)
+                if (-not $entry) { throw "Missing portable entry $name" }
+                $stream = $entry.Open()
+                try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+                finally { $stream.Dispose() }
+                $source = Join-Path $fixtureRoot $expected[$name]
+                if ($actual -cne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) {
+                    throw "Wrong portable payload for $name in $ArchivePath"
+                }
+            }
+        } finally { $archive.Dispose() }
+    }
     Write-FixtureBinaries 0x8664
     foreach ($arch in @('x64', 'arm64')) {
-        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.2.1_$arch-setup.exe",
-            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.2.1_${arch}_en-US.msi")) {
+        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.12.2_$arch-setup.exe",
+            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.12.2_${arch}_en-US.msi")) {
             [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), "test fixture: $relative")
         }
     }
@@ -41,8 +70,8 @@ try {
     $cliDirectory = Join-Path $fixtureRoot 'node_modules\.bin'
     [IO.File]::WriteAllText((Join-Path $cliDirectory 'signature.fixture.txt'), $encodedSignature)
     foreach ($arch in @('x64', 'arm64')) {
-        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.2.1_$arch-setup.exe.sig",
-            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.2.1_${arch}_en-US.msi.sig")) {
+        foreach ($relative in @("src-tauri\target\release\bundle\nsis\QuotaMaestro_1.12.2_$arch-setup.exe.sig",
+            "src-tauri\target\release\bundle\msi\QuotaMaestro_1.12.2_${arch}_en-US.msi.sig")) {
             [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), $encodedSignature)
         }
     }
@@ -70,7 +99,7 @@ exit 0
         $env:CODEX_PACKAGING_TEST_MODE = $mode
         $caseOutput = Join-Path $fixtureRoot "output-$mode"
         $failure = $null
-        try { & $buildScript -Tag v1.2.1 -OutputDirectory $caseOutput | Out-Null }
+        try { & $buildScript -Tag v1.12.2 -OutputDirectory $caseOutput | Out-Null }
         catch { $failure = $_.Exception.Message }
         $manifestPath = Join-Path $caseOutput 'latest.json'
         if ($mode -eq 'valid') {
@@ -80,13 +109,8 @@ exit 0
                 throw 'Portable manifest signature came from console output instead of the .sig file'
             }
             if (@(Get-ChildItem -LiteralPath $caseOutput -File).Count -ne 8) { throw 'Expected eight assets' }
-            $archivePath = Join-Path $caseOutput 'QuotaMaestro-v1.2.1-Windows-x64.zip'
-            $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
-            try {
-                foreach ($entryName in 'QuotaMaestro.exe', 'CodexUsageOverlay.exe', 'CodexUsageUpdater.exe') {
-                    if (-not $archive.GetEntry($entryName)) { throw "Missing portable entry $entryName" }
-                }
-            } finally { $archive.Dispose() }
+            $archivePath = Join-Path $caseOutput 'QuotaMaestro-v1.12.2-Windows-x64.zip'
+            Assert-PortableFixture $archivePath
         } else {
             if (-not $failure) { throw "Packaging accepted $mode signature" }
             if (Test-Path -LiteralPath $manifestPath) { throw "Manifest generated for $mode signature" }
@@ -103,14 +127,14 @@ exit 0
     # A preview's manifest must carry the preview's own version.
     $env:CODEX_PACKAGING_TEST_MODE = 'valid'
     $failure = $null
-    try { & $buildScript -Tag v1.2.1-preview.1 -OutputDirectory (Join-Path $fixtureRoot 'output-tag') | Out-Null }
+    try { & $buildScript -Tag v1.12.2-preview.1 -OutputDirectory (Join-Path $fixtureRoot 'output-tag') | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Tag and app versions must match')) { throw 'Packaging accepted a preview tag for a stable version' }
     Write-Output 'PASS: packaging tag mismatch'
 
     # x64 binaries are never packaged as arm64.
     $failure = $null
-    try { & $buildScript -Tag v1.2.1 -Arch arm64 -OutputDirectory (Join-Path $fixtureRoot 'output-mislabelled') | Out-Null }
+    try { & $buildScript -Tag v1.12.2 -Arch arm64 -OutputDirectory (Join-Path $fixtureRoot 'output-mislabelled') | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Executable is not arm64')) { throw "Packaging accepted x64 binaries as arm64: $failure" }
     Write-Output 'PASS: packaging architecture mismatch'
@@ -118,16 +142,17 @@ exit 0
     # An arm64 build names its own assets and updater platforms.
     Write-FixtureBinaries 0xAA64
     $armOutput = Join-Path $fixtureRoot 'output-arm64'
-    & $buildScript -Tag v1.2.1 -Arch arm64 -OutputDirectory $armOutput | Out-Null
+    & $buildScript -Tag v1.12.2 -Arch arm64 -OutputDirectory $armOutput | Out-Null
     $armManifest = Get-Content -LiteralPath (Join-Path $armOutput 'latest.json') -Raw | ConvertFrom-Json
     $armPlatforms = @($armManifest.platforms.PSObject.Properties.Name | Sort-Object)
     if (($armPlatforms -join ',') -cne 'windows-aarch64-msi,windows-aarch64-nsis,windows-aarch64-portable') {
         throw "Unexpected arm64 platforms: $($armPlatforms -join ',')"
     }
-    if ($armManifest.platforms.'windows-aarch64-portable'.url -cnotlike '*/QuotaMaestro-v1.2.1-Windows-arm64.zip') {
+    if ($armManifest.platforms.'windows-aarch64-portable'.url -cnotlike '*/QuotaMaestro-v1.12.2-Windows-arm64.zip') {
         throw 'Unexpected arm64 portable URL'
     }
     if (@(Get-ChildItem -LiteralPath $armOutput -File).Count -ne 8) { throw 'Expected eight arm64 assets' }
+    Assert-PortableFixture (Join-Path $armOutput 'QuotaMaestro-v1.12.2-Windows-arm64.zip')
     Write-Output 'PASS: packaging arm64'
 
     # Both architectures merge into one manifest and checksum list.
@@ -140,19 +165,46 @@ exit 0
         $part.pub_date = $dates[$i]
         [IO.File]::WriteAllText($path, ($part | ConvertTo-Json -Depth 8))
     }
-    & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts -OutputDirectory $mergedOutput | Out-Null
+    & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory $mergedOutput | Out-Null
     $merged = Get-Content -LiteralPath (Join-Path $mergedOutput 'latest.json') -Raw | ConvertFrom-Json
-    if (@($merged.platforms.PSObject.Properties).Count -ne 6 -or $merged.version -cne '1.2.1') { throw 'Merged manifest is incomplete' }
+    if (@($merged.platforms.PSObject.Properties).Count -ne 6 -or $merged.version -cne '1.12.2') { throw 'Merged manifest is incomplete' }
     if (@($merged.platforms.PSObject.Properties.Value | Where-Object {
-        $_.url -cnotlike 'https://github.com/SeptYagu/quota-maestro/releases/download/v1.2.1/*'
+        $_.url -cnotlike 'https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.2/*'
     }).Count -gt 0) { throw 'The destination manifest must point to the release repository' }
     if (@(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt')).Count -ne 6) { throw 'Merged checksums are incomplete' }
     if (@(Get-ChildItem -LiteralPath $mergedOutput -File).Count -ne 14) { throw 'Expected fourteen merged assets' }
 
+    $sums = @(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt'))
+    foreach ($arch in 'x64', 'arm64') {
+        $platformArch = @{ x64 = 'x86_64'; arm64 = 'aarch64' }[$arch]
+        $part = if ($arch -eq 'x64') { $mergedParts[0] } else { $armOutput }
+        $assets = [ordered]@{
+            nsis = "QuotaMaestro_1.12.2_$arch-setup.exe"
+            msi = "QuotaMaestro_1.12.2_${arch}_en-US.msi"
+            portable = "QuotaMaestro-v1.12.2-Windows-$arch.zip"
+        }
+        foreach ($kind in $assets.Keys) {
+            $key = "windows-$platformArch-$kind"
+            $name = $assets[$kind]
+            $entry = $merged.platforms.$key
+            if ($entry.url -cne "https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.2/$name") {
+                throw "Unexpected fixture asset for $key"
+            }
+            $source = if ($kind -eq 'portable') { Join-Path $part $name }
+                else { Join-Path $fixtureRoot "src-tauri\target\release\bundle\$kind\$name" }
+            $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sums -cnotcontains "$hash  $name" -or
+                (Get-FileHash -LiteralPath (Join-Path $mergedOutput $name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
+                throw "Wrong fixture contents or digest for $key"
+            }
+            Write-Output "PASS: synthetic $key asset mapping and checksum"
+        }
+    }
+
     # A retry of the publish job can run later and enumerate the same parts in reverse.
     Start-Sleep -Milliseconds 1100
     $retryOutput = Join-Path $fixtureRoot 'output-retry'
-    & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts[1,0] -OutputDirectory $retryOutput | Out-Null
+    & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts[1,0] -OutputDirectory $retryOutput | Out-Null
     $existing = foreach ($name in 'latest.json', 'SHA256SUMS.txt') {
         $digest = (Get-FileHash -LiteralPath (Join-Path $mergedOutput $name) -Algorithm SHA256).Hash
         if ((Get-FileHash -LiteralPath (Join-Path $retryOutput $name) -Algorithm SHA256).Hash -cne $digest) {
@@ -162,9 +214,9 @@ exit 0
     }
     if ($merged.pub_date -ne [datetime]::Parse($dates[1]).ToUniversalTime()) { throw 'Wrong merged publication date' }
     . (Join-Path $PSScriptRoot 'ReleaseDraftPolicy.ps1')
-    $draft = [pscustomobject]@{ tagName = 'v1.2.1'; isDraft = $true; isPrerelease = $false; assets = $existing }
+    $draft = [pscustomobject]@{ tagName = 'v1.12.2'; isDraft = $true; isPrerelease = $false; assets = $existing }
     $retryFiles = @(Get-ChildItem -LiteralPath $retryOutput -File)
-    $pending = @(Get-DraftAssetsToUpload $draft 'v1.2.1' $retryFiles)
+    $pending = @(Get-DraftAssetsToUpload $draft 'v1.12.2' $retryFiles)
     if ($pending.Count -ne 12 -or $pending.Name -ccontains 'latest.json' -or $pending.Name -ccontains 'SHA256SUMS.txt') {
         throw 'Draft retry should upload only missing assets'
     }
@@ -173,7 +225,7 @@ exit 0
     $bytes[0] = $bytes[0] -bxor 1
     [IO.File]::WriteAllBytes($retryManifest, $bytes)
     $failure = $null
-    try { Get-DraftAssetsToUpload $draft 'v1.2.1' $retryFiles | Out-Null }
+    try { Get-DraftAssetsToUpload $draft 'v1.12.2' $retryFiles | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('different digest: latest.json')) {
         throw "Draft accepted changed manifest bytes: $failure"
@@ -188,7 +240,7 @@ exit 0
         [IO.File]::WriteAllText($partPath, ($invalid | ConvertTo-Json -Depth 8))
         $failure = $null
         try {
-            & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot "output-invalid-$field") | Out-Null
+            & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot "output-invalid-$field") | Out-Null
         } catch { $failure = $_.Exception.Message }
         finally { [IO.File]::WriteAllText($partPath, $original) }
         $expected = if ($field -eq 'pub_date') { 'invalid UTC publication date' } else { 'inconsistent release notes' }
@@ -196,31 +248,31 @@ exit 0
     }
 
     $failure = $null
-    try { & $mergeScript -Tag v1.2.1 -InputDirectory @($armOutput, $armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-duplicate') | Out-Null }
+    try { & $mergeScript -Tag v1.12.2 -InputDirectory @($armOutput, $armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-duplicate') | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Duplicate updater platform')) { throw "Merge accepted a duplicate platform: $failure" }
     $failure = $null
-    try { & $mergeScript -Tag v1.2.2 -InputDirectory @($armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-tag') | Out-Null }
+    try { & $mergeScript -Tag v1.12.3 -InputDirectory @($armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-tag') | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('does not match')) { throw "Merge accepted another version: $failure" }
     $failure = $null
-    try { & $mergeScript -Tag v1.2.1 -InputDirectory @($armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-incomplete') | Out-Null }
+    try { & $mergeScript -Tag v1.12.2 -InputDirectory @($armOutput) -OutputDirectory (Join-Path $fixtureRoot 'output-incomplete') | Out-Null }
     catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Expected all six Windows updater platforms')) {
         throw "Merge accepted an incomplete set of Windows assets: $failure"
     }
     $failure = $null
     try {
-        & $mergeScript -Tag v1.2.1 -ReleaseRepository 'example/other-repo' -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-repo') | Out-Null
+        & $mergeScript -Tag v1.12.2 -ReleaseRepository 'example/other-repo' -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-repo') | Out-Null
     } catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Unexpected download URL')) {
         throw "Merge accepted assets for the wrong repository: $failure"
     }
-    $signaturePath = Join-Path $mergedParts[0] 'QuotaMaestro_1.2.1_x64-setup.exe.sig'
+    $signaturePath = Join-Path $mergedParts[0] 'QuotaMaestro_1.12.2_x64-setup.exe.sig'
     [IO.File]::WriteAllText($signaturePath, 'wrong signature')
     $failure = $null
     try {
-        & $mergeScript -Tag v1.2.1 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-signature') | Out-Null
+        & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'output-wrong-signature') | Out-Null
     } catch { $failure = $_.Exception.Message }
     if (-not $failure -or -not $failure.Contains('Manifest signature does not match')) {
         throw "Merge accepted a signature different from the updater manifest: $failure"

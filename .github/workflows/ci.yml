@@ -188,7 +188,10 @@ jobs:
 
       - name: Build Regression Binaries
         shell: pwsh
-        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-updater --bin claude-usage-bridge --bin codex-usage-overlay
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --bin codex-usage-updater --bin claude-usage-bridge --bin antigravity-usage-bridge --bin codex-usage-overlay
+          if ($LASTEXITCODE -ne 0) { throw 'Regression binary build failed.' }
+          ./scripts/Test-WindowsBinaries.ps1 -Arch ${{ matrix.arch }}
 
       - name: Portable Update Retention Regression
         shell: pwsh

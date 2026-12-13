@@ -265,8 +265,22 @@ mod tests {
                 );
             }
         }
-        let manifest = Manifest { version: version.to_string(), platforms };
+        let mut manifest = Manifest { version: version.to_string(), platforms };
         validate_manifest_urls(&manifest, &version, repository, tag).unwrap();
+
+        // A real asset from this very release is still wrong for every other
+        // platform, even when only the architecture or package kind differs.
+        let keys: Vec<_> = manifest.platforms.keys().cloned().collect();
+        for key in &keys {
+            let original = manifest.platforms[key].url.clone();
+            for other in keys.iter().filter(|other| *other != key) {
+                let wrong = manifest.platforms[other].url.clone();
+                manifest.platforms.get_mut(key).unwrap().url = wrong;
+                assert!(validate_manifest_urls(&manifest, &version, repository, tag).is_err(),
+                    "{key} accepted {other}'s package");
+            }
+            manifest.platforms.get_mut(key).unwrap().url = original;
+        }
     }
 
     #[test]

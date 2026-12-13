@@ -1372,16 +1372,23 @@ pub fn is_installed_environment() -> bool {
 }
 
 fn current_package_kind() -> PackageKind {
+    detect_package(tauri::utils::platform::bundle_type(), std::env::current_exe)
+}
+
+fn detect_package(
+    bundle: Option<tauri::utils::config::BundleType>,
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> PackageKind {
     // Tauri marks the executable separately for each native bundle. Its
     // unmarked build is also used to produce our portable archive.
-    use tauri::utils::{config::BundleType, platform::bundle_type};
-    match bundle_type() {
+    use tauri::utils::config::BundleType;
+    match bundle {
         Some(BundleType::Nsis) => return PackageKind::Nsis,
         Some(BundleType::Msi) => return PackageKind::Msi,
         _ => {}
     }
 
-    let exe = match std::env::current_exe() {
+    let exe = match executable() {
         Ok(p) => p,
         Err(_) => return PackageKind::Portable,
     };
@@ -1434,6 +1441,42 @@ pub fn updater_target() -> &'static str {
 #[cfg(test)]
 mod updater_target_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn bundle_markers_and_legacy_locations_select_the_matching_distribution() {
+        use tauri::utils::config::BundleType;
+        let root = std::env::temp_dir().join(format!("quota-packages-{}", uuid::Uuid::new_v4()));
+        let custom = root.join("custom folder");
+        fs::create_dir_all(&custom).unwrap();
+        let legacy = custom.join("CodexUsageOverlay.exe");
+        let current = custom.join("QuotaMaestro.exe");
+        for app in [&legacy, &current] {
+            assert_eq!(detect_package(None, || Ok(app.clone())), PackageKind::Portable);
+        }
+        for path in [
+            r"Program Files\QuotaMaestro\QuotaMaestro.exe",
+            r"Program Files (x86)\codex-usage-overlay\codex-usage-overlay.exe",
+            r"AppData\Local\Programs\QuotaMaestro\codex-usage-overlay.exe",
+        ] {
+            assert_eq!(detect_package(None, || Ok(root.join(path))), PackageKind::Msi);
+        }
+        let uninstaller = custom.join("uninstall.exe");
+        fs::write(&uninstaller, b"inert fixture").unwrap();
+        assert_eq!(detect_package(None, || Ok(legacy.clone())), PackageKind::Nsis);
+        assert_eq!(detect_package(Some(BundleType::Msi), || Ok(current.clone())), PackageKind::Msi);
+        fs::remove_file(uninstaller).unwrap();
+
+        // The architecture is always the build's, including x64 under emulation.
+        for arch in ["x86_64", "aarch64"] {
+            for (marker, suffix) in [(Some(BundleType::Nsis), "nsis"), (Some(BundleType::Msi), "msi"), (None, "portable")] {
+                let package = detect_package(marker, || Ok(current.clone()));
+                assert_eq!(updater_target_for(arch, package), format!("windows-{arch}-{suffix}"));
+            }
+        }
+        fs::remove_dir(custom).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn each_architecture_updates_from_its_own_packages() {
