@@ -314,7 +314,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         invoke<string | null>('get_update_error'),
         invoke<boolean>('get_update_installing'),
         invoke<boolean>('get_update_ready'),
-      ]))
+      ] as const))
       .then(([update, error, installing, ready]) => {
         if (!active || eventSeen || latestUpdate.current || updateActionRevision.current !== 0) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
