@@ -80,7 +80,7 @@ export const HistoryView: React.FC<{
       if (!active) return;
       if (data.series !== selected) throw new Error('Unexpected history series');
       setResult({ series: selected, range, data, failed: false });
-      setFilter(current => current === 'all' || presentKinds(data).includes(current) ? current : 'all');
+      setFilter(current => current === 'all' || data.windows.some(row => row.kind === current) ? current : 'all');
     }).catch(error => {
       if (!active) return;
       console.error('Could not load usage history:', error);
@@ -194,7 +194,7 @@ export const HistoryView: React.FC<{
             </section>
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-windows-title">
               <h2 id="history-windows-title" className="text-sm font-semibold">{t('historyWindowsTitle')}</h2>
-              <WindowTable windows={view.windows} kinds={kinds} filter={filter} onFilterChange={setFilter} />
+              <WindowTable windows={view.windows} filter={filter} onFilterChange={setFilter} />
             </section>
           </>
         )}

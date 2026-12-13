@@ -243,6 +243,24 @@ describe('usage history window', () => {
     expect(filter('All').getAttribute('aria-pressed')).toBe('true');
   });
 
+  it.each([['weekly', 'Weekly'], ['argon', 'Argon weekly']] as const)(
+    'keeps %s on the chart but resets the table filter when reset times are missing', async (kind, name) => {
+      const initial = viewFor('codex');
+      initial.windows[1].kind = kind;
+      const next = fiveHourOnly('claude');
+      next.points = next.points.map(point => ({ ...point, [kind]: 30 }));
+      tauri.invoke.mockResolvedValueOnce(SERIES).mockResolvedValueOnce(initial).mockResolvedValueOnce(next);
+      const view = await mount({ provider: 'codex' });
+      const filters = () => within(view.getByRole('group', { name: 'Window' }));
+      fireEvent.click(filters().getByRole('button', { name }));
+      await act(async () => { fireEvent.click(view.getByRole('tab', { name: 'Claude' })); });
+      expect(view.container.querySelector(`[data-series="${kind}"]`)).toBeTruthy();
+      expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(2);
+      expect(filters().queryByRole('button', { name })).toBeNull();
+      expect(filters().getByRole('button', { name: 'All' }).getAttribute('aria-pressed')).toBe('true');
+    },
+  );
+
   it('shows the crosshair readout on hover and from the keyboard', async () => {
     mockHistory();
     const view = await mount();

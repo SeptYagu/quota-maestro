@@ -15,6 +15,8 @@
 
 ## 前后端审查与重构
 
+- [逐项交付与复审记录](reviews/v1.12.5-preview.1-execution.md)，跟踪实施、独立复审、双架构验证和仍需实测的范围。
+
 - [v1.12.5-preview.1 前后端审查与优化建议](reviews/v1.12.5-preview.1-full-stack-review.md)，按监控、保护、周激活、设置、历史、桌面体验和发布列出证据、影响与验收方法。
 - [过度工程与代码可维护性审查](reviews/v1.12.5-preview.1-maintainability-review.md)，按 15 项列出可删依赖和接口、重复状态、职责混杂、失效的检查与应保留的兼容行为。
 - [分阶段重构与验收计划](reviews/v1.12.5-preview.1-refactoring-plan.md)，比较局部修复、模块重写和整体重写，给出迁移顺序、兼容约束、性能量测与回退条件。

@@ -1,18 +1,18 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WindowKind, formatDateTime, formatDuration, formatPercent } from '../../history';
+import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, formatDateTime, formatDuration, formatPercent } from '../../history';
 
 interface WindowTableProps {
   windows: HistoryWindow[];
-  kinds: WindowKind[];
   filter: WindowKind | 'all';
   onFilterChange: (filter: WindowKind | 'all') => void;
 }
 
-export const WindowTable: React.FC<WindowTableProps> = ({ windows, kinds, filter, onFilterChange }) => {
+export const WindowTable: React.FC<WindowTableProps> = ({ windows, filter, onFilterChange }) => {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage;
-  const shown = windows.filter(window => kinds.includes(window.kind) && (filter === 'all' || window.kind === filter));
+  const kinds = WINDOW_KINDS.filter(kind => windows.some(window => window.kind === kind));
+  const shown = filter === 'all' ? windows : windows.filter(window => window.kind === filter);
   const filters: (WindowKind | 'all')[] = ['all', ...kinds];
 
   return (

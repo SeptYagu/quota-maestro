@@ -140,6 +140,11 @@ fn verified_identity<'a>(
     max_age: i64,
     display_only: bool,
 ) -> Option<(&'a str, bool)> {
+    // Only Antigravity projects a quota pool. Its display account can be
+    // synthetic and Auto may borrow a model from a different observation.
+    if raw.quota_pool.is_some() && raw.notification_five_hour.is_none() {
+        return None;
+    }
     let account = raw.account_id.as_deref().filter(|id| !id.trim().is_empty())?;
     let at = raw.fetched_at;
     let pool_missing = cycle.quota_pool.is_some() && raw.quota_pool.is_none();
@@ -298,11 +303,7 @@ async fn maybe_notify_cycles(
         Provider::Dsh => 300,
         Provider::Codex | Provider::Antigravity => 30,
     };
-    let five = if state.provider == Provider::Antigravity && raw.notification_five_hour.is_none() {
-        CycleTransition::default()
-    } else {
-        advance_five_hour(&mut next.five_hour, raw, now, max_age, display_only)
-    };
+    let five = advance_five_hour(&mut next.five_hour, raw, now, max_age, display_only);
     let week = advance_weekly(&mut next.weekly, raw, now, max_age, display_only);
     if !five.changed && !week.changed {
         return;
@@ -942,9 +943,11 @@ mod tests {
     fn an_antigravity_pool_change_builds_a_fresh_baseline_without_a_reset_alert() {
         let mut cycle = QuotaCycleState::default();
         let mut prior = five_hour_sample(905, Some(28.0), Some(1_000), "a");
+        prior.notification_five_hour = Some(prior.five_hour.clone());
         prior.quota_pool = Some("gemini");
         advance_five_hour(&mut cycle, &prior, 905, 30, false);
         let mut idle = five_hour_sample(1_030, Some(0.0), None, "a");
+        idle.notification_five_hour = Some(idle.five_hour.clone());
         idle.quota_pool = Some("argon");
         let switched = advance_five_hour(&mut cycle, &idle, 1_030, 30, false);
         assert_eq!(switched.notify_boundary, None);
@@ -981,6 +984,7 @@ mod tests {
     fn late_or_anonymous_five_hour_samples_keep_the_verified_identity_and_timer() {
         let mut cycle = QuotaCycleState::default();
         let mut current = five_hour_sample(1_200, Some(12.0), Some(3_000), "active");
+        current.notification_five_hour = Some(current.five_hour.clone());
         current.quota_pool = Some("argon");
         advance_five_hour(&mut cycle, &current, 1_200, 30, false);
         let before = cycle.clone();
@@ -994,6 +998,7 @@ mod tests {
         ] {
             let mut sample = five_hour_sample(at, Some(0.0), None, "active");
             sample.account_id = account.map(str::to_owned);
+            sample.notification_five_hour = Some(sample.five_hour.clone());
             sample.quota_pool = pool;
             let transition = advance_five_hour(&mut cycle, &sample, 1_202, 30, false);
             assert!(!transition.changed);
@@ -1004,6 +1009,7 @@ mod tests {
         assert_eq!(post_reset_fetch_target(None, cycle.last_seen_resets_at, 1_202), Some(3_000));
 
         let mut recovered = five_hour_sample(3_001, Some(0.0), None, "active");
+        recovered.notification_five_hour = Some(recovered.five_hour.clone());
         recovered.quota_pool = Some("argon");
         assert_eq!(
             advance_five_hour(&mut cycle, &recovered, 3_001, 30, false).notify_boundary,
@@ -1056,8 +1062,35 @@ mod tests {
         assert_eq!(cycle.last_seen_resets_at, None);
     }
 
+    #[test]
+    fn weekly_auto_requires_the_sample_account_and_pool_even_without_a_five_hour_window() {
+        use crate::antigravity::{shared::{parse_statusline, PoolKind}, source::sample};
+
+        let now = 1_793_000_000;
+        let input = serde_json::json!({
+            "account_id": "real", "active_model_id": "gemini-4",
+            "rate_limits": {"gemini-weekly": {"used_percentage": 28, "resets_at": now + 500}}
+        });
+        let mut quota = parse_statusline(&input, now).unwrap();
+        let mut cycle = QuotaCycleState::default();
+        let verified = sample(&quota, PoolKind::Auto, now).usage;
+        assert!(advance_weekly(&mut cycle, &verified, now, 30, false).changed);
+        assert_eq!(cycle.last_seen_resets_at, Some(now + 500));
+        let original = cycle.clone();
+        quota.captured_at += 1;
+        quota.active_model_from_sample = false;
+        let borrowed = sample(&quota, PoolKind::Auto, now + 1).usage;
+        assert!(!advance_weekly(&mut cycle, &borrowed, now + 1, 30, false).changed);
+        quota.active_model_from_sample = true;
+        quota.account_id = None;
+        let anonymous = sample(&quota, PoolKind::Gemini, now + 1).usage;
+        assert!(!advance_weekly(&mut cycle, &anonymous, now + 1, 30, false).changed);
+        assert_eq!(cycle, original);
+    }
+
     fn week_sample(at: i64, account: &str, boundary: Option<i64>) -> RawCodexUsage {
         let mut raw = five_hour_sample(at, None, None, account);
+        raw.notification_five_hour = Some(QuotaSnapshot::default());
         raw.weekly.resets_at = boundary;
         raw
     }

@@ -39,8 +39,9 @@ pub struct RawCodexUsage {
     /// Antigravity's extra weekly windows. Other providers leave it empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_weekly: Option<AntigravityWeeklies>,
-    /// Claude's captured window before display-time expiry projection. Other
-    /// providers use `five_hour` itself for notification decisions.
+    /// Claude and Antigravity's original 5h observation before display expiry.
+    /// For Antigravity, None also excludes both notifications (unverified
+    /// account/pool). Some(default) means verified, but no 5h reading.
     #[serde(skip)]
     pub notification_five_hour: Option<QuotaSnapshot>,
     /// The quota pool this reading was projected from (Antigravity only), so

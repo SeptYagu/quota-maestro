@@ -52,12 +52,13 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             pool != PoolKind::Auto
                 || (snapshot.active_model_from_sample && snapshot.detected_pool().is_some())
         })
-        .and_then(|_| windows.five_hour)
-        .map(|window| QuotaSnapshot {
+        // As in the Claude adapter, distinguish a verified reading with
+        // no 5h window (weekly-only) from an unverified display projection.
+        .map(|_| windows.five_hour.map_or_else(QuotaSnapshot::default, |window| QuotaSnapshot {
             used_percent: Some(window.used_percent),
             resets_at: window.resets_at,
             window_duration_mins: Some(FIVE_HOUR_MINS),
-        });
+        }));
     let map_window = |window: Option<shared::WindowSnapshot>, minutes: u32| {
         window.map(|w| w.at(now)).map_or_else(QuotaSnapshot::default, |w| QuotaSnapshot {
             used_percent: Some(w.used_percent),
