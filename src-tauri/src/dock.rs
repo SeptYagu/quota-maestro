@@ -85,6 +85,7 @@ struct Hover {
 #[derive(Clone)]
 pub struct DockManager {
     config: ConfigManager,
+    visibility: Arc<tokio::sync::Mutex<()>>,
     persisted: Arc<Mutex<DockPersistence>>,
     runtime: Arc<Mutex<Runtime>>,
     #[cfg(all(test, windows))]
@@ -118,6 +119,7 @@ impl DockManager {
         let hidden = persisted.hidden;
         Self {
             config,
+            visibility: Default::default(),
             persisted: Arc::new(Mutex::new(persisted)),
             runtime: Arc::new(Mutex::new(Runtime {
                 state: if hidden { DockState::ManualHidden } else { state },
@@ -353,6 +355,15 @@ impl DockManager {
         runtime.expanded = false;
         runtime.hover = None;
         Some(edge)
+    }
+
+    fn hide_overlay(&self, has_tray: bool, hide: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if !has_tray {
+            return Err("System tray is unavailable".into());
+        }
+        hide()?;
+        self.set_manual_hidden(true);
+        Ok(())
     }
 
     pub(crate) fn set_manual_hidden(&self, hidden: bool) -> Option<Edge> {
@@ -869,19 +880,27 @@ pub async fn auto_hide_changed(
 }
 
 pub async fn toggle_overlay_window(app: &AppHandle, state: &Arc<AppState>) {
+    let _visibility = state.dock.visibility.lock().await;
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        state.dock.set_manual_hidden(true);
-        let _ = window.hide();
-        emit_state(app, &state.dock);
-    } else if let Err(error) = show_overlay_window(app, state).await {
+        let has_tray = app.tray_by_id(crate::tray::TRAY_ID).is_some();
+        match state.dock.hide_overlay(has_tray, || window.hide().map_err(|error| error.to_string())) {
+            Ok(()) => emit_state(app, &state.dock),
+            Err(error) => eprintln!("Could not hide overlay: {error}"),
+        }
+    } else if let Err(error) = show_overlay_locked(app, state).await {
         eprintln!("Could not show overlay: {error}");
     }
 }
 
 pub async fn show_overlay_window(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    let _visibility = state.dock.visibility.lock().await;
+    show_overlay_locked(app, state).await
+}
+
+async fn show_overlay_locked(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("overlay window unavailable")?;
     let settings = state.settings.lock().await.clone();
     if window.is_visible().unwrap_or(false) && !state.dock.info().hidden {
@@ -979,6 +998,11 @@ pub fn display_layout_changed(app: &AppHandle, state: &Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(DISPLAY_SETTLE_DELAY).await;
         keep_in_work_area(&app, &state).await;
+        for label in ["settings", crate::tray::HISTORY_WINDOW_LABEL] {
+            if let Some(window) = app.get_webview_window(label) {
+                crate::tray::fit_panel(&window);
+            }
+        }
         // Windows may have resized the window while re-laying out the displays
         // (it restores the rectangle remembered for the new topology), which
         // leaves the content measurement stale. Have the frontend re-measure
@@ -1561,6 +1585,25 @@ pub fn install_native_window_hook(_window: &WebviewWindow, _app: &AppHandle) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hide_requires_a_tray_and_a_successful_native_hide_before_persisting() {
+        let dir = std::env::temp_dir().join(format!("overlay-hide-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let manager = DockManager::new(config.clone());
+        manager.save_docked(Some(Edge::Left));
+        assert!(manager.hide_overlay(false, || panic!("cannot hide without a tray")).is_err());
+        assert!(!manager.info().hidden);
+        assert!(!config.load_dock_state().unwrap().hidden);
+        assert!(manager.hide_overlay(true, || Err("native hide failed".into())).is_err());
+        assert!(!manager.info().hidden);
+        assert!(!config.load_dock_state().unwrap().hidden);
+        assert_eq!(manager.info().edge, Some(Edge::Left));
+        manager.hide_overlay(true, || Ok(())).unwrap();
+        assert!(manager.info().hidden);
+        assert!(config.load_dock_state().unwrap().hidden);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn manual_visibility_survives_restart_and_docking_changes() {
         let dir = std::env::temp_dir().join(format!("overlay-visibility-{}", std::process::id()));
@@ -2252,6 +2295,7 @@ mod tests {
         };
         DockManager {
             config,
+            visibility: Default::default(),
             persisted: Arc::new(Mutex::new(persisted)),
             runtime: Arc::new(Mutex::new(Runtime {
                 state,

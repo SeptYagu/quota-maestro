@@ -275,6 +275,7 @@ const SETTINGS_DEFAULT_WIDTH: f64 = 960.0;
 const SETTINGS_DEFAULT_HEIGHT: f64 = 700.0;
 const SETTINGS_MIN_WIDTH: f64 = 760.0;
 const SETTINGS_MIN_HEIGHT: f64 = 500.0;
+const HISTORY_MIN_HEIGHT: f64 = 520.0;
 const SETTINGS_MAX_WIDTH: f64 = 1600.0;
 const SETTINGS_MAX_HEIGHT: f64 = 1600.0;
 /// Safety bounds for the tray menu popup width, in logical pixels. The floor is the
@@ -557,10 +558,7 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
         "open_history" => {
             open_history_window(app);
         }
-        "exit_app" => {
-            crate::commands::shutdown_audio(app);
-            app.exit(0);
-        }
+        "exit_app" => crate::exit::request(app),
         _ => {}
     }
 }
@@ -827,7 +825,9 @@ pub fn toggle_main_window(app: &AppHandle) {
         });
     } else if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
+            if app.tray_by_id(TRAY_ID).is_some() {
+                let _ = window.hide();
+            }
         } else {
             let _ = window.show();
             let _ = window.set_focus();
@@ -846,7 +846,7 @@ pub fn open_settings_window(app: &AppHandle) {
         )
         .title("QuotaMaestro Settings")
         .inner_size(SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT)
-        .min_inner_size(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
+        .visible(false)
         .max_inner_size(SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT)
         .resizable(true)
         .maximizable(false)
@@ -867,9 +867,14 @@ pub fn open_settings_window(app: &AppHandle) {
     // Only restore persisted geometry when the window is (re)appearing; if it is
     // already on screen, keep wherever the user has currently placed it.
     if created || !was_visible {
+        // The saved window may be moving to a smaller or higher-DPI screen.
+        let _ = window.set_min_size(None::<Size>);
         apply_settings_geometry(app, &window);
     }
-    let _ = window.show();
+    fit_panel(&window);
+    if window.show().is_ok() {
+        let _ = window.emit("auxiliary_window_shown", "settings");
+    }
     let _ = window.set_focus();
 }
 
@@ -899,13 +904,13 @@ fn apply_settings_geometry(app: &AppHandle, window: &tauri::WebviewWindow) {
         return;
     };
 
-    let _ = window.set_size(Size::Physical(PhysicalSize::new(
-        placement.width.round().max(1.0) as u32,
-        placement.height.round().max(1.0) as u32,
-    )));
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(
         placement.x.round() as i32,
         placement.y.round() as i32,
+    )));
+    let _ = window.set_size(Size::Physical(PhysicalSize::new(
+        placement.width.round().max(1.0) as u32,
+        placement.height.round().max(1.0) as u32,
     )));
 }
 
@@ -916,7 +921,10 @@ static HISTORY_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 
 fn show_history_window(window: &tauri::WebviewWindow) {
     let _ = window.unminimize();
-    let _ = window.show();
+    fit_panel(window);
+    if window.show().is_ok() {
+        let _ = window.emit("auxiliary_window_shown", HISTORY_WINDOW_LABEL);
+    }
     let _ = window.set_focus();
 }
 
@@ -949,7 +957,7 @@ fn create_history_window(app: &AppHandle) {
         match WebviewWindowBuilder::new(app, HISTORY_WINDOW_LABEL, WebviewUrl::App("index.html#history".into()))
             .title("Usage history")
             .inner_size(1040.0, 760.0)
-            .min_inner_size(760.0, 520.0)
+            .visible(false)
             .resizable(true)
             .maximizable(true)
             .decorations(true)
@@ -979,6 +987,38 @@ fn center_settings_window(window: &tauri::WebviewWindow) {
     let _ = window.center();
 }
 
+/// Query the target monitor and the actual non-client area after moving. The
+/// same logical minimum can fit at 125% and exceed the entire work area at 200%.
+pub(crate) fn fit_panel(window: &tauri::WebviewWindow) {
+    let min_height = match window.label() {
+        "settings" => SETTINGS_MIN_HEIGHT,
+        HISTORY_WINDOW_LABEL => HISTORY_MIN_HEIGHT,
+        _ => return,
+    };
+    if window.is_minimized().unwrap_or(false) { return; }
+    let Some(monitor) = window.current_monitor().ok().flatten()
+        .or_else(|| window.primary_monitor().ok().flatten()) else { return; };
+    let work = monitor_work_area(&monitor);
+    if !work.has_usable_scale() { return; }
+    let (Ok(pos), Ok(outer), Ok(inner)) = (window.outer_position(), window.outer_size(), window.inner_size()) else { return; };
+    if inner.height == 0 || inner.width == 0 { return; }
+    let horizontal = panel_axis(
+        work.left, work.width, outer.width.saturating_sub(inner.width) as f64,
+        SETTINGS_MIN_WIDTH * work.scale_factor, pos.x as f64, inner.width as f64,
+    );
+    let vertical = panel_axis(
+        work.top, work.height, outer.height.saturating_sub(inner.height) as f64,
+        min_height * work.scale_factor, pos.y as f64, inner.height as f64,
+    );
+    let minimum = PhysicalSize::new(horizontal.minimum.round() as u32, vertical.minimum.round() as u32);
+    let _ = window.set_min_size(Some(Size::Physical(minimum)));
+    if window.is_maximized().unwrap_or(false) { return; }
+    let size = PhysicalSize::new(horizontal.client.round() as u32, vertical.client.round() as u32);
+    let position = PhysicalPosition::new(horizontal.start.round() as i32, vertical.start.round() as i32);
+    if size != inner { let _ = window.set_size(Size::Physical(size)); }
+    if position != pos { let _ = window.set_position(Position::Physical(position)); }
+}
+
 /// The resolved physical geometry to apply to the settings window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SettingsPlacement {
@@ -986,6 +1026,20 @@ pub struct SettingsPlacement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+struct PanelAxis {
+    minimum: f64,
+    start: f64,
+    client: f64,
+}
+
+fn panel_axis(origin: f64, work: f64, frame: f64, minimum: f64, start: f64, client: f64) -> PanelAxis {
+    let available = (work - frame).max(1.0);
+    let minimum = minimum.min(available);
+    let client = client.clamp(minimum, available);
+    let start = start.clamp(origin, origin + (available - client).max(0.0));
+    PanelAxis { minimum, start, client }
 }
 
 /// Projects the persisted logical geometry into physical pixels. When the record
@@ -1027,21 +1081,11 @@ fn place_within_work_area(
     geometry: &crate::config::SettingsWindowGeometry,
 ) -> SettingsPlacement {
     let scale = if work.has_usable_scale() { work.scale_factor } else { 1.0 };
-    let left = work.left;
-    let top = work.top;
-    let right = work.left + work.width;
-    let bottom = work.top + work.height;
-
-    let min_width = SETTINGS_MIN_WIDTH * scale;
-    let min_height = SETTINGS_MIN_HEIGHT * scale;
-    let max_width = (right - left).min(SETTINGS_MAX_WIDTH * scale).max(min_width);
-    let max_height = (bottom - top).min(SETTINGS_MAX_HEIGHT * scale).max(min_height);
-    let width = (geometry.width * scale).clamp(min_width, max_width);
-    let height = (geometry.height * scale).clamp(min_height, max_height);
-    let x = (geometry.x * scale).clamp(left, (right - width).max(left));
-    let y = (geometry.y * scale).clamp(top, (bottom - height).max(top));
-
-    SettingsPlacement { x, y, width, height }
+    let x = panel_axis(work.left, work.width, 0.0, SETTINGS_MIN_WIDTH * scale,
+        geometry.x * scale, geometry.width.min(SETTINGS_MAX_WIDTH) * scale);
+    let y = panel_axis(work.top, work.height, 0.0, SETTINGS_MIN_HEIGHT * scale,
+        geometry.y * scale, geometry.height.min(SETTINGS_MAX_HEIGHT) * scale);
+    SettingsPlacement { x: x.start, y: y.start, width: x.client, height: y.client }
 }
 
 /// Resolves the saved geometry to a physical placement, or `None` when no connected
@@ -1650,6 +1694,33 @@ mod tests {
     fn mixed_dpi_selects_the_saved_display() {
         let areas = mixed_dpi_layout();
         assert_eq!(select_work_area(&areas, &geometry_on_secondary()), Some(1));
+    }
+
+    #[test]
+    fn settings_restore_never_forces_a_larger_client_than_the_target_monitor() {
+        let area = MonitorWorkArea { left: 0.0, top: 0.0, width: 1600.0, height: 840.0, scale_factor: 2.0 };
+        let geometry = SettingsWindowGeometry {
+            x: 80.0, y: 50.0, width: 980.0, height: 720.0, scale_factor: Some(1.25),
+        };
+        let placement = plan_settings_geometry(&[area], &geometry).unwrap();
+        assert!(placement.y >= area.top);
+        assert!(placement.y + placement.height <= area.rect().bottom());
+        assert!(placement.x >= area.left);
+        assert!(placement.x + placement.width <= area.rect().right());
+    }
+
+    #[test]
+    fn settings_and_history_reserve_the_frame_and_recover_their_minimum_after_dpi_changes() {
+        for height in [SETTINGS_MIN_HEIGHT, HISTORY_MIN_HEIGHT] {
+            let compact = panel_axis(-840.0, 840.0, 78.0, height * 2.0, 500.0, 1400.0);
+            assert_eq!((compact.start, compact.minimum, compact.client), (-840.0, 762.0, 762.0));
+            let larger = panel_axis(40.0, 1040.0, 48.0, height * 1.25, compact.start, 480.0);
+            assert_eq!(larger.minimum, height * 1.25);
+            assert_eq!(larger.start, 40.0);
+            assert_eq!(larger.client, larger.minimum);
+            let moved = panel_axis(40.0, 1040.0, 48.0, height * 1.25, 960.0, 800.0);
+            assert_eq!(moved.start + moved.client + 48.0, 1080.0);
+        }
     }
 
     #[test]

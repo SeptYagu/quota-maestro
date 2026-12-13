@@ -251,9 +251,19 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsEffects {
+    pub rolled_back: Vec<&'static str>,
+    pub rollback_persistence_failed: bool,
+    pub history_cleanup_incomplete: bool,
+    pub guard_sync_failed: Vec<Provider>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsEnvelope {
+    pub effects: SettingsEffects,
     pub revision: u64,
     pub settings: OverlaySettings,
     pub source_key: String,
@@ -263,6 +273,7 @@ pub struct SettingsEnvelope {
 impl SettingsEnvelope {
     pub(crate) fn new(state: &AppState, revision: u64, settings: OverlaySettings) -> Self {
         Self {
+            effects: SettingsEffects::default(),
             source_key: crate::config::source_key(&settings),
             source_generation: state.monitors.get(settings.provider).source_generation.load(Ordering::Acquire),
             revision,
@@ -380,17 +391,34 @@ pub async fn pick_sound_file(kind: crate::notify::QuotaKind, app: AppHandle) -> 
     }
 }
 
+// The client names the expected selection, but only a saved path may play.
+#[cfg(any(windows, test))]
+fn checked_preview_path(saved: Option<String>, expected: Option<&str>) -> Result<String, String> {
+    saved.filter(|path| expected.is_none_or(|expected| path == expected))
+        .ok_or_else(|| "sound_path_missing".to_string())
+}
+
+#[test]
+fn previews_require_the_selected_saved_path_and_allow_old_clients() {
+    assert!(checked_preview_path(None, Some("a.wav")).is_err());
+    assert!(checked_preview_path(Some("a.wav".into()), Some("b.wav")).is_err());
+    assert_eq!(checked_preview_path(Some("a.wav".into()), Some("a.wav")).unwrap(), "a.wav");
+    assert_eq!(checked_preview_path(Some("b.wav".into()), None).unwrap(), "b.wav");
+}
+
 #[tauri::command]
-pub async fn preview_sound(kind: crate::notify::QuotaKind, provider: Option<Provider>, playback_id: Option<String>, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn preview_sound(
+    kind: crate::notify::QuotaKind, provider: Option<Provider>, playback_id: Option<String>,
+    expected_path: Option<String>, state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let provider = provider.unwrap_or_else(||crate::display::effective(&state));
         let pref = state.settings.lock().await.preference(provider);
-        let path = match kind {
+        let path = checked_preview_path(match kind {
             crate::notify::QuotaKind::FiveHour => pref.five_hour_sound_path.clone(),
             crate::notify::QuotaKind::Week => pref.weekly_sound_path.clone(),
-        }
-        .ok_or_else(|| "sound_path_missing".to_string())?;
+        }, expected_path.as_deref())?;
         let audio = state.audio.get().ok_or_else(|| "sound_audio_busy".to_string())?.clone();
         tauri::async_runtime::spawn_blocking(move || audio.preview(path.into(), kind, crate::audio::PlaybackContext { provider, playback_id: playback_id.unwrap_or_default() }))
             .await
@@ -399,7 +427,7 @@ pub async fn preview_sound(kind: crate::notify::QuotaKind, provider: Option<Prov
     }
     #[cfg(not(windows))]
     {
-        let _ = (kind, state, provider, playback_id);
+        let _ = (kind, state, provider, playback_id, expected_path);
         Err("sound_audio_busy".into())
     }
 }
@@ -489,8 +517,7 @@ pub fn dock_window_resized(app: AppHandle, state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
-    shutdown_audio(&app);
-    app.exit(0);
+    crate::exit::request(&app);
 }
 
 #[tauri::command]
@@ -517,7 +544,8 @@ pub async fn show_overlay_menu(
     let settings_i = MenuItem::with_id(&app, "open_settings", settings_str, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep1 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
-    let hide_i = MenuItem::with_id(&app, "toggle_overlay", hide_str, true, None::<&str>)
+    let can_hide = app.tray_by_id(crate::tray::TRAY_ID).is_some();
+    let hide_i = MenuItem::with_id(&app, "toggle_overlay", hide_str, can_hide, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
     let exit_i = MenuItem::with_id(&app, "exit_app", exit_str, true, None::<&str>)

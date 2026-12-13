@@ -78,6 +78,19 @@ pub async fn clear_usage_history(app: AppHandle, state: State<'_, Arc<AppState>>
         .map_err(|error| format!("Could not clear usage history: {error}"))
 }
 
+/// Never replay an old retention selection or write settings on a cleanup retry.
+#[tauri::command]
+pub async fn retry_history_cleanup(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    retry_cleanup(Some(&app), state.inner()).await
+}
+
+pub(super) async fn retry_cleanup(app: Option<&AppHandle>, state: &Arc<AppState>) -> Result<(), String> {
+    let _patch = state.settings_patch.lock().await;
+    let retention = state.settings.lock().await.history_retention;
+    track_history_changes(app, &state.history, || state.history.set_retention(retention, unix_now()))
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn preview_usage_history_retention(
     app: AppHandle,

@@ -8,6 +8,7 @@ mod config;
 mod dock;
 mod dsh;
 mod dsh_control;
+mod exit;
 mod geometry;
 mod history;
 mod live_poll;
@@ -80,9 +81,13 @@ fn settings_close_delegation_ready(window: tauri::Window, delegate: tauri::State
 pub fn run() {
     tauri::Builder::default()
         .manage(SettingsCloseDelegation::default())
+        .manage(exit::ExitCoordinator::default())
         .on_page_load(|webview, payload| {
-            if webview.label() == "settings" && payload.event() == tauri::webview::PageLoadEvent::Started {
-                webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview_recovery::page_started(webview.label());
+                if webview.label() == "settings" {
+                    webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
+                }
             }
         })
         .on_window_event(|window, event| {
@@ -90,6 +95,12 @@ pub fn run() {
                 return;
             };
             match event {
+                tauri::WindowEvent::CloseRequested { api, .. }
+                    if window.label() == tray::HISTORY_WINDOW_LABEL
+                        && window.state::<exit::ExitCoordinator>().holds_writers() =>
+                {
+                    api.prevent_close();
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
                     api.prevent_close();
                     let cached = cached_settings_geometry(window_state.inner());
@@ -145,6 +156,18 @@ pub fn run() {
                         let _ = window.hide();
                     }
                 }
+                tauri::WindowEvent::ScaleFactorChanged { .. }
+                    if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
+                {
+                    let app = window.app_handle().clone();
+                    let label = window.label().to_owned();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        if let Some(window) = app.get_webview_window(&label) {
+                            tray::fit_panel(&window);
+                        }
+                    });
+                }
                 tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
                     let app = window.app_handle().clone();
                     let state = window_state.inner().clone();
@@ -164,7 +187,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let Some(state) = app.try_state::<Arc<AppState>>().map(|value| value.inner().clone()) else { return; };
                 if let Some(window) = app.get_webview_window("main") {
-                    if !window.is_visible().unwrap_or(false) { dock::toggle_overlay_window(&app, &state).await; }
+                    if let Err(error) = dock::show_overlay_window(&app, &state).await {
+                        eprintln!("Could not restore overlay for second instance: {error}");
+                    }
                     let _ = window.set_focus();
                 }
             });
@@ -194,6 +219,7 @@ pub fn run() {
             weekly_activation::set_local_weekly_model,
             weekly_activation::configure_weekly_activation,
             settings_close_delegation_ready,
+            webview_recovery::webview_ready,
             weekly_activation::retry_antigravity_weekly_activation,
             commands::fetch_usage,
             commands::get_settings,
@@ -223,6 +249,7 @@ pub fn run() {
             commands::get_usage_history,
             commands::clear_usage_history,
             commands::preview_usage_history_retention,
+            commands::retry_history_cleanup,
             commands::is_installed_version,
             commands::get_tray_menu_generation,
             commands::layout_tray_menu,
@@ -237,6 +264,7 @@ pub fn run() {
             commands::dock_mouse_leave,
             commands::dock_window_resized,
             commands::exit_app,
+            exit::settings_exit_ack,
             commands::show_overlay_menu,
             commands::toggle_overlay_window,
             commands::show_overlay_window,
@@ -434,6 +462,7 @@ pub fn run() {
                 // WebView2 processes going away from here on are part of the
                 // shutdown, not a failure to recover from.
                 webview_recovery::note_exiting();
+                app.state::<exit::ExitCoordinator>().stop();
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 finish_exit(app, webview_recovery::restarting(), commands::install_prepared_update_on_exit);

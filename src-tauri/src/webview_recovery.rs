@@ -1,135 +1,177 @@
-//! Recovers the WebView2 behind each window when one of its processes dies.
-//!
-//! The overlay is a transparent window: when its WebView2 content is gone the
-//! window is still visible and topmost but draws nothing, and no tray action
-//! brings the content back. WebView2 reports the failure through
-//! `ProcessFailed`:
-//!
-//! - a render process that exits or stops responding is recovered in place
-//!   with `Reload`;
-//! - a browser process exit closes every webview it hosts (the overlay, the
-//!   settings window and the tray menu share one), so the app restarts, which
-//!   rebuilds all of them from the persisted state.
+//! Recover an individual renderer in place. A WebView2 browser exit affects
+//! every hosted window and requires a single application restart.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod policy;
+
+use policy::{Action, Policy};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-
-use tauri::{AppHandle, WebviewWindow};
-
-/// A browser-process exit this soon after launch points at a broken WebView2
-/// runtime rather than a one-off kill; restarting again would only loop.
-const RESTART_MIN_UPTIME: Duration = Duration::from_secs(60);
-/// WebView2 repeats `RENDER_PROCESS_UNRESPONSIVE` every few seconds while a
-/// renderer hangs, so each window reloads at most this often.
-const RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(30);
-
-// `COREWEBVIEW2_PROCESS_FAILED_KIND` values.
-const BROWSER_PROCESS_EXITED: i32 = 0;
-const RENDER_PROCESS_EXITED: i32 = 1;
-const RENDER_PROCESS_UNRESPONSIVE: i32 = 2;
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
+static POLICY: OnceLock<Mutex<Policy>> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recovery {
-    Ignore,
-    Reload,
-    Restart,
+fn policy() -> MutexGuard<'static, Policy> {
+    POLICY.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a `ProcessFailed` of `kind` calls for. GPU, utility and other helper
-/// processes are restarted by WebView2 itself and need nothing.
-fn recovery_for(
-    kind: i32,
-    uptime: Duration,
-    since_last_reload: Option<Duration>,
-    exiting: bool,
-) -> Recovery {
-    if exiting {
-        return Recovery::Ignore;
-    }
-    match kind {
-        BROWSER_PROCESS_EXITED if uptime >= RESTART_MIN_UPTIME => Recovery::Restart,
-        RENDER_PROCESS_EXITED | RENDER_PROCESS_UNRESPONSIVE
-            if since_last_reload.is_none_or(|elapsed| elapsed >= RELOAD_MIN_INTERVAL) =>
-        {
-            Recovery::Reload
-        }
-        _ => Recovery::Ignore,
-    }
+fn uptime() -> Duration {
+    STARTED.get_or_init(Instant::now).elapsed()
 }
 
-/// Lets exactly one caller request the restart, and none once the app is
-/// already shutting down. Every webview of the dead browser process reports
-/// the same failure, so the claim deduplicates them.
-fn claim_restart(exiting: &AtomicBool, restarting: &AtomicBool) -> bool {
-    !exiting.load(Ordering::SeqCst) && !restarting.swap(true, Ordering::SeqCst)
+pub fn page_started(label: &str) {
+    policy().started(label);
 }
 
-/// Marks the app as shutting down. WebView2 processes ending after this are
-/// part of the exit, and must never turn an exit into a restart.
+#[tauri::command]
+pub(crate) fn webview_ready(window: tauri::Window) {
+    policy().ready(window.label());
+}
+
 pub fn note_exiting() {
     EXITING.store(true, Ordering::SeqCst);
+    policy().cancel_all();
 }
 
-/// True while the current shutdown is a recovery restart.
 pub fn restarting() -> bool {
     RESTARTING.load(Ordering::SeqCst)
 }
 
+fn stopping() -> bool {
+    EXITING.load(Ordering::SeqCst) || restarting()
+}
+
+fn claim_restart(exiting: &AtomicBool, restarting: &AtomicBool) -> bool {
+    !exiting.load(Ordering::SeqCst) && !restarting.swap(true, Ordering::SeqCst)
+}
+
 fn restart(app: &AppHandle) {
     if claim_restart(&EXITING, &RESTARTING) {
-        eprintln!("The WebView2 browser process exited; restarting to rebuild every window");
-        // Non-blocking, unlike `restart()`: this runs on the main thread inside
-        // a WebView2 callback, and the event loop has to deliver the exit.
         app.request_restart();
     }
 }
 
-/// Registers the recovery handler on `window`'s WebView2. Call it once for
-/// each window, right after the window is created.
+fn current(label: &str, id: u64) -> bool {
+    !stopping() && policy().current(label, id)
+}
+
+// Ordinary Quit may be waiting on unsaved edits or a native decision. A
+// cancellation returns to Idle. A confirmed exit invalidates all timers.
+#[cfg(windows)]
+async fn can_recover(app: &AppHandle, label: &str, id: u64) -> bool {
+    while current(label, id) {
+        if !app.try_state::<crate::exit::ExitCoordinator>().is_some_and(|exit| exit.is_pending()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
+}
+
+fn question(locale: &str) -> &'static str {
+    match locale {
+        "zh-CN" => "WebView2 页面未能恢复。现在重启额度指挥家吗？未保存的更改可能会丢失。",
+        "zh-Hant" => "WebView2 頁面未能恢復。現在重新啟動額度指揮家嗎？未儲存的變更可能會遺失。",
+        "ru-RU" => "Не удалось восстановить страницу WebView2. Перезапустить QuotaMaestro? Несохранённые изменения могут быть потеряны.",
+        _ => "The WebView2 page could not recover. Restart QuotaMaestro now? Unsaved changes may be lost.",
+    }
+}
+
+#[cfg(windows)]
+fn ask(app: AppHandle, label: String, id: u64) {
+    use crate::commands::{resolve_locale, AppState};
+    use std::sync::Arc;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let locale = app
+        .try_state::<Arc<AppState>>()
+        .and_then(|s| s.settings.try_lock().ok().map(|v| resolve_locale(&v.language)))
+        .unwrap_or_else(|| resolve_locale("auto"));
+    let dialog = app
+        .dialog()
+        .message(question(locale))
+        .title("QuotaMaestro")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNo);
+    dialog.show(move |yes| {
+        if yes {
+            tauri::async_runtime::spawn(async move {
+                if can_recover(&app, &label, id).await {
+                    restart(&app);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(windows)]
+async fn reload(window: &WebviewWindow, label: String, id: u64) -> bool {
+    // Dispatch succeeding only means the callback was queued. Charge cooldown
+    // for a successful COM Reload call, never for a failed dispatch or call.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let scheduled = window.with_webview(move |view| {
+        if !current(&label, id) {
+            return;
+        }
+        let result = unsafe { view.controller().CoreWebView2().and_then(|core| core.Reload()) };
+        if let Err(error) = &result {
+            eprintln!("Could not reload WebView2 for {label}: {error}");
+        }
+        let _ = send.send(result.is_ok());
+    });
+    scheduled.is_ok() && matches!(tokio::time::timeout(Duration::from_secs(5), receive).await, Ok(Ok(true)))
+}
+
+#[cfg(windows)]
+async fn recover(app: AppHandle, label: String, mut action: Action) {
+    while !stopping() {
+        let (id, delay) = match action {
+            Action::Ignore => return,
+            Action::Restart { id } => (id, Duration::ZERO),
+            Action::Reload { id, delay } | Action::Ask { id, delay } => (id, delay),
+        };
+        tokio::time::sleep(delay).await;
+        if !can_recover(&app, &label, id).await {
+            return;
+        }
+        if matches!(action, Action::Restart { .. }) {
+            return restart(&app);
+        }
+        if matches!(action, Action::Ask { .. }) {
+            return ask(app, label, id);
+        }
+        let Some(window) = app.get_webview_window(&label) else { return };
+        let ok = reload(&window, label.clone(), id).await;
+        action = policy().attempted(&label, id, ok, uptime());
+    }
+}
+
+/// Register once on creation, including windows opened after startup.
 #[cfg(windows)]
 pub fn watch(window: &WebviewWindow) {
-    use tauri::Manager;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
     use webview2_com::ProcessFailedEventHandler;
 
-    let started = *STARTED.get_or_init(Instant::now);
+    STARTED.get_or_init(Instant::now);
     let app = window.app_handle().clone();
     let label = window.label().to_string();
+    policy().watch(&label);
     let scheduled = window.with_webview(move |webview| {
         let handler_label = label.clone();
-        let mut last_reload: Option<Instant> = None;
-        let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
-            let Some(args) = args else {
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            if stopping() {
                 return Ok(());
-            };
+            }
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             unsafe { args.ProcessFailedKind(&mut kind)? };
-            let now = Instant::now();
-            let recovery = recovery_for(
-                kind.0,
-                now.saturating_duration_since(started),
-                last_reload.map(|at| now.saturating_duration_since(at)),
-                EXITING.load(Ordering::SeqCst),
-            );
-            match recovery {
-                Recovery::Reload => {
-                    if let Some(webview) = sender {
-                        eprintln!(
-                            "WebView2 render process failed for the {handler_label} window (kind {}); reloading",
-                            kind.0
-                        );
-                        last_reload = Some(now);
-                        unsafe { webview.Reload()? };
-                    }
-                }
-                Recovery::Restart => restart(&app),
-                Recovery::Ignore => {}
+            let action = policy().failed(&handler_label, kind.0, uptime());
+            if action != Action::Ignore {
+                tauri::async_runtime::spawn(recover(app.clone(), handler_label.clone(), action));
             }
             Ok(())
         }));
@@ -152,56 +194,6 @@ pub fn watch(_window: &WebviewWindow) {}
 mod tests {
     use super::*;
 
-    const SETTLED: Duration = Duration::from_secs(600);
-
-    #[test]
-    fn a_browser_process_exit_restarts_only_after_the_app_has_settled() {
-        assert_eq!(recovery_for(BROWSER_PROCESS_EXITED, SETTLED, None, false), Recovery::Restart);
-        assert_eq!(
-            recovery_for(BROWSER_PROCESS_EXITED, RESTART_MIN_UPTIME, None, false),
-            Recovery::Restart
-        );
-        assert_eq!(
-            recovery_for(BROWSER_PROCESS_EXITED, Duration::from_secs(5), None, false),
-            Recovery::Ignore
-        );
-    }
-
-    #[test]
-    fn a_failed_render_process_reloads_at_most_once_per_interval() {
-        for kind in [RENDER_PROCESS_EXITED, RENDER_PROCESS_UNRESPONSIVE] {
-            assert_eq!(recovery_for(kind, SETTLED, None, false), Recovery::Reload);
-            assert_eq!(
-                recovery_for(kind, SETTLED, Some(Duration::from_secs(3)), false),
-                Recovery::Ignore
-            );
-            assert_eq!(
-                recovery_for(kind, SETTLED, Some(RELOAD_MIN_INTERVAL), false),
-                Recovery::Reload
-            );
-        }
-        // A renderer can fail right after launch too; only restarts wait.
-        assert_eq!(
-            recovery_for(RENDER_PROCESS_EXITED, Duration::ZERO, None, false),
-            Recovery::Reload
-        );
-    }
-
-    #[test]
-    fn helper_process_failures_need_no_recovery() {
-        // Frame renderer, utility, sandbox helper, GPU, PPAPI and unknown.
-        for kind in 3..=9 {
-            assert_eq!(recovery_for(kind, SETTLED, None, false), Recovery::Ignore);
-        }
-    }
-
-    #[test]
-    fn nothing_recovers_once_the_app_is_exiting() {
-        for kind in 0..=9 {
-            assert_eq!(recovery_for(kind, SETTLED, None, true), Recovery::Ignore);
-        }
-    }
-
     #[test]
     fn one_restart_is_requested_per_browser_failure_and_none_during_exit() {
         let (exiting, restarting) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -211,5 +203,13 @@ mod tests {
         let (exiting, restarting) = (AtomicBool::new(true), AtomicBool::new(false));
         assert!(!claim_restart(&exiting, &restarting));
         assert!(!restarting.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn native_prompt_warns_about_unsaved_changes_in_each_locale() {
+        assert!(question("zh-CN").contains("未保存"));
+        assert!(question("zh-Hant").contains("未儲存"));
+        assert!(question("ru-RU").contains("Несохранённые"));
+        assert!(question("en-US").contains("Unsaved"));
     }
 }
