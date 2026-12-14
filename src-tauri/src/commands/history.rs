@@ -41,9 +41,8 @@ fn list_series(store: &Store, now: i64) -> Result<Vec<query::SeriesInfo>, String
         }
     };
     Ok(names.into_iter().filter_map(|series| {
-        let read = store.read(&series, now);
-        let mut info = query::series_info(&series, &read.rows)?;
-        info.partial = incomplete || read.partial;
+        let mut info = store.series_info(&series, now)?;
+        info.partial |= incomplete;
         (info.records > 0 || info.partial).then_some(info)
     }).collect())
 }
@@ -66,7 +65,7 @@ pub async fn get_usage_history(
     let now = unix_now();
     let range = range_seconds.clamp(MIN_RANGE_SECS, RETENTION_SECS);
     let read = track_history_changes(Some(&app), &state.history, || state.history.read(&series, now));
-    let mut view = query::view(&series, &read.rows, now - range, now, now, &chrono::Local)
+    let mut view = query::view(&series, read.rows, now - range, now, now, &chrono::Local)
         .ok_or_else(|| "Unknown usage history series".to_string())?;
     view.partial = read.partial;
     Ok(view)

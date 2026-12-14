@@ -1,8 +1,6 @@
 //! Turns a series' records into what the History window draws: a timeline,
 //! daily consumption and a summary of each quota window.
 
-use std::collections::BTreeSet;
-
 use chrono::{Days, NaiveDate, TimeZone};
 use serde::Serialize;
 
@@ -38,9 +36,6 @@ pub struct Point {
     pub argon: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
-    /// A window reset between the previous reading and this one.
-    #[serde(skip)]
-    pub reset: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -337,45 +332,45 @@ fn breaks_line(prev: &Record, cur: &Record) -> bool {
 /// Keeps every point of a short timeline. A long one keeps, per time bucket,
 /// the first, last, lowest and highest reading of each window, plus both
 /// sides of every line break and reset.
-fn downsample(points: Vec<Point>, from: i64, to: i64) -> Vec<Point> {
-    if points.len() <= MAX_POINTS {
-        return points;
+fn sample_mask(rows: &[Record], from: i64, to: i64) -> Option<Vec<bool>> {
+    if rows.len() <= MAX_POINTS {
+        return None;
     }
-    let getters: [fn(&Point) -> Option<f64>; 3] = [|p| p.five_hour, |p| p.weekly, |p| p.argon];
-    let kinds = getters.iter().filter(|get| points.iter().any(|p| get(p).is_some())).count() as i64;
+    let kinds = WindowKind::ALL.into_iter()
+        .filter(|&kind| rows.iter().any(|row| row.window(kind).is_some())).count() as i64;
     // Each bucket keeps at most two points plus a low and a high per window.
     let buckets = ((MAX_POINTS as i64 - 100) / (2 + 2 * kinds)).max(1);
     let span = (to - from).max(1);
     let bucket_of = |t: i64| (t - from).clamp(0, span) * buckets / span;
-    let mut keep = BTreeSet::new();
+    // Select on the snapshot before allocating Points and copying pool labels.
+    let mut keep = vec![false; rows.len()];
     let mut start = 0;
-    while start < points.len() {
-        let bucket = bucket_of(points[start].t);
+    while start < rows.len() {
+        let bucket = bucket_of(rows[start].t);
         let mut end = start;
-        while end + 1 < points.len() && bucket_of(points[end + 1].t) == bucket {
+        while end + 1 < rows.len() && bucket_of(rows[end + 1].t) == bucket {
             end += 1;
         }
-        keep.insert(start);
-        keep.insert(end);
-        for get in getters {
-            let with_value = || (start..=end).filter_map(|i| get(&points[i]).map(|v| (i, v)));
+        keep[start] = true;
+        keep[end] = true;
+        for kind in WindowKind::ALL {
+            let with_value = || (start..=end).filter_map(|i| rows[i].window(kind).map(|w| (i, w.u)));
             if let Some((i, _)) = with_value().min_by(|a, b| a.1.total_cmp(&b.1)) {
-                keep.insert(i);
+                keep[i] = true;
             }
             if let Some((i, _)) = with_value().max_by(|a, b| a.1.total_cmp(&b.1)) {
-                keep.insert(i);
+                keep[i] = true;
             }
         }
         start = end + 1;
     }
-    for i in 1..points.len() {
-        if points[i].reset || points[i].seg != points[i - 1].seg {
-            keep.insert(i - 1);
-            keep.insert(i);
+    for i in 1..rows.len() {
+        if breaks_line(&rows[i - 1], &rows[i]) || starts_new_window(&rows[i - 1], &rows[i]) {
+            keep[i - 1] = true;
+            keep[i] = true;
         }
     }
-    let mut points: Vec<Option<Point>> = points.into_iter().map(Some).collect();
-    keep.into_iter().filter_map(|i| points[i].take()).collect()
+    Some(keep)
 }
 
 fn starts_new_window(prev: &Record, cur: &Record) -> bool {
@@ -386,19 +381,23 @@ fn starts_new_window(prev: &Record, cur: &Record) -> bool {
 }
 
 /// The History window's data for `series` between `from` and `to`, with
-/// calendar days in `tz`. `records` is the series' whole retained history,
-/// so changes just before `from` still count.
-pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, now: i64, tz: &Tz) -> Option<HistoryView> {
+/// calendar days in `tz`. Take ownership of the store's sorted snapshot.
+/// Daily totals, reset edges and gaps still need the rows before `from`.
+pub fn view<Tz: TimeZone>(series: &str, mut records: Vec<Record>, from: i64, to: i64, now: i64, tz: &Tz) -> Option<HistoryView> {
     let provider = provider_of(series)?;
-    let mut records: Vec<Record> = records.iter().map(|record| record.normalized(provider)).collect();
+    for record in &mut records {
+        record.normalize(provider);
+    }
     fill_flickers(&mut records);
     let records = records.as_slice();
-    let mut points = Vec::new();
+    let start = records.partition_point(|r| r.t < from);
+    let end = records.partition_point(|r| r.t <= to).max(start);
+    let mask = sample_mask(&records[start..end], from, to);
+    let mut points = Vec::with_capacity((end - start).min(MAX_POINTS));
     let mut gaps = Vec::new();
     let mut seg = 0u32;
     let mut prev: Option<&Record> = None;
-    for record in records {
-        let reset = prev.is_some_and(|prev| starts_new_window(prev, record));
+    for (i, record) in records.iter().enumerate() {
         if let Some(prev) = prev {
             if breaks_line(prev, record) {
                 seg += 1;
@@ -407,7 +406,7 @@ pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, 
                 gaps.push(Gap { from: prev.t.max(from), to: record.t.min(to) });
             }
         }
-        if record.t >= from && record.t <= to {
+        if (start..end).contains(&i) && mask.as_ref().is_none_or(|keep| keep[i - start]) {
             points.push(Point {
                 t: record.t,
                 seg,
@@ -415,7 +414,6 @@ pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, 
                 weekly: record.wk.map(|w| w.u),
                 argon: record.ar.map(|w| w.u),
                 pool: record.pool.clone(),
-                reset,
             });
         }
         prev = Some(record);
@@ -434,7 +432,7 @@ pub fn view<Tz: TimeZone>(series: &str, records: &[Record], from: i64, to: i64, 
         to,
         recording_since: records.first().map(|r| r.t),
         has_argon: records.iter().any(|r| r.ar.is_some() && r.t >= from && r.t <= to),
-        points: downsample(points, from, to),
+        points,
         resets,
         gaps,
         days: daily(records, from, to, tz),
@@ -477,7 +475,7 @@ mod tests {
             rec(DAY0 + 6 * H, Some((5.0, reset2)), None),
             rec(DAY0 + 6 * H + 600, Some((30.0, reset2 + 2)), None),
         ];
-        let view = view("codex", &records, DAY0, DAY0 + 7 * H, DAY0 + 7 * H, &utc()).unwrap();
+        let view = view("codex", records, DAY0, DAY0 + 7 * H, DAY0 + 7 * H, &utc()).unwrap();
         let five: Vec<_> = view.windows.iter().filter(|w| w.kind == WindowKind::FiveHour).collect();
         assert_eq!(five.len(), 2);
         let (current, first) = (five[0], five[1]);
@@ -515,7 +513,7 @@ mod tests {
             five(old + 2_475, 6.0, Some(new)),
         ];
         let now = old + 2_500;
-        let view = view("claude", &records, DAY0, now, now, &utc()).unwrap();
+        let view = view("claude", records, DAY0, now, now, &utc()).unwrap();
         assert_eq!(view.resets, vec![ResetMarker { t: old, kind: WindowKind::FiveHour }]);
         let windows: Vec<_> = view.windows.iter().map(|w| (w.start, w.resets_at, w.peak, w.complete)).collect();
         assert_eq!(windows, vec![(new - 5 * H, new, 6.0, false), (old - 5 * H, old, 75.0, true)]);
@@ -538,7 +536,7 @@ mod tests {
             five(first_use, 4.06, Some(first_use - 60 + 5 * H)),
         ];
         let now = first_use + 600;
-        let view = view("antigravity", &records, DAY0, now, now, &utc()).unwrap();
+        let view = view("antigravity", records, DAY0, now, now, &utc()).unwrap();
         assert_eq!(view.resets, vec![ResetMarker { t: old, kind: WindowKind::FiveHour }]);
         let windows: Vec<_> = view.windows.iter().map(|w| (w.start, w.resets_at, w.peak)).collect();
         assert_eq!(windows, vec![(first_use - 60, first_use - 60 + 5 * H, 4.06), (old - 5 * H, old, 51.26)]);
@@ -551,7 +549,7 @@ mod tests {
         let mut records: Vec<Record> = (0..120).map(|i| five(DAY0 + i * 60, 0.0, Some(DAY0 + i * 60 + 5 * H - 30))).collect();
         records.push(five(start, 3.0, Some(start + 5 * H)));
         records.push(five(start + 600, 9.0, Some(start + 5 * H)));
-        let view = view("codex", &records, DAY0, start + H, start + H, &utc()).unwrap();
+        let view = view("codex", records, DAY0, start + H, start + H, &utc()).unwrap();
         assert!(view.resets.is_empty(), "{:?}", view.resets);
         assert_eq!(view.windows.len(), 1);
         assert_eq!((view.windows[0].start, view.windows[0].resets_at, view.windows[0].peak), (start, start + 5 * H, 9.0));
@@ -561,7 +559,7 @@ mod tests {
     fn a_reading_that_only_loses_its_reset_time_is_not_a_reset() {
         let reset = DAY0 + 5 * H;
         let records = vec![five(DAY0, 30.0, Some(reset)), five(DAY0 + 600, 35.0, None), five(DAY0 + 1_200, 40.0, Some(reset))];
-        let view = view("antigravity", &records, DAY0, DAY0 + H, DAY0 + H, &utc()).unwrap();
+        let view = view("antigravity", records, DAY0, DAY0 + H, DAY0 + H, &utc()).unwrap();
         assert!(view.resets.is_empty());
         assert_eq!(view.windows.len(), 1);
         assert_eq!(view.days[0].five_hour, 10.0);
@@ -572,7 +570,7 @@ mod tests {
         // Antigravity reset 16 s before the time it had reported.
         let reset = DAY0 + 5 * H;
         let records = vec![five(reset - 600, 48.0, Some(reset)), five(reset - 16, 0.0, None), five(reset + 90, 1.0, Some(reset + 5 * H))];
-        let view = view("antigravity", &records, DAY0, reset + H, reset + H, &utc()).unwrap();
+        let view = view("antigravity", records, DAY0, reset + H, reset + H, &utc()).unwrap();
         assert_eq!(view.resets, vec![ResetMarker { t: reset - 16, kind: WindowKind::FiveHour }]);
     }
 
@@ -595,7 +593,7 @@ mod tests {
             week(DAY0 + 2_400, 3.1, Some(first_use + 7 * 24 * H)),
         ];
         let now = DAY0 + H;
-        let view = view("antigravity", &records, DAY0 - H, now, now, &utc()).unwrap();
+        let view = view("antigravity", records, DAY0 - H, now, now, &utc()).unwrap();
         assert_eq!(view.resets, vec![ResetMarker { t: DAY0 + 1_200, kind: WindowKind::Weekly }]);
         // The timeline holds the old window's value through the flicker.
         assert_eq!(view.points.iter().map(|p| p.weekly.unwrap()).collect::<Vec<_>>(), vec![91.34, 91.34, 91.34, 0.0, 2.34, 3.1]);
@@ -625,7 +623,7 @@ mod tests {
             // the next day: 20 → 25
             rec(DAY0 + 24 * H + 60, Some((25.0, reset2)), Some((61.0, week))),
         ];
-        let view = view("codex", &records, DAY0, DAY0 + 25 * H, DAY0 + 25 * H, &utc()).unwrap();
+        let view = view("codex", records, DAY0, DAY0 + 25 * H, DAY0 + 25 * H, &utc()).unwrap();
         assert_eq!(view.days.len(), 2);
         assert_eq!(view.days[0].day, "2026-11-15");
         assert_eq!(view.days[0].start, DAY0);
@@ -708,7 +706,7 @@ mod tests {
         let tz = FixedOffset::west_opt(5 * H as i32).unwrap();
         let reset = DAY0 + 5 * H;
         let records = vec![rec(DAY0 - H, Some((0.0, reset)), None), rec(DAY0 + 2 * H, Some((30.0, reset)), None)];
-        let view = view("codex", &records, DAY0 - 6 * H, DAY0 + 6 * H, DAY0 + 6 * H, &tz).unwrap();
+        let view = view("codex", records, DAY0 - 6 * H, DAY0 + 6 * H, DAY0 + 6 * H, &tz).unwrap();
         assert_eq!(view.days.iter().map(|d| d.day.as_str()).collect::<Vec<_>>(), vec!["2026-11-14", "2026-11-15"]);
         assert_eq!(view.days[0].five_hour, 30.0);
         assert_eq!(view.days[1].start, DAY0 + 5 * H);
@@ -720,7 +718,7 @@ mod tests {
         let mut other = rec(DAY0 + 600, Some((70.0, reset)), None);
         other.acct = Some("b".into());
         let records = vec![rec(DAY0, Some((10.0, reset)), None), other];
-        let view = view("claude", &records, DAY0, DAY0 + H, DAY0 + H, &utc()).unwrap();
+        let view = view("claude", records, DAY0, DAY0 + H, DAY0 + H, &utc()).unwrap();
         assert_eq!(view.points.iter().map(|p| p.seg).collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(view.days[0].five_hour, 0.0);
         assert!(view.resets.is_empty());
@@ -730,7 +728,7 @@ mod tests {
     #[test]
     fn a_silent_stretch_up_to_now_is_a_trailing_gap() {
         let records = vec![rec(DAY0, Some((10.0, DAY0 + 5 * H)), None)];
-        let view = view("codex", &records, DAY0 - H, DAY0 + 3 * H, DAY0 + 3 * H, &utc()).unwrap();
+        let view = view("codex", records, DAY0 - H, DAY0 + 3 * H, DAY0 + 3 * H, &utc()).unwrap();
         assert_eq!(view.gaps, vec![Gap { from: DAY0, to: DAY0 + 3 * H }]);
         assert_eq!(view.recording_since, Some(DAY0));
     }
@@ -745,7 +743,7 @@ mod tests {
             let (u, r) = if t < DAY0 + 5 * H { ((i % 100) as f64, reset1) } else { (((i % 7) as f64) / 10.0, reset2) };
             records.push(rec(t, Some((u, r)), None));
         }
-        let view = view("codex", &records, DAY0, DAY0 + 9 * H, DAY0 + 9 * H, &utc()).unwrap();
+        let view = view("codex", records.clone(), DAY0, DAY0 + 9 * H, DAY0 + 9 * H, &utc()).unwrap();
         assert!(view.points.len() <= MAX_POINTS, "{}", view.points.len());
         assert!(view.points.iter().any(|p| p.five_hour == Some(99.0)));
         assert!(view.points.iter().any(|p| p.five_hour == Some(0.0)));
@@ -757,12 +755,31 @@ mod tests {
     }
 
     #[test]
+    fn sampled_subrange_keeps_pool_edges_and_the_original_segment_numbers() {
+        let rows = (0..3000).map(|i| {
+            let mut row = rec(DAY0 + i, None, None);
+            row.pool = Some(if i < 20 || i >= 1555 { "a" } else { "b" }.into());
+            row.ar = Some(WindowReading { u: if i == 821 { 99.5 } else { 1.0 }, r: None });
+            row
+        }).collect();
+        let result = view("antigravity", rows, DAY0 + 400, DAY0 + 2600, DAY0 + 3000, &utc()).unwrap();
+        assert_eq!(result.points.first().unwrap().t, DAY0 + 400);
+        assert_eq!(result.points.last().unwrap().t, DAY0 + 2600);
+        assert!(result.points.iter().any(|p| p.argon == Some(99.5)));
+        for (i, segment, pool) in [(1554, 1, "b"), (1555, 2, "a")] {
+            let point = result.points.iter().find(|p| p.t == DAY0 + i).unwrap();
+            assert_eq!(point.seg, segment);
+            assert_eq!(point.pool.as_deref(), Some(pool));
+        }
+    }
+
+    #[test]
     fn windows_outside_the_range_are_left_out() {
         let old_reset = DAY0 - 20 * H;
         let records = vec![rec(DAY0 - 22 * H, Some((50.0, old_reset)), None), rec(DAY0 + H, Some((5.0, DAY0 + 5 * H)), None)];
-        let view = view("codex", &records, DAY0, DAY0 + 2 * H, DAY0 + 2 * H, &utc()).unwrap();
+        let view = view("codex", records.clone(), DAY0, DAY0 + 2 * H, DAY0 + 2 * H, &utc()).unwrap();
         assert_eq!(view.windows.len(), 1);
         assert_eq!(view.windows[0].resets_at, DAY0 + 5 * H);
-        assert!(super::view("not-a-series", &records, DAY0, DAY0 + H, DAY0 + H, &utc()).is_none());
+        assert!(super::view("not-a-series", records, DAY0, DAY0 + H, DAY0 + H, &utc()).is_none());
     }
 }

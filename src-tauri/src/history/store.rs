@@ -475,10 +475,17 @@ impl Store {
         Ok(true)
     }
 
-    /// The series' records from the last 90 days, oldest first.
-    pub fn read(&self, series: &str, now: i64) -> SeriesRead {
+    // Keep the cutoff and partial-read rules identical for tabs and charts.
+    // This callback runs under the store lock. Only take a summary or an
+    // owned snapshot here, never run the chart calculations under the lock.
+    fn with_visible_rows<T: Default>(
+        &self,
+        series: &str,
+        now: i64,
+        project: impl FnOnce(&[Record], bool) -> T,
+    ) -> T {
         if !valid_series(series) {
-            return SeriesRead::default();
+            return T::default();
         }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.prune_if_due(&mut inner, now);
@@ -486,10 +493,24 @@ impl Store {
         let cache = self.series_mut(&mut inner, series, now);
         let start = cache.rows.partition_point(|row| row.t < cutoff);
         let end = cache.rows.partition_point(|row| row.t <= now);
-        SeriesRead {
-            rows: cache.rows[start..end].to_vec(),
-            partial: cache.loaded_from.is_none() || !cache.retry_months.is_empty(),
-        }
+        let partial = cache.loaded_from.is_none() || !cache.retry_months.is_empty();
+        project(&cache.rows[start..end], partial)
+    }
+
+    pub fn series_info(&self, series: &str, now: i64) -> Option<super::query::SeriesInfo> {
+        self.with_visible_rows(series, now, |rows, partial| {
+            let mut info = super::query::series_info(series, rows)?;
+            info.partial = partial;
+            Some(info)
+        })
+    }
+
+    /// The series' records from the last 90 days, oldest first.
+    pub fn read(&self, series: &str, now: i64) -> SeriesRead {
+        self.with_visible_rows(series, now, |rows, partial| SeriesRead {
+            rows: rows.to_vec(),
+            partial,
+        })
     }
 
     #[cfg(test)]
@@ -568,6 +589,31 @@ mod tests {
             wk: None,
             ar: None,
         }
+    }
+
+    #[test]
+    fn tab_summary_matches_detail_across_cutoff_rollback_and_clear() {
+        let dir = temp_dir("tab-summary");
+        let store = Store::new(dir.clone());
+        let check = |now| {
+            let info = store.series_info("codex", now).unwrap();
+            let read = store.read("codex", now);
+            assert_eq!(info.partial, read.partial);
+            assert_eq!(info.first_at, read.rows.first().map(|r| r.t));
+            assert_eq!(info.last_at, read.rows.last().map(|r| r.t));
+            assert_eq!(info.records, read.rows.len());
+            info.records
+        };
+        for (t, u) in [(NOW - RETENTION_SECS, 1.0), (NOW, 2.0), (NOW + 1, 3.0)] {
+            assert!(store.append("codex", record(t, u), t).unwrap());
+        }
+        assert_eq!(check(NOW), 2);
+        assert_eq!(check(NOW + 1), 2);
+        assert_eq!(check(NOW - 1), 1);
+        store.clear().unwrap();
+        assert_eq!(check(NOW), 0);
+        assert!(store.series_info("../invalid", NOW).is_none());
+        cleanup_fixture(dir);
     }
 
     #[test]

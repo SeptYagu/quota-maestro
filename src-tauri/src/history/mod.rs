@@ -99,15 +99,11 @@ impl Record {
             && same(self.ar, other.ar)
     }
 
-    /// The record with each window [`WindowReading::normalized`]; lines
-    /// written before normalization existed read the same as new ones.
-    pub fn normalized(&self, provider: Provider) -> Record {
-        Record {
-            fh: self.fh.map(|w| w.normalized(provider)),
-            wk: self.wk.map(|w| w.normalized(provider)),
-            ar: self.ar.map(|w| w.normalized(provider)),
-            ..self.clone()
-        }
+    /// Normalize old and new readings alike without copying account or pool strings.
+    fn normalize(&mut self, provider: Provider) {
+        self.fh = self.fh.map(|w| w.normalized(provider));
+        self.wk = self.wk.map(|w| w.normalized(provider));
+        self.ar = self.ar.map(|w| w.normalized(provider));
     }
 
     pub fn window(&self, kind: WindowKind) -> Option<WindowReading> {
@@ -228,7 +224,7 @@ pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<R
         Some(extra) => (Some(&raw.weekly), extra.argon.as_ref()),
         None => (Some(&raw.weekly), None),
     };
-    let record = Record {
+    let mut record = Record {
         t: raw.fetched_at,
         acct: raw.account_id.as_deref().filter(|id| !id.is_empty()).map(account_key),
         pool: raw.quota_pool.map(str::to_string),
@@ -236,7 +232,7 @@ pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<R
         wk: window_reading(weekly),
         ar: window_reading(argon),
     };
-    let record = record.normalized(provider);
+    record.normalize(provider);
     (record.fh.is_some() || record.wk.is_some() || record.ar.is_some()).then_some(record)
 }
 

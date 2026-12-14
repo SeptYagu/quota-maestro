@@ -237,12 +237,13 @@ async fn offline_history_timings() {
             // Mirror get_usage_history, including JSON serialization but no IPC.
             let start = Instant::now();
             let read = store.read(series, now);
-            let view = query::view(series, &read.rows, now - range, now, now, &chrono::Local).unwrap();
+            let count = read.rows.len();
+            let view = query::view(series, read.rows, now - range, now, now, &chrono::Local).unwrap();
             let encoded = serde_json::to_vec(&view).unwrap();
             detail.push(elapsed_us(start));
             assert!(!encoded.is_empty() && !read.partial);
             let used: f64 = view.days.iter().map(|d| d.five_hour).sum();
-            assert_eq!(used, (read.rows.len() - 1) as f64 / 4.0);
+            assert_eq!(used, (count - 1) as f64 / 4.0);
             assert_eq!(view.windows.len(), view.resets.len() + 1);
             assert_eq!(view.windows[0].last_seen, now - 60);
             assert_eq!(view.windows.last().unwrap().first_seen, now - range);
