@@ -29,6 +29,8 @@ window.qa = { text: key => i18n.t(key), render: async (settings, edge = null, mi
         const sample = fixture === 'full' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100 }
             : fixture === 'argon' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100,
                 argonWeekRemainingPercent: 100, argonWeekResetsAt: usage.weekResetsAt, hasCredits: false }
+            : fixture === 'onePercent' ? { ...usage, fiveHourRemainingPercent: 1, weekRemainingPercent: 1 }
+            : fixture === 'sevenPercent' ? { ...usage, fiveHourRemainingPercent: 7, weekRemainingPercent: 7 }
             : fixture === 'empty' ? { ...usage, fiveHourRemainingPercent: 0, weekRemainingPercent: 0 }
             : ['multi','carousel'].includes(fixture) ? samples[s.provider] : usage;
         root.render(view === 'settings' ? <SettingsView settings={s} onPatchSettings={() => { }}/> : view === 'tray'

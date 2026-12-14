@@ -281,7 +281,7 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
   expect(container.querySelectorAll('.overlay-pill-fill.overlay-healthy').length).toBe(2);
 
   for (const [percent, tone] of [
-    [0, 'low'], [19, 'low'], [20, 'warning'], [49, 'warning'], [50, 'healthy'], [100, 'healthy'],
+    [7, 'low'], [1, 'low'], [0, 'low'], [19, 'low'], [20, 'warning'], [49, 'warning'], [50, 'healthy'], [100, 'healthy'],
   ] as const) {
     rerender(
       <OverlayView
@@ -292,6 +292,7 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
       />,
     );
     const fiveHourBar = screen.getAllByRole('progressbar')[0];
+    expect(fiveHourBar.getAttribute('aria-valuenow')).toBe(String(percent));
     expect(fiveHourBar.getAttribute('data-quota-state')).toBe(percent === 0 ? 'exhausted' : null);
     expect(fiveHourBar.querySelector(`.overlay-pill-fill.overlay-${tone}`)?.getAttribute('style'))
       .toContain(`${percent}%`);
