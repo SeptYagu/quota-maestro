@@ -1,4 +1,6 @@
-//! Frozen sample candidates and pure display selection; never accepts observations.
+//! Only a committed reading updates availability. Reprojection is a pure display change.
+mod availability;
+pub use availability::QuotaLayout;
 use crate::{codex::CodexUsage, config::FiveHourBurnRateAlgorithm as Algorithm};
 use serde::Serialize;
 
@@ -9,6 +11,7 @@ pub struct Sample { pub usage:CodexUsage, pub candidates:Candidates }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Metadata {
+    pub auto_quota_layout: QuotaLayout,
     pub presentation_revision:u64,
     pub settings_revision:u64,
     pub requested_algorithm:Option<Algorithm>,
@@ -26,6 +29,7 @@ pub struct Published {
 
 #[derive(Default)]
 pub struct Cache {
+    availability: availability::Availability,
     pub source: Option<Sample>,
     pub published: Option<Published>,
 }
@@ -46,10 +50,24 @@ impl Sample {
     }
 }
 impl Cache {
+    pub fn reset_availability(&mut self) {
+        self.availability = Default::default();
+        if let Some(published) = &mut self.published {
+            published.metadata.auto_quota_layout = QuotaLayout::Both;
+        }
+    }
+
+    pub fn accept(&mut self, sample: Sample, raw: &crate::codex::RawCodexUsage, generation: u64, fresh: bool) {
+        self.availability.observe(generation, raw.account_id.as_deref(), raw.quota_pool,
+            &sample.usage, fresh);
+        self.source = Some(sample);
+    }
+
     pub fn project(&mut self, requested:Algorithm, settings_revision:u64, slow:bool)->Option<CodexUsage> {
         let source=self.source.as_ref()?;let (usage,effective,reason)=source.project(requested);
         let presentation_revision = self.published.as_ref().map_or(1, |p| p.metadata.presentation_revision + 1);
         let metadata=Metadata{presentation_revision,settings_revision,
+            auto_quota_layout: self.availability.layout,
             requested_algorithm:Some(requested),effective_algorithm:effective,fallback_reason:reason,
             personal_learning_status:Some(if slow && matches!(source.candidates.learning,"active"|"accumulating") {"observationGap"}else{source.candidates.learning})};
         self.published = Some(Published { usage: usage.clone(), metadata });

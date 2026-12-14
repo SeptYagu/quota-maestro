@@ -1780,9 +1780,15 @@ mod partial_migration_repair_tests {
         assert_eq!(claude.weekly_threshold_percent, 2);
         assert_eq!(claude.five_hour_sound_path, None);
         assert_eq!(claude.refresh_interval_seconds, 120);
-        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference::default_for(Provider::Dsh));
+        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Dsh)
+        });
         let unusable = OverlaySettings::from_json_migrated(&serde_json::json!({"providerPreferences": 3})).unwrap();
-        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference::default_for(Provider::Codex));
+        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Codex)
+        });
     }
     #[test]
     fn early_schemas_keep_an_explicit_nested_protection_switch() {

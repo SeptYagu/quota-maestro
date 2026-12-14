@@ -245,6 +245,7 @@ impl Registry {
                     || antigravity_live_changed;
                 if read_changed {
                     previous.source_generation.fetch_add(1, Ordering::AcqRel);
+                    previous.presentation.lock().unwrap_or_else(|p| p.into_inner()).reset_availability();
                     previous.codex_read_invalidated.notify_waiters();
                     previous
                         .reader

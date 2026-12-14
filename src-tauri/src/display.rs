@@ -260,7 +260,7 @@ pub fn effective(state: &AppState) -> Provider {
     Provider::ALL[state.displayed_provider.load(Ordering::Acquire) as usize]
 }
 
-fn fresh_reading(fetched_at: i64, now: i64, interval: i64) -> bool {
+pub(crate) fn fresh_reading(fetched_at: i64, now: i64, interval: i64) -> bool {
     fetched_at <= now + 5 && now.saturating_sub(fetched_at) <= (interval * 2).max(120)
 }
 

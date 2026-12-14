@@ -1,5 +1,6 @@
 export type FiveHourBurnRateAlgorithm = 'legacy' | 'weighted' | 'personalized';
 export interface CodexUsage {
+  autoQuotaLayout?: QuotaLayout;
   presentationRevision?: number;
   settingsRevision?: number;
   requestedAlgorithm?: FiveHourBurnRateAlgorithm | null;
