@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { HistoryDay, KIND_COLOR, KIND_LABEL_KEY, WindowKind, formatDay, formatPercent, niceScale } from '../../history';
+import { HistoryDay, KIND_COLOR, KIND_LABEL_KEY, WindowKind, historyDateFormatter, formatPercent, niceScale } from '../../history';
 import { Legend } from './Legend';
 import { useChartWidth } from './useChartWidth';
 
@@ -24,13 +24,23 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
   const [showTable, setShowTable] = useState(false);
   const plotW = Math.max(10, width - M.left - M.right);
   const plotH = HEIGHT - M.top - M.bottom;
-  const { max, ticks: yTicks } = niceScale(Math.max(0, ...days.flatMap(day => kinds.map(kind => day[kind]))));
+  const { max, ticks: yTicks } = useMemo(() =>
+    niceScale(Math.max(0, ...days.flatMap(day => kinds.map(kind => day[kind])))), [days, kinds]);
+  const rows = useMemo(() => {
+    const formatDay = historyDateFormatter(locale, 'day');
+    const names = kinds.map(kind => t(KIND_LABEL_KEY[kind]));
+    return days.map(entry => {
+      const label = formatDay(entry.start);
+      const values = kinds.map((kind, i) => `${names[i]} ${formatPercent(entry[kind])}`);
+      return { entry, label, description: `${label}: ${values.join(', ')}` };
+    });
+  }, [days, kinds, locale, t]);
   const y = (value: number) => M.top + (1 - value / max) * plotH;
   const band = plotW / Math.max(1, days.length);
   const barW = Math.max(1, Math.min(MAX_BAR, (band * 0.7 - BAR_GAP * (kinds.length - 1)) / Math.max(1, kinds.length)));
   const groupW = barW * kinds.length + BAR_GAP * (kinds.length - 1);
   const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(2, Math.floor(plotW / 70))));
-  const day = active !== null ? days[active] : null;
+  const day = active !== null ? rows[active] : null;
   const tooltipLeft = active !== null ? Math.min(Math.max(M.left + band * (active + 1), 0), Math.max(0, width - 190)) : 0;
 
   return (
@@ -49,7 +59,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
               <text x={M.left - 8} y={y(tick)} dy="0.32em" textAnchor="end" fontSize={11} fill="var(--viz-muted)">{Math.round(tick)}%</text>
             </g>
           ))}
-          {days.map((entry, index) => {
+          {rows.map(({ entry, label, description }, index) => {
             const left = M.left + band * index + (band - groupW) / 2;
             return (
               <g
@@ -57,7 +67,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
                 data-day={entry.day}
                 role="img"
                 tabIndex={index === Math.min(focusIndex, days.length - 1) ? 0 : -1}
-                aria-label={`${formatDay(entry.start, locale)}: ${kinds.map(kind => `${t(KIND_LABEL_KEY[kind])} ${formatPercent(entry[kind])}`).join(', ')}`}
+                aria-label={description}
                 onPointerEnter={() => setActive(index)}
                 onFocus={() => { setFocusIndex(index); setActive(index); }}
                 onBlur={() => setActive(null)}
@@ -93,7 +103,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
                   );
                 })}
                 {index % labelEvery === 0 && (
-                  <text x={M.left + band * (index + 0.5)} y={HEIGHT - 8} textAnchor="middle" fontSize={11} fill="var(--viz-muted)">{formatDay(entry.start, locale)}</text>
+                  <text x={M.left + band * (index + 0.5)} y={HEIGHT - 8} textAnchor="middle" fontSize={11} fill="var(--viz-muted)">{label}</text>
                 )}
               </g>
             );
@@ -101,17 +111,17 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
         </svg>
         {day && (
           <div role="tooltip" className="viz-tooltip" style={{ left: tooltipLeft, top: M.top }}>
-            <div className="mb-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>{formatDay(day.start, locale)}</div>
+            <div className="mb-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>{day.label}</div>
             {kinds.map(kind => (
               <div key={kind} className="flex items-center justify-between gap-3">
                 <span className="flex items-center gap-1.5" style={{ color: 'var(--viz-ink-2)' }}>
                   <span aria-hidden className="inline-block h-2 w-2 rounded-sm" style={{ background: KIND_COLOR[kind] }} />
                   {t(KIND_LABEL_KEY[kind])}
                 </span>
-                <strong>{formatPercent(day[kind])}</strong>
+                <strong>{formatPercent(day.entry[kind])}</strong>
               </div>
             ))}
-            {day.approximate && <div className="mt-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>{t('historyApproximate')}</div>}
+            {day.entry.approximate && <div className="mt-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>{t('historyApproximate')}</div>}
           </div>
         )}
       </div>
@@ -125,9 +135,9 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
             </tr>
           </thead>
           <tbody>
-            {[...days].reverse().map(entry => (
+            {[...rows].reverse().map(({ entry, label }) => (
               <tr key={entry.day} className="border-t" style={{ borderColor: 'var(--viz-grid)' }}>
-                <td className="py-1">{formatDay(entry.start, locale)}</td>
+                <td className="py-1">{label}</td>
                 {kinds.map(kind => <td key={kind} className="py-1 text-right">{formatPercent(entry[kind])}</td>)}
                 <td className="py-1 pl-3" style={{ color: 'var(--viz-ink-2)' }}>{entry.approximate ? t('historyApproximate') : ''}</td>
               </tr>

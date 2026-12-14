@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProtectionStatusView } from './ProtectionStatus';
+import { WindowActivity } from '../hooks/useWindowActivity';
 import { DEFAULT_SETTINGS, ProtectionStatus } from '../types';
 import i18n from '../i18n';
 
@@ -37,6 +38,44 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('protection status', () => {
+  it('shares one visible clock for sample age and retries, and stops when neither is shown', async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      tauri.invoke.mockResolvedValue(snapshot({ lastSuccessfulSampleAt: null }));
+      const panel = (visible: boolean) => <WindowActivity.Provider value={{ visible }}>
+        <ProtectionStatusView settings={settings} />
+      </WindowActivity.Provider>;
+      const view = render(panel(true));
+      await act(async () => {});
+      expect(vi.getTimerCount()).toBe(0);
+      const update = (payload: ProtectionStatus) => act(() => {
+        tauri.listeners.get('auto_pause_status_changed')!({ payload });
+      });
+      const error = snapshot({
+        revision: 2, nextPollAt: now + 5, lastSuccessfulSampleAt: now - 3,
+        reader: { phase: 'error', attempt: 1, lastFailure: null, lastSuccess: null },
+      });
+      update(error);
+      expect(vi.getTimerCount()).toBe(1);
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(screen.getByText('Next quota check in 3s.')).toBeTruthy();
+      expect(screen.getByText(/Quota sample 5s ago/)).toBeTruthy();
+      view.rerender(panel(false));
+      expect(vi.getTimerCount()).toBe(0);
+      act(() => { vi.advanceTimersByTime(10000); });
+      tauri.invoke.mockResolvedValue(error);
+      view.rerender(panel(true));
+      await act(async () => {});
+      expect(screen.getByText('Next quota check in 0s.')).toBeTruthy();
+      expect(screen.getByText(/Quota sample 15s ago/)).toBeTruthy();
+      update(snapshot({ revision: 3, lastSuccessfulSampleAt: null }));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('waits for guard confirmation when the local setting changes first', async () => {
     const provider = 'claude';
     const current = snapshot({ provider, enabled: true, summary: 'armed', reason: null,

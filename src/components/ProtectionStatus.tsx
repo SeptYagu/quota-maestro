@@ -7,6 +7,30 @@ import { useProtectionStatus } from '../hooks/useProtectionStatus';
 import { useWindowVisible } from '../hooks/useWindowActivity';
 import { GuardSyncNotice } from './GuardSyncNotice';
 
+function ProtectionTimes({ retryAt, sampleAt, interval }: {
+  retryAt?: number | null;
+  sampleAt?: number | null;
+  interval?: number;
+}) {
+  const { t } = useTranslation();
+  const visible = useWindowVisible();
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setInterval(() => tick(n => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [visible]);
+  const now = Math.floor(Date.now() / 1000);
+  return <>
+    {retryAt != null && <p>
+      {t('quotaReadRetryCountdown', { seconds: Math.max(0, retryAt - now) })}
+    </p>}
+    {sampleAt != null && <p className="text-[11px] text-slate-500 dark:text-slate-400">
+      {t('protectionSampleAge', { seconds: Math.max(0, now - sampleAt), interval })}
+    </p>}
+  </>;
+}
+
 export function ProtectionStatusView({ settings, provider, compact = false }: {
   settings: OverlaySettings;
   provider?: Provider;
@@ -19,20 +43,12 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const { status, unavailable, summary, pendingGuard, retryGuard } = useProtectionStatus(targetProvider, protectionEnabled);
   const dsh = targetProvider === 'dsh';
   const pending = targetProvider === 'codex' ? status?.pausedThreads ?? [] : [];
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  const visible = useWindowVisible();
   const [resumingThreadIds, setResumingThreadIds] = useState<Set<string>>(() => new Set());
   const generation = useRef(0);
   const [resumeError, setResumeError] = useState<
     'quotaStillLow' | 'protectionReasons.quotaStale' | 'resumeDeliveryUncertain' |
     'noResumePlanAvailable' | 'resumeInProgress' | 'resumeFailed' | null
   >(null);
-  useEffect(() => {
-    if (!visible || compact) return;
-    setNow(Math.floor(Date.now() / 1000));
-    const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(timer);
-  }, [visible, compact]);
   useEffect(() => {
     setResumingThreadIds(new Set());
     setResumeError(null);
@@ -50,6 +66,8 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   const reading = reader && ['initializing', 'reading'].includes(reader.phase);
   const retrying = reader && (reader.phase === 'retrying' || (reading && reader.attempt > 1));
   const lastFailure = reader?.lastFailure;
+  const retryAt = reader?.phase === 'error' ? status?.nextPollAt : null;
+  const sampleAt = protectionEnabled ? status?.lastSuccessfulSampleAt : null;
   const cancel = async () => {
     const requestGeneration = generation.current;
     setResumeError(null);
@@ -85,13 +103,10 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
       {label}
       {reason && <span className="block text-[11px]">{t(`protectionReasons.${reason}`, { defaultValue: t('protectionReasons.statusUnavailable') })}</span>}
     </div>
-    {retrying ? <p>{t('quotaReadRetrying')}</p> : reading ? <p>{t('quotaReadReading')}</p>
-      : reader?.phase === 'error' && status?.nextPollAt != null && <p>
-        {t('quotaReadRetryCountdown', { seconds: Math.max(0, status.nextPollAt - now) })}
-      </p>}
-    {protectionEnabled && status?.lastSuccessfulSampleAt != null && <p className="text-[11px] text-slate-500 dark:text-slate-400">
-      {t('protectionSampleAge', { seconds: Math.max(0, now - status.lastSuccessfulSampleAt), interval: status.effectiveIntervalSeconds })}
-    </p>}
+    {retrying ? <p>{t('quotaReadRetrying')}</p> : reading && <p>{t('quotaReadReading')}</p>}
+    {(retryAt != null || sampleAt != null) && (
+      <ProtectionTimes retryAt={retryAt} sampleAt={sampleAt} interval={status?.effectiveIntervalSeconds} />
+    )}
     {!protectionEnabled && pending.length > 0 && <p role="status">
       {t('pendingManualChats', { count: pending.length })}
     </p>}

@@ -129,14 +129,14 @@ export function formatDuration(seconds: number, t: TFunction): string {
   return t('durationHoursMinutes', { h: hours, m: minutes % 60 });
 }
 
-export function formatDateTime(t: number, locale: string | undefined, withDate = true): string {
-  return new Intl.DateTimeFormat(locale, withDate
-    ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-    : { hour: '2-digit', minute: '2-digit' }).format(new Date(t * 1000));
-}
-
-export function formatDay(start: number, locale: string | undefined): string {
-  return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(new Date(start * 1000));
+// Scope ICU formatters to the current data and language. A fresh query picks
+// up a changed system time zone without a process-wide cache.
+export function historyDateFormatter(locale: string | undefined, style: 'day' | 'time' | 'dateTime') {
+  const formatter = new Intl.DateTimeFormat(locale, {
+    ...(style !== 'time' && { month: 'short', day: 'numeric' }),
+    ...(style !== 'day' && { hour: '2-digit', minute: '2-digit' }),
+  });
+  return (seconds: number) => formatter.format(seconds * 1000);
 }
 
 export interface TimeTick { t: number; label: string }
@@ -154,12 +154,14 @@ export function timeTicks(from: number, to: number, locale: string | undefined, 
   if (days) d.setHours(0);
   else d.setHours(Math.ceil(d.getHours() / (step / HOUR)) * (step / HOUR));
   const ticks: TimeTick[] = [];
+  const dayLabel = historyDateFormatter(locale, 'day');
+  const timeLabel = days ? null : historyDateFormatter(locale, 'time');
   for (let guard = 0; guard < 200; guard += 1) {
     const t = Math.floor(d.getTime() / 1000);
     if (t > to) break;
     if (t >= from) {
       const midnight = d.getHours() === 0;
-      ticks.push({ t, label: days || midnight ? formatDay(t, locale) : formatDateTime(t, locale, false) });
+      ticks.push({ t, label: !timeLabel || midnight ? dayLabel(t) : timeLabel(t) });
     }
     if (days) d.setDate(d.getDate() + days);
     else d.setHours(d.getHours() + step / HOUR);

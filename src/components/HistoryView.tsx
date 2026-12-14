@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import type { OverlaySettings, SettingsPatch } from '../types';
 import {
   HISTORY_RANGES, HistoryRange, HistorySeriesInfo, HistoryViewData, RANGE_SECONDS, WINDOW_KINDS, WindowKind,
-  formatDay, seriesLabels, sortSeries, usedThresholds,
+  historyDateFormatter, seriesLabels, sortSeries, usedThresholds,
 } from '../history';
 import { TimelineChart } from './history/TimelineChart';
 import { DailyBars } from './history/DailyBars';
@@ -157,6 +157,8 @@ export const HistoryView: React.FC<{
   const kinds = useMemo(() => view ? presentKinds(view) : [], [view]);
   const thresholds = view ? usedThresholds(settings, view.provider) : {};
   const locale = i18n.resolvedLanguage;
+  const recordingDate = useMemo(() => view?.recordingSince == null ? null
+    : historyDateFormatter(locale, 'day')(view.recordingSince), [view, locale]);
   const showUsed = settings.historyShowUsed ?? false;
   useEffect(() => {
     selectedTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
@@ -231,8 +233,8 @@ export const HistoryView: React.FC<{
                     heading?.parentElement?.closest('section')?.scrollIntoView?.({ block: 'start' });
                   }}>{[t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle'), t('historyDailyTitle'), t('historyWindowsTitle')][i]}</button>)}
             </nav>
-            {view.recordingSince !== null && (
-              <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyRecordingSince', { date: formatDay(view.recordingSince, locale) })}</p>
+            {recordingDate !== null && (
+              <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyRecordingSince', { date: recordingDate })}</p>
             )}
             <section className="viz-card p-4 space-y-2" aria-labelledby="history-timeline-title">
               <div className="flex flex-wrap items-center gap-2">

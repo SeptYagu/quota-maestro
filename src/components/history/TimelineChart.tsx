@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   HistoryViewData, KIND_COLOR, KIND_LABEL_KEY, WindowKind,
-  formatDateTime, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks,
+  historyDateFormatter, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks,
 } from '../../history';
 import { Legend } from './Legend';
 import { useChartWidth } from './useChartWidth';
@@ -29,7 +29,8 @@ export const TimelineChart: React.FC<{
   const y = (value: number) => M.top + (1 - Math.min(100, Math.max(0, value)) / 100) * plotH;
   const shown = (used: number) => (showUsed ? used : 100 - used);
   const yShown = (used: number) => y(shown(used));
-  const ticks = useMemo(() => timeTicks(view.from, view.to, locale, Math.max(3, Math.floor(plotW / 110))), [view.from, view.to, locale, plotW]);
+  const ticks = useMemo(() => timeTicks(view.from, view.to, locale, Math.max(3, Math.floor(plotW / 110))), [view, locale, plotW]);
+  const formatDateTime = useMemo(() => historyDateFormatter(locale, 'dateTime'), [view, locale]);
   const paths = useMemo(() => kinds.map(kind => ({
     kind,
     d: linePath(view.points, kind, x, yShown),
@@ -123,7 +124,7 @@ export const TimelineChart: React.FC<{
         {point && (
           <div role="tooltip" className="viz-tooltip" style={{ left: tooltipLeft, top: M.top }}>
             <div className="mb-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>
-              {formatDateTime(point.t, locale)}{point.pool ? ` · ${t('historyPool')} ${point.pool}` : ''}
+              {formatDateTime(point.t)}{point.pool ? ` · ${t('historyPool')} ${point.pool}` : ''}
             </div>
             {kinds.map(kind => (
               <div key={kind} className="flex items-center justify-between gap-3">

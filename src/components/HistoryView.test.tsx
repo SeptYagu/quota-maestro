@@ -6,6 +6,7 @@ import type { HistorySeriesInfo, HistoryViewData } from '../history';
 import { HistoryView } from './HistoryView';
 import { TimelineChart } from './history/TimelineChart';
 import { DailyBars } from './history/DailyBars';
+import { WindowTable } from './history/WindowTable';
 import { createTauriEvents } from '../test/tauriEvents';
 
 const events = createTauriEvents();
@@ -107,12 +108,29 @@ afterEach(() => {
 });
 
 describe('usage history window', () => {
+  it('shares one date formatter across window cells and updates on language changes', async () => {
+    const windows = viewFor('codex').windows;
+    const formatter = vi.spyOn(Intl, 'DateTimeFormat');
+    const view = render(<WindowTable windows={windows} filter="all" onFilterChange={() => {}} />);
+    expect(formatter).toHaveBeenCalledTimes(1);
+    const start = () => view.container.querySelector('tr[data-window] td:nth-child(2)')!.textContent;
+    const english = start();
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+    expect(start()).not.toBe(english);
+    expect(start()).toBe(new Intl.DateTimeFormat('zh-CN', {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }).format(windows[0].start * 1000));
+  });
+
   it('keeps a single keyboard entry in a 90-day chart and closes the tooltip with Escape', () => {
     const sample = viewFor('codex').days[0];
     const days = Array.from({ length: 90 }, (_, index) => ({
       ...sample, day: String(index), start: DAY0 + index * 24 * H, weekly: index + 1,
     }));
+    const formatter = vi.spyOn(Intl, 'DateTimeFormat');
     const view = render(<DailyBars days={days} kinds={['weekly']} />);
+    expect(formatter).toHaveBeenCalledTimes(1);
+    formatter.mockClear();
     const bars = view.container.querySelectorAll<SVGGElement>('[data-day]');
     expect([...bars].filter(bar => bar.tabIndex === 0)).toEqual([bars[0]]);
     act(() => bars[0].focus());
@@ -125,6 +143,7 @@ describe('usage history window', () => {
     fireEvent.keyDown(bars[0], { key: 'Escape' });
     expect(view.queryByRole('tooltip')).toBeNull();
     expect(document.activeElement).toBe(bars[0]);
+    expect(formatter).not.toHaveBeenCalled();
   });
 
   it('scrolls the selected source into view and moves between sources with the keyboard', async () => {

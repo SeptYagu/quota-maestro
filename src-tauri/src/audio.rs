@@ -21,6 +21,7 @@ pub struct PlaybackContext { pub provider: Provider, pub playback_id: String }
 const MAX_PLAYBACK: Duration = Duration::from_secs(10);
 const PREVIEW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_POLL: Duration = Duration::from_millis(25);
+const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioError {
@@ -264,6 +265,30 @@ pub fn spawn_worker(app: AppHandle) -> Result<AudioHandle, String> {
     })))
 }
 
+fn open_device() -> Result<rodio::MixerDeviceSink, AudioError> {
+    let mut device = DeviceSinkBuilder::open_default_sink()
+        .map_err(|_| AudioError::DeviceUnavailable)?;
+    // Idle stream disposal is expected, not a playback failure.
+    device.log_on_drop(false);
+    Ok(device)
+}
+
+// Called only after draining the queue. Keep the device warm for nearby
+// alerts, then release the output stream and sleep until the next command.
+fn wait_idle<T>(
+    receiver: &mpsc::Receiver<AudioCommand>,
+    sink: &mut Option<T>,
+    keep_alive: Duration,
+) -> Result<AudioCommand, mpsc::RecvTimeoutError> {
+    if sink.is_some() {
+        match receiver.recv_timeout(keep_alive) {
+            Err(mpsc::RecvTimeoutError::Timeout) => *sink = None,
+            result => return result,
+        }
+    }
+    receiver.recv().map_err(Into::into)
+}
+
 fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
     let mut queue = PlaybackQueue::default();
     let mut sink = None;
@@ -291,10 +316,10 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                     }
                 };
                 if sink.is_none() {
-                    match DeviceSinkBuilder::open_default_sink() {
+                    match open_device() {
                         Ok(device) => sink = Some(device),
-                        Err(_) => {
-                            report_playback_error(&app, &job, AudioError::DeviceUnavailable);
+                        Err(error) => {
+                            report_playback_error(&app, &job, error);
                             continue;
                         }
                     }
@@ -307,7 +332,12 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             }
         }
 
-        match receiver.recv_timeout(WORKER_POLL) {
+        let command = if current.is_some() {
+            receiver.recv_timeout(WORKER_POLL)
+        } else {
+            wait_idle(&receiver, &mut sink, DEVICE_IDLE_TIMEOUT)
+        };
+        match command {
             Ok(AudioCommand::EnqueueNotification { path, kind, provider }) => {
                 queue.push_notification(path, kind);
                 if let Some(job) = queue.notifications.back_mut() { job.context = Some(PlaybackContext { provider, playback_id: String::new() }); }
@@ -315,13 +345,9 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             Ok(AudioCommand::Preview { path, kind, context, reply }) => {
                 let validation = probe_audio(&path).and_then(|_| {
                     if sink.is_none() {
-                        sink = DeviceSinkBuilder::open_default_sink().ok();
+                        sink = Some(open_device()?);
                     }
-                    if sink.is_some() {
-                        Ok(())
-                    } else {
-                        Err(AudioError::DeviceUnavailable)
-                    }
+                    Ok(())
                 });
                 match validation {
                     Ok(()) => {
@@ -376,6 +402,53 @@ fn report_playback_error(app: &AppHandle, job: &AudioJob, error: AudioError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_worker_reuses_a_warm_device_and_wakes_for_shutdown_or_disconnect() {
+        let (tx, rx) = mpsc::channel();
+        let mut sink = Some(());
+        tx.send(AudioCommand::StopPreview(None)).unwrap();
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Ok(AudioCommand::StopPreview(None))
+        ));
+        assert!(sink.is_some());
+        sink = None;
+        tx.send(AudioCommand::Shutdown).unwrap();
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Ok(AudioCommand::Shutdown)
+        ));
+        drop(tx);
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_releases_device_before_waiting_for_more_work() {
+        let (tx, rx) = mpsc::channel();
+        let (device, released) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let mut sink = Some(device);
+            let command = wait_idle(&rx, &mut sink, Duration::ZERO);
+            assert!(sink.is_none());
+            assert!(matches!(command, Ok(AudioCommand::Preview { .. })));
+        });
+        assert_eq!(
+            released.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let (reply, _response) = mpsc::sync_channel(0);
+        tx.send(AudioCommand::Preview {
+            path: "sample.wav".into(),
+            kind: QuotaKind::Week,
+            context: PlaybackContext { provider: Provider::Codex, playback_id: "test".into() },
+            reply,
+        }).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn format_filter_is_case_insensitive_and_distinguishes_aac_containers() {

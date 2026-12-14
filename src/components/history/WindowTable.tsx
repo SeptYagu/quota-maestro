@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, formatDateTime, formatDuration, formatPercent } from '../../history';
+import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, historyDateFormatter, formatDuration, formatPercent } from '../../history';
 
 interface WindowTableProps {
   windows: HistoryWindow[];
@@ -8,9 +8,9 @@ interface WindowTableProps {
   onFilterChange: (filter: WindowKind | 'all') => void;
 }
 
-export const WindowTable: React.FC<WindowTableProps> = ({ windows, filter, onFilterChange }) => {
+export const WindowTable = React.memo(function WindowTable({ windows, filter, onFilterChange }: WindowTableProps) {
   const { t, i18n } = useTranslation();
-  const locale = i18n.resolvedLanguage;
+  const formatDateTime = historyDateFormatter(i18n.resolvedLanguage, 'dateTime');
   const kinds = WINDOW_KINDS.filter(kind => windows.some(window => window.kind === kind));
   const shown = filter === 'all' ? windows : windows.filter(window => window.kind === filter);
   const filters: (WindowKind | 'all')[] = ['all', ...kinds];
@@ -55,8 +55,8 @@ export const WindowTable: React.FC<WindowTableProps> = ({ windows, filter, onFil
                       {t(KIND_LABEL_KEY[window.kind])}{window.pool ? ` · ${window.pool}` : ''}
                     </span>
                   </td>
-                  <td className="py-1 pr-3">{formatDateTime(window.start, locale)}</td>
-                  <td className="py-1 pr-3">{formatDateTime(window.resetsAt, locale)}</td>
+                  <td className="py-1 pr-3">{formatDateTime(window.start)}</td>
+                  <td className="py-1 pr-3">{formatDateTime(window.resetsAt)}</td>
                   <td className="py-1 pr-3 text-right">{formatPercent(window.peak)}</td>
                   <td className="py-1 pr-3">{window.hitLimit ? t('historyYes') : t('historyNo')}</td>
                   <td className="py-1 pr-3 text-right">{window.timeToLimitSecs !== null ? formatDuration(window.timeToLimitSecs, t) : '—'}</td>
@@ -69,4 +69,4 @@ export const WindowTable: React.FC<WindowTableProps> = ({ windows, filter, onFil
       )}
     </div>
   );
-};
+});
