@@ -45,7 +45,11 @@ export interface HistoryStorageInfo {
   cleanupError: string | null;
 }
 
+export type QuotaLayout = 'both' | 'fiveHourOnly' | 'weeklyOnly';
+export type QuotaDisplayMode = 'auto' | QuotaLayout;
+
 export interface ProviderPreference {
+  quotaDisplayMode: QuotaDisplayMode;
   fiveHourBurnRateAlgorithm: FiveHourBurnRateAlgorithm;
   carouselIncluded: boolean;
   monitorEnabled: boolean;
@@ -65,6 +69,7 @@ export function defaultProviderPreference(provider: Provider): ProviderPreferenc
   return {
     monitorEnabled: true,
     carouselIncluded: true,
+    quotaDisplayMode: 'auto',
     fiveHourBurnRateAlgorithm: 'legacy',
     protectionEnabled: false,
     fiveHourThresholdPercent: provider === 'dsh' ? 0 : 5,
