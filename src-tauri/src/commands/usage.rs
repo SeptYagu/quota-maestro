@@ -272,14 +272,9 @@ async fn read_antigravity_live(
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
-    let result = async {
-        let connection = state.dsh.status().await;
-        if !connection.connected || connection.instance_id.as_deref() != Some(settings.dsh_instance_id.as_str())
-            || state.dsh.origin().await.as_deref() != Some(settings.dsh_base_url.as_str()) {
-            return Err("DSH is disconnected or its instance binding changed; reconnect the selected bridge".into());
-        }
-        state.dsh.read_usage(&settings.dsh_account_id).await
-    }.await;
+    let result = state.dsh.read_bound_usage(
+        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url,
+    ).await;
     let _source_commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
@@ -474,7 +469,24 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
 
     state.polling.lock().unwrap_or_else(|p| p.into_inner()).started(std::time::Instant::now());
     state.config_manager.write_status("reading", None);
-    let raw_result = sink.read_usage(state).await;
+    let raw_result = if state.provider == Provider::Codex {
+        // Subscribe before rechecking the generation. Dropping the read also
+        // drops its kill-on-drop CLI child, stderr drain and pending retries.
+        let invalidated = state.codex_read_invalidated.notified();
+        tokio::pin!(invalidated);
+        invalidated.as_mut().enable();
+        if generation != state.source_generation.load(Ordering::Acquire) || !state.is_current() {
+            Err("Usage source changed before the read".into())
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut invalidated => Err("Usage source changed during the read".into()),
+                result = sink.read_usage(state) => result,
+            }
+        }
+    } else {
+        sink.read_usage(state).await
+    };
 
     // Source changes may proceed while network I/O is in flight, but no old
     // result may commit to a new namespace, train its learner or send control.
@@ -556,6 +568,7 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
         }
     };
     completion.completed = true;
+    state.display_wake.notify_one();
     state.status_wake.notify_one();
     result
 }
@@ -612,6 +625,24 @@ mod refresh_coalescing_tests {
     }
     fn sample() -> RawCodexUsage {
         RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), antigravity_weekly: None, quota_pool: None, notification_five_hour: None }
+    }
+    #[tokio::test]
+    async fn disabled_codex_releases_the_read_without_waiting_for_a_cli_timeout() {
+        let dir = std::env::temp_dir().join(format!("quota-cancel-{}", uuid::Uuid::new_v4()));
+        let owner = Arc::new(AppState::for_test(ConfigManager::with_runtime_dir(dir.clone())));
+        let state = owner.monitors.get(Provider::Codex);
+        let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: Ok(sample()) };
+        let mut read = Box::pin(refresh_usage(&source, &state));
+        poll_fn(|cx| { assert!(read.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+        let mut settings = owner.settings.lock().await.clone();
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        owner.monitors.synchronize(&owner, &settings).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), read).await.unwrap();
+        assert!(result.unwrap_err().contains("source changed"));
+        assert!(state.refresh_guard.try_lock().is_ok());
+        assert!(state.last_usage().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn concurrent_callers_share_success_or_failure_even_with_cached_usage() {

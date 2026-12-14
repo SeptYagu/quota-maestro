@@ -65,6 +65,11 @@ impl Policy {
         self.browser == Some(id) || self.pages.get(label).is_some_and(|p| p.pending == Some(id))
     }
 
+    pub(super) fn can_release(&self, label: &str) -> bool {
+        self.browser.is_none() && self.pages.get(label)
+            .is_some_and(|page| !page.loading && !page.lost_browser && page.pending.is_none())
+    }
+
     pub(super) fn cancel_all(&mut self) {
         self.browser = None;
         self.pages.clear();
@@ -222,6 +227,18 @@ mod tests {
             assert!(!p.current("main", 1));
             assert_eq!(p.attempted("main", 1, true, seconds(6)), Action::Ignore);
         }
+    }
+
+    #[test]
+    fn loading_or_recovering_pages_cannot_be_retired() {
+        let mut p = Policy::default();
+        p.watch("tray-menu");
+        p.started("tray-menu");
+        assert!(!p.can_release("tray-menu"));
+        p.ready("tray-menu");
+        assert!(p.can_release("tray-menu"));
+        p.failed("tray-menu", 1, seconds(8));
+        assert!(!p.can_release("tray-menu"));
     }
 
     #[test]

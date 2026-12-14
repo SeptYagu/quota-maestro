@@ -1167,7 +1167,8 @@ async fn multiple_companions_are_ambiguous_and_discovery_never_changes_other_pro
         .dsh_account_id
         .is_empty());
     let read_only_requests = server.fixture.requests.lock().await.len();
-    assert!(read_only_requests > 0);
+    assert_eq!(read_only_requests, 2);
+    assert!(server.fixture.requests.lock().await.iter().all(|r| r["method"] == "codex-subscription/status"));
     assert_no_pause(&server).await;
     {
         let mut s = runtime.state.settings.lock().await;
@@ -1179,6 +1180,50 @@ async fn multiple_companions_are_ambiguous_and_discovery_never_changes_other_pro
         server.fixture.requests.lock().await.len(),
         read_only_requests
     );
+}
+
+#[tokio::test]
+async fn quota_uses_one_bound_connection_without_session_discovery() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let dsh = runtime.state.monitors.get(crate::config::Provider::Dsh);
+    server.fixture.requests.lock().await.clear();
+    for (instance, origin) in [("other", server.origin.as_str()), (runtime.id.as_str(), "http://127.0.0.1:1")] {
+        assert!(dsh.dsh.read_bound_usage(AUTO_ACCOUNT, instance, origin).await.is_err());
+    }
+    assert!(server.fixture.requests.lock().await.is_empty());
+    crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let requests = server.fixture.requests.lock().await;
+    assert_eq!(requests.iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["codex-subscription/status", "codex-subscription/usage/accounts", "codex-subscription/status"]);
+}
+
+#[tokio::test]
+async fn attached_profile_skips_unrelated_hosts_and_still_rejects_live_twins() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let revision = runtime.state.dsh.cached_status().connection_revision;
+    let mut record: Value =
+        serde_json::from_slice(&tokio::fs::read(&runtime.record).await.unwrap()).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let path = runtime.directory.join("dsh-bridges").join(format!("{id}.json"));
+    record["instanceId"] = json!(id);
+    for (profile, phase, methods) in [
+        ("b", "ready", ["codex-subscription/status", "session/list"]),
+        ("a", "ambiguous", ["codex-subscription/status", "codex-subscription/status"]),
+    ] {
+        record["profileId"] = json!(profile.repeat(64));
+        tokio::fs::write(&path, record.to_string()).await.unwrap();
+        server.fixture.requests.lock().await.clear();
+        auto::reconcile(&NoWindow, &runtime.state, false).await;
+        let requests = server.fixture.requests.lock().await;
+        assert_eq!(requests.iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(), methods);
+        let status = runtime.state.dsh_auto.status(&runtime.state.dsh);
+        assert_eq!(status.auto_phase, phase);
+        assert_eq!(status.connection_revision, revision);
+    }
 }
 
 #[tokio::test]

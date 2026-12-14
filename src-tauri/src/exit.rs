@@ -187,6 +187,13 @@ pub(crate) struct ExitCoordinator {
 }
 
 impl ExitCoordinator {
+    pub(crate) fn while_idle(&self, f: impl FnOnce()) {
+        let state = self.lock();
+        if matches!(state.phase, Phase::Idle) {
+            f();
+        }
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         !matches!(self.lock().phase, Phase::Idle)
     }
@@ -237,6 +244,7 @@ pub(crate) fn settings_exit_ack(
 fn writers(app: &AppHandle) -> Vec<&'static str> {
     WRITERS
         .into_iter()
+        .filter(|label| *label != TRAY_MENU_WINDOW_LABEL || !crate::tray::tray_retiring())
         .filter(|label| app.get_webview_window(label).is_some())
         .collect()
 }
@@ -270,8 +278,8 @@ async fn ask(app: &AppHandle, failed: &[&str]) -> Choice {
 }
 
 pub(crate) fn request(app: &AppHandle) {
-    let windows = writers(app);
-    let Some(mut round) = app.state::<ExitCoordinator>().lock().begin(None, windows) else {
+    // Serialize the initial writer census with an idle tray destruction.
+    let Some(mut round) = app.state::<ExitCoordinator>().lock().begin(None, writers(app)) else {
         return;
     };
     let app = app.clone();

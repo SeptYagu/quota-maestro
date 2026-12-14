@@ -29,6 +29,7 @@
       },
       {
         "label": "settings",
+        "create": false,
         "title": "QuotaMaestro Settings",
         "url": "index.html#settings",
         "width": 960,

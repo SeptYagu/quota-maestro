@@ -1051,6 +1051,9 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
 }
 
 fn emit_state(app: &AppHandle, manager: &DockManager) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.display_wake.notify_one();
+    }
     let _ = app.emit("dock_state_changed", manager.info());
 }
 

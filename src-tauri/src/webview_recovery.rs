@@ -45,6 +45,10 @@ fn stopping() -> bool {
     EXITING.load(Ordering::SeqCst) || restarting()
 }
 
+pub(crate) fn can_release(label: &str) -> bool {
+    !stopping() && policy().can_release(label)
+}
+
 fn claim_restart(exiting: &AtomicBool, restarting: &AtomicBool) -> bool {
     !exiting.load(Ordering::SeqCst) && !restarting.swap(true, Ordering::SeqCst)
 }
@@ -164,7 +168,7 @@ pub fn watch(window: &WebviewWindow) {
         let handler_label = label.clone();
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            if stopping() {
+            if stopping() || (handler_label == crate::tray::TRAY_MENU_WINDOW_LABEL && crate::tray::tray_retiring()) {
                 return Ok(());
             }
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();

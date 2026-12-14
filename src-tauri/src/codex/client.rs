@@ -139,11 +139,25 @@ fn remaining_percent(used_percent: Option<f64>) -> Option<u32> {
 
 pub struct CodexClient {
     exe_path: Option<PathBuf>,
+    version_attempt: Option<VersionAttempt>,
+}
+
+struct VersionAttempt {
+    exe: PathBuf,
+    modified: Option<u64>,
+    at: Instant,
+}
+
+impl VersionAttempt {
+    fn recent(&self, exe: &Path, modified: Option<u64>, now: Instant) -> bool {
+        self.exe == exe && self.modified == modified
+            && now.saturating_duration_since(self.at) < Duration::from_secs(300)
+    }
 }
 
 impl CodexClient {
     pub fn new() -> Self {
-        Self { exe_path: None }
+        Self { exe_path: None, version_attempt: None }
     }
 
     pub async fn fetch_usage(
@@ -196,10 +210,18 @@ impl AttemptSource for CodexClient {
                     Ok(child) => {
                         let modified = report.executable_modified_at;
                         report.cli_version = cached_cli_version(exe, modified);
-                        let mut version_probe = report
-                            .cli_version
-                            .is_none()
-                            .then(|| start_version_probe(exe, deadline));
+                        // A slow/unsupported --version must not double process
+                        // launches on every fast refresh or retry. A changed
+                        // executable is eligible immediately.
+                        let now = Instant::now();
+                        let mut version_probe = if report.cli_version.is_none()
+                            && !self.version_attempt.as_ref().is_some_and(|v| v.recent(exe, modified, now))
+                        {
+                            self.version_attempt = Some(VersionAttempt { exe: exe.clone(), modified, at: now });
+                            Some(start_version_probe(exe, deadline))
+                        } else {
+                            None
+                        };
                         let result = attempt_child(child, deadline, observer, &mut report).await;
                         // Version metadata never delays the quota result.
                         if let Some(probe) = &mut version_probe {

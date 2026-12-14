@@ -56,6 +56,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
   if (originalRangeRect) {
@@ -71,6 +72,30 @@ const laidOutWidth = (call: number) => {
   expect(layouts.length).toBeGreaterThan(call - 1);
   return (layouts[call - 1][1] as { widthLogical: number }).widthLogical;
 };
+
+it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {
+  const ready = vi.fn(() => true);
+  render(<TrayMenuView canRelease={ready} settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', expect.anything()));
+  vi.useFakeTimers();
+  const releases = () => tauri.invoke.mock.calls.filter(([name]) => name === 'release_idle_tray');
+  await act(async () => {
+    tauri.listeners.get('tray_menu_hidden')!({ payload: 3 });
+    await vi.advanceTimersByTimeAsync(59_999);
+    tauri.listeners.get('tray_menu_opened')!({ payload: 4 });
+    tauri.listeners.get('tray_menu_hidden')!({ payload: 3 });
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(releases()).toHaveLength(0);
+  ready.mockReturnValue(false);
+  tauri.listeners.get('tray_menu_hidden')!({ payload: 4 });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(releases()).toHaveLength(0);
+  ready.mockReturnValue(true);
+  await act(async () => { fireEvent.keyDown(window, { key: 'Escape' }); });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(releases()).toEqual([['release_idle_tray', { generation: 4 }]]);
+});
 
 it('uses the unique clamp(280, 500, ceil(textW) + 40) width formula', () => {
   // Precise numbers chosen so a `+20` padding bug cannot pass: 260 + 20 = 280 and

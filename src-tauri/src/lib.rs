@@ -165,6 +165,7 @@ pub fn run() {
             commands::retry_history_cleanup,
             commands::is_installed_version,
             commands::get_tray_menu_generation,
+            tray::release_idle_tray,
             commands::layout_tray_menu,
             notify::get_notification_status,
             commands::pick_sound_file,
@@ -219,12 +220,6 @@ pub fn run() {
                 Err(error) => eprintln!("Could not start audio worker: {error}"),
             }
 
-            // Set initial settings window title based on language
-            if let Some(settings_win) = app.get_webview_window("settings") {
-                let _ = settings_win.set_title(commands::settings_window_title(&initial_settings.language));
-                webview_recovery::watch(&settings_win);
-            }
-
             // Setup main overlay window position and initial size
             if let Some(main_win) = app.get_webview_window("main") {
                 dock::restore_startup(&main_win, &app_state_clone.dock, &initial_settings);
@@ -244,23 +239,16 @@ pub fn run() {
                     eprintln!(
                         "Saved mouse passthrough was not restored; keeping the overlay interactive"
                     );
-                    let mut safe_settings = initial_settings.clone();
-                    safe_settings.mouse_passthrough = false;
-                    if let Err(error) = app_state_clone
-                        .config_manager
-                        .save_settings_checked(&safe_settings)
-                    {
-                        eprintln!("Could not persist the safe mouse passthrough fallback: {error}");
-                    }
-                    if let Ok(mut settings) = app_state_clone.settings.try_lock() {
-                        *settings = safe_settings;
-                    }
+                    restore_interactive_startup(&app_state_clone);
                 }
             }
 
             // Capture the actual end of a native drag, plus native menu open/close locks.
             let drag_state = app_state_clone.clone();
-            app.listen("window_drag_started", move |_| drag_state.dock.begin_drag());
+            app.listen("window_drag_started", move |_| {
+                drag_state.dock.begin_drag();
+                drag_state.display_wake.notify_one();
+            });
             let drag_state = app_state_clone.clone();
             let drag_app = app.handle().clone();
             app.listen("window_drag_ended", move |_| {
@@ -268,14 +256,19 @@ pub fn run() {
                 let app = drag_app.clone();
                 tauri::async_runtime::spawn(async move {
                     dock::drag_ended(&app, &state).await;
+                    state.display_wake.notify_one();
                 });
             });
             let menu_state = app_state_clone.clone();
-            app.listen("overlay_menu_opened", move |_| menu_state.dock.begin_menu());
+            app.listen("overlay_menu_opened", move |_| {
+                menu_state.dock.begin_menu();
+                menu_state.display_wake.notify_one();
+            });
             let menu_state = app_state_clone.clone();
             let menu_app = app.handle().clone();
             app.listen("overlay_menu_closed", move |_| {
                 dock::menu_changed(&menu_app, &menu_state, false);
+                menu_state.display_wake.notify_one();
             });
             // Display and taskbar changes re-place the overlay right away instead
             // of waiting for the next usage refresh.
@@ -343,6 +336,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if matches!(&event, tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. }
+                if label == tray::TRAY_MENU_WINDOW_LABEL)
+            {
+                tray::tray_menu_destroyed(app);
+            }
             if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 // WebView2 processes going away from here on are part of the
                 // shutdown, not a failure to recover from.
@@ -353,6 +351,33 @@ pub fn run() {
                 finish_exit(app, webview_recovery::restarting(), commands::install_prepared_update_on_exit);
             }
         });
+}
+
+fn restore_interactive_startup(state: &Arc<AppState>) {
+    fn apply(state: &AppState, settings: &mut config::OverlaySettings) {
+        state.display.lock().unwrap_or_else(|p| p.into_inner())
+            .disable_startup_passthrough(settings);
+        state.display_wake.notify_one();
+        if let Err(error) = state.config_manager.save_settings_checked(settings) {
+            eprintln!("Could not persist the safe mouse passthrough fallback: {error}");
+        }
+    }
+    // Do not block the window thread behind an early snapshot asking it for
+    // native geometry. Serialize invalidation with the same gate as a tick.
+    if let Ok(_gate) = state.settings_patch.try_lock() {
+        if let Ok(mut settings) = state.settings.try_lock() {
+            apply(state, &mut settings);
+            return;
+        }
+    }
+    let state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let _gate = state.settings_patch.lock().await;
+        let mut settings = state.settings.lock().await;
+        if state.settings_revision.load(Ordering::Acquire) == 0 {
+            apply(&state, &mut settings);
+        }
+    });
 }
 
 fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
@@ -387,7 +412,7 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
         {
             api.prevent_close();
-            let _ = window.hide();
+            tray::hide_tray_menu_window(window.app_handle());
         }
         // Nothing recreates the overlay once it is destroyed, so a close
         // request must never reach it. It has no close button, but it takes
@@ -418,7 +443,7 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             if handle_tray_menu_focus_event(*focused, || {
                 tray::on_tray_menu_blur(window.app_handle())
             }) {
-                let _ = window.hide();
+                tray::hide_tray_menu_window(window.app_handle());
             }
         }
         tauri::WindowEvent::ScaleFactorChanged { .. }

@@ -156,6 +156,10 @@ pub fn get_update_installing(state: State<'_, Arc<AppState>>) -> bool {
     state.services.updates.snapshot().installing
 }
 
+pub(crate) fn update_busy(state: &AppState) -> bool {
+    state.updates.operation.try_lock().is_err() || state.updates.snapshot().installing
+}
+
 #[tauri::command]
 pub fn get_update_ready(state: State<'_, Arc<AppState>>) -> bool {
     state.services.updates.snapshot().ready

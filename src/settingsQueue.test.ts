@@ -10,14 +10,19 @@ describe('settings queue', () => {
       revision: 1, settings: { ...DEFAULT_SETTINGS, scalePercent: patch.scalePercent! },
     }));
     const queue = new SettingsQueue(save, async () => base, vi.fn());
+    expect(queue.canRelease()).toBe(false);
     queue.receive(base);
+    expect(queue.canRelease()).toBe(true);
     queue.edit({ scalePercent: 205 }, true);
+    expect(queue.canRelease()).toBe(false);
     queue.edit({ scalePercent: 180 });
+    expect(queue.canRelease()).toBe(false);
     expect(queue.view().settings.scalePercent).toBe(180);
     expect(await queue.drain()).toBe(true);
     expect(save.mock.calls.map(([patch]) => patch.scalePercent)).toEqual([205, 180]);
     expect(queue.view().settings.scalePercent).toBe(180);
     expect(queue.hasPending()).toBe(false);
+    expect(queue.canRelease()).toBe(true);
   });
 
   it('retries only unsaved fields, leaving superseded provider edits alone', async () => {
@@ -32,6 +37,7 @@ describe('settings queue', () => {
     } });
     queue.edit({ providerPreferences: { dsh: { weeklyThresholdPercent: 3 } } });
     expect(await queue.drain()).toBe(false);
+    expect(queue.canRelease()).toBe(false);
     expect(queue.view().failures.map(item => item.path)).toEqual(['dsh.monitorEnabled', 'claude.weeklyThresholdPercent']);
     queue.discard('dsh.monitorEnabled');
     expect(await queue.drain(true)).toBe(true);

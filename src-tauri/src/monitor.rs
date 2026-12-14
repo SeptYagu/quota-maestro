@@ -201,6 +201,7 @@ impl Registry {
                     != next_pref.weekly_threshold_percent;
             if binding_changed {
                 let generation = previous.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                previous.codex_read_invalidated.notify_waiters();
                 revoke(&previous).await;
                 previous.revoked.store(true, Ordering::Release);
                 let replacement = runtime(
@@ -244,6 +245,7 @@ impl Registry {
                     || antigravity_live_changed;
                 if read_changed {
                     previous.source_generation.fetch_add(1, Ordering::AcqRel);
+                    previous.codex_read_invalidated.notify_waiters();
                     previous
                         .reader
                         .lock()
@@ -299,6 +301,7 @@ impl Registry {
             if urgent { previous.poll_wake.notify_one(); }
         }
         owner.services.status_wake.notify_one();
+        owner.display_wake.notify_one();
         changed_providers
     }
 
@@ -365,6 +368,7 @@ impl Registry {
             state.revoked.store(true, Ordering::Release);
             state.monitor_enabled.store(false, Ordering::Release);
             state.source_generation.fetch_add(1, Ordering::AcqRel);
+            state.codex_read_invalidated.notify_waiters();
             state
                 .auto_pause
                 .lock()

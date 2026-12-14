@@ -65,7 +65,7 @@ impl DisplaySettings {
 }
 
 pub struct Controller {
-    settings: Arc<DisplaySettings>,
+    settings: Option<Arc<DisplaySettings>>,
     snapshot: Snapshot,
     interactions: BTreeSet<String>,
     deadline: Option<Instant>,
@@ -75,7 +75,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(s: &OverlaySettings) -> Self {
         Self {
-            settings: Arc::new(DisplaySettings::new(s, 0)),
+            settings: None,
             snapshot: Snapshot {
                 revision: 0,
                 settings_revision: 0,
@@ -95,6 +95,30 @@ impl Controller {
             resume_until: None,
         }
     }
+    pub(crate) fn disable_startup_passthrough(&mut self, settings: &mut OverlaySettings) {
+        // The startup safety fallback runs before ordinary revisioned saves.
+        // A webview may already have requested its first display snapshot.
+        settings.mouse_passthrough = false;
+        self.settings = None;
+    }
+
+    fn next_check(&self, now: Instant) -> Instant {
+        // Keep native reconciliation for dropped blur/leave events. In the
+        // steady case it can share the one-second topmost watchdog.
+        if !self.interactions.is_empty() {
+            return now + Duration::from_millis(250);
+        }
+        let fallback = now + Duration::from_secs(1);
+        if !self.snapshot.carousel_enabled || !self.snapshot.pause_reasons.is_empty() {
+            return fallback;
+        }
+        if let Some(hold) = self.manual_until.filter(|until| *until > now) {
+            return hold.min(fallback);
+        }
+        self.deadline.filter(|at| *at > now && self.snapshot.candidates.len() >= 2)
+            .map_or(fallback, |deadline| deadline.min(fallback))
+    }
+
     fn restart(&mut self, now: Instant) {
         self.deadline = Some(
             (now + Duration::from_secs(self.snapshot.interval_seconds as u64))
@@ -319,7 +343,7 @@ async fn update_locked<S: TrayPresentationSink>(
         Arc::new(DisplaySettings::new(saved, revision))
     } else {
         let cached = owner.display.lock().unwrap_or_else(|p| p.into_inner()).settings.clone();
-        if cached.revision == revision {
+        if let Some(cached) = cached.filter(|s| s.revision == revision) {
             cached
         } else {
             // DSH pairing and automatic reconnect also advance the revision,
@@ -372,7 +396,7 @@ async fn update_locked<S: TrayPresentationSink>(
         display.snapshot.source_key.clone_from(&settings.source(provider).key);
         display.snapshot.source_generation = selected.source_generation.load(Ordering::Acquire);
         display.snapshot.settings_revision = revision;
-        display.settings = settings;
+        display.settings = Some(settings);
         let changed = display.snapshot != before;
         if changed {
             display.snapshot.revision += 1;
@@ -428,19 +452,23 @@ pub fn start(app: &tauri::AppHandle, owner: &Arc<AppState>) {
     let app = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut previous = Instant::now();
-        #[cfg(windows)]
         let mut next_topmost_check = previous;
         loop {
             let Some(owner) = weak.upgrade() else {
                 return;
             };
-            tokio::select! {_ = tokio::time::sleep(Duration::from_millis(250))=>{},_ = owner.display_wake.notified()=>{}}
+            let check = owner.display.lock().unwrap_or_else(|p| p.into_inner())
+                .next_check(previous).min(next_topmost_check);
+            tokio::select! {
+                _ = tokio::time::sleep_until(check.into()) => {},
+                _ = owner.display_wake.notified() => {},
+            }
             let now = Instant::now();
             let resumed = now.saturating_duration_since(previous) > Duration::from_secs(2);
             previous = now;
-            #[cfg(windows)]
             if now >= next_topmost_check {
                 next_topmost_check = now + Duration::from_secs(1);
+                #[cfg(windows)]
                 crate::overlay_topmost::check(&app, &owner);
             }
             tick(&app, &owner, now, resumed).await;
@@ -522,6 +550,36 @@ mod tests {
     }
     fn advance(c: &mut Controller, now: Instant) {
         c.advance(candidates(), BTreeSet::new(), now, true, false);
+    }
+    #[test]
+    fn startup_fallback_discards_an_early_passthrough_snapshot_at_revision_zero() {
+        let mut settings = OverlaySettings { mouse_passthrough: true, ..Default::default() };
+        let mut c = Controller::new(&settings);
+        c.settings = Some(Arc::new(DisplaySettings::new(&settings, 0)));
+        c.disable_startup_passthrough(&mut settings);
+        assert!(c.settings.is_none());
+        assert!(!DisplaySettings::new(&settings, 0).mouse_passthrough);
+        c.reconcile_native(Some(true), Some(false), Some(true));
+        assert!(c.interactions.contains("hover"));
+        c.reconcile_native(Some(false), Some(false), Some(true));
+        assert!(!c.interactions.contains("hover"));
+    }
+    #[test]
+    fn idle_checks_share_watchdog_without_skipping_dwell_or_manual_deadlines() {
+        let (mut c, now) = controller(4);
+        let second = Duration::from_secs(1);
+        assert_eq!(c.next_check(now), now + second);
+        let before = now + Duration::from_millis(3920);
+        assert_eq!(c.next_check(before), now + second * 4);
+        c.interactions.insert("hover".into());
+        assert_eq!(c.next_check(now), now + Duration::from_millis(250));
+        c.interactions.clear();
+        c.manual_until = Some(now + second * 30);
+        assert_eq!(c.next_check(now + second * 5), now + second * 6);
+        assert_eq!(c.next_check(now + Duration::from_millis(29700)), now + second * 30);
+        c.manual_until = None;
+        c.snapshot.candidates.clear();
+        assert_eq!(c.next_check(now + second * 5), now + second * 6);
     }
     #[test]
     fn each_interval_rotates_in_order_only_after_a_complete_dwell() {

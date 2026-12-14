@@ -8,29 +8,34 @@ async fn minimized_exit_and_recovery_restart() {
     let dir = temp.join(format!("quota-lifecycle-{}", uuid::Uuid::new_v4()));
     let config = ConfigManager::with_runtime_dir(dir.clone());
     let mut settings = config::OverlaySettings::default();
+    settings.language = "zh-CN".into();
     for provider in config::Provider::ALL {
         settings.preference_mut(provider).monitor_enabled = false;
     }
     config.save_settings_checked(&settings).unwrap();
     let state = Arc::new(AppState::for_test(config));
     let mut context = tauri::generate_context!();
-    context.config_mut().app.windows.clear();
+    context.config_mut().app.windows.retain(|window| window.label == "settings");
+    let definition = &mut context.config_mut().app.windows[0];
+    assert!(!definition.create, "settings must stay lazy at startup");
+    definition.url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
+    definition.data_directory = Some(dir.join("webview"));
     context.config_mut().identifier = "com.quotamaestro.native-lifecycle-test".into();
     let app = tauri::Builder::default()
         .any_thread()
         .manage(state.clone())
+        .manage(exit::ExitCoordinator::default())
         .build(context)
         .unwrap();
-    let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        "settings",
-        tauri::WebviewUrl::External("about:blank".parse().unwrap()),
-    )
-    .inner_size(810.0, 570.0)
-    .data_directory(dir.join("webview"))
-    .build()
-    .unwrap();
-    window.show().unwrap();
+    assert!(app.get_webview_window("settings").is_none());
+    tray::open_settings_window(app.handle()).await.unwrap();
+    let window = app.get_webview_window("settings").unwrap();
+    assert_eq!(window.title().unwrap(), commands::settings_window_title("zh-CN"));
+    assert!(window.is_visible().unwrap());
+    window.hide().unwrap();
+    tray::open_settings_window(app.handle()).await.unwrap();
+    assert!(window.is_visible().unwrap());
+    assert_eq!(app.webview_windows().len(), 1);
     remember_valid_settings_geometry(
         &state,
         window.outer_position(),

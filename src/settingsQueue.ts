@@ -178,6 +178,9 @@ export class SettingsQueue {
 
   hasPending = () => this.pending.length > 0 || this.timer !== undefined || !!this.autostart && !this.autostart.failed;
 
+  canRelease = () => !!this.confirmed && !this.hasPending() && !this.failures.size
+    && !this.autostart && !Object.keys(this.draft).length;
+
   drain = async (retry = false) => {
     if (retry) this.retry();
     do {

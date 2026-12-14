@@ -338,6 +338,7 @@ impl Manager {
     }
 
     /// Only the origin is exposed; never return the connect URL or cookie.
+    #[cfg(test)]
     pub async fn origin(&self) -> Option<String> {
         self.inner
             .lock()
@@ -355,9 +356,29 @@ impl Manager {
         status
     }
 
-    pub async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
+    #[cfg(test)]
+    async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
+        self.read_usage_inner(account_id, None).await
+    }
+
+    pub(crate) async fn read_bound_usage(
+        &self, account_id: &str, instance: &str, origin: &str,
+    ) -> Result<RawCodexUsage, String> {
+        self.read_usage_inner(account_id, Some((instance, origin))).await
+    }
+
+    async fn read_usage_inner(
+        &self, account_id: &str, expected: Option<(&str, &str)>,
+    ) -> Result<RawCodexUsage, String> {
         let mut state = self.inner.lock().await;
         let connection = live_connection(&state)?;
+        // Keep binding, before/after account checks and quota on one connection.
+        // A quota poll does not need the pause-target session catalog.
+        if let Some((instance, origin)) = expected {
+            if connection.instance_id != instance || connection.origin.origin().ascii_serialization() != origin {
+                return Err("DSH instance binding changed; reconnect the selected bridge".into());
+            }
+        }
         let started_ms = now_ms();
         let previous_ms = state.last_usage_ms.get(account_id).copied();
         let (raw, fetched_ms) = timeout(Duration::from_secs(20), async {

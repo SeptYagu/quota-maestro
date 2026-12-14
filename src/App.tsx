@@ -128,7 +128,7 @@ export const App: React.FC = () => {
 
   if (windowLabel === 'tray-menu' || window.location.hash === '#tray-menu') {
     const recovery = settingsLoadState === 'ready' ? undefined : { failed: settingsLoadState === 'error', retry: loadSettings };
-    return <TrayMenuView recovery={recovery} notices={notices} setAutostart={queue.setAutostart} display={display??undefined} settings={settings} onPatchSettings={queue.edit} />;
+    return <TrayMenuView recovery={recovery} notices={notices} canRelease={queue.canRelease} setAutostart={queue.setAutostart} display={display??undefined} settings={settings} onPatchSettings={queue.edit} />;
   }
 
   if (windowLabel === 'main' && (settingsLoadState === 'loading' || dockState === null)) return null;

@@ -300,6 +300,10 @@ struct TrayMenuAnchor {
 
 /// Holds the click anchor for the current generation and serializes layout.
 static TRAY_MENU_ANCHOR: StdMutex<Option<TrayMenuAnchor>> = StdMutex::new(None);
+// Tauri posts Destroy to the event loop. Hold a click that lands before
+// Destroyed, then recreate only after the old label has been unregistered.
+static TRAY_RETIRING: AtomicBool = AtomicBool::new(false);
+static TRAY_REOPEN: StdMutex<Option<TrayMenuAnchor>> = StdMutex::new(None);
 /// Right-click debounce state, independent of left overlay gestures.
 static TRAY_MENU_CLICK_GATE: StdMutex<TrayMenuClickGate> = StdMutex::new(TrayMenuClickGate::new());
 
@@ -534,10 +538,67 @@ fn handle_tray_click(app: &AppHandle, anchor: TrayMenuAnchor) {
     }
 }
 
-fn hide_tray_menu_window(app: &AppHandle) {
-    TRAY_MENU_DISMISSED_GENERATION.store(tray_menu_generation(), Ordering::SeqCst);
+pub(crate) fn hide_tray_menu_window(app: &AppHandle) {
+    let generation = tray_menu_generation();
+    TRAY_MENU_DISMISSED_GENERATION.store(generation, Ordering::SeqCst);
+    if tray_retiring() {
+        *TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        return;
+    }
     if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
-        let _ = window.hide();
+        if window.hide().is_ok() {
+            let _ = window.emit("tray_menu_hidden", generation);
+        }
+    }
+}
+
+pub(crate) fn tray_retiring() -> bool {
+    TRAY_RETIRING.load(Ordering::SeqCst)
+}
+
+fn can_retire(generation: u64, current: u64, shown: u64, visible: Option<bool>) -> bool {
+    generation != 0 && generation == current && shown == current && visible == Some(false)
+}
+
+#[tauri::command]
+pub(crate) fn release_idle_tray(window: tauri::WebviewWindow, generation: u64) {
+    if window.label() != TRAY_MENU_WINDOW_LABEL { return; }
+    let app = window.app_handle().clone();
+    let _ = window.run_on_main_thread(move || {
+        let Some(tray) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else { return };
+        let state = app.state::<Arc<crate::commands::AppState>>();
+        if tray_retiring() || !crate::webview_recovery::can_release(TRAY_MENU_WINDOW_LABEL)
+            || crate::commands::update_busy(&state)
+            || !can_retire(generation, tray_menu_generation(),
+                TRAY_MENU_SHOWN_GENERATION.load(Ordering::SeqCst), tray.is_visible().ok())
+        {
+            return;
+        }
+        app.state::<crate::exit::ExitCoordinator>().while_idle(|| {
+            TRAY_RETIRING.store(true, Ordering::SeqCst);
+            if tray.destroy().is_err() {
+                TRAY_RETIRING.store(false, Ordering::SeqCst);
+            }
+        });
+    });
+}
+
+pub(crate) fn tray_menu_destroyed(app: &AppHandle) {
+    if !TRAY_RETIRING.swap(false, Ordering::SeqCst) { return; }
+    let reopen = TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(anchor) = reopen {
+        let generation = tray_menu_generation();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if generation == tray_menu_generation()
+                    && !handle.state::<crate::exit::ExitCoordinator>().is_pending()
+                {
+                    open_tray_menu_window(&handle, anchor);
+                }
+            });
+        });
     }
 }
 
@@ -553,7 +614,12 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
             });
         }
         "open_settings" => {
-            open_settings_window(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = open_settings_window(&app).await {
+                    eprintln!("Could not open settings: {error}");
+                }
+            });
         }
         "open_history" => {
             open_history_window(app);
@@ -564,6 +630,10 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
 }
 
 fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
+    if tray_retiring() {
+        *TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(anchor);
+        return;
+    }
     let Ok(mut layout_anchor) = TRAY_MENU_ANCHOR.lock() else { return };
     *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -633,18 +703,18 @@ pub fn on_tray_menu_blur(app: &AppHandle) -> bool {
 /// flag and the focus state must *both* agree before anything is hidden.
 fn schedule_tray_menu_grace_check(app: &AppHandle) {
     let app = app.clone();
+    let generation = tray_menu_generation();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(TRAY_MENU_FOCUS_GRACE).await;
-        let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else {
-            return;
-        };
-        let is_focused = window.is_focused().unwrap_or(false);
-        let hide = with_tray_menu_focus(&app, |focus| focus.on_grace_expired(is_focused))
-            .map(|action| action == TrayMenuFocusAction::Hide)
-            .unwrap_or(false);
-        if hide {
-            let _ = window.hide();
-        }
+        let handle = app.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if generation != tray_menu_generation() || tray_retiring() { return; }
+            let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else { return };
+            let is_focused = window.is_focused().unwrap_or(false);
+            let hide = with_tray_menu_focus(&app, |focus| focus.on_grace_expired(is_focused))
+                .is_some_and(|action| action == TrayMenuFocusAction::Hide);
+            if hide { hide_tray_menu_window(&app); }
+        });
     });
 }
 
@@ -835,33 +905,25 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-pub fn open_settings_window(app: &AppHandle) {
+// WebView2 creation must run outside the synchronous IPC/event callback.
+pub async fn open_settings_window(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Arc<crate::commands::AppState>>();
+    let _opening = state.settings_open.lock().await;
+    if app.state::<crate::exit::ExitCoordinator>().is_pending() {
+        return Err("Application is exiting".into());
+    }
     let (window, created) = if let Some(window) = app.get_webview_window("settings") {
         (window, false)
     } else {
-        match WebviewWindowBuilder::new(
-            app,
-            "settings",
-            WebviewUrl::App("index.html#settings".into()),
-        )
-        .title("QuotaMaestro Settings")
-        .inner_size(SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT)
-        .visible(false)
-        .max_inner_size(SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT)
-        .resizable(true)
-        .maximizable(false)
-        .decorations(true)
-        .always_on_top(false)
-        .skip_taskbar(false)
-        .build()
-        {
-            Ok(window) => {
-                crate::webview_recovery::watch(&window);
-                (window, true)
-            }
-            Err(_) => return,
-        }
+        let config = app.config().app.windows.iter().find(|w| w.label == "settings")
+            .ok_or("Settings window configuration unavailable")?;
+        let window = WebviewWindowBuilder::from_config(app, config)
+            .and_then(|builder| builder.build()).map_err(|e| e.to_string())?;
+        crate::webview_recovery::watch(&window);
+        (window, true)
     };
+    let title = crate::commands::settings_window_title(&state.settings.lock().await.language);
+    let _ = window.set_title(title);
     let was_visible = window.is_visible().unwrap_or(false);
     let _ = window.unminimize();
     // Only restore persisted geometry when the window is (re)appearing; if it is
@@ -872,10 +934,10 @@ pub fn open_settings_window(app: &AppHandle) {
         apply_settings_geometry(app, &window);
     }
     fit_panel(&window);
-    if window.show().is_ok() {
-        let _ = window.emit("auxiliary_window_shown", "settings");
-    }
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.emit("auxiliary_window_shown", "settings");
     let _ = window.set_focus();
+    Ok(())
 }
 
 /// Places the settings window using its persisted geometry when it still lands on a
@@ -1255,6 +1317,16 @@ fn blend_over(dst: [f64; 4], src: [f64; 4]) -> [f64; 4] {
 mod tests {
     use super::*;
     use crate::config::{ConfigManager, SettingsWindowGeometry};
+
+    #[test]
+    fn only_hidden_previously_shown_tray_generation_can_retire() {
+        assert!(can_retire(7, 7, 7, Some(false)));
+        assert!(!can_retire(7, 8, 7, Some(false)));
+        assert!(!can_retire(8, 8, 7, Some(false)));
+        assert!(!can_retire(7, 7, 7, Some(true)));
+        assert!(!can_retire(7, 7, 7, None));
+        assert!(!can_retire(0, 0, 0, Some(false)));
+    }
 
     #[derive(Default)]
     struct OfflineTray {

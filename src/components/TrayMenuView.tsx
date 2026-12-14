@@ -31,6 +31,7 @@ interface UpdateSnapshot {
 }
 
 interface TrayMenuViewProps {
+  canRelease?: () => boolean;
   recovery?: { failed: boolean; retry: () => void };
   notices?: React.ReactNode;
   setAutostart?: (enable: boolean) => void;
@@ -126,7 +127,7 @@ const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
   return { kind: checked ? 'current' : 'idle' };
 };
 
-export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, setAutostart, recovery }) => {
+export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, setAutostart, recovery, canRelease }) => {
   const { t } = useTranslation();
   const [isInstalled, setIsInstalled] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -137,6 +138,41 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
+  const idleTimer = useRef<number>();
+  const actions = useRef(0);
+  const safeToRelease = useRef<() => boolean>(() => false);
+  useLayoutEffect(() => {
+    safeToRelease.current = () => !recovery && !notices && !document.body.inert && actions.current === 0
+      && updateState.kind !== 'checking' && updateState.kind !== 'installing' && !!canRelease?.();
+  });
+  const cancelRelease = useCallback(() => {
+    window.clearTimeout(idleTimer.current);
+    idleTimer.current = undefined;
+  }, []);
+  const scheduleRelease = useCallback((generation: number) => {
+    if (!generation || generation !== generationRef.current) return;
+    cancelRelease();
+    idleTimer.current = window.setTimeout(() => {
+      if (generation === generationRef.current && safeToRelease.current()) {
+        void invoke('release_idle_tray', { generation }).catch(console.error);
+      }
+    }, 60_000);
+  }, [cancelRelease]);
+  const closeMenu = useCallback(() => {
+    const generation = generationRef.current;
+    void getCurrentWindow().hide().then(() => scheduleRelease(generation)).catch(console.error);
+  }, [scheduleRelease]);
+  useEffect(() => {
+    let active = true;
+    const stop = listen<number>('tray_menu_hidden', ({ payload }) => {
+      if (active) scheduleRelease(payload);
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      cancelRelease();
+      void stop.then(unlisten => unlisten?.());
+    };
+  }, [cancelRelease, scheduleRelease]);
   const recoveryRef = useRef(recovery);
   useLayoutEffect(() => { recoveryRef.current = recovery; }, [recovery]);
   const dprCompRef = useRef(1);
@@ -216,6 +252,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     };
     listen<number>('tray_menu_opened', (event) => {
       if (!active || event.payload <= generationRef.current) return;
+      cancelRelease();
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
       setMaxCssHeight(undefined);
@@ -238,7 +275,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       unlistenOpen?.();
       unlistenScale?.();
     };
-  }, [measureMenu, refreshSnapshot]);
+  }, [measureMenu, refreshSnapshot, cancelRelease]);
 
   useEffect(() => {
     if (!menuRef.current || typeof ResizeObserver === 'undefined') return;
@@ -342,7 +379,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        getCurrentWindow().hide().catch(console.error);
+        closeMenu();
         return;
       }
       if (event.altKey || event.metaKey || event.ctrlKey || !menuRef.current) return;
@@ -360,16 +397,17 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  const closeMenu = () => getCurrentWindow().hide().catch(console.error);
+  }, [closeMenu]);
 
   const runMenuAction = async (action: () => Promise<unknown>) => {
+    actions.current++;
     closeMenu();
     try {
       await action();
     } catch (error) {
       console.error(error);
+    } finally {
+      actions.current--;
     }
   };
 

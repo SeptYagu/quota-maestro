@@ -85,6 +85,16 @@ async fn missing_or_malformed_response_fails_without_waiting_for_timeout() {
 use serde_json::json;
 
 #[test]
+fn version_probe_cooldown_only_covers_the_same_executable() {
+    let at = Instant::now();
+    let v = VersionAttempt { exe: "codex.exe".into(), modified: Some(42), at };
+    assert!(v.recent(&v.exe, Some(42), at + Duration::from_secs(299)));
+    assert!(!v.recent(&v.exe, Some(42), at + Duration::from_secs(300)));
+    assert!(!v.recent(&v.exe, Some(43), at));
+    assert!(!v.recent(Path::new("other.exe"), Some(42), at));
+}
+
+#[test]
 #[ignore = "requires an explicitly selected installed Codex and live authenticated quota service"]
 fn live_quota_reader_smoke() {
     let exe = std::env::var_os("CODEX_OVERLAY_SMOKE_EXE")
@@ -96,6 +106,7 @@ fn live_quota_reader_smoke() {
     runtime.block_on(async {
         let mut client = CodexClient {
             exe_path: Some(PathBuf::from(exe)),
+            ..CodexClient::new()
         };
         let samples = std::env::var("CODEX_OVERLAY_SMOKE_SAMPLES")
             .ok()

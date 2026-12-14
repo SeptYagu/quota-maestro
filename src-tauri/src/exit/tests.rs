@@ -5,10 +5,14 @@ fn recovery_waits_for_exit_draining_and_the_decision_but_continues_on_cancel() {
     let coordinator = ExitCoordinator::default();
     assert!(!coordinator.is_pending());
     let request = coordinator.lock().begin(None, ["settings"]).unwrap();
+    coordinator.while_idle(|| panic!("tray retirement raced the exit drain"));
     assert!(coordinator.is_pending());
     coordinator.lock().review(request.request_id, ["settings"]).unwrap();
     assert!(coordinator.is_pending());
     assert!(coordinator.lock().finish(request.request_id, false));
+    let mut released = false;
+    coordinator.while_idle(|| released = true);
+    assert!(released);
     assert!(!coordinator.is_pending());
     coordinator.stop();
     assert!(coordinator.is_pending());

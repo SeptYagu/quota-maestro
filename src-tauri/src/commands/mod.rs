@@ -33,6 +33,7 @@ pub struct AppServices {
     pub dsh_auto: crate::dsh::auto::Controller,
     pub dock: crate::dock::DockManager,
     pub last_valid_settings_geometry: StdMutex<Option<crate::config::SettingsWindowGeometry>>,
+    pub settings_open: Mutex<()>,
     pub tray_menu_focus: StdMutex<crate::tray::TrayMenuFocusState>,
     pub autostart_update: Mutex<()>,
     updates: updater::UpdateService,
@@ -58,6 +59,7 @@ pub struct ProviderRuntime {
     pub monitor_enabled: AtomicBool,
     pub has_reading: AtomicBool,
     pub client: Mutex<CodexClient>,
+    pub codex_read_invalidated: tokio::sync::Notify,
     pub refresh_guard: Mutex<()>,
     pub source_generation: AtomicU64,
     pub dsh_control: StdMutex<crate::dsh_control::ControlState>,
@@ -122,6 +124,7 @@ impl ProviderRuntime {
             monitor_enabled: AtomicBool::new(monitor_enabled),
             has_reading: AtomicBool::new(false),
             client: Mutex::new(CodexClient::new()),
+            codex_read_invalidated: Default::default(),
             refresh_guard: Mutex::new(()),
             source_generation: AtomicU64::new(generation),
             dsh_control: StdMutex::new(Default::default()),
@@ -236,6 +239,7 @@ impl AppState {
             dsh_auto: Default::default(),
             dock: crate::dock::DockManager::new(config_manager.clone()),
             last_valid_settings_geometry: StdMutex::new(None),
+            settings_open: Mutex::new(()),
             tray_menu_focus: StdMutex::new(crate::tray::TrayMenuFocusState::default()),
             autostart_update: Mutex::new(()),
             updates: Default::default(),
@@ -356,8 +360,8 @@ pub(crate) fn set_main_mouse_passthrough(app: &AppHandle, enabled: bool) -> Resu
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: AppHandle) {
-    show_settings_win(&app);
+pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    show_settings_win(&app).await
 }
 
 #[tauri::command]
