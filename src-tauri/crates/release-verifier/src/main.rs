@@ -7,6 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{de::DeserializeOwned, Deserialize};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod discovery;
 mod legacy_discovery;
@@ -30,6 +31,7 @@ struct UpdaterConfig {
 #[derive(Deserialize, PartialEq, Eq)]
 struct Manifest {
     version: String,
+    pub_date: Option<String>,
     platforms: BTreeMap<String, Platform>,
 }
 
@@ -97,6 +99,10 @@ fn verify_release_assets(
         manifest.version,
         expected_version
     );
+    // Match tauri-plugin-updater's RemoteRelease parser before accepting a signed release.
+    if let Some(date) = &manifest.pub_date {
+        OffsetDateTime::parse(date, &Rfc3339).context("Invalid pub_date, expected RFC 3339")?;
+    }
     let version = Version::parse(&manifest.version)?;
     ensure!(
         tag == format!("v{version}"),
@@ -290,7 +296,11 @@ mod tests {
                 );
             }
         }
-        let mut manifest = Manifest { version: version.to_string(), platforms };
+        let mut manifest = Manifest {
+            version: version.to_string(),
+            pub_date: None,
+            platforms,
+        };
         validate_manifest_urls(&manifest, &version, repository, tag).unwrap();
 
         // A real asset from this very release is still wrong for every other
@@ -435,7 +445,27 @@ mod tests {
         checkout["version"] = "1.2.4".into();
         fs::write(&config, checkout.to_string()).unwrap();
         assert!(verify_release(&config, &root, repository, tag).is_err());
+
+        // The updater accepts an omitted date, null, or a complete RFC 3339 timestamp.
         verify_published(&config, &root, repository, tag).unwrap();
+        let mut dated = data.clone();
+        for date in [
+            None,
+            Some("2026-12-14T00:00:00Z"),
+            Some("2026-12-14T01:00:00+01:00"),
+        ] {
+            dated["pub_date"] = serde_json::json!(date);
+            fs::write(&manifest, dated.to_string()).unwrap();
+            verify_published(&config, &root, repository, tag).unwrap();
+        }
+        for date in ["2026-12-14", "2026-12-14T00:00:00", "2026-02-30T00:00:00Z"] {
+            dated["pub_date"] = date.into();
+            fs::write(&manifest, dated.to_string()).unwrap();
+            let error = verify_published(&config, &root, repository, tag).unwrap_err();
+            assert!(error.to_string().contains("pub_date"));
+        }
+
+        fs::write(&manifest, data.to_string()).unwrap();
         assert!(verify_published(&config, &root, repository, "v1.2.4").is_err());
         let sidecar = root.join(format!("{}.sig", names[5]));
         fs::write(&sidecar, UNVERSIONED_SIGNATURE).unwrap();

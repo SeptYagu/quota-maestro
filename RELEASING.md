@@ -66,6 +66,7 @@ The check queries the configured repository anonymously, using the same endpoint
 - **Stable** follows `releases/latest`. Its download must match the tagged `latest.json` byte for byte.
 - **Include preview releases** selects the highest semantic version with a matching manifest in the first 30 release results, including stable versions. The check fails if the newest published version lacks a valid manifest and the client would fall back silently.
 - A newly published stable tag must reach stable. A newly published preview tag must reach the preview channel. Both channels can select the same stable version.
+- The updater accepts an omitted or null `pub_date`. When supplied, it must be an RFC 3339 timestamp such as `2026-12-14T00:00:00Z`. The verifier checks this before upload and after publication.
 - For each distinct target, the verifier checks all six Windows package URLs, downloads the packages and their `.sig` files, compares signatures with the manifest, and authenticates the bytes and signed versions against the public key in `src-tauri/tauri.conf.json`. It never runs the downloads.
 
 The workflow retries twice at 30-second intervals to allow GitHub metadata and downloads to propagate. For a persistent failure, check the tag, prerelease and latest flags, public manifests, package names and signature sidecars. Rerun the failed job after resolving the cause. If publication did not trigger a run, use **Actions → Verify update discovery → Run workflow** and enter the expected channel versions.
