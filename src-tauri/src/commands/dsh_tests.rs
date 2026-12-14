@@ -260,7 +260,10 @@ async fn dsh_snapshot_and_settings_envelopes_carry_the_current_source_identity()
     let generation = runtime.source_generation.load(Ordering::Acquire);
     let expected_key = crate::config::source_key_for(Provider::Dsh, &settings);
     runtime.seed_usage(sample().to_ui(None, None));
-    let json = serde_json::to_value(crate::monitor::snapshot_usage(&runtime, &settings).unwrap()).unwrap();
+    let snapshot = state.monitors.snapshot(Provider::Dsh).await.unwrap();
+    assert_eq!(snapshot.source_key, expected_key);
+    assert_eq!(snapshot.source_generation, generation);
+    let json = serde_json::to_value(snapshot.usage.unwrap()).unwrap();
     assert_eq!(json["sourceKey"], expected_key);
     assert_eq!(json["sourceGeneration"], generation);
     assert_eq!(json["fiveHourRemainingPercent"], 0);

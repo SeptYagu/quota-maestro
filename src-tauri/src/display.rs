@@ -34,7 +34,38 @@ pub struct Snapshot {
     pub pause_reasons: BTreeSet<String>,
     pub status: String,
 }
+// Only settings-derived values can outlive a tick. In particular, source
+// generation, failures and reading freshness must still come from the runtime.
+struct DisplaySettings {
+    revision: u64,
+    mouse_passthrough: bool,
+    sources: [SourceSettings; Provider::ALL.len()],
+}
+
+struct SourceSettings {
+    key: String,
+    interval: Option<u32>,
+}
+
+impl DisplaySettings {
+    fn new(settings: &OverlaySettings, revision: u64) -> Self {
+        let sources = Provider::ALL.map(|provider| {
+            let pref = settings.preference(provider);
+            SourceSettings {
+                key: crate::config::source_key_for(provider, settings),
+                interval: pref.carousel_included.then_some(pref.refresh_interval_seconds),
+            }
+        });
+        Self { revision, mouse_passthrough: settings.mouse_passthrough, sources }
+    }
+
+    fn source(&self, provider: Provider) -> &SourceSettings {
+        &self.sources[provider.index() as usize]
+    }
+}
+
 pub struct Controller {
+    settings: Arc<DisplaySettings>,
     snapshot: Snapshot,
     interactions: BTreeSet<String>,
     deadline: Option<Instant>,
@@ -44,6 +75,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(s: &OverlaySettings) -> Self {
         Self {
+            settings: Arc::new(DisplaySettings::new(s, 0)),
             snapshot: Snapshot {
                 revision: 0,
                 settings_revision: 0,
@@ -208,14 +240,13 @@ fn fresh_reading(fetched_at: i64, now: i64, interval: i64) -> bool {
     fetched_at <= now + 5 && now.saturating_sub(fetched_at) <= (interval * 2).max(120)
 }
 
-fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Candidate> {
+fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Candidate> {
     let mut result = vec![];
     for state in owner.monitors.all() {
         let provider = state.provider;
-        if !settings.preference(provider).carousel_included
-            || !state.monitor_enabled.load(Ordering::Acquire)
-            || !state.is_current()
-        {
+        let source = settings.source(provider);
+        let Some(interval) = source.interval else { continue };
+        if !state.monitor_enabled.load(Ordering::Acquire) || !state.is_current() {
             continue;
         }
         let blocked = state
@@ -237,14 +268,13 @@ fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Ca
         if blocked {
             continue;
         }
-        let interval = settings.preference(provider).refresh_interval_seconds;
         let valid = state
             .displayable_reading_at()
             .is_some_and(|at| fresh_reading(at, now, interval as i64));
         if valid && state.has_reading.load(Ordering::Acquire) && state.is_current() {
             result.push(Candidate {
                 provider,
-                source_key: crate::config::source_key_for(provider, settings),
+                source_key: source.key.clone(),
                 source_generation: state.source_generation.load(Ordering::Acquire),
             });
         }
@@ -279,13 +309,27 @@ fn pauses(owner: &AppState, native_hidden: bool) -> BTreeSet<String> {
 async fn update_locked<S: TrayPresentationSink>(
     sink: &S,
     owner: &Arc<AppState>,
-    settings: &OverlaySettings,
-    manual: Option<bool>,
+    commit: Option<(&OverlaySettings, bool)>,
     tick: bool,
     resumed: bool,
     now: Instant,
 ) -> Snapshot {
-    let candidates = inputs(owner, settings, crate::codex::reader::unix_now());
+    let revision = owner.settings_revision.load(Ordering::Acquire);
+    let settings = if let Some((saved, _)) = commit {
+        Arc::new(DisplaySettings::new(saved, revision))
+    } else {
+        let cached = owner.display.lock().unwrap_or_else(|p| p.into_inner()).settings.clone();
+        if cached.revision == revision {
+            cached
+        } else {
+            // DSH pairing and automatic reconnect also advance the revision,
+            // without going through settings_committed. The patch gate keeps
+            // the revision and these fields consistent across the await.
+            let saved = owner.settings.lock().await;
+            Arc::new(DisplaySettings::new(&saved, revision))
+        }
+    };
+    let candidates = inputs(owner, &settings, crate::codex::reader::unix_now());
     let app = sink.app_handle();
     let window = app.and_then(|app| app.get_webview_window("main"));
     let visible = window.as_ref().and_then(|window| {
@@ -319,15 +363,16 @@ async fn update_locked<S: TrayPresentationSink>(
         if let Some((hovered, focused, visible)) = native {
             display.reconcile_native(hovered, focused, visible);
         }
-        if let Some(manual) = manual {
-            display.configure(settings, manual, now);
+        if let Some((saved, manual)) = commit {
+            display.configure(saved, manual, now);
         }
         display.advance(candidates, reasons, now, tick, resumed);
         let provider = display.snapshot.effective_provider;
         let selected = owner.monitors.get(provider);
-        display.snapshot.source_key = crate::config::source_key_for(provider, settings);
+        display.snapshot.source_key.clone_from(&settings.source(provider).key);
         display.snapshot.source_generation = selected.source_generation.load(Ordering::Acquire);
-        display.snapshot.settings_revision = owner.settings_revision.load(Ordering::Acquire);
+        display.snapshot.settings_revision = revision;
+        display.settings = settings;
         let changed = display.snapshot != before;
         if changed {
             display.snapshot.revision += 1;
@@ -361,8 +406,7 @@ pub async fn settings_committed<S: TrayPresentationSink>(
     update_locked(
         sink,
         owner,
-        settings,
-        Some(manual),
+        Some((settings, manual)),
         false,
         false,
         Instant::now(),
@@ -377,8 +421,7 @@ pub async fn tick<S: TrayPresentationSink>(
     resumed: bool,
 ) -> Snapshot {
     let _gate = owner.settings_patch.lock().await;
-    let settings = owner.settings.lock().await.clone();
-    update_locked(sink, owner, &settings, None, true, resumed, now).await
+    update_locked(sink, owner, None, true, resumed, now).await
 }
 pub fn start(app: &tauri::AppHandle, owner: &Arc<AppState>) {
     let weak = Arc::downgrade(owner);
@@ -411,11 +454,9 @@ pub async fn get_display_state(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Snapshot, String> {
     let _gate = state.settings_patch.lock().await;
-    let settings = state.settings.lock().await.clone();
     Ok(update_locked(
         &app,
         state.inner(),
-        &settings,
         None,
         false,
         false,
@@ -442,11 +483,9 @@ pub async fn set_display_interaction(
             display.interactions.remove(&reason);
         }
     }
-    let settings = state.settings.lock().await.clone();
     update_locked(
         window.app_handle(),
         state.inner(),
-        &settings,
         None,
         false,
         false,

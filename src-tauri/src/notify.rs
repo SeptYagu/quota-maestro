@@ -468,9 +468,12 @@ pub(crate) fn sign_in_notice(sent: &mut SignInNotices, alert: Option<crate::clau
 /// Shows a Windows notification when Claude Code's terminal login has expired
 /// or stops renewing within three days. Each is shown once per sign-in.
 pub async fn announce_claude_sign_in(app: &AppHandle, state: &ProviderRuntime) {
-    let settings = state.settings.lock().await.clone();
-    if !settings.claude_live_polling { return; }
-    let alert = state.claude_sign_in(&settings);
+    let language = {
+        let settings = state.settings.lock().await;
+        if !settings.claude_live_polling { return; }
+        settings.language.clone()
+    };
+    let alert = state.claude_sign_in(true);
     let path = state.config_manager.runtime_dir().join(SIGN_IN_NOTICES_FILE);
     let before: SignInNotices = agent_bridge::read_json(&path).unwrap_or_default();
     let mut sent = before.clone();
@@ -482,7 +485,7 @@ pub async fn announce_claude_sign_in(app: &AppHandle, state: &ProviderRuntime) {
         return;
     }
     if let Some(alert) = notice {
-        let (title, body) = sign_in_notification_copy(alert, &settings.language, |at| {
+        let (title, body) = sign_in_notification_copy(alert, &language, |at| {
             chrono::DateTime::from_timestamp(at, 0)
                 .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_default()

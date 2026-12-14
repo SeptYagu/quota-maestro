@@ -588,6 +588,27 @@ describe('main usage startup', () => {
     });
   }
 
+  it('skips overlay formatting for repeated snapshots while retaining the latest revision and provider hints', async () => {
+    mockSnapshots([makeSnapshot('codex', cached, 1), makeSnapshot('claude', cached, 2)]);
+    render(<App />);
+    await screen.findByText('69%');
+    const clock = vi.spyOn(Date.prototype, 'toLocaleTimeString');
+    expect(screen.getByRole('button', { name: /Click to show Claude/ })).toBeTruthy();
+    const emit = (sample: MonitorSnapshot) => act(() => events.emit('monitor_updated', sample));
+    for (let i = 0; i < 60; i++) {
+      emit(makeSnapshot('codex', { ...cached }, 3 + i * 2));
+      emit(makeSnapshot('claude', { ...cached, fetchedAt: cached.fetchedAt + i }, 4 + i * 2));
+    }
+    emit(makeSnapshot('codex', { ...cached, fiveHourRemainingPercent: 15 }, 100));
+    expect(screen.getByText('69%')).toBeTruthy();
+    expect(clock).not.toHaveBeenCalled();
+    emit(makeSnapshot('codex', { ...cached, fiveHourRemainingPercent: 54 }, 123));
+    expect(screen.getByText('54%')).toBeTruthy();
+    expect(clock).toHaveBeenCalled();
+    emit(makeSnapshot('claude', null, 124));
+    expect(screen.queryByRole('button', { name: /Click to show Claude/ })).toBeNull();
+  });
+
   it('acknowledges the page once after the overlay is rendered, even in Strict Mode', async () => {
     const dock = deferred<void>();
     tauri.dockRegistration = dock.promise;

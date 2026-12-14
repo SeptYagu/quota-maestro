@@ -3,7 +3,7 @@ import React, { useEffect, useLayoutEffect, useState, useRef, useCallback } from
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
-import { CodexUsage, DockStateInfo, OverlaySettings, MonitorSnapshot, Provider } from '../types';
+import { CodexUsage, DockStateInfo, OverlaySettings, MonitorSnapshot, Provider, SignInAlert } from '../types';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import i18n from '../i18n';
@@ -80,8 +80,27 @@ function quotaReadings(settings: OverlaySettings, provider: Provider, usage: Cod
   ].filter(quota => quota.key !== 'five' || settings.showFiveHourQuota);
 }
 
-export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, usage, isLoading, dockState, monitors = {}, onCycleProvider }) => {
-  const activeProvider = provider ?? settings.provider;
+// Retain all providers in the parent for instant switching, but only pass
+// the visible reading, sign-in state and next-provider hint to the capsule.
+export const OverlayView: React.FC<OverlayViewProps> = ({ monitors = {}, provider, ...props }) => {
+  const activeProvider = provider ?? props.settings.provider;
+  const nextProvider = nextAvailableProvider(activeProvider,
+    candidate => Boolean(monitors[candidate]?.available && monitors[candidate]?.monitorEnabled));
+  const alert = monitors[activeProvider]?.signIn;
+  return <OverlayCapsule {...props} activeProvider={activeProvider} nextProvider={nextProvider}
+    signInKind={alert?.kind} expiresAt={alert?.expiresAt} />;
+};
+
+type CapsuleProps = Omit<OverlayViewProps, 'monitors' | 'provider'> & {
+  activeProvider: Provider;
+  nextProvider?: Provider;
+  signInKind?: SignInAlert['kind'];
+  expiresAt?: number | null;
+};
+
+const OverlayCapsule = React.memo(function OverlayCapsule({
+  settings, activeProvider, nextProvider, usage, isLoading, dockState, onCycleProvider, signInKind, expiresAt,
+}: CapsuleProps) {
   const { t } = useTranslation();
   const [, refreshTimezone] = useState(0);
   const timezoneChanged = useCallback(() => refreshTimezone(n => n + 1), []);
@@ -100,21 +119,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
   const showCredits = settings.showCredits && ((activeProvider !== 'claude' && activeProvider !== 'antigravity') || Boolean(usage?.hasCredits));
   const showLogo = settings.showProviderLogo;
   const [switching, setSwitching] = useState(false);
-  const nextProvider = nextAvailableProvider(activeProvider,
-    candidate => Boolean(monitors[candidate]?.available && monitors[candidate]?.monitorEnabled));
   const providerLabel = (target: Provider) => t(PROVIDER_LABEL_KEY[target]);
   const logoHint = nextProvider ? t('switchProviderHint', { current: providerLabel(activeProvider), next: providerLabel(nextProvider) })
     : t('singleProviderHint', { current: providerLabel(activeProvider) });
   // An expired Claude Code login keeps the last reading on screen, dimmed and
   // badged, so it is not mistaken for a current one.
-  const signIn = monitors[activeProvider]?.signIn ?? null;
-  const signInExpired = signIn?.kind === 'expired';
+  const signInExpired = signInKind === 'expired';
   const readingTime = usage ? new Date(usage.fetchedAt * 1000).toLocaleTimeString() : '—';
   const surfaceTitle = signInExpired
     ? `${providerLabel(activeProvider)} · ${t('signInExpiredTooltip', { time: readingTime })}`
     : `${providerLabel(activeProvider)} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
-      + (signIn?.kind === 'expiring' && signIn.expiresAt
-        ? ` ${t('signInExpiringTooltip', { time: new Date(signIn.expiresAt * 1000).toLocaleString() })}` : '');
+      + (signInKind === 'expiring' && expiresAt
+        ? ` ${t('signInExpiringTooltip', { time: new Date(expiresAt * 1000).toLocaleString() })}` : '');
   const attentionBadge = signInExpired
     ? <span role="img" aria-label={t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
 
@@ -381,7 +397,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ settings, provider, us
       </div>
     </div>
   );
-};
+});
 
 function countdowns(quotas: ReturnType<typeof quotaReadings>) {
   return quotas.map(q => formatResetCountdown(q.reset, q.key !== 'five'));

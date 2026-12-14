@@ -27,6 +27,10 @@ export const App: React.FC = () => {
   const activity = useWindowActivity(page);
   const monitors = useProviderMonitors(page === 'main' && !dockState?.hidden);
   const display = useDisplayState(page !== 'history' && activity.visible);
+  const cycleProvider = React.useCallback(async () => {
+    try { applySavedSettings(await invoke<SettingsEnvelope>('cycle_display_provider')); }
+    catch (error) { console.error('Could not switch displayed provider:', error); }
+  }, [applySavedSettings]);
 
   useEffect(() => {
     if (page !== 'main' && page !== 'settings') return;
@@ -148,10 +152,7 @@ export const App: React.FC = () => {
       isLoading={monitor?.health === 'checking'}
       dockState={dockState ?? undefined}
       monitors={monitors}
-      onCycleProvider={async () => {
-        try { applySavedSettings(await invoke<SettingsEnvelope>('cycle_display_provider')); }
-        catch (error) { console.error('Could not switch displayed provider:', error); }
-      }}
+      onCycleProvider={cycleProvider}
     />
   );
 };

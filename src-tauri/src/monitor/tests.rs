@@ -653,6 +653,65 @@ async fn fast_protection_cadence_does_not_report_learning_paused_from_the_normal
 }
 
 #[tokio::test]
+async fn staleness_clock_includes_samples_with_nothing_to_display() {
+    let (owner, dir) = owner();
+    let runtime = owner.monitors.get(Provider::Codex);
+    assert_eq!(runtime.last_reading_at(), None);
+    let mut empty = sample(Provider::Codex).to_ui(None, None);
+    empty.five_hour_remaining_percent = None;
+    empty.week_remaining_percent = None;
+    empty.has_credits = false;
+    let at = empty.fetched_at;
+    runtime.seed_usage(empty);
+    assert_eq!(runtime.last_reading_at(), Some(at));
+    assert_eq!(runtime.displayable_reading_at(), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn display_reuses_settings_but_observes_rebinding_and_live_generations() {
+    let (owner, dir) = owner();
+    let source = Source::default();
+    let runtime = owner.monitors.get(Provider::Dsh);
+    refresh_usage(&source, &runtime).await.unwrap();
+    let now = std::time::Instant::now();
+    let first = crate::display::tick(&source, &owner, now, false).await;
+    let dsh = |s: &crate::display::Snapshot| {
+        s.candidates.iter().find(|c| c.provider == Provider::Dsh).unwrap().clone()
+    };
+    let initial = dsh(&first);
+
+    // A steady tick must not queue behind readers of the full settings.
+    let held = owner.settings.lock().await;
+    let unchanged = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::display::tick(&source, &owner, now, false),
+    ).await.unwrap();
+    drop(held);
+    assert_eq!(unchanged, first);
+
+    // DSH can advance the app revision outside the normal settings command.
+    let expected_key = {
+        let _gate = owner.settings_patch.lock().await;
+        let mut settings = owner.settings.lock().await;
+        settings.dsh_account_id = "another-account".into();
+        owner.settings_revision.fetch_add(1, Ordering::SeqCst);
+        crate::config::source_key_for(Provider::Dsh, &settings)
+    };
+    let rebound = crate::display::tick(&source, &owner, now, false).await;
+    assert_ne!(initial.source_key, expected_key);
+    assert_eq!(dsh(&rebound).source_key, expected_key);
+    assert_eq!(rebound.settings_revision, first.settings_revision + 1);
+
+    runtime.source_generation.fetch_add(1, Ordering::SeqCst);
+    let newer = crate::display::tick(&source, &owner, now, false).await;
+    assert_eq!(newer.settings_revision, rebound.settings_revision);
+    assert_eq!(dsh(&newer).source_generation, initial.source_generation + 1);
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn carousel_ticks_publish_effective_cache_selection_without_writes_reads_or_runtime_changes() {
     let (owner,dir)=owner();let source=Source::default();let registry=&owner.monitors;
     for state in registry.all(){refresh_usage(&source,&state).await.unwrap();}

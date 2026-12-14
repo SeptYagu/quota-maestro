@@ -39,6 +39,22 @@ describe('mergeMonitorSnapshot', () => {
     usage,
   };
 
+  it('reuses only identical readings and advances the envelope even on a heartbeat', () => {
+    const current = { codex: snapshot };
+    const next = { ...snapshot, revision: 7, usage: { ...usage } };
+    const heartbeat = mergeMonitorSnapshot(current, next);
+    expect(heartbeat.codex?.revision).toBe(7);
+    expect(heartbeat.codex?.usage).toBe(usage);
+    expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 6 })).toBe(heartbeat);
+    for (const correction of [
+      { creditsBalance: '9' }, { presentationRevision: 6 }, { argonWeekRemainingPercent: 0 },
+    ]) {
+      const changed = { ...next, usage: { ...usage, ...correction } };
+      expect(mergeMonitorSnapshot(current, changed).codex?.usage).toBe(changed.usage);
+    }
+    expect(mergeMonitorSnapshot(current, { ...next, sourceGeneration: 2 }).codex?.usage).toBe(next.usage);
+  });
+
   it('rejects out-of-order revisions and older usage within the same source identity', () => {
     const base = mergeMonitorSnapshot({}, snapshot);
     expect(mergeMonitorSnapshot(base, { ...snapshot, provider: 'unknown' as MonitorSnapshot['provider'] })).toBe(base);

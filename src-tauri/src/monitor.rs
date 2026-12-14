@@ -73,19 +73,6 @@ pub struct SnapshotUsage {
     pub presentation: crate::presentation::Metadata,
 }
 
-pub(crate) fn snapshot_usage(
-    state: &ProviderRuntime,
-    settings: &OverlaySettings,
-) -> Option<SnapshotUsage> {
-    let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone()?;
-    Some(SnapshotUsage {
-        usage: published.usage,
-        source_key: crate::config::source_key_for(state.provider, settings),
-        source_generation: state.source_generation.load(Ordering::Acquire),
-        presentation: published.metadata,
-    })
-}
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -408,8 +395,21 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
     if !state.is_current() {
         return None;
     }
-    let settings = state.settings.lock().await.clone();
-    let usage = snapshot_usage(state, &settings);
+    let (key, interval, live_polling) = {
+        let settings = state.settings.lock().await;
+        (
+            crate::config::source_key_for(state.provider, &settings),
+            settings.preference(state.provider).refresh_interval_seconds,
+            settings.claude_live_polling,
+        )
+    };
+    let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone();
+    let usage = published.map(|p| SnapshotUsage {
+        usage: p.usage,
+        source_key: key.clone(),
+        source_generation: generation,
+        presentation: p.metadata,
+    });
     let enabled = state.monitor_enabled.load(Ordering::Acquire);
     let available = enabled && state.has_reading.load(Ordering::Acquire);
     let (phase, error) = {
@@ -425,9 +425,9 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
     let now = crate::codex::reader::unix_now();
     let stale = usage.as_ref().is_some_and(|u| {
         now.saturating_sub(u.usage.fetched_at)
-            > (settings.preference(state.provider).refresh_interval_seconds as i64 * 2).max(120)
+            > (interval as i64 * 2).max(120)
     });
-    let sign_in = state.claude_sign_in(&settings);
+    let sign_in = state.claude_sign_in(live_polling);
     let health = if !enabled {
         "disabled"
     } else if sign_in.is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
@@ -449,7 +449,6 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
     if !state.is_current() || state.source_generation.load(Ordering::Acquire) != generation {
         return None;
     }
-    let key = crate::config::source_key_for(state.provider, &settings);
     Some(Snapshot {
         provider: state.provider,
         source_key: key,

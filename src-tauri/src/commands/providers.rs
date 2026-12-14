@@ -445,9 +445,11 @@ pub async fn cancel_resume_plans(provider: Option<Provider>, state: State<'_, Ar
 #[tauri::command]
 pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result<crate::claude::install::ClaudeConnectionStatus, String> {
     let runtime = state.monitors.get(Provider::Claude);
-    let settings = runtime.settings.lock().await.clone();
+    let (observe_cache, live_polling) = {
+        let settings = runtime.settings.lock().await;
+        (settings.claude_cache_observation, settings.claude_live_polling)
+    };
     let runtime_dir = state.config_manager.runtime_dir().to_owned();
-    let observe_cache = settings.claude_cache_observation;
     let mut status = tokio::task::spawn_blocking(move || {
         let settings_path = crate::claude::install::claude_settings_path();
         let bridge = crate::claude::install::bridge_path();
@@ -462,13 +464,13 @@ pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result
     }).await.map_err(|error| error.to_string())?;
     // A failed live read falls back to the stored reading, which clears
     // the read failure; the live failure is what needs attention then.
-    let live_failure = settings.claude_live_polling
+    let live_failure = live_polling
         .then(|| runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner()).failure.clone())
         .flatten();
     let failure = live_failure.or_else(|| runtime.reader.lock().unwrap_or_else(|p| p.into_inner()).failure.clone());
     status.read_failure = failure.as_ref().map(|f| f.kind);
     status.read_http_status = failure.and_then(|f| f.http_status);
-    status.sign_in = runtime.claude_sign_in(&settings);
+    status.sign_in = runtime.claude_sign_in(live_polling);
     Ok(status)
 }
 
@@ -496,9 +498,11 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
     let hooks_path = crate::antigravity::install::hooks_path();
     let bridge = crate::antigravity::install::bridge_path();
     let runtime = state.monitors.get(Provider::Antigravity);
-    let settings = runtime.settings.lock().await.clone();
+    let (cli_setting, pool, live_polling) = {
+        let settings = runtime.settings.lock().await;
+        (settings.antigravity_cli_path.clone(), settings.antigravity_pool, settings.antigravity_live_polling)
+    };
     // Finding a new copy's version starts it once, so keep that off the async runtime.
-    let cli_setting = settings.antigravity_cli_path.clone();
     let cli = tokio::task::spawn_blocking(move || crate::antigravity::discovery::discover(&cli_setting))
         .await
         .unwrap_or_default();
@@ -507,11 +511,10 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
         hooks_path.as_deref(),
         state.config_manager.runtime_dir(),
         bridge.as_deref(),
-        settings.antigravity_pool,
+        pool,
         cli,
     );
-    let live_failure = settings
-        .antigravity_live_polling
+    let live_failure = live_polling
         .then(|| {
             runtime
                 .antigravity_live

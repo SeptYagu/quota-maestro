@@ -17,13 +17,25 @@ export function usageIsOlder(next: CodexUsage, current: CodexUsage): boolean {
   return next.fetchedAt < current.fetchedAt;
 }
 
+// IPC reconstructs the flat reading on every heartbeat. Compare all fields
+// so same-timestamp corrections and new projections still reach the UI.
+function sameUsage(a: CodexUsage, b: CodexUsage) {
+  if (a === b) return true;
+  if (a.fetchedAt !== b.fetchedAt || a.presentationRevision !== b.presentationRevision) return false;
+  const keys = Object.keys(a) as (keyof CodexUsage)[];
+  return keys.length === Object.keys(b).length
+    && keys.every(key => Object.prototype.hasOwnProperty.call(b, key) && Object.is(a[key], b[key]));
+}
+
 export function mergeMonitorSnapshot(current: Partial<Record<Provider, MonitorSnapshot>>, next: MonitorSnapshot) {
   if (!next || !isProvider(next.provider) || !Number.isSafeInteger(next.revision)
     || !Number.isSafeInteger(next.sourceGeneration)) return current;
   const old = current[next.provider];
   if (old && (next.sourceGeneration < old.sourceGeneration || next.revision <= old.revision)) return current;
-  const safe = old?.usage && next.usage && next.sourceKey===old.sourceKey && next.sourceGeneration===old.sourceGeneration && usageIsOlder(next.usage,old.usage)
-    ? {...next,usage:old.usage} : next;
+  const safe = old?.usage && next.usage && next.sourceKey === old.sourceKey
+    && next.sourceGeneration === old.sourceGeneration
+    && (usageIsOlder(next.usage, old.usage) || sameUsage(next.usage, old.usage))
+    ? { ...next, usage: old.usage } : next;
   return { ...current, [next.provider]: safe };
 }
 

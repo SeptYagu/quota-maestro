@@ -90,8 +90,8 @@ impl std::ops::Deref for ProviderRuntime {
 impl ProviderRuntime {
     /// Claude's terminal-login alert. Only live reading uses that login, so
     /// there is none while live reading or monitoring is off.
-    pub fn claude_sign_in(&self, settings: &OverlaySettings) -> Option<crate::claude::live::SignInAlert> {
-        (self.provider == Provider::Claude && settings.claude_live_polling && self.monitor_enabled.load(Ordering::Acquire))
+    pub fn claude_sign_in(&self, live_polling: bool) -> Option<crate::claude::live::SignInAlert> {
+        (self.provider == Provider::Claude && live_polling && self.monitor_enabled.load(Ordering::Acquire))
             .then(|| self.claude_live.lock().unwrap_or_else(|p| p.into_inner()).sign_in)
             .flatten()
     }
@@ -155,6 +155,13 @@ impl ProviderRuntime {
             || usage.week_remaining_percent.is_some()
             || (usage.has_credits && usage.credits_balance.is_some()))
         .then_some(usage.fetched_at)
+    }
+
+    /// Staleness applies to every published reading, even one with no
+    /// displayable quota or balance. Do not use the carousel filter here.
+    pub(crate) fn last_reading_at(&self) -> Option<i64> {
+        self.presentation.lock().unwrap_or_else(|p| p.into_inner())
+            .published.as_ref().map(|p| p.usage.fetched_at)
     }
 
     /// Most recent successful reading, even if a later refresh failed.

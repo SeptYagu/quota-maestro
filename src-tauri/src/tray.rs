@@ -229,7 +229,7 @@ pub fn runtime_presentation(state:&crate::commands::ProviderRuntime,settings:&Ov
     let mut frame=tray_presentation(settings,usage,status);
     if state.carousel_enabled.load(Ordering::Acquire)&&settings.provider==crate::config::Provider::Codex&&!frame.tooltip.contains("Codex") {frame.tooltip=format!("Codex | {}",frame.tooltip);}
     // The icon keeps the stored reading; the text says why it stopped updating.
-    if state.claude_sign_in(settings).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
+    if state.claude_sign_in(settings.claude_live_polling).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
         frame.tooltip = sign_in_expired_tooltip(&settings.language).to_string();
     }
     frame
