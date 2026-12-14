@@ -33,12 +33,15 @@ pub(super) struct Availability {
 }
 
 // The initial placeholders do not count as previously observed windows.
-fn visible(present: bool, was_visible: bool, missing: &mut u8) -> bool {
+fn visible(present: bool, was_visible: bool, missing: &mut u8, new_observation: bool) -> bool {
     if present {
         *missing = 0;
         return true;
     }
-    *missing = missing.saturating_add(1);
+    // A correction can restore a window, but only a new observation counts a miss.
+    if new_observation {
+        *missing = missing.saturating_add(1);
+    }
     was_visible && *missing <= 2
 }
 
@@ -63,7 +66,7 @@ impl Availability {
                 ..Self::default()
             };
         }
-        if !fresh || self.last_at.is_some_and(|at| usage.fetched_at <= at) {
+        if !fresh || self.last_at.is_some_and(|at| usage.fetched_at < at) {
             return;
         }
         let five = usage.five_hour_remaining_percent.is_some_and(|p| p <= 100);
@@ -71,16 +74,20 @@ impl Availability {
         if !five && !week {
             return;
         }
-        let observed = self.last_at.replace(usage.fetched_at).is_some();
+        let previous = self.last_at.replace(usage.fetched_at);
+        let observed = previous.is_some();
+        let new_observation = previous != Some(usage.fetched_at);
         let show_five = visible(
             five,
             observed && self.layout != QuotaLayout::WeeklyOnly,
             &mut self.five_missing,
+            new_observation,
         );
         let show_week = visible(
             week,
             observed && self.layout != QuotaLayout::FiveHourOnly,
             &mut self.week_missing,
+            new_observation,
         );
         self.layout = match (show_five, show_week) {
             (true, false) => QuotaLayout::FiveHourOnly,
@@ -131,6 +138,49 @@ mod tests {
                 assert_eq!(state.layout, expected, "at {at}");
                 assert_eq!(state.layout.resolve(QuotaDisplayMode::Both), Both);
             }
+        }
+    }
+
+    #[test]
+    fn same_second_correction_restores_a_hidden_window_in_either_direction() {
+        for (five, week, initial) in [(None, Some(80), WeeklyOnly), (Some(43), None, FiveHourOnly)]
+        {
+            let mut state = Availability::default();
+            state.observe(1, Some("a"), None, &sample(100, five, week), true);
+            assert_eq!(state.layout, initial);
+
+            // A stale or older reading cannot restore a window.
+            for (at, fresh) in [(99, true), (100, false)] {
+                state.observe(1, Some("a"), None, &sample(at, Some(43), Some(80)), fresh);
+                assert_eq!(state.layout, initial);
+            }
+            state.observe(1, Some("a"), None, &sample(100, Some(43), Some(80)), true);
+            assert_eq!(state.layout, Both);
+            assert_eq!((state.five_missing, state.week_missing), (0, 0));
+        }
+    }
+
+    #[test]
+    fn same_second_correction_restarts_grace_without_counting_other_absences() {
+        let mut state = Availability::default();
+        for (at, five, week, expected_misses, layout) in [
+            (100, Some(43), Some(80), (0, 0), Both),
+            (101, None, Some(79), (1, 0), Both),
+            (102, None, Some(78), (2, 0), Both),
+            (102, None, Some(77), (2, 0), Both),
+            (102, Some(0), None, (0, 0), Both),
+            (103, None, Some(76), (1, 0), Both),
+            (104, None, Some(75), (2, 0), Both),
+            (105, None, Some(74), (3, 0), WeeklyOnly),
+            (105, Some(100), Some(74), (0, 0), Both),
+        ] {
+            state.observe(1, Some("a"), None, &sample(at, five, week), true);
+            assert_eq!(state.layout, layout, "at {at}");
+            assert_eq!(
+                (state.five_missing, state.week_missing),
+                expected_misses,
+                "at {at}"
+            );
         }
     }
 

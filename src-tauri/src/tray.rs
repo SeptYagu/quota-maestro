@@ -1501,10 +1501,28 @@ mod tests {
             "providerPreferences":{"codex":{"quotaDisplayMode":"auto"}}
         }), false).await.unwrap();
         assert_eq!(sink.reads.load(Ordering::SeqCst), reads);
+        {
+            let frames = sink.frames.lock().unwrap();
+            let frame = frames.last().unwrap();
+            assert_eq!(frame.tooltip, "WK 80%");
+            assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(80.0)).rgba());
+        }
+
+        // The overlay snapshot and tray must both restore 5H on a same-second correction.
+        let correction = serde_json::from_value(serde_json::json!({
+            "accountId":"private-fixture", "fetchedAt":start + 3,
+            "fiveHour":{"usedPercent":57}, "weekly":{"usedPercent":20},
+            "creditsDisplay":"—", "hasCredits":false
+        })).unwrap();
+        *sink.next_usage.lock().unwrap() = Some(Ok(correction));
+        crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+        let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+        assert_eq!(snapshot.presentation.auto_quota_layout, QuotaLayout::Both);
+        assert_eq!(snapshot.usage.five_hour_remaining_percent, Some(43));
         let frames = sink.frames.lock().unwrap();
         let frame = frames.last().unwrap();
-        assert_eq!(frame.tooltip, "WK 80%");
-        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(80.0)).rgba());
+        assert_eq!(frame.tooltip, "5H 43% | WK 80%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::Both, Some(43.0), Some(80.0)).rgba());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
