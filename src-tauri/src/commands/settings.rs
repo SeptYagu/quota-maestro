@@ -50,7 +50,9 @@ pub(crate) fn overlay_geometry_changed(previous: &OverlaySettings, next: &Overla
         || previous.show_provider_logo != next.show_provider_logo
         || previous.provider != next.provider
         || previous.show_credits != next.show_credits
-        || previous.show_five_hour_quota != next.show_five_hour_quota
+        || Provider::ALL.into_iter().any(|p| {
+            previous.preference(p).quota_display_mode != next.preference(p).quota_display_mode
+        })
         || previous.show_burn_rate != next.show_burn_rate
         || previous.overlay_layout != next.overlay_layout
         || previous.language != next.language
@@ -143,6 +145,8 @@ fn deserialize_present_some<'de, T: serde::Deserialize<'de>, D: serde::Deseriali
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderPreferencePatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub quota_display_mode: Option<crate::config::QuotaDisplayMode>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub monitor_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub carousel_included: Option<bool>,
@@ -172,7 +176,8 @@ pub struct ProviderPreferencePatch {
 
 impl ProviderPreferencePatch {
     fn is_empty(&self) -> bool {
-        self.monitor_enabled.is_none()
+        self.quota_display_mode.is_none()
+            && self.monitor_enabled.is_none()
             && self.carousel_included.is_none()
             && self.five_hour_burn_rate_algorithm.is_none()
             && self.protection_enabled.is_none()
@@ -214,6 +219,9 @@ impl ProviderPreferencePatch {
     }
 
     fn apply_to(&self, pref: &mut crate::config::ProviderPreference) {
+        if let Some(v) = self.quota_display_mode {
+            pref.quota_display_mode = v;
+        }
         if let Some(v) = self.monitor_enabled {
             pref.monitor_enabled = v;
         }
@@ -301,8 +309,6 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub show_credits: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
-    pub show_five_hour_quota: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub show_burn_rate: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub language: Option<String>,
@@ -388,9 +394,6 @@ impl SettingsPatch {
         }
         if let Some(v) = self.show_credits {
             settings.show_credits = v;
-        }
-        if let Some(v) = self.show_five_hour_quota {
-            settings.show_five_hour_quota = v;
         }
         if let Some(v) = self.show_burn_rate {
             settings.show_burn_rate = v;
@@ -649,22 +652,35 @@ mod settings_patch_tests {
     }
 
     #[test]
-    fn display_patches_require_booleans_and_invalidate_geometry() {
-        for key in ["showFiveHourQuota", "showBurnRate"] {
-            for value in [serde_json::json!(true), serde_json::json!(false)] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_ok());
-            }
-            for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_err());
-            }
-            let previous = OverlaySettings::default();
-            let mut next = previous.clone();
-            merge_settings_patch(&mut next, &serde_json::json!({key: false})).unwrap();
-            assert!(overlay_geometry_changed(&previous, &next));
-            assert!(!overlay_geometry_changed(&next, &next));
+    fn quota_display_is_a_strict_independent_provider_patch() {
+        use crate::config::QuotaDisplayMode;
+        let previous = OverlaySettings::default();
+        let mut settings = previous.clone();
+        for value in [serde_json::json!("bad"), Value::Null, serde_json::json!(false), serde_json::json!(0)] {
+            let patch = serde_json::json!({"providerPreferences":{"claude":{"quotaDisplayMode":value}}});
+            assert!(validate_settings_patch(&patch, false).is_err());
         }
+        let patch = serde_json::json!({"providerPreferences":{"claude":{"quotaDisplayMode":"fiveHourOnly"}}});
+        merge_settings_patch(&mut settings, &patch).unwrap();
+        assert_eq!(settings.preference(Provider::Claude).quota_display_mode, QuotaDisplayMode::FiveHourOnly);
+        assert_eq!(settings.preference(Provider::Codex).quota_display_mode, QuotaDisplayMode::Auto);
+        assert!(overlay_geometry_changed(&previous, &settings));
     }
 
+    #[test]
+    fn display_patches_require_booleans_and_invalidate_geometry() {
+        for value in [serde_json::json!(true), serde_json::json!(false)] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_ok());
+        }
+        for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_err());
+        }
+        let previous = OverlaySettings::default();
+        let mut next = previous.clone();
+        merge_settings_patch(&mut next, &serde_json::json!({"showBurnRate": false})).unwrap();
+        assert!(overlay_geometry_changed(&previous, &next));
+        assert!(!overlay_geometry_changed(&next, &next));
+    }
 
     #[test]
     fn rejects_entire_patch_when_one_field_is_invalid() {

@@ -1115,17 +1115,19 @@ fn provisional_expanded_base_size(settings: &OverlaySettings) -> (f64, f64) {
     // grouped Weekly block measures 108.58px). Stacks add padding/gaps and a
     // vertically stacked reading, so reserve extra width and height.
     // ResizeObserver remains authoritative once the content is measured.
-    let quotas = if settings.show_five_hour_quota { 2.0 } else { 1.0 };
+    use crate::config::QuotaDisplayMode;
+    // Auto may expand on the next sample. Rotation can show any provider.
+    let mode = settings.preference(settings.provider).quota_display_mode;
+    let quotas = if settings.quota_carousel_enabled || matches!(mode, QuotaDisplayMode::Both | QuotaDisplayMode::Auto) {
+        2.0
+    } else {
+        1.0
+    };
     let quota_width = if settings.show_burn_rate { 140.0 } else { 120.0 };
     // Provider marks add 43px in grouped layout and 45px in stacks (including
     // divider/gaps). Reserve their space before the measured size arrives.
     let logo_width = if settings.show_provider_logo { 48.0 } else { 0.0 };
-    // Antigravity may have a second weekly reading. Only the projected
-    // weekly column has a burn rate. Rotation can show it over any manual pin.
-    let secondary = if settings.provider == crate::config::Provider::Antigravity || settings.quota_carousel_enabled {
-        120.0
-    } else { 0.0 };
-    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width + secondary;
+    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width;
     if settings.overlay_layout == crate::config::OverlayLayout::Stacks {
         (width + 40.0, 100.0)
     } else {
@@ -1588,6 +1590,60 @@ pub fn install_native_window_hook(_window: &WebviewWindow, _app: &AppHandle) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "exercises real Windows tray and dock geometry in a temporary WebView"]
+    async fn native_quota_mode_switches_and_expansion() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-display-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { auto_edge_hide: true, ..Default::default() };
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        config.save_settings_checked(&settings).unwrap();
+        let state = Arc::new(AppState::for_test(config));
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.quota-display-test".into();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(
+            &app, "main", tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        ).visible(false).decorations(false).skip_taskbar(true)
+            .data_directory(dir.join("webview")).build().unwrap();
+        let tray = crate::tray::setup_tray(app.handle(), &settings).unwrap();
+        let monitors = window.available_monitors().unwrap();
+        assert!(!monitors.is_empty());
+        for monitor in monitors {
+            eprintln!("Native display scale {}", monitor.scale_factor());
+            let anchor = (monitor.position().x + (monitor.size().width / 2) as i32,
+                          monitor.position().y + (monitor.size().height / 2) as i32);
+            for (edge, mode) in [
+                (Edge::Left, QuotaDisplayMode::Both),
+                (Edge::Top, QuotaDisplayMode::WeeklyOnly),
+                (Edge::Right, QuotaDisplayMode::FiveHourOnly),
+                (Edge::Bottom, QuotaDisplayMode::Auto),
+            ] {
+                state.dock.finish_drag(Some(edge));
+                let patch = serde_json::json!({"providerPreferences":{"codex":{"quotaDisplayMode":mode}}});
+                let saved = crate::commands::apply_settings_patch(app.handle(), &state, patch, false).await.unwrap();
+                assert_eq!(saved.settings.preference(Provider::Codex).quota_display_mode, mode);
+                apply_pill(&window, edge, &saved.settings, anchor).unwrap();
+                let pill = window.outer_size().unwrap();
+                assert!(state.dock.enter_pill());
+                set_full_size(&window, &saved.settings).unwrap();
+                place_full_for_transition(&window, &state.dock, anchor).unwrap();
+                let full = window.outer_size().unwrap();
+                assert!(full.width > pill.width && full.height >= pill.height);
+            }
+        }
+        drop(tray);
+        drop(app.handle().remove_tray_by_id(crate::tray::TRAY_ID));
+        drop(window);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn hide_requires_a_tray_and_a_successful_native_hide_before_persisting() {
         let dir = std::env::temp_dir().join(format!("overlay-hide-{}", uuid::Uuid::new_v4()));
@@ -1659,10 +1715,15 @@ mod tests {
                         for burn in [true, false] {
                             for credits in [true, false] {
                                 for layout in [crate::config::OverlayLayout::Grouped, crate::config::OverlayLayout::Stacks] {
-                                    let settings = OverlaySettings {
-                                        scale_percent, show_five_hour_quota: five,
+                                    let mut settings = OverlaySettings {
+                                        scale_percent,
                                         show_burn_rate: burn, show_credits: credits,
                                         overlay_layout: layout, ..Default::default()
+                                    };
+                                    settings.preference_mut(settings.provider).quota_display_mode = if five {
+                                        crate::config::QuotaDisplayMode::Both
+                                    } else {
+                                        crate::config::QuotaDisplayMode::WeeklyOnly
                                     };
                                     for _ in 0..2 {
                                         let rect = collapsed_pill_geometry(&manager, edge, &settings,
@@ -1700,7 +1761,7 @@ mod tests {
     struct Composition {
         provider: crate::config::Provider,
         overlay_layout: crate::config::OverlayLayout,
-        five: bool,
+        mode: crate::config::QuotaDisplayMode,
         burn: bool,
         credit: bool,
         groups: usize,
@@ -1717,20 +1778,21 @@ mod tests {
     #[test]
     fn display_compositions_cover_measured_content_and_pill_on_all_edges_and_scales() {
         // Edge maxima from check.cjs --bounds, including logo, all four
-        // languages and a third Argon reading. No budget constants in JS.
+        // languages and each resolved quota layout. No budget constants in JS.
         let measured: Vec<Composition> = serde_json::from_str(include_str!(
             "../../scripts/display-controls-qa/overlay-bounds.json"
         )).unwrap();
-        assert_eq!(measured.len(), 32);
-        assert!(measured.iter().any(|row| row.groups == 3));
+        assert_eq!(measured.len(), 48);
+        assert!(measured.iter().all(|row| row.groups == if row.mode == crate::config::QuotaDisplayMode::Both { 2 } else { 1 }));
         let work = PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 };
         let anchor = (1920, 1080);
         for row in measured {
             let mut settings = OverlaySettings {
-                provider: row.provider, show_five_hour_quota: row.five,
+                provider: row.provider,
                 show_burn_rate: row.burn, show_credits: row.credit,
                 overlay_layout: row.overlay_layout.clone(), ..Default::default()
             };
+            settings.preference_mut(row.provider).quota_display_mode = row.mode;
             assert!(row.fits(provisional_expanded_base_size(&settings)), "{row:?}");
             assert!(!row.fits((row.width - 1.0, row.height)), "undersized budget went undetected");
             if row.provider == crate::config::Provider::Antigravity {

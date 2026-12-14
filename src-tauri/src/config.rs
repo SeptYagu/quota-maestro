@@ -113,6 +113,16 @@ impl Provider {
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaDisplayMode {
+    #[default]
+    Auto,
+    Both,
+    FiveHourOnly,
+    WeeklyOnly,
+}
+
 fn recover_refresh_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64()
@@ -124,6 +134,8 @@ fn recover_refresh_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u3
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPreference {
+    #[serde(default)]
+    pub quota_display_mode: QuotaDisplayMode,
     #[serde(default = "default_true")]
     pub monitor_enabled: bool,
     #[serde(default = "default_true")]
@@ -158,6 +170,7 @@ pub struct ProviderPreference {
 impl ProviderPreference {
     pub fn default_for(provider: Provider) -> Self {
         Self {
+            quota_display_mode: QuotaDisplayMode::Auto,
             monitor_enabled: true,
             carousel_included: true,
             five_hour_burn_rate_algorithm: FiveHourBurnRateAlgorithm::Legacy,
@@ -341,6 +354,7 @@ pub struct OverlaySettings {
     pub background_transparency_percent: u32,
     #[serde(default = "default_true")]
     pub show_credits: bool,
+    /// Legacy v5 preference retained for migration and older application builds.
     #[serde(default = "default_true")]
     pub show_five_hour_quota: bool,
     #[serde(default = "default_true")]
@@ -486,6 +500,7 @@ fn sanitize_provider_preferences(raw: &serde_json::Value) -> serde_json::Value {
     entries.retain(|_, entry| entry.is_object());
     for entry in entries.values_mut().filter_map(|entry| entry.as_object_mut()) {
         entry.retain(|field, value| match field.as_str() {
+            "quotaDisplayMode" => serde_json::from_value::<QuotaDisplayMode>(value.clone()).is_ok(),
             "monitorEnabled" | "carouselIncluded" | "protectionEnabled"
             | "fiveHourResetNotification" | "weeklyResetNotification" => value.is_boolean(),
             "fiveHourThresholdPercent" | "weeklyThresholdPercent" => {
@@ -553,6 +568,15 @@ impl OverlaySettings {
                 .provider_preferences
                 .entry(key.into())
                 .or_insert_with(|| ProviderPreference::default_for(provider));
+
+            // This path loads existing files only. New installs start in Auto.
+            if !has_key("quotaDisplayMode") {
+                pref.quota_display_mode = if settings.show_five_hour_quota {
+                    QuotaDisplayMode::Both
+                } else {
+                    QuotaDisplayMode::WeeklyOnly
+                };
+            }
 
             // An explicit nested switch always wins over the legacy top-level one.
             if !has_key("protectionEnabled") && (raw_version < 4 || empty_prefs) {
@@ -1713,6 +1737,32 @@ mod independent_preferences_tests {
 #[cfg(test)]
 mod partial_migration_repair_tests {
     use super::*;
+
+    #[test]
+    fn quota_modes_inherit_legacy_visibility_once_and_recover_per_provider() {
+        use QuotaDisplayMode::*;
+        for provider in Provider::ALL {
+            assert_eq!(OverlaySettings::default().preference(provider).quota_display_mode, Auto);
+        }
+        for legacy in [None, Some(true), Some(false)] {
+            let mut doc = serde_json::json!({"schemaVersion":5,"providerPreferences":{
+                "codex":{"quotaDisplayMode":"fiveHourOnly"},
+                "dsh":{"quotaDisplayMode":"auto"},
+                "claude":{"quotaDisplayMode":"unknown","refreshIntervalSeconds":45}
+            }});
+            if let Some(show) = legacy { doc["showFiveHourQuota"] = show.into(); }
+            let migrated = OverlaySettings::from_json_migrated(&doc).unwrap();
+            let expected = if legacy == Some(false) { WeeklyOnly } else { Both };
+            assert_eq!(migrated.preference(Provider::Antigravity).quota_display_mode, expected);
+            assert_eq!(migrated.preference(Provider::Claude).quota_display_mode, expected);
+            assert_eq!(migrated.preference(Provider::Claude).refresh_interval_seconds, 45);
+            assert_eq!(migrated.preference(Provider::Dsh).quota_display_mode, Auto);
+            assert_eq!(migrated.preference(Provider::Codex).quota_display_mode, FiveHourOnly);
+            let saved = serde_json::to_value(&migrated).unwrap();
+            assert_eq!(OverlaySettings::from_json_migrated(&saved).unwrap(), migrated);
+        }
+    }
+
     #[test]
     fn wrong_typed_nested_values_fall_back_without_resetting_the_file() {
         let settings = OverlaySettings::from_json_migrated(&serde_json::json!({
@@ -1731,9 +1781,15 @@ mod partial_migration_repair_tests {
         assert_eq!(claude.weekly_threshold_percent, 2);
         assert_eq!(claude.five_hour_sound_path, None);
         assert_eq!(claude.refresh_interval_seconds, 120);
-        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference::default_for(Provider::Dsh));
+        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Dsh)
+        });
         let unusable = OverlaySettings::from_json_migrated(&serde_json::json!({"providerPreferences": 3})).unwrap();
-        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference::default_for(Provider::Codex));
+        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Codex)
+        });
     }
     #[test]
     fn early_schemas_keep_an_explicit_nested_protection_switch() {

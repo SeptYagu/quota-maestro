@@ -3,8 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OverlayView } from './OverlayView';
 import { ProviderLogo } from './ProviderLogo';
-import { CodexUsage, DEFAULT_SETTINGS } from '../types';
+import { mergeSettingsPatch } from '../providerSettings';
+import { CodexUsage, DEFAULT_SETTINGS, type QuotaDisplayMode, type Provider } from '../types';
 import i18n from '../i18n';
+
+const modeSettings = (quotaDisplayMode: QuotaDisplayMode, provider: Provider = 'codex') =>
+  mergeSettingsPatch(DEFAULT_SETTINGS, { providerPreferences: { [provider]: { quotaDisplayMode } } });
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(async () => {}),
@@ -63,7 +67,7 @@ afterEach(() => {
 
 it('uses Russian quota abbreviations and a decimal comma in the compact overlay', async () => {
   await i18n.changeLanguage('ru-RU');
-  const view = render(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showCredits: true, showFiveHourQuota: true }} usage={usage} isLoading={false} />);
+  const view = render(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showCredits: true }} usage={usage} isLoading={false} />);
   for (const label of ['5 ч', 'Нед.', 'Кр.', '12,50']) {
     expect(view.getByText(label)).toBeTruthy();
   }
@@ -89,59 +93,38 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     expect(screen.queryByText('Balance') !== null).toBe(overlayLayout === 'stacks');
   });
 
-  it('shows the Antigravity Argon limit after the weekly reading', () => {
-    const argonUsage = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42, argonWeekResetsAt: now + 3 * 86400 + 2 * 3600 };
-    const { container, rerender } = render(
-      <OverlayView settings={{ ...settings, provider: 'antigravity', showBurnRate: true }} usage={argonUsage} isLoading={false} />,
-    );
-    const groups = [...container.querySelectorAll('.overlay-quota')].map((group) => group.getAttribute('aria-label'));
-    expect(groups).toEqual(['5 HOUR', 'WEEKLY', 'ARGON']);
-    const argon = within(screen.getByRole('group', { name: 'ARGON' }));
-    expect(argon.getByText(overlayLayout === 'stacks' ? 'ARGON' : 'AR')).toBeTruthy();
-    expect(argon.getByText('42%')).toBeTruthy();
-    expect(argon.getByText('3d 02h')).toBeTruthy();
-    // Argon has no burn rate of its own: no placeholder either.
-    expect(argon.queryByText('—')).toBeNull();
-    expect(container.querySelectorAll('.overlay-divider').length).toBe(overlayLayout === 'grouped' ? 2 : 0);
-
-    // Argon pool: the usage's own weekly window is Argon's, with its burn rate,
-    // yet WK still shows Gemini's weekly limit.
-    rerender(<OverlayView settings={{ ...settings, provider: 'antigravity', showBurnRate: true }} usage={{
-      ...argonUsage, weekRemainingPercent: 42, weekResetsAt: now + 3 * 86400 + 2 * 3600, weekBurnRatePerHour: 0.9,
-      weeklyIsArgon: true, geminiWeekRemainingPercent: 77, geminiWeekResetsAt: now + 6 * 86400 + 5 * 3600,
-    }} isLoading={false} />);
-    const geminiWeek = within(screen.getByRole('group', { name: 'WEEKLY' }));
-    expect(geminiWeek.getByText('77%')).toBeTruthy();
-    expect(geminiWeek.getByText('6d 05h')).toBeTruthy();
-    expect(geminiWeek.queryByText(/%\/h$/)).toBeNull();
-    const argonPool = within(screen.getByRole('group', { name: 'ARGON' }));
-    expect(argonPool.getByText('42%')).toBeTruthy();
-    expect(argonPool.getByText('3d 02h')).toBeTruthy();
-    expect(argonPool.getByText('0.9%/h')).toBeTruthy();
-
-    // Without an Argon reading, or for another provider, only 5H and WK remain.
-    rerender(<OverlayView settings={{ ...settings, provider: 'antigravity' }} usage={{ ...argonUsage, argonWeekRemainingPercent: null }} isLoading={false} />);
-    expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
-    rerender(<OverlayView settings={{ ...settings, provider: 'codex' }} usage={argonUsage} isLoading={false} />);
+  it('shows only the projected Antigravity weekly quota, including legacy Argon snapshots', () => {
+    const sample = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42 };
+    const props = { settings, provider: 'antigravity' as const, isLoading: false };
+    const view = render(<OverlayView {...props} usage={sample} />);
+    expect(view.container.querySelectorAll('.overlay-quota')).toHaveLength(2);
+    expect(screen.getByText('62%')).toBeTruthy();
+    expect(screen.queryByText('42%')).toBeNull();
+    view.rerender(<OverlayView {...props} usage={{ ...sample, weeklyIsArgon: true,
+      geminiWeekRemainingPercent: 77, weekRemainingPercent: 42, weekBurnRatePerHour: 0.9 }} />);
+    const weekly = within(screen.getByRole('group', { name: 'WEEKLY' }));
+    expect(weekly.getByText('42%')).toBeTruthy();
+    expect(weekly.getByText('0.9%/h')).toBeTruthy();
+    expect(screen.queryByText('77%')).toBeNull();
     expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
   });
 
   it.each(['left', 'right', 'top', 'bottom'] as const)('names the projected weekly pool at the %s edge', edge => {
     const dockState = { docked: true, edge, expanded: false, hidden: false };
     const sample = { ...usage, weeklyIsArgon: true, weekRemainingPercent: 42, geminiWeekRemainingPercent: 77 };
-    const pill = (provider: 'antigravity' | 'codex', showFiveHourQuota: boolean, reading: CodexUsage) =>
-      <OverlayView settings={{ ...settings, showFiveHourQuota }} provider={provider} usage={reading}
+    const pill = (provider: 'antigravity' | 'codex', showFive: boolean, reading: CodexUsage) =>
+      <OverlayView settings={{ ...settings, providerPreferences: modeSettings(showFive ? 'both' : 'weeklyOnly', provider).providerPreferences }} provider={provider} usage={reading}
         isLoading={false} dockState={dockState} />;
     const view = render(pill('antigravity', true, sample));
     const bars = () => screen.getAllByRole('progressbar').map(bar => [
       bar.getAttribute('aria-label'), bar.getAttribute('aria-valuenow'),
     ]);
-    expect(bars()).toEqual([['5 HOUR', '69'], ['ARGON', '42']]);
-    expect(screen.getByRole('group', { name: '5 HOUR / ARGON' })).toBeTruthy();
+    expect(bars()).toEqual([['5 HOUR', '69'], ['WEEKLY', '42']]);
+    expect(screen.getByRole('group', { name: '5 HOUR / WEEKLY' })).toBeTruthy();
     view.rerender(pill('antigravity', false, { ...sample, geminiWeekRemainingPercent: null }));
-    expect(bars()).toEqual([['ARGON', '42']]);
+    expect(bars()).toEqual([['WEEKLY', '42']]);
     view.rerender(pill('antigravity', false, { ...sample, weekRemainingPercent: null }));
-    expect(bars()).toEqual([['ARGON', null]]);
+    expect(bars()).toEqual([['WEEKLY', null]]);
     view.rerender(pill('antigravity', false, { ...usage, argonWeekRemainingPercent: 42 }));
     expect(bars()).toEqual([['WEEKLY', '62']]);
     view.rerender(pill('codex', false, sample));
@@ -298,7 +281,7 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
   expect(container.querySelectorAll('.overlay-pill-fill.overlay-healthy').length).toBe(2);
 
   for (const [percent, tone] of [
-    [0, 'low'], [19, 'low'], [20, 'warning'], [49, 'warning'], [50, 'healthy'], [100, 'healthy'],
+    [7, 'low'], [1, 'low'], [0, 'low'], [19, 'low'], [20, 'warning'], [49, 'warning'], [50, 'healthy'], [100, 'healthy'],
   ] as const) {
     rerender(
       <OverlayView
@@ -309,6 +292,8 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
       />,
     );
     const fiveHourBar = screen.getAllByRole('progressbar')[0];
+    expect(fiveHourBar.getAttribute('aria-valuenow')).toBe(String(percent));
+    expect(fiveHourBar.getAttribute('data-quota-state')).toBe(percent === 0 ? 'exhausted' : null);
     expect(fiveHourBar.querySelector(`.overlay-pill-fill.overlay-${tone}`)?.getAttribute('style'))
       .toContain(`${percent}%`);
     expect(screen.getAllByRole('progressbar')[1].getAttribute('aria-valuenow')).toBeNull();
@@ -491,21 +476,21 @@ it('updates countdowns without a new usage payload', async () => {
 
 it.each(['grouped', 'stacks'] as const)('covers every visibility combination in %s', (overlayLayout) => {
   const { container, rerender } = render(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} />);
-  for (const showFiveHourQuota of [true, false]) {
+  for (const showFive of [true, false]) {
     for (const showBurnRate of [true, false]) {
       for (const showCredits of [true, false]) {
         for (const showProviderLogo of [true, false]) {
-          rerender(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout, showFiveHourQuota, showBurnRate, showCredits, showProviderLogo }} usage={usage} isLoading={false} />);
-          expect(screen.queryByRole('group', { name: i18n.t('fiveHourLabel') }) !== null).toBe(showFiveHourQuota);
+          rerender(<OverlayView settings={{ ...modeSettings(showFive ? 'both' : 'weeklyOnly'), overlayLayout, showBurnRate, showCredits, showProviderLogo }} usage={usage} isLoading={false} />);
+          expect(screen.queryByRole('group', { name: i18n.t('fiveHourLabel') }) !== null).toBe(showFive);
           const weekly = within(screen.getByRole('group', { name: i18n.t('weeklyLabel') }));
           expect(weekly.getByText('62%')).toBeTruthy();
           expect(weekly.getByText('6d 05h')).toBeTruthy();
           expect(weekly.queryByText('0.6%/h') !== null).toBe(showBurnRate);
           expect(screen.queryByRole('group', { name: i18n.t('creditsLabel') }) !== null).toBe(showCredits);
-          expect(container.querySelectorAll('.overlay-burn-rate')).toHaveLength(showBurnRate ? (showFiveHourQuota ? 2 : 1) : 0);
+          expect(container.querySelectorAll('.overlay-burn-rate')).toHaveLength(showBurnRate ? (showFive ? 2 : 1) : 0);
           expect(container.querySelectorAll('.overlay-provider')).toHaveLength(Number(showProviderLogo));
           expect(container.querySelectorAll('.overlay-divider')).toHaveLength(overlayLayout === 'grouped'
-            ? Number(showFiveHourQuota) + Number(showCredits) + Number(showProviderLogo) : 0);
+            ? Number(showFive) + Number(showCredits) + Number(showProviderLogo) : 0);
         }
       }
     }
@@ -518,7 +503,7 @@ it.each(['grouped', 'stacks'] as const)('covers every visibility combination in 
 
 it.each(['left', 'top'] as const)('shows only the Weekly bar at the %s edge', (edge) => {
   const dockState = { docked: true, edge, expanded: false, hidden: false };
-  const settings = { ...DEFAULT_SETTINGS, showFiveHourQuota: false, showPercentageGrid: true };
+  const settings = { ...modeSettings('weeklyOnly'), showPercentageGrid: true };
   const { container, rerender } = render(<OverlayView settings={settings} usage={usage} isLoading={false} dockState={dockState} />);
   expect(screen.getAllByRole('progressbar')).toHaveLength(1);
   expect(screen.getByRole('progressbar', { name: i18n.t('weeklyLabel') }).getAttribute('aria-valuenow')).toBe('62');
@@ -533,12 +518,12 @@ it.each(['left', 'top'] as const)('shows only the Weekly bar at the %s edge', (e
   rerender(<OverlayView settings={settings} usage={null} isLoading={true} dockState={dockState} />);
   expect(screen.getAllByRole('progressbar')).toHaveLength(1);
   expect(screen.getByRole('progressbar').getAttribute('aria-valuetext')).toBe(i18n.t('unknown'));
-  rerender(<OverlayView settings={{ ...settings, showFiveHourQuota: true }} usage={usage} isLoading={false} dockState={dockState} />);
+  rerender(<OverlayView settings={{ ...settings, providerPreferences: modeSettings('both').providerPreferences }} usage={usage} isLoading={false} dockState={dockState} />);
   expect(screen.getAllByRole('progressbar')).toHaveLength(2);
 });
 
 it('hides unknown Burn Rate placeholders with the entire rate span', () => {
-  const { container } = render(<OverlayView settings={{ ...DEFAULT_SETTINGS, showBurnRate: false, showFiveHourQuota: false, showCredits: false }} usage={null} isLoading={true} />);
+  const { container } = render(<OverlayView settings={{ ...modeSettings('weeklyOnly'), showBurnRate: false, showCredits: false }} usage={null} isLoading={true} />);
   expect(container.querySelector('.overlay-burn-rate')).toBeNull();
   expect(screen.queryByText('—')).toBeNull();
   expect(screen.getAllByText('--%')).toHaveLength(1);
@@ -554,7 +539,7 @@ it('remeasures docked content immediately when either display preference changes
   await waitFor(() => expect(tauri.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 240, height: 69 })));
   rerender(<OverlayView settings={{ ...DEFAULT_SETTINGS, showBurnRate: false }} usage={usage} isLoading={false} dockState={dockState} />);
   await waitFor(() => expect(tauri.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 200, height: 69 })));
-  rerender(<OverlayView settings={{ ...DEFAULT_SETTINGS, showBurnRate: false, showFiveHourQuota: false }} usage={usage} isLoading={false} dockState={dockState} />);
+  rerender(<OverlayView settings={{ ...modeSettings('weeklyOnly'), showBurnRate: false }} usage={usage} isLoading={false} dockState={dockState} />);
   await waitFor(() => expect(tauri.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 150, height: 69 })));
   expect(tauri.invoke).toHaveBeenCalledWith('dock_window_resized');
   expect(tauri.invoke).not.toHaveBeenCalledWith('fetch_usage');
@@ -696,4 +681,42 @@ it('stops the countdown while hidden or folded and catches up on expansion', asy
   vi.setSystemTime((now + 120) * 1000);
   view.rerender(draw(false, true));
   expect(screen.getByText('4h 27m')).toBeTruthy();
+});
+
+it.each(['grouped', 'stacks'] as const)('uses the displayed provider and published Auto layout in %s', overlayLayout => {
+  const settings = mergeSettingsPatch({ ...DEFAULT_SETTINGS, overlayLayout }, { providerPreferences: {
+    codex: { quotaDisplayMode: 'weeklyOnly' }, claude: { quotaDisplayMode: 'fiveHourOnly' },
+    antigravity: { quotaDisplayMode: 'both' }, dsh: { quotaDisplayMode: 'auto' },
+  } });
+  const show = (provider: Provider, sample: CodexUsage) =>
+    <OverlayView settings={settings} provider={provider} usage={sample} isLoading={false} />;
+  const sample: CodexUsage = { ...usage, autoQuotaLayout: 'weeklyOnly' };
+  const view = render(show('codex', sample));
+  const labels = () => Array.from(view.container.querySelectorAll('.overlay-quota'), q => q.getAttribute('aria-label'));
+  expect(labels()).toEqual(['WEEKLY']);
+  view.rerender(show('claude', sample));
+  expect(labels()).toEqual(['5 HOUR']);
+  view.rerender(show('antigravity', sample));
+  expect(labels()).toEqual(['5 HOUR', 'WEEKLY']);
+  view.rerender(show('dsh', { ...sample, fiveHourRemainingPercent: null, weekRemainingPercent: null }));
+  expect(labels()).toEqual(['WEEKLY']);
+  expect(screen.getByText('--%')).toBeTruthy();
+  expect(screen.getByText('12.50')).toBeTruthy();
+  view.rerender(show('dsh', { ...sample, autoQuotaLayout: 'fiveHourOnly', fiveHourRemainingPercent: 0 }));
+  expect(labels()).toEqual(['5 HOUR']);
+  expect(screen.getByText('0%')).toBeTruthy();
+});
+
+it.each(['weeklyOnly', 'fiveHourOnly'] as const)('preserves manual %s when the other quota is available', mode => {
+  const weekly = mode === 'weeklyOnly';
+  const reading = { ...usage, [weekly ? 'weekRemainingPercent' : 'fiveHourRemainingPercent']: null };
+  const view = render(<OverlayView settings={modeSettings(mode)} usage={reading} isLoading={false} />);
+  expect(screen.getByText('--%')).toBeTruthy();
+  expect(screen.getByText(weekly ? '6d 05h' : '4h 29m')).toBeTruthy();
+  expect(view.container.querySelector('.overlay-capsule')?.getAttribute('title'))
+    .toContain(weekly ? 'WEEKLY unavailable · 5H 69%' : '5 HOUR unavailable · WK 62%');
+  view.rerender(<OverlayView settings={modeSettings(mode)} usage={reading} isLoading={false}
+    dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
+  expect(screen.getByRole('progressbar').getAttribute('data-quota-state')).toBe('unknown');
+  expect(screen.getByRole('group').getAttribute('title')).toContain(weekly ? '5H 69%' : 'WK 62%');
 });

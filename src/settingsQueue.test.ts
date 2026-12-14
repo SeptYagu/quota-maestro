@@ -5,6 +5,25 @@ import { DEFAULT_SETTINGS, type SettingsEnvelope, type SettingsPatch } from './t
 const base = { revision: 0, settings: DEFAULT_SETTINGS };
 
 describe('settings queue', () => {
+  it('isolates rapid quota edits and discards a failed provider save without reverting others', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const save = vi.fn(async (_patch: SettingsPatch) => ({ revision: 1, settings: {
+      ...DEFAULT_SETTINGS, providerPreferences: { ...DEFAULT_SETTINGS.providerPreferences,
+        codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, quotaDisplayMode: 'weeklyOnly' as const },
+      },
+    } })).mockRejectedValueOnce(new Error('write failed'));
+    const queue = new SettingsQueue(save, async () => base, vi.fn());
+    queue.receive(base);
+    queue.edit({ providerPreferences: { claude: { quotaDisplayMode: 'both' }, codex: { quotaDisplayMode: 'fiveHourOnly' } } });
+    queue.edit({ providerPreferences: { codex: { quotaDisplayMode: 'weeklyOnly' } } });
+    expect(await queue.drain()).toBe(false);
+    expect(queue.view().failures.map(f => f.path)).toEqual(['claude.quotaDisplayMode']);
+    queue.discard('claude.quotaDisplayMode');
+    expect(queue.view().settings.providerPreferences.claude.quotaDisplayMode).toBe('auto');
+    expect(queue.view().settings.providerPreferences.codex.quotaDisplayMode).toBe('weeklyOnly');
+    log.mockRestore();
+  });
+
   it('keeps an immediate edit after a draft of the same field, including equal revision acknowledgements', async () => {
     const save = vi.fn(async (patch: SettingsPatch) => ({
       revision: 1, settings: { ...DEFAULT_SETTINGS, scalePercent: patch.scalePercent! },

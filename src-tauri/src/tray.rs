@@ -19,11 +19,7 @@ pub enum TrayReadStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayQuotaMode {
-    FiveHourAndWeekly,
-    WeeklyOnly,
-}
+pub use crate::presentation::QuotaLayout;
 
 pub struct TrayPresentation {
     pub icon: tauri::image::Image<'static>,
@@ -146,11 +142,16 @@ pub fn tray_presentation(
     usage: Option<&CodexUsage>,
     status: TrayReadStatus,
 ) -> TrayPresentation {
-    let mode = if settings.show_five_hour_quota {
-        TrayQuotaMode::FiveHourAndWeekly
-    } else {
-        TrayQuotaMode::WeeklyOnly
-    };
+    quota_frame(settings, usage, status, QuotaLayout::Both)
+}
+
+fn quota_frame(
+    settings: &OverlaySettings,
+    usage: Option<&CodexUsage>,
+    status: TrayReadStatus,
+    auto: QuotaLayout,
+) -> TrayPresentation {
+    let mode = auto.resolve(settings.preference(settings.provider).quota_display_mode);
     // Retain the selected provider's last reading during transient failures,
     // just as the overlay does. The tooltip separately reports read health.
     let visible_usage = usage;
@@ -173,36 +174,42 @@ pub fn tray_presentation(
             (_, _) => "Failed to read Codex usage",
         }.to_string(),
         TrayReadStatus::Success => {
-            let russian = crate::commands::resolve_locale(&settings.language) == "ru-RU";
-            let (five_label, week_label, argon_label, credits_label) = if russian {
-                ("5 ч", "Нед.", "Арг.", "Кр.")
+            let locale = crate::commands::resolve_locale(&settings.language);
+            let russian = locale == "ru-RU";
+            let (five_label, week_label, credits_label) = if russian {
+                ("5 ч", "Нед.", "Кр.")
             } else {
-                ("5H", "WK", "AR", "CR")
+                ("5H", "WK", "CR")
             };
-            let percent = |p: Option<u32>| p.map(|p| p.to_string()).unwrap_or_else(|| "--".into());
+            let unavailable = match locale {
+                "zh-CN" => "暂无数据",
+                "zh-Hant" => "暫無資料",
+                "ru-RU" => "нет данных",
+                _ => "unavailable",
+            };
+            let reading = |label: &str, value: Option<u32>| match value {
+                Some(percent) => format!("{label} {percent}%"),
+                None => format!("{label} --% ({unavailable})"),
+            };
             let mut parts = Vec::new();
             if claude {
                 parts.push("Claude".to_string());
             } else if antigravity {
                 parts.push("Antigravity".to_string());
             }
-            if settings.show_five_hour_quota {
-                parts.push(format!("{five_label} {}%", percent(visible_usage.and_then(|u| u.five_hour_remaining_percent))));
+            let five = usage.and_then(|u| u.five_hour_remaining_percent);
+            let week = usage.and_then(|u| u.week_remaining_percent);
+            if mode != QuotaLayout::WeeklyOnly {
+                parts.push(reading(five_label, five));
             }
-            // Antigravity always reads 5H | Gemini WK | Argon. When Argon is the
-            // projected pool, the usage's own weekly window is Argon's.
-            let extra = visible_usage.map(|u| &u.antigravity).filter(|_| antigravity);
-            let argon_pool = extra.is_some_and(|a| a.weekly_is_argon);
-            let week = if argon_pool {
-                extra.and_then(|a| a.gemini_week_remaining_percent)
-            } else {
-                visible_usage.and_then(|u| u.week_remaining_percent)
-            };
-            parts.push(format!("{week_label} {}%", percent(week)));
-            if argon_pool {
-                parts.push(format!("{argon_label} {}%", percent(visible_usage.and_then(|u| u.week_remaining_percent))));
-            } else if let Some(argon) = extra.and_then(|a| a.argon_week_remaining_percent) {
-                parts.push(format!("{argon_label} {argon}%"));
+            if mode != QuotaLayout::FiveHourOnly {
+                parts.push(reading(week_label, week));
+            }
+            // In a fixed, unavailable slot the tooltip can still report the other quota.
+            if mode == QuotaLayout::WeeklyOnly && week.is_none() && five.is_some() {
+                parts.push(reading(five_label, five));
+            } else if mode == QuotaLayout::FiveHourOnly && five.is_none() && week.is_some() {
+                parts.push(reading(week_label, week));
             }
             if settings.show_credits && ((!claude && !antigravity) || visible_usage.is_some_and(|u| u.has_credits)) {
                 let credits = visible_usage.map(|u| u.credits_display.as_str()).unwrap_or("—");
@@ -225,8 +232,16 @@ pub fn tray_presentation(
 
 /// Rotation must identify local Codex just as clearly as the other providers.
 /// This atomic flag avoids taking the display mutex under the tray gate.
-pub fn runtime_presentation(state:&crate::commands::ProviderRuntime,settings:&OverlaySettings,usage:Option<&CodexUsage>,status:TrayReadStatus)->TrayPresentation {
-    let mut frame=tray_presentation(settings,usage,status);
+pub fn runtime_presentation(
+    state: &crate::commands::ProviderRuntime,
+    settings: &OverlaySettings,
+    status: TrayReadStatus,
+) -> TrayPresentation {
+    // Read percentages and Auto layout from the same committed projection.
+    let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone();
+    let (usage, layout) = published.as_ref()
+        .map_or((None, QuotaLayout::Both), |p| (Some(&p.usage), p.metadata.auto_quota_layout));
+    let mut frame = quota_frame(settings, usage, status, layout);
     if state.carousel_enabled.load(Ordering::Acquire)&&settings.provider==crate::config::Provider::Codex&&!frame.tooltip.contains("Codex") {frame.tooltip=format!("Codex | {}",frame.tooltip);}
     // The icon keeps the stored reading; the text says why it stopped updating.
     if state.claude_sign_in(settings.claude_live_polling).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
@@ -258,8 +273,7 @@ pub async fn repaint_runtime<S: TrayPresentationSink>(sink: &S, state: &crate::c
     let protection = crate::pause_control::status::snapshot(state).await;
     let settings = state.settings.lock().await;
     let status = state.tray_read_status.lock().await;
-    let usage = state.last_usage();
-    let mut presentation = runtime_presentation(state,&settings, usage.as_ref(), *status);
+    let mut presentation = runtime_presentation(state, &settings, *status);
     if protection.enabled || protection.guard_sync_failed() {
         presentation.tooltip.push('\n');
         presentation.tooltip.push_str(protection.tooltip(&settings.language));
@@ -1162,7 +1176,7 @@ pub fn plan_settings_geometry(
 }
 
 pub fn generate_quota_icon(
-    mode: TrayQuotaMode,
+    mode: QuotaLayout,
     five_hour_pct: Option<f64>,
     week_pct: Option<f64>,
 ) -> tauri::image::Image<'static> {
@@ -1212,7 +1226,7 @@ fn inactive_track(percent: Option<f64>) -> [f64; 4] {
 fn sample_pixel(
     x: f64,
     y: f64,
-    mode: TrayQuotaMode,
+    mode: QuotaLayout,
     five_hour_pct: Option<f64>,
     week_pct: Option<f64>,
 ) -> [f64; 4] {
@@ -1251,15 +1265,16 @@ fn sample_pixel(
         color = [118.0, 128.0, 146.0, 255.0 * plate_alpha];
     }
 
-    // Weekly-only promotes Weekly to the large primary track.
-    let primary_pct = if mode == TrayQuotaMode::WeeklyOnly { week_pct } else { five_hour_pct };
+    // Keep a short red endpoint at twelve o’clock for an exhausted quota.
+    let primary_pct = if mode == QuotaLayout::WeeklyOnly { week_pct } else { five_hour_pct };
     // Outer ring: radius 12.0, width 2.4 (from 10.8 to 13.2)
     if (10.8..=13.2).contains(&r) {
         let max_angle = match primary_pct {
             Some(p) => 2.0 * std::f64::consts::PI * (p.clamp(0.0, 100.0) / 100.0),
             None => 0.0,
         };
-        let is_active = primary_pct.is_some() && cw_angle <= max_angle;
+        let is_active = primary_pct.is_some() && cw_angle <= max_angle
+            || (primary_pct == Some(0.0) && dx.abs() <= 1.5 && dy < 0.0);
         let c = if is_active {
             get_color_for_percent(primary_pct)
         } else {
@@ -1269,12 +1284,13 @@ fn sample_pixel(
     }
 
     // Inner ring: radius 7.5, width 2.2 (from 6.4 to 8.6)
-    if mode == TrayQuotaMode::FiveHourAndWeekly && (6.4..=8.6).contains(&r) {
+    if mode == QuotaLayout::Both && (6.4..=8.6).contains(&r) {
         let max_angle = match week_pct {
             Some(p) => 2.0 * std::f64::consts::PI * (p.clamp(0.0, 100.0) / 100.0),
             None => 0.0,
         };
-        let is_active = week_pct.is_some() && cw_angle <= max_angle;
+        let is_active = week_pct.is_some() && cw_angle <= max_angle
+            || (week_pct == Some(0.0) && dx.abs() <= 1.5 && dy < 0.0);
         let c = if is_active {
             get_color_for_percent(week_pct)
         } else {
@@ -1355,7 +1371,7 @@ mod tests {
             assert_eq!(frames.len(), 1, "each production entry must repaint exactly once");
             let frame = frames.pop().unwrap();
             assert_eq!(frame.tooltip, tooltip);
-            let mode = if dual { TrayQuotaMode::FiveHourAndWeekly } else { TrayQuotaMode::WeeklyOnly };
+            let mode = if dual { QuotaLayout::Both } else { QuotaLayout::WeeklyOnly };
             assert_eq!(frame.icon.rgba(), generate_quota_icon(mode, five, week).rgba());
         }
     }
@@ -1370,13 +1386,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_tooltip_reads_five_hour_gemini_weekly_and_argon_for_every_pool() {
+    fn antigravity_tooltip_shows_only_the_projected_weekly_window() {
         use crate::codex::{AntigravityWeeklies, QuotaSnapshot, RawCodexUsage};
         let window = |used: f64| QuotaSnapshot { used_percent: Some(used), resets_at: None, window_duration_mins: Some(10080) };
         let mut settings = OverlaySettings::default();
         settings.provider = crate::config::Provider::Antigravity;
         settings.language = "en-US".into();
-        settings.show_five_hour_quota = true;
         let tooltip = |settings: &OverlaySettings, raw: &RawCodexUsage| {
             tray_presentation(settings, Some(&raw.to_ui(None, None)), TrayReadStatus::Success).tooltip
         };
@@ -1389,16 +1404,16 @@ mod tests {
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
             quota_pool: None, notification_five_hour: None,
         };
-        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79%");
 
-        // Argon pool: the usage's weekly window is Argon's, yet WK still shows Gemini.
+        // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
             quota_pool: None, notification_five_hour: None,
             ..gemini_pool.clone()
         };
-        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 42%");
 
         // No Argon reading at all: nothing is added.
         let plain = RawCodexUsage { antigravity_weekly: None, ..gemini_pool.clone() };
@@ -1415,22 +1430,100 @@ mod tests {
 
 
     #[test]
-    fn weekly_only_pixels_have_large_weekly_track_and_no_inner_track() {
+    fn either_single_window_uses_the_outer_ring_with_a_red_exhaustion_endpoint() {
         // Coordinate probes avoid relying only on renderer-to-renderer equality.
         for percent in [None, Some(0.0), Some(19.0), Some(20.0), Some(50.0), Some(100.0)] {
-            let icon = generate_quota_icon(TrayQuotaMode::WeeklyOnly, Some(100.0), percent);
+            let icon = generate_quota_icon(QuotaLayout::WeeklyOnly, Some(100.0), percent);
+            let five = generate_quota_icon(QuotaLayout::FiveHourOnly, percent, Some(100.0));
+            assert_eq!(icon.rgba(), five.rgba());
             let pixel = |x: usize, y: usize| &icon.rgba()[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
             assert_eq!(pixel(23, 15), &[27, 30, 38, 255], "former inner ring must be plate");
             let outer = pixel(16, 3);
-            let expected = if percent.is_some_and(|p| p > 0.0) {
+            let expected = if percent.is_some() {
                 get_color_for_percent(percent).map(|v| v as u8)
             } else {
                 blend_over([27.0, 30.0, 38.0, 255.0], inactive_track(percent)).map(|v| v.round() as u8)
             };
             assert_eq!(outer, &expected);
         }
-        let dual = generate_quota_icon(TrayQuotaMode::FiveHourAndWeekly, None, None);
+        let dual = generate_quota_icon(QuotaLayout::Both, None, None);
         assert_ne!(&dual.rgba()[(15 * 32 + 23) * 4..(15 * 32 + 23) * 4 + 4], &[27, 30, 38, 255]);
+    }
+
+    #[test]
+    fn manual_and_auto_use_the_correct_ring_and_explain_missing_data() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        let usage: CodexUsage = serde_json::from_value(serde_json::json!({
+            "weekRemainingPercent":0, "fetchedAt":1, "hasCredits":false, "creditsDisplay":"—"
+        })).unwrap();
+        let frame = |settings: &OverlaySettings| quota_frame(settings, Some(&usage), TrayReadStatus::Success, QuotaLayout::WeeklyOnly);
+        assert_eq!(frame(&settings).tooltip, "WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(0.0)).rgba());
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::FiveHourOnly;
+        assert_eq!(frame(&settings).tooltip, "5H --% (unavailable) | WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::FiveHourOnly, None, Some(0.0)).rgba());
+    }
+
+    #[tokio::test]
+    async fn auto_metadata_and_tray_follow_committed_samples_across_manual_edits_and_failures() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-availability-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::Both;
+        config.save_settings_checked(&settings).unwrap();
+        let owner = Arc::new(crate::commands::AppState::for_test(config));
+        let runtime = owner.monitors.get(Provider::Codex);
+        let sink = OfflineTray::default();
+        let start = crate::codex::reader::unix_now() - 10;
+        for offset in [0, 1, 1, 2, 3] {
+            let raw = serde_json::from_value(serde_json::json!({
+                "accountId":"private-fixture", "fetchedAt":start + offset,
+                "fiveHour":{"usedPercent":if offset == 0 { Some(25) } else { None }},
+                "weekly":{"usedPercent":20}, "creditsDisplay":"—", "hasCredits":false
+            })).unwrap();
+            *sink.next_usage.lock().unwrap() = Some(Ok(raw));
+            crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+            let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap();
+            let payload = serde_json::to_value(snapshot.usage.unwrap()).unwrap();
+            assert!(!payload.to_string().contains("private-fixture"));
+            assert_eq!(payload["autoQuotaLayout"], if offset == 3 { "weeklyOnly" } else { "both" });
+            if offset == 1 {
+                *sink.next_usage.lock().unwrap() = Some(Err("offline".into()));
+                assert!(crate::commands::refresh_usage(&sink, &runtime).await.is_err());
+                crate::presentation::reproject_locked(&sink, &runtime).await;
+            }
+        }
+        assert!(sink.frames.lock().unwrap().last().unwrap().tooltip.contains("5H --%"));
+        let reads = sink.reads.load(Ordering::SeqCst);
+        crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({
+            "providerPreferences":{"codex":{"quotaDisplayMode":"auto"}}
+        }), false).await.unwrap();
+        assert_eq!(sink.reads.load(Ordering::SeqCst), reads);
+        {
+            let frames = sink.frames.lock().unwrap();
+            let frame = frames.last().unwrap();
+            assert_eq!(frame.tooltip, "WK 80%");
+            assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(80.0)).rgba());
+        }
+
+        // The overlay snapshot and tray must both restore 5H on a same-second correction.
+        let correction = serde_json::from_value(serde_json::json!({
+            "accountId":"private-fixture", "fetchedAt":start + 3,
+            "fiveHour":{"usedPercent":57}, "weekly":{"usedPercent":20},
+            "creditsDisplay":"—", "hasCredits":false
+        })).unwrap();
+        *sink.next_usage.lock().unwrap() = Some(Ok(correction));
+        crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+        let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+        assert_eq!(snapshot.presentation.auto_quota_layout, QuotaLayout::Both);
+        assert_eq!(snapshot.usage.five_hour_remaining_percent, Some(43));
+        let frames = sink.frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        assert_eq!(frame.tooltip, "5H 43% | WK 80%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::Both, Some(43.0), Some(80.0)).rgba());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1439,24 +1532,27 @@ mod tests {
             for initial_dual in [false, true] {
                 let dir = std::env::temp_dir().join(format!("codex-display-lifecycle-{}-{}", std::process::id(), initial_dual));
                 let config = ConfigManager::with_runtime_dir(dir.clone());
-                let initial = OverlaySettings { show_five_hour_quota: initial_dual, language: "en-US".into(), ..Default::default() };
+                use crate::config::{Provider, QuotaDisplayMode};
+                let mode = |dual| if dual { QuotaDisplayMode::Both } else { QuotaDisplayMode::WeeklyOnly };
+                let mut initial = OverlaySettings { language: "en-US".into(), ..Default::default() };
+                initial.preference_mut(Provider::Codex).quota_display_mode = mode(initial_dual);
                 config.save_settings_checked(&initial).unwrap();
                 let owner = Arc::new(crate::commands::AppState::for_test(config));
                 let state = owner.monitors.get(crate::config::Provider::Codex);
                 let config = state.config_manager.clone();
                 let sink = OfflineTray::default();
-                // This is the actual startup entry, including persisted false.
+                // The startup frame uses the saved provider mode before the first reading.
                 sink.present(startup_tray_presentation(&config.load_settings()));
                 sink.assert_frame(initial_dual, None, None, "QuotaMaestro");
                 for dual in [!initial_dual, initial_dual] {
-                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual}), false).await.unwrap();
-                sink.assert_frame(dual, None, None, "QuotaMaestro");
+                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}}), false).await.unwrap();
+                    sink.assert_frame(dual, None, None, "QuotaMaestro");
                 }
                 // First failure and toggles without cached usage.
                 *sink.next_usage.lock().unwrap() = Some(Err("offline read failure".into()));
                 assert!(crate::commands::refresh_usage(&sink, &state).await.is_err());
                 sink.assert_frame(initial_dual, None, None, "Failed to read Codex usage");
-                crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": !initial_dual, "language": "zh-CN"}), false).await.unwrap();
+                crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(!initial_dual)}}, "language": "zh-CN"}), false).await.unwrap();
                 sink.assert_frame(!initial_dual, None, None, "Codex 用量读取失败");
                 assert!(state.last_usage().is_none());
 
@@ -1490,7 +1586,7 @@ mod tests {
                     for credits in [true, false] {
                         for burn in [true, false] {
                             let before = std::fs::read(config.burn_rate_state_path()).unwrap();
-                            crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "showBurnRate": burn, "showCredits": credits}), false).await.unwrap();
+                            crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}, "showBurnRate": burn, "showCredits": credits}), false).await.unwrap();
                             let text = format!("{}WK 30%{}", if dual { "5H 80% | " } else { "" }, if credits { " | CR 12.50" } else { "" });
                             sink.assert_frame(dual, Some(80.0), Some(30.0), &text);
                             assert_eq!(state.last_usage(), Some(usage.clone()));
@@ -1498,7 +1594,7 @@ mod tests {
                             assert_eq!(std::fs::read(config.burn_rate_state_path()).unwrap(), before);
                             assert_eq!(sink.reads.load(Ordering::SeqCst), reads_before);
                             let saved = config.load_settings();
-                            assert_eq!(saved.show_five_hour_quota, dual);
+                            assert_eq!(saved.preference(Provider::Codex).quota_display_mode, mode(dual));
                             assert_eq!(saved.show_burn_rate, burn);
                             let codex_pref = saved.preference(crate::config::Provider::Codex);
                             assert!(codex_pref.five_hour_reset_notification);
@@ -1511,14 +1607,14 @@ mod tests {
                 assert!(crate::commands::refresh_usage(&sink, &state).await.is_err());
                 sink.assert_frame(false, Some(80.0), Some(30.0), "Codex 用量读取失败");
                 for dual in [true, false] {
-                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "language": "zh-Hant"}), false).await.unwrap();
+                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}, "language": "zh-Hant"}), false).await.unwrap();
                     sink.assert_frame(dual, Some(80.0), Some(30.0), "Codex 用量讀取失敗");
                     assert_eq!(state.last_usage(), Some(usage.clone()));
                 }
                 let missing = CodexUsage { week_remaining_percent: None, ..usage };
                 state.seed_usage(missing.clone());
                 crate::notify::process_usage_success(&sink, &state, &missing, &raw).await;
-                sink.assert_frame(false, Some(80.0), None, "WK --%");
+                sink.assert_frame(false, Some(80.0), None, "WK --% (暫無資料) | 5H 80%");
                 state.burn_rate.lock().await.save(&config).unwrap();
                 assert_eq!(std::fs::read(config.burn_rate_state_path()).unwrap(), history_before);
                 std::fs::remove_dir_all(dir).unwrap();

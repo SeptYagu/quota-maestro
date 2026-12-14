@@ -9,7 +9,8 @@ import { mergeSettingsPatch } from '/src/providerSettings';
 import i18n from '/src/i18n';
 import '/src/index.css';
 const root = createRoot(document.getElementById('root')!);
-const usage = { fiveHourRemainingPercent: 69, fiveHourBurnRatePerHour: 16.8, weekRemainingPercent: 62, weekBurnRatePerHour: 0.6, creditsDisplay: '12.50', creditsBalance: '12.50', hasCredits: true, fiveHourResetsAt: Date.now() / 1000 + 18000, weekResetsAt: Date.now() / 1000 + 604800, fetchedAt: Date.now() / 1000 };
+const now = Math.floor(Date.now() / 1000);
+const usage = { fiveHourRemainingPercent: 69, fiveHourBurnRatePerHour: 16.8, weekRemainingPercent: 62, weekBurnRatePerHour: 0.6, creditsDisplay: '12.50', creditsBalance: '12.50', hasCredits: true, fiveHourResetsAt: now + 18000, weekResetsAt: now + 604800, fetchedAt: now };
 window.qa = { text: key => i18n.t(key), render: async (settings, edge = null, missing = false, view = 'overlay', fixture = 'normal') => {
         await i18n.changeLanguage(settings.language);
         const s = mergeSettingsPatch(DEFAULT_SETTINGS, settings);
@@ -28,6 +29,8 @@ window.qa = { text: key => i18n.t(key), render: async (settings, edge = null, mi
         const sample = fixture === 'full' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100 }
             : fixture === 'argon' ? { ...usage, fiveHourRemainingPercent: 100, weekRemainingPercent: 100,
                 argonWeekRemainingPercent: 100, argonWeekResetsAt: usage.weekResetsAt, hasCredits: false }
+            : fixture === 'onePercent' ? { ...usage, fiveHourRemainingPercent: 1, weekRemainingPercent: 1 }
+            : fixture === 'sevenPercent' ? { ...usage, fiveHourRemainingPercent: 7, weekRemainingPercent: 7 }
             : fixture === 'empty' ? { ...usage, fiveHourRemainingPercent: 0, weekRemainingPercent: 0 }
             : ['multi','carousel'].includes(fixture) ? samples[s.provider] : usage;
         root.render(view === 'settings' ? <SettingsView settings={s} onPatchSettings={() => { }}/> : view === 'tray'

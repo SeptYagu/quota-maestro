@@ -50,9 +50,8 @@ pub struct RawCodexUsage {
     pub quota_pool: Option<&'static str>,
 }
 
-/// Antigravity shows 5H, the Gemini weekly limit and the Argon weekly (WTU)
-/// limit side by side, whichever pool is projected. `weekly` stays the projected
-/// pool's own window, because protection, notifications and burn rates act on it.
+/// Legacy Antigravity snapshots can contain two weekly pools. History keeps
+/// them separate. The projected weekly window drives the overlay and protection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityWeeklies {
@@ -62,8 +61,7 @@ pub struct AntigravityWeeklies {
     /// True when Argon is the projected pool, so `weekly` already is Argon's.
     #[serde(default)]
     pub weekly_is_argon: bool,
-    /// Gemini's weekly window, carried only while `weekly` is Argon's so the
-    /// WK reading can still show Gemini.
+    /// Store Gemini's weekly history separately when Argon is projected.
     #[serde(default)]
     pub gemini: Option<QuotaSnapshot>,
 }
@@ -76,8 +74,7 @@ pub struct AntigravityReadings {
     pub argon_week_remaining_percent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argon_week_resets_at: Option<i64>,
-    /// The projected pool is Argon: `week_*` is Argon's limit, and the WK
-    /// reading shows `gemini_week_*` instead.
+    /// True when the projected weekly limit belongs to the legacy Argon pool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weekly_is_argon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

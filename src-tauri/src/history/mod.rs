@@ -51,8 +51,7 @@ pub struct Record {
     /// Five-hour window.
     #[serde(default)]
     pub fh: Option<WindowReading>,
-    /// Weekly window. For Antigravity it is always the pool's weekly limit
-    /// shown as WK, never Argon's.
+    /// Historical weekly series. Separate legacy Argon samples stay in `ar`.
     #[serde(default)]
     pub wk: Option<WindowReading>,
     /// Antigravity's Argon weekly (WTU) window, while agy still reports one.

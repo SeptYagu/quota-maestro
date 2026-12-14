@@ -518,8 +518,11 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
             // Smart Pause acts on Codex sessions only; the Claude
             // guard runs inside Claude Code's hooks instead.
             let pref = source_settings.preference(state.provider);
+            let (display_only, stale) = {
+                let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
+                (reader.display_only(), reader.phase == "stale")
+            };
             {
-                let display_only = state.reader.lock().unwrap_or_else(|p| p.into_inner()).display_only();
                 state.polling.lock().unwrap_or_else(|p| p.into_inner())
                     .completed_with_recovery(&pref, Some(&usage), std::time::Instant::now(), crate::polling::ReadRecovery { display_only, ..Default::default() });
             }
@@ -527,7 +530,9 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
             let slow = state.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref) > 90;
             let usage = {
                 let mut cache = state.presentation.lock().unwrap_or_else(|p| p.into_inner());
-                cache.source = Some(crate::presentation::Sample { usage, candidates });
+                let fresh = !stale && !display_only && crate::display::fresh_reading(
+                    raw.fetched_at, reader::unix_now(), i64::from(pref.refresh_interval_seconds));
+                cache.accept(crate::presentation::Sample { usage, candidates }, &raw, generation, fresh);
                 cache.project(pref.five_hour_burn_rate_algorithm,
                     state.applied_settings_revision.load(Ordering::Acquire), slow)
                     .expect("sample was just stored")
@@ -581,10 +586,9 @@ pub(crate) async fn process_usage_error<S: TrayPresentationSink>(sink: &S, state
     let settings = state.settings.lock().await;
     let mut status = state.tray_read_status.lock().await;
     *status = TrayReadStatus::Error;
-    let cached = state.last_usage();
     {
         let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
-        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, cached.as_ref(), *status)); }
+        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state, &settings, *status)); }
     }
     drop(status);
     drop(settings);

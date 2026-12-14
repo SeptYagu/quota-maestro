@@ -43,9 +43,9 @@ You need Windows 10 or 11 with WebView2, plus at least one supported provider in
 - **Move** it by dragging with the left mouse button. **Right-click** for the menu: refresh, settings, usage history, hide, quit.
 - **Tray icon:** left-click shows or hides the overlay, and right-click opens the tray menu. The icon is a small quota ring for the provider on screen, and its tooltip shows the numbers.
 - **Switch providers** by clicking the logo at the start of the overlay. **Automatically rotate quotas** (Settings → Quota rotation) cycles through the providers you choose every 3–30 seconds, and pauses while you hover or interact.
-- **Auto hide at screen edge:** drag the overlay to the edge of a screen and it collapses into two quota bars, then expands when you hover. It works across multiple monitors. **Show 10% grid on edge bars** adds tick marks to the collapsed bars.
+- **Auto hide at screen edge:** drag the overlay to the edge of a screen and it collapses into one or two quota bars, then expands when you hover. It works across multiple monitors. **Show 10% grid on edge bars** adds tick marks to the collapsed bars.
 - **Mouse click-through** lets clicks reach the windows behind the overlay. Turn it off again from the tray menu.
-- Under **Settings → Overlay**, choose the *Grouped capsule* or *Metric stacks* layout, a size from 100% to 250%, background transparency, and which readings to show.
+- Under **Settings → Overlay**, choose the *Grouped capsule* or *Metric stacks* layout, a size from 100% to 250%, background transparency, and whether to show credits and burn rates.
 
 ### Change the theme
 
@@ -68,12 +68,26 @@ Each provider has its own page with four sections:
 
 - **Monitoring:** turn it on or off, connect it, and set the refresh interval.
 - **Protection:** pause or block thresholds.
-- **Display:** the 5-hour burn-rate estimate: Classic, Weighted, or Personalized (experimental).
+- **Display** lets you choose quota windows and the 5-hour burn-rate estimate (Classic, Weighted, or experimental Personalized).
 - **Notifications:** reset alerts and sounds.
 
 Changes apply immediately.
 
 The burn-rate display uses recent 5-hour readings from the selected provider. Weekly quota shows the remaining amount, reset time and history.
+
+### Choose quota windows for each provider
+
+Open **Settings → [provider] → Display → Quota display**. The overlay, docked bars and tray follow the displayed provider, including during automatic rotation. Antigravity shows the active pool’s limits. Older Argon readings remain available in history.
+
+| Both | 5H only | Weekly only |
+| --- | --- | --- |
+| ![Both windows](docs/quota-display/both.png) | ![5H only](docs/quota-display/fiveHourOnly.png) | ![Weekly only](docs/quota-display/weeklyOnly.png) |
+
+**Auto** is the default for new installations. It shows both placeholders until the first usable reading, then shows the windows the provider reports. If a window disappears while the other is still available, it stays visible for two fresh readings and hides on the third. It returns immediately when reported again. If both percentages are missing, the layout stays in place. A failed refresh keeps the last reading.
+
+**Both**, **5H only** and **Weekly only** keep a fixed layout. If the selected window is unavailable, the tooltip includes the other percentage when known. A striped bar and `--%` mean unknown. A red endpoint and `0%` mean exhausted. A missing reset time shows `--h --m` independently.
+
+On upgrade, each provider inherits **Both** if the old 5-hour toggle was on or **Weekly only** if it was off. Changing the display leaves monitoring, protection, notifications and history unchanged.
 
 ## Providers
 

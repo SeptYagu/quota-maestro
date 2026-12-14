@@ -1,5 +1,6 @@
 export type FiveHourBurnRateAlgorithm = 'legacy' | 'weighted' | 'personalized';
 export interface CodexUsage {
+  autoQuotaLayout?: QuotaLayout;
   presentationRevision?: number;
   settingsRevision?: number;
   requestedAlgorithm?: FiveHourBurnRateAlgorithm | null;
@@ -16,13 +17,9 @@ export interface CodexUsage {
   fiveHourResetsAt: number | null;
   weekResetsAt: number | null;
   fetchedAt: number;
-  /** Antigravity only: the Argon weekly (WTU) limit shown next to 5H and WK. */
+  /** Legacy Antigravity metadata. The overlay uses the projected week fields. */
   argonWeekRemainingPercent?: number | null;
   argonWeekResetsAt?: number | null;
-  /**
-   * Antigravity only: Argon is the projected pool, so `week*` is Argon's limit
-   * (what protection acts on) and the WK reading shows `geminiWeek*` instead.
-   */
   weeklyIsArgon?: boolean;
   geminiWeekRemainingPercent?: number | null;
   geminiWeekResetsAt?: number | null;
@@ -45,7 +42,11 @@ export interface HistoryStorageInfo {
   cleanupError: string | null;
 }
 
+export type QuotaLayout = 'both' | 'fiveHourOnly' | 'weeklyOnly';
+export type QuotaDisplayMode = 'auto' | QuotaLayout;
+
 export interface ProviderPreference {
+  quotaDisplayMode: QuotaDisplayMode;
   fiveHourBurnRateAlgorithm: FiveHourBurnRateAlgorithm;
   carouselIncluded: boolean;
   monitorEnabled: boolean;
@@ -65,6 +66,7 @@ export function defaultProviderPreference(provider: Provider): ProviderPreferenc
   return {
     monitorEnabled: true,
     carouselIncluded: true,
+    quotaDisplayMode: 'auto',
     fiveHourBurnRateAlgorithm: 'legacy',
     protectionEnabled: false,
     fiveHourThresholdPercent: provider === 'dsh' ? 0 : 5,
@@ -85,7 +87,7 @@ export type OrdinarySetting =
   | 'claudeLivePolling' | 'claudeCacheObservation'
   | 'antigravityLivePolling' | 'antigravityPool' | 'antigravityCliPath'
   | 'showProviderLogo' | 'overlayLayout' | 'theme' | 'scalePercent'
-  | 'backgroundTransparencyPercent' | 'showCredits' | 'showFiveHourQuota'
+  | 'backgroundTransparencyPercent' | 'showCredits'
   | 'showBurnRate' | 'language' | 'autoCheckUpdates' | 'autoInstallUpdates'
   | 'includePrereleaseUpdates' | 'autoEdgeHide' | 'mousePassthrough'
   | 'showPercentageGrid' | 'recordUsageHistory' | 'historyRetention' | 'historyShowUsed';
@@ -150,7 +152,6 @@ export interface OverlaySettings {
   scalePercent: number;
   backgroundTransparencyPercent: number;
   showCredits: boolean;
-  showFiveHourQuota: boolean;
   showBurnRate: boolean;
   language: string;
   autoStart: boolean;
@@ -214,7 +215,6 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   scalePercent: 175,
   backgroundTransparencyPercent: 23,
   showCredits: true,
-  showFiveHourQuota: true,
   showBurnRate: true,
   language: 'auto',
   autoStart: true,

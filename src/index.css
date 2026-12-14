@@ -155,6 +155,25 @@ html, body, #root {
   border-radius: 999px;
   background: rgba(var(--overlay-rule), .58);
 }
+/* A missing reading and an exhausted quota would otherwise both look empty. */
+.overlay-pill-track[data-quota-state="unknown"] {
+  background-image: repeating-linear-gradient(135deg, rgba(var(--overlay-rule), .55) 0 3px, var(--overlay-secondary) 3px 5px);
+}
+.overlay-pill-track[data-quota-state="exhausted"] .overlay-pill-fill {
+  transition: none;
+}
+/* Keep the fill at zero. The hollow endpoint fits below the first grid line. */
+.overlay-pill-track[data-quota-state="exhausted"]::after {
+  content: '';
+  position: absolute;
+  bottom: 1px;
+  left: 2px;
+  width: 5px;
+  height: 5px;
+  box-sizing: border-box;
+  border: 1px solid var(--overlay-low);
+  border-radius: 50%;
+}
 .overlay-pill-fill {
   position: absolute;
   right: 0;

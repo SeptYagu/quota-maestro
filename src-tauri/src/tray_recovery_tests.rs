@@ -123,8 +123,15 @@ fn native_recovery_keeps_one_window_and_releases_it_on_the_owner_thread() {
     let tray = crate::tray::create_tray_icon(app.handle(), presentation()).unwrap();
     let original = tray.with_inner_tray_icon(|inner| inner.window_handle() as usize).unwrap();
     assert_eq!(count(), baseline + 1);
-    for _ in 0..100 {
-        let frame = presentation();
+    let sample: CodexUsage = serde_json::from_value(serde_json::json!({
+        "fiveHourRemainingPercent":0, "weekRemainingPercent":65,
+        "creditsDisplay":"—", "hasCredits":false, "fetchedAt":1
+    })).unwrap();
+    for index in 0..100 {
+        let mut settings = OverlaySettings::default();
+        settings.provider = crate::config::Provider::ALL[index % 4];
+        let layout = [QuotaLayout::Both, QuotaLayout::WeeklyOnly, QuotaLayout::FiveHourOnly][index % 3];
+        let frame = quota_frame(&settings, Some(&sample), TrayReadStatus::Success, layout);
         let native = NativeTrayUpdate { tray: &tray, presentation: &frame };
         repaint_existing_tray(&mut MissingIcon(native, true), &mut None, Instant::now()).unwrap();
         assert_eq!(tray.with_inner_tray_icon(|inner| inner.window_handle() as usize).unwrap(), original);

@@ -437,6 +437,19 @@ describe('settings tabs', () => {
     expect(view.getByRole('tab', { name: 'Claude' }).querySelector('[title="Showing"]')).not.toBeNull();
     expect(view.getByRole('tab', { name: 'Local Codex' }).querySelector('[title="Showing"]')).toBeNull();
   });
+  it('edits only the provider whose quota display dropdown changed', async () => {
+    const { panel, onPatchSettings } = await mount({ provider: 'dsh' });
+    for (const provider of ['codex', 'claude', 'dsh', 'antigravity'] as const) {
+      const control = panel(provider).getByRole('combobox', { name: 'Quota display' }) as HTMLSelectElement;
+      expect(control.value).toBe('auto');
+      expect(Array.from(control.options, o => o.value)).toEqual(['auto', 'both', 'fiveHourOnly', 'weeklyOnly']);
+      fireEvent.change(control, { target: { value: 'weeklyOnly' } });
+      expect(onPatchSettings).toHaveBeenLastCalledWith({ providerPreferences: {
+        [provider]: { quotaDisplayMode: 'weeklyOnly' },
+      } }, false);
+    }
+  });
+
   it('writes refresh only to the initiating provider even when the overlay shows another', async () => {
     const { panel, onPatchSettings } = await mount({provider: 'dsh'});
     fireEvent.change(panel('claude').getByRole('combobox', {name: 'Refresh Interval'}), {target:{value:'120'}});

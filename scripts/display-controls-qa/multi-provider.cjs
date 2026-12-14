@@ -9,9 +9,11 @@ run('output/multi-provider-qa', async (browser, openPage) => {
             for (const language of variants(languages)) {
                 for (const overlayLayout of variants(['grouped', 'stacks'])) for (const scalePercent of variants([100, 250])) {
                     await page.setViewportSize({ width: 1600, height: 1000 });
-                    await page.evaluate(settings => window.qa.render(settings, null, false, 'overlay', 'multi'), { provider: 'codex', language, overlayLayout, scalePercent });
+                    await page.evaluate(settings => window.qa.render(settings, null, false, 'overlay', 'multi'), { provider: 'codex', language, overlayLayout, scalePercent,
+                        providerPreferences: { codex: { quotaDisplayMode: 'weeklyOnly' }, claude: { quotaDisplayMode: 'both' },
+                            dsh: { quotaDisplayMode: 'fiveHourOnly' }, antigravity: { quotaDisplayMode: 'auto' } } });
                     await page.evaluate(() => window.qaInvocations = []);
-                    const order = ['claude', 'dsh', 'antigravity', 'codex']; const values = [41, 23, 55, 69];
+                    const order = ['claude', 'dsh', 'antigravity', 'codex']; const values = [41, 23, 55, 62];
                     for (let index = 0; index < 4; index++) {
                         const logo = page.locator('.overlay-provider');
                         if (index === 0) await logo.click();
@@ -21,7 +23,7 @@ run('output/multi-provider-qa', async (browser, openPage) => {
                         const metrics = await page.evaluate(() => {
                             const capsule = document.querySelector('.overlay-capsule'); const rect = capsule.getBoundingClientRect();
                             const logo = capsule.querySelector('.overlay-provider'); const mark = logo.getBoundingClientRect();
-                            return { text: capsule.textContent, label: logo.getAttribute('aria-label'),
+                            return { groups: capsule.querySelectorAll(".overlay-quota").length, text: capsule.textContent, label: logo.getAttribute('aria-label'),
                                 pointer: getComputedStyle(logo).pointerEvents,
                                 clipped: [...capsule.querySelectorAll('span,button')].some(el => { const r = el.getBoundingClientRect(); return r.left < rect.left - .1 || r.right > rect.right + .1 || r.bottom > rect.bottom + .1; }),
                                 drag: window.qaInvocations.includes('start_dragging'),
@@ -29,7 +31,7 @@ run('output/multi-provider-qa', async (browser, openPage) => {
                                 mark: { width: mark.width, height: mark.height } };
                         });
                         const item = { colorScheme, dpr, language, overlayLayout, scalePercent, provider: order[index], ...metrics }; results.push(item);
-                        if (!metrics.text.includes(`${values[index]}%`) || metrics.pointer !== 'auto' || metrics.drag || metrics.clipped || /switchProviderHint|singleProviderHint/.test(metrics.label)
+                        if (metrics.groups !== [2, 1, 2, 1][index] || !metrics.text.includes(`${values[index]}%`) || metrics.pointer !== 'auto' || metrics.drag || metrics.clipped || /switchProviderHint|singleProviderHint/.test(metrics.label)
                             || metrics.credits !== (order[index] !== 'claude' && order[index] !== 'antigravity')) failures.push(item);
                     }
                     if (dpr === 1 && scalePercent === 100 && overlayLayout === 'grouped') await page.locator('.overlay-capsule').screenshot({ path: `output/multi-provider-qa/overlay-${language}-${colorScheme}.png` });

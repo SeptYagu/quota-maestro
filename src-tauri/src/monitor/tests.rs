@@ -123,6 +123,13 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
             )
         })
         .collect();
+    crate::commands::apply_settings_patch(&source, &owner, serde_json::json!({
+        "providerPreferences": {
+            "claude": {"quotaDisplayMode":"weeklyOnly"},
+            "dsh": {"quotaDisplayMode":"fiveHourOnly"},
+            "antigravity": {"quotaDisplayMode":"both"}
+        }
+    }), false).await.unwrap();
     for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex] {
         crate::commands::apply_settings_patch(
             &source,
@@ -135,7 +142,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         let frame = source.frames.lock().unwrap().last().cloned().unwrap();
         assert!(frame.tooltip.contains(match provider {
             Provider::Codex => "90%",
-            Provider::Claude => "70%",
+            Provider::Claude => "65%",
             Provider::Dsh => "50%",
             Provider::Antigravity => "30%",
         }));
@@ -143,7 +150,11 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         assert_eq!(
             frame.pixels,
             crate::tray::generate_quota_icon(
-                crate::tray::TrayQuotaMode::FiveHourAndWeekly,
+                match provider {
+                    Provider::Claude => crate::tray::QuotaLayout::WeeklyOnly,
+                    Provider::Dsh => crate::tray::QuotaLayout::FiveHourOnly,
+                    _ => crate::tray::QuotaLayout::Both,
+                },
                 Some(remaining),
                 Some(remaining - 5.0)
             )
