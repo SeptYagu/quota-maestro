@@ -77,6 +77,10 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-ReleaseDraftPolicy.ps1
 
+      - name: Offline update discovery tests
+        shell: pwsh
+        run: ./scripts/Test-UpdateDiscoveryRegression.ps1
+
       - name: Frontend Typecheck & Tests
         shell: pwsh
         run: |

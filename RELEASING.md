@@ -20,6 +20,7 @@ git push origin v1.6.0-preview.1
 
 5. The **Release overlay** workflow builds each architecture natively on its own runner: x64 on `windows-latest` and ARM64 on `windows-11-arm`. Each build job installs dependencies, runs the frontend/Rust tests, builds NSIS and MSI installers, packages the standalone executable into a ZIP, and runs `Build-TauriRelease.ps1 -Arch x64|arm64`, which refuses binaries of the other architecture, verifies ZIP contents against the source executable and documentation, and writes that architecture's `latest.json` and SHA256 checksums. The publish job runs only when both builds pass; `Merge-TauriRelease.ps1` combines them into one `latest.json` with the `windows-x86_64-*` and `windows-aarch64-*` platforms and one `SHA256SUMS.txt`, re-checking every hash, and the verified set is uploaded to the pre-existing draft. The app's updater picks the platform entry of its own architecture, so an x64 copy running under emulation on an ARM64 PC keeps updating to x64.
 6. For a preview, mark the draft as a prerelease and ensure it will not become latest. After the workflow succeeds, verify the installers, signatures, portable ZIP, checksums, and `latest.json`, then publish the draft separately. A rerun reuses an existing asset only if GitHub reports the same SHA-256 digest; missing or different digests and unexpected assets fail. The workflow rejects a Release observed as already published; operators must not publish a draft concurrently with an upload.
+7. After publication, confirm **Verify update discovery** passes for the published tag. Check the public release page and complete asset list separately, including the DSH companion and checksums. See [post-publication checks](#post-publication-checks) for troubleshooting.
 
 When creating the draft, set its release body from `docs/releases/<tag>.md` when available, or generate appropriate release notes. Include preview limitations and migration changes before publishing.
 
@@ -56,4 +57,29 @@ A draft check and an upload are separate GitHub operations; do not publish or ed
 
 The build reads `release-channel.json` from the checked-out source and uses its repository for both stable and preview discovery. The version must match Cargo, the channel kind must be `legacy`, and the repository must be `SeptYagu/quota-maestro`. Both architecture jobs build the verified source commit.
 
-Run `./scripts/Test-LegacyDiscovery.ps1 -ExpectedVersion <stable-version>` to verify both discovery repositories (`v1.11.2` in `SeptYagu/codex-usage-overlay` and the specified version in `SeptYagu/quota-maestro`), checking all six manifest asset URLs and published preview selection rules.
+## Post-publication checks
+
+[Verify update discovery](.github/workflows/update-discovery.yml) runs on GitHub's `release.published` event for stable releases and prereleases. It uses the default branch's verifier and public key with read-only permissions. Publishing remains a separate operator action.
+
+The check queries the configured repository anonymously, using the same endpoints as installed clients.
+
+- **Stable** follows `releases/latest`. Its download must match the tagged `latest.json` byte for byte.
+- **Include preview releases** selects the highest semantic version with a matching manifest in the first 30 release results, including stable versions. The check fails if the newest published version lacks a valid manifest and the client would fall back silently.
+- A newly published stable tag must reach stable. A newly published preview tag must reach the preview channel. Both channels can select the same stable version.
+- The updater accepts an omitted or null `pub_date`. When supplied, it must be an RFC 3339 timestamp such as `2026-12-14T00:00:00Z`. The verifier checks this before upload and after publication.
+- For each distinct target, the verifier checks all six Windows package URLs, downloads the packages and their `.sig` files, compares signatures with the manifest, and authenticates the bytes and signed versions against the public key in `src-tauri/tauri.conf.json`. It never runs the downloads.
+
+The workflow retries twice at 30-second intervals to allow GitHub metadata and downloads to propagate. For a persistent failure, check the tag, prerelease and latest flags, public manifests, package names and signature sidecars. Rerun the failed job after resolving the cause. If publication did not trigger a run, use **Actions → Verify update discovery → Run workflow** and enter the expected channel versions.
+
+Run the same checks locally with PowerShell 7 and Cargo. Both version pins are optional. Use the versions you expect to be publicly available, without a leading `v`.
+
+```powershell
+./scripts/Test-UpdateDiscovery.ps1 -ExpectedStableVersion 1.12.5 -ExpectedPreviewVersion 1.12.6-preview.2
+./scripts/Test-UpdateDiscovery.ps1 -PublishedTag v1.12.6-preview.2
+```
+
+发布正式版或预览版后，请确认 **Verify update discovery** 工作流通过。它分别检查稳定通道和包含预览版的通道，并校验每个目标版本的六个 Windows 更新包及签名。若未触发，可在 Actions 中手动运行，分别填写预期版本号（不带 `v`）。仍需单独核对公开附件、DSH 配套包和校验文件。
+
+### Optional migration diagnostic
+
+`./scripts/Test-LegacyDiscovery.ps1 -ExpectedVersion <stable-version>` reproduces the historical repository migration check. It expects both channels to select the same stable version in each repository, including the original bridge at `v1.11.2`. A newer preview fails that assumption. Use this diagnostic only when investigating the migration. It is excluded from routine release checks.

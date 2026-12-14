@@ -7,7 +7,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{de::DeserializeOwned, Deserialize};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod discovery;
 mod legacy_discovery;
 
 #[derive(Deserialize)]
@@ -29,6 +31,7 @@ struct UpdaterConfig {
 #[derive(Deserialize, PartialEq, Eq)]
 struct Manifest {
     version: String,
+    pub_date: Option<String>,
     platforms: BTreeMap<String, Platform>,
 }
 
@@ -74,6 +77,14 @@ fn verify_release(app_config: &Path, assets: &Path, repository: &str, tag: &str)
     verify_release_assets(&config, &config.version, assets, repository, tag)
 }
 
+// Published channels can differ from each other and from the checkout.
+// Trust the checkout's key and require the selected tag's signed version.
+fn verify_published(app_config: &Path, assets: &Path, repository: &str, tag: &str) -> Result<()> {
+    let config = read_json(app_config)?;
+    let version = tag.strip_prefix('v').context("Expected a v-prefixed tag")?;
+    verify_release_assets(&config, version, assets, repository, tag)
+}
+
 fn verify_release_assets(
     config: &AppConfig,
     expected_version: &str,
@@ -88,6 +99,10 @@ fn verify_release_assets(
         manifest.version,
         expected_version
     );
+    // Match tauri-plugin-updater's RemoteRelease parser before accepting a signed release.
+    if let Some(date) = &manifest.pub_date {
+        OffsetDateTime::parse(date, &Rfc3339).context("Invalid pub_date, expected RFC 3339")?;
+    }
     let version = Version::parse(&manifest.version)?;
     ensure!(
         tag == format!("v{version}"),
@@ -193,6 +208,17 @@ fn validate_repository(repository: &str) -> Result<()> {
 fn main() -> Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match arguments.as_slice() {
+        [flag, repository, directory] if flag == "--plan-discovery" => {
+            discovery::print_plan(
+                repository.to_str().context("Release repository is not UTF-8")?,
+                Path::new(directory),
+            )
+        }
+        [flag, app_config, assets, repository, tag] if flag == "--verify-published" => verify_published(
+            Path::new(app_config), Path::new(assets),
+            repository.to_str().context("Release repository is not UTF-8")?,
+            tag.to_str().context("Release tag is not UTF-8")?,
+        ),
         [app_config, assets, repository, tag] => verify_release(
             Path::new(app_config), Path::new(assets),
             repository.to_str().context("Release repository is not UTF-8")?,
@@ -203,7 +229,12 @@ fn main() -> Result<()> {
             let repository = repository.to_str().context("Release repository is not UTF-8")?;
             legacy_discovery::check_stdin(version, repository)
         }
-        _ => bail!("Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag> | --check-legacy-discovery <stable version> <repository> (JSON on stdin)"),
+        _ => bail!(
+            "Usage: release-verifier <tauri.conf.json> <merged release directory> <repository> <tag>\n\
+             or --plan-discovery <repository> <directory>\n\
+             or --verify-published <tauri.conf.json> <directory> <repository> <tag>\n\
+             or --check-legacy-discovery <stable version> <repository> (JSON on stdin)"
+        ),
     }
 }
 
@@ -265,7 +296,11 @@ mod tests {
                 );
             }
         }
-        let mut manifest = Manifest { version: version.to_string(), platforms };
+        let mut manifest = Manifest {
+            version: version.to_string(),
+            pub_date: None,
+            platforms,
+        };
         validate_manifest_urls(&manifest, &version, repository, tag).unwrap();
 
         // A real asset from this very release is still wrong for every other
@@ -404,6 +439,41 @@ mod tests {
             }
             data["platforms"][&key]["url"] = original.into();
         }
+        // A different checkout version is valid only for public discovery.
+        fs::write(&manifest, data.to_string()).unwrap();
+        let mut checkout: serde_json::Value = read_json(&config).unwrap();
+        checkout["version"] = "1.2.4".into();
+        fs::write(&config, checkout.to_string()).unwrap();
+        assert!(verify_release(&config, &root, repository, tag).is_err());
+
+        // The updater accepts an omitted date, null, or a complete RFC 3339 timestamp.
+        verify_published(&config, &root, repository, tag).unwrap();
+        let mut dated = data.clone();
+        for date in [
+            None,
+            Some("2026-12-14T00:00:00Z"),
+            Some("2026-12-14T01:00:00+01:00"),
+        ] {
+            dated["pub_date"] = serde_json::json!(date);
+            fs::write(&manifest, dated.to_string()).unwrap();
+            verify_published(&config, &root, repository, tag).unwrap();
+        }
+        for date in ["2026-12-14", "2026-12-14T00:00:00", "2026-02-30T00:00:00Z"] {
+            dated["pub_date"] = date.into();
+            fs::write(&manifest, dated.to_string()).unwrap();
+            let error = verify_published(&config, &root, repository, tag).unwrap_err();
+            assert!(error.to_string().contains("pub_date"));
+        }
+
+        fs::write(&manifest, data.to_string()).unwrap();
+        assert!(verify_published(&config, &root, repository, "v1.2.4").is_err());
+        let sidecar = root.join(format!("{}.sig", names[5]));
+        fs::write(&sidecar, UNVERSIONED_SIGNATURE).unwrap();
+        assert!(verify_published(&config, &root, repository, tag).is_err());
+        fs::write(sidecar, PREVIEW_SIGNATURE).unwrap();
+        fs::write(root.join(&names[5]), b"corrupt public package").unwrap();
+        assert!(verify_published(&config, &root, repository, tag).is_err());
+
         for name in names {
             fs::remove_file(root.join(format!("{name}.sig"))).unwrap();
             fs::remove_file(root.join(name)).unwrap();
