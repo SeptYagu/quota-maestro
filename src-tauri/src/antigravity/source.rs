@@ -99,9 +99,8 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
     }
 }
 
-/// The overlay shows 5H, Gemini's weekly limit and Argon's weekly (WTU) limit
-/// for every pool. When Argon is projected, `weekly` is Argon's own window (it is
-/// what protection acts on), so Gemini's weekly window rides along for the WK reading.
+/// Retain separate legacy weekly data for history. Live displays and protection
+/// always use the effective pool's projected weekly window.
 fn antigravity_weeklies(
     snapshot: &shared::Snapshot,
     effective_pool: PoolKind,

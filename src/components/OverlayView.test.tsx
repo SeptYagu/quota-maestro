@@ -89,40 +89,19 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     expect(screen.queryByText('Balance') !== null).toBe(overlayLayout === 'stacks');
   });
 
-  it('shows the Antigravity Argon limit after the weekly reading', () => {
-    const argonUsage = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42, argonWeekResetsAt: now + 3 * 86400 + 2 * 3600 };
-    const { container, rerender } = render(
-      <OverlayView settings={{ ...settings, provider: 'antigravity', showBurnRate: true }} usage={argonUsage} isLoading={false} />,
-    );
-    const groups = [...container.querySelectorAll('.overlay-quota')].map((group) => group.getAttribute('aria-label'));
-    expect(groups).toEqual(['5 HOUR', 'WEEKLY', 'ARGON']);
-    const argon = within(screen.getByRole('group', { name: 'ARGON' }));
-    expect(argon.getByText(overlayLayout === 'stacks' ? 'ARGON' : 'AR')).toBeTruthy();
-    expect(argon.getByText('42%')).toBeTruthy();
-    expect(argon.getByText('3d 02h')).toBeTruthy();
-    // Argon has no burn rate of its own: no placeholder either.
-    expect(argon.queryByText('—')).toBeNull();
-    expect(container.querySelectorAll('.overlay-divider').length).toBe(overlayLayout === 'grouped' ? 2 : 0);
-
-    // Argon pool: the usage's own weekly window is Argon's, with its burn rate,
-    // yet WK still shows Gemini's weekly limit.
-    rerender(<OverlayView settings={{ ...settings, provider: 'antigravity', showBurnRate: true }} usage={{
-      ...argonUsage, weekRemainingPercent: 42, weekResetsAt: now + 3 * 86400 + 2 * 3600, weekBurnRatePerHour: 0.9,
-      weeklyIsArgon: true, geminiWeekRemainingPercent: 77, geminiWeekResetsAt: now + 6 * 86400 + 5 * 3600,
-    }} isLoading={false} />);
-    const geminiWeek = within(screen.getByRole('group', { name: 'WEEKLY' }));
-    expect(geminiWeek.getByText('77%')).toBeTruthy();
-    expect(geminiWeek.getByText('6d 05h')).toBeTruthy();
-    expect(geminiWeek.queryByText(/%\/h$/)).toBeNull();
-    const argonPool = within(screen.getByRole('group', { name: 'ARGON' }));
-    expect(argonPool.getByText('42%')).toBeTruthy();
-    expect(argonPool.getByText('3d 02h')).toBeTruthy();
-    expect(argonPool.getByText('0.9%/h')).toBeTruthy();
-
-    // Without an Argon reading, or for another provider, only 5H and WK remain.
-    rerender(<OverlayView settings={{ ...settings, provider: 'antigravity' }} usage={{ ...argonUsage, argonWeekRemainingPercent: null }} isLoading={false} />);
-    expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
-    rerender(<OverlayView settings={{ ...settings, provider: 'codex' }} usage={argonUsage} isLoading={false} />);
+  it('shows only the projected Antigravity weekly quota, including legacy Argon snapshots', () => {
+    const sample = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42 };
+    const props = { settings, provider: 'antigravity' as const, isLoading: false };
+    const view = render(<OverlayView {...props} usage={sample} />);
+    expect(view.container.querySelectorAll('.overlay-quota')).toHaveLength(2);
+    expect(screen.getByText('62%')).toBeTruthy();
+    expect(screen.queryByText('42%')).toBeNull();
+    view.rerender(<OverlayView {...props} usage={{ ...sample, weeklyIsArgon: true,
+      geminiWeekRemainingPercent: 77, weekRemainingPercent: 42, weekBurnRatePerHour: 0.9 }} />);
+    const weekly = within(screen.getByRole('group', { name: 'WEEKLY' }));
+    expect(weekly.getByText('42%')).toBeTruthy();
+    expect(weekly.getByText('0.9%/h')).toBeTruthy();
+    expect(screen.queryByText('77%')).toBeNull();
     expect(screen.queryByRole('group', { name: 'ARGON' })).toBeNull();
   });
 
@@ -136,12 +115,12 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     const bars = () => screen.getAllByRole('progressbar').map(bar => [
       bar.getAttribute('aria-label'), bar.getAttribute('aria-valuenow'),
     ]);
-    expect(bars()).toEqual([['5 HOUR', '69'], ['ARGON', '42']]);
-    expect(screen.getByRole('group', { name: '5 HOUR / ARGON' })).toBeTruthy();
+    expect(bars()).toEqual([['5 HOUR', '69'], ['WEEKLY', '42']]);
+    expect(screen.getByRole('group', { name: '5 HOUR / WEEKLY' })).toBeTruthy();
     view.rerender(pill('antigravity', false, { ...sample, geminiWeekRemainingPercent: null }));
-    expect(bars()).toEqual([['ARGON', '42']]);
+    expect(bars()).toEqual([['WEEKLY', '42']]);
     view.rerender(pill('antigravity', false, { ...sample, weekRemainingPercent: null }));
-    expect(bars()).toEqual([['ARGON', null]]);
+    expect(bars()).toEqual([['WEEKLY', null]]);
     view.rerender(pill('antigravity', false, { ...usage, argonWeekRemainingPercent: 42 }));
     expect(bars()).toEqual([['WEEKLY', '62']]);
     view.rerender(pill('codex', false, sample));

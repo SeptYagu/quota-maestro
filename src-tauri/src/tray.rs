@@ -1386,13 +1386,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_tooltip_reads_five_hour_gemini_weekly_and_argon_for_every_pool() {
+    fn antigravity_tooltip_shows_only_the_projected_weekly_window() {
         use crate::codex::{AntigravityWeeklies, QuotaSnapshot, RawCodexUsage};
         let window = |used: f64| QuotaSnapshot { used_percent: Some(used), resets_at: None, window_duration_mins: Some(10080) };
         let mut settings = OverlaySettings::default();
         settings.provider = crate::config::Provider::Antigravity;
         settings.language = "en-US".into();
-        settings.show_five_hour_quota = true;
         let tooltip = |settings: &OverlaySettings, raw: &RawCodexUsage| {
             tray_presentation(settings, Some(&raw.to_ui(None, None)), TrayReadStatus::Success).tooltip
         };
@@ -1405,16 +1404,16 @@ mod tests {
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
             quota_pool: None, notification_five_hour: None,
         };
-        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79%");
 
-        // Argon pool: the usage's weekly window is Argon's, yet WK still shows Gemini.
+        // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
             quota_pool: None, notification_five_hour: None,
             ..gemini_pool.clone()
         };
-        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 42%");
 
         // No Argon reading at all: nothing is added.
         let plain = RawCodexUsage { antigravity_weekly: None, ..gemini_pool.clone() };
