@@ -85,11 +85,11 @@ pub async fn reproject_locked<S:crate::tray::TrayPresentationSink>(sink:&S,state
         state.applied_settings_revision.load(std::sync::atomic::Ordering::Acquire),
         slow,
     );
-    let Some(usage) = usage else { return; };
+    if usage.is_none() { return; }
     let status=*state.tray_read_status.lock().await;
     {
         let _tray=state.tray_gate.lock().unwrap_or_else(|p|p.into_inner());
-        if state.is_displayed(){sink.present(crate::tray::runtime_presentation(state,&settings,Some(&usage),status));}
+        if state.is_displayed(){sink.present(crate::tray::runtime_presentation(state, &settings, status));}
     }
     crate::monitor::publish_runtime(sink, state).await;
 }

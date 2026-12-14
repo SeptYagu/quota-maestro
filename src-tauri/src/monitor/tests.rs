@@ -143,7 +143,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         assert_eq!(
             frame.pixels,
             crate::tray::generate_quota_icon(
-                crate::tray::TrayQuotaMode::FiveHourAndWeekly,
+                crate::tray::QuotaLayout::Both,
                 Some(remaining),
                 Some(remaining - 5.0)
             )

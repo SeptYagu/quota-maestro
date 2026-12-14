@@ -1115,17 +1115,19 @@ fn provisional_expanded_base_size(settings: &OverlaySettings) -> (f64, f64) {
     // grouped Weekly block measures 108.58px). Stacks add padding/gaps and a
     // vertically stacked reading, so reserve extra width and height.
     // ResizeObserver remains authoritative once the content is measured.
-    let quotas = if settings.show_five_hour_quota { 2.0 } else { 1.0 };
+    use crate::config::QuotaDisplayMode;
+    // Auto may expand on the next sample. Rotation can show any provider.
+    let mode = settings.preference(settings.provider).quota_display_mode;
+    let quotas = if settings.quota_carousel_enabled || matches!(mode, QuotaDisplayMode::Both | QuotaDisplayMode::Auto) {
+        2.0
+    } else {
+        1.0
+    };
     let quota_width = if settings.show_burn_rate { 140.0 } else { 120.0 };
     // Provider marks add 43px in grouped layout and 45px in stacks (including
     // divider/gaps). Reserve their space before the measured size arrives.
     let logo_width = if settings.show_provider_logo { 48.0 } else { 0.0 };
-    // Antigravity may have a second weekly reading. Only the projected
-    // weekly column has a burn rate. Rotation can show it over any manual pin.
-    let secondary = if settings.provider == crate::config::Provider::Antigravity || settings.quota_carousel_enabled {
-        120.0
-    } else { 0.0 };
-    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width + secondary;
+    let width = quotas * quota_width + if settings.show_credits { 100.0 } else { 0.0 } + logo_width;
     if settings.overlay_layout == crate::config::OverlayLayout::Stacks {
         (width + 40.0, 100.0)
     } else {
@@ -1659,10 +1661,15 @@ mod tests {
                         for burn in [true, false] {
                             for credits in [true, false] {
                                 for layout in [crate::config::OverlayLayout::Grouped, crate::config::OverlayLayout::Stacks] {
-                                    let settings = OverlaySettings {
-                                        scale_percent, show_five_hour_quota: five,
+                                    let mut settings = OverlaySettings {
+                                        scale_percent,
                                         show_burn_rate: burn, show_credits: credits,
                                         overlay_layout: layout, ..Default::default()
+                                    };
+                                    settings.preference_mut(settings.provider).quota_display_mode = if five {
+                                        crate::config::QuotaDisplayMode::Both
+                                    } else {
+                                        crate::config::QuotaDisplayMode::WeeklyOnly
                                     };
                                     for _ in 0..2 {
                                         let rect = collapsed_pill_geometry(&manager, edge, &settings,
@@ -1700,7 +1707,7 @@ mod tests {
     struct Composition {
         provider: crate::config::Provider,
         overlay_layout: crate::config::OverlayLayout,
-        five: bool,
+        mode: crate::config::QuotaDisplayMode,
         burn: bool,
         credit: bool,
         groups: usize,
@@ -1717,20 +1724,21 @@ mod tests {
     #[test]
     fn display_compositions_cover_measured_content_and_pill_on_all_edges_and_scales() {
         // Edge maxima from check.cjs --bounds, including logo, all four
-        // languages and a third Argon reading. No budget constants in JS.
+        // languages and each resolved quota layout. No budget constants in JS.
         let measured: Vec<Composition> = serde_json::from_str(include_str!(
             "../../scripts/display-controls-qa/overlay-bounds.json"
         )).unwrap();
-        assert_eq!(measured.len(), 32);
-        assert!(measured.iter().any(|row| row.groups == 3));
+        assert_eq!(measured.len(), 48);
+        assert!(measured.iter().all(|row| row.groups == if row.mode == crate::config::QuotaDisplayMode::Both { 2 } else { 1 }));
         let work = PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 };
         let anchor = (1920, 1080);
         for row in measured {
             let mut settings = OverlaySettings {
-                provider: row.provider, show_five_hour_quota: row.five,
+                provider: row.provider,
                 show_burn_rate: row.burn, show_credits: row.credit,
                 overlay_layout: row.overlay_layout.clone(), ..Default::default()
             };
+            settings.preference_mut(row.provider).quota_display_mode = row.mode;
             assert!(row.fits(provisional_expanded_base_size(&settings)), "{row:?}");
             assert!(!row.fits((row.width - 1.0, row.height)), "undersized budget went undetected");
             if row.provider == crate::config::Provider::Antigravity {

@@ -586,10 +586,9 @@ pub(crate) async fn process_usage_error<S: TrayPresentationSink>(sink: &S, state
     let settings = state.settings.lock().await;
     let mut status = state.tray_read_status.lock().await;
     *status = TrayReadStatus::Error;
-    let cached = state.last_usage();
     {
         let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
-        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, cached.as_ref(), *status)); }
+        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state, &settings, *status)); }
     }
     drop(status);
     drop(settings);
