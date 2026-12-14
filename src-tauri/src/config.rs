@@ -354,6 +354,7 @@ pub struct OverlaySettings {
     pub background_transparency_percent: u32,
     #[serde(default = "default_true")]
     pub show_credits: bool,
+    /// Legacy v5 preference retained for migration and older application builds.
     #[serde(default = "default_true")]
     pub show_five_hour_quota: bool,
     #[serde(default = "default_true")]

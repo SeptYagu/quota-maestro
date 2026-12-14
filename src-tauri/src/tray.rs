@@ -1430,10 +1430,12 @@ mod tests {
 
 
     #[test]
-    fn weekly_only_pixels_have_large_weekly_track_and_no_inner_track() {
+    fn either_single_window_uses_the_outer_ring_with_a_red_exhaustion_endpoint() {
         // Coordinate probes avoid relying only on renderer-to-renderer equality.
         for percent in [None, Some(0.0), Some(19.0), Some(20.0), Some(50.0), Some(100.0)] {
             let icon = generate_quota_icon(QuotaLayout::WeeklyOnly, Some(100.0), percent);
+            let five = generate_quota_icon(QuotaLayout::FiveHourOnly, percent, Some(100.0));
+            assert_eq!(icon.rgba(), five.rgba());
             let pixel = |x: usize, y: usize| &icon.rgba()[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
             assert_eq!(pixel(23, 15), &[27, 30, 38, 255], "former inner ring must be plate");
             let outer = pixel(16, 3);
@@ -1446,6 +1448,64 @@ mod tests {
         }
         let dual = generate_quota_icon(QuotaLayout::Both, None, None);
         assert_ne!(&dual.rgba()[(15 * 32 + 23) * 4..(15 * 32 + 23) * 4 + 4], &[27, 30, 38, 255]);
+    }
+
+    #[test]
+    fn manual_and_auto_use_the_correct_ring_and_explain_missing_data() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        let usage: CodexUsage = serde_json::from_value(serde_json::json!({
+            "weekRemainingPercent":0, "fetchedAt":1, "hasCredits":false, "creditsDisplay":"—"
+        })).unwrap();
+        let frame = |settings: &OverlaySettings| quota_frame(settings, Some(&usage), TrayReadStatus::Success, QuotaLayout::WeeklyOnly);
+        assert_eq!(frame(&settings).tooltip, "WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(0.0)).rgba());
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::FiveHourOnly;
+        assert_eq!(frame(&settings).tooltip, "5H --% (unavailable) | WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::FiveHourOnly, None, Some(0.0)).rgba());
+    }
+
+    #[tokio::test]
+    async fn auto_metadata_and_tray_follow_committed_samples_across_manual_edits_and_failures() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-availability-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::Both;
+        config.save_settings_checked(&settings).unwrap();
+        let owner = Arc::new(crate::commands::AppState::for_test(config));
+        let runtime = owner.monitors.get(Provider::Codex);
+        let sink = OfflineTray::default();
+        let start = crate::codex::reader::unix_now() - 10;
+        for offset in [0, 1, 1, 2, 3] {
+            let raw = serde_json::from_value(serde_json::json!({
+                "accountId":"private-fixture", "fetchedAt":start + offset,
+                "fiveHour":{"usedPercent":if offset == 0 { Some(25) } else { None }},
+                "weekly":{"usedPercent":20}, "creditsDisplay":"—", "hasCredits":false
+            })).unwrap();
+            *sink.next_usage.lock().unwrap() = Some(Ok(raw));
+            crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+            let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap();
+            let payload = serde_json::to_value(snapshot.usage.unwrap()).unwrap();
+            assert!(!payload.to_string().contains("private-fixture"));
+            assert_eq!(payload["autoQuotaLayout"], if offset == 3 { "weeklyOnly" } else { "both" });
+            if offset == 1 {
+                *sink.next_usage.lock().unwrap() = Some(Err("offline".into()));
+                assert!(crate::commands::refresh_usage(&sink, &runtime).await.is_err());
+                crate::presentation::reproject_locked(&sink, &runtime).await;
+            }
+        }
+        assert!(sink.frames.lock().unwrap().last().unwrap().tooltip.contains("5H --%"));
+        let reads = sink.reads.load(Ordering::SeqCst);
+        crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({
+            "providerPreferences":{"codex":{"quotaDisplayMode":"auto"}}
+        }), false).await.unwrap();
+        assert_eq!(sink.reads.load(Ordering::SeqCst), reads);
+        let frames = sink.frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        assert_eq!(frame.tooltip, "WK 80%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(80.0)).rgba());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1463,12 +1523,12 @@ mod tests {
                 let state = owner.monitors.get(crate::config::Provider::Codex);
                 let config = state.config_manager.clone();
                 let sink = OfflineTray::default();
-                // This is the actual startup entry, including persisted false.
+                // The startup frame uses the saved provider mode before the first reading.
                 sink.present(startup_tray_presentation(&config.load_settings()));
                 sink.assert_frame(initial_dual, None, None, "QuotaMaestro");
                 for dual in [!initial_dual, initial_dual] {
                     crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}}), false).await.unwrap();
-                sink.assert_frame(dual, None, None, "QuotaMaestro");
+                    sink.assert_frame(dual, None, None, "QuotaMaestro");
                 }
                 // First failure and toggles without cached usage.
                 *sink.next_usage.lock().unwrap() = Some(Err("offline read failure".into()));

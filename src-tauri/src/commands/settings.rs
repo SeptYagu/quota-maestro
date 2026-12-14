@@ -669,22 +669,18 @@ mod settings_patch_tests {
 
     #[test]
     fn display_patches_require_booleans_and_invalidate_geometry() {
-        {
-            let key = "showBurnRate";
-            for value in [serde_json::json!(true), serde_json::json!(false)] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_ok());
-            }
-            for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_err());
-            }
-            let previous = OverlaySettings::default();
-            let mut next = previous.clone();
-            merge_settings_patch(&mut next, &serde_json::json!({key: false})).unwrap();
-            assert!(overlay_geometry_changed(&previous, &next));
-            assert!(!overlay_geometry_changed(&next, &next));
+        for value in [serde_json::json!(true), serde_json::json!(false)] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_ok());
         }
+        for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_err());
+        }
+        let previous = OverlaySettings::default();
+        let mut next = previous.clone();
+        merge_settings_patch(&mut next, &serde_json::json!({"showBurnRate": false})).unwrap();
+        assert!(overlay_geometry_changed(&previous, &next));
+        assert!(!overlay_geometry_changed(&next, &next));
     }
-
 
     #[test]
     fn rejects_entire_patch_when_one_field_is_invalid() {

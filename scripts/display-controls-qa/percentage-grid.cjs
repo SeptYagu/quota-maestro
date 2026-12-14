@@ -12,7 +12,7 @@ run('output/percentage-grid', async (browser, openPage) => {
                 // Match the backend's scaled logical window, including rounding.
                 await page.setViewportSize({ width: Math.round((horizontal ? 100 : 46) * scale / 100), height: Math.round((horizontal ? 46 : 100) * scale / 100) });
                 for (const dual of variants([true, false])) for (const grid of variants([true, false])) for (const fixture of ['normal', 'full', 'empty', 'missing']) {
-                    await page.evaluate(({ edge, scale, dual, grid, fixture }) => window.qa.render({ language: 'en-US', scalePercent: scale, showFiveHourQuota: dual, showPercentageGrid: grid }, edge, fixture === 'missing', 'overlay', fixture), { edge, scale, dual, grid, fixture });
+                    await page.evaluate(({ edge, scale, dual, grid, fixture }) => window.qa.render({ language: 'en-US', scalePercent: scale, providerPreferences: { codex: { quotaDisplayMode: dual ? 'both' : 'weeklyOnly' } }, showPercentageGrid: grid }, edge, fixture === 'missing', 'overlay', fixture), { edge, scale, dual, grid, fixture });
                     // Let the fill-height transition settle before measuring it.
                     await page.evaluate(async () => {
                         await Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})));
@@ -27,6 +27,8 @@ run('output/percentage-grid', async (browser, openPage) => {
                             const fill = track.querySelector('.overlay-pill-fill');
                             return {
                                 background: style.backgroundColor,
+                                pattern: style.backgroundImage,
+                                endpoint: fill && getComputedStyle(fill).backgroundColor,
                                 clipped: !inside(rect, host) || !inside(rect, viewport),
                                 thickness: Math.min(rect.width, rect.height),
                                 length: Math.max(rect.width, rect.height),
@@ -49,9 +51,15 @@ run('output/percentage-grid', async (browser, openPage) => {
                         if (Math.abs(track.thickness - 9 * scale / 100) > .1 || Math.abs(track.length - 72 * scale / 100) > .1) errors.push('track dimensions');
                         if (track.ticks.length !== (grid ? 9 : 0) || track.ticks.some((tick, i) => !tick.visible || Math.abs(tick.position - (i + 1) * 10) > .1)) errors.push('grid divisions');
                         const expected = Array.isArray(expectedFill) ? expectedFill[index] : expectedFill;
-                        if (expected === null ? track.fillHeightPercent !== null : track.fillHeightPercent === null || Math.abs(track.fillHeightPercent - expected) > .1) errors.push('fill proportion');
+                        if (expected === null && !track.pattern.includes('repeating-linear-gradient')) errors.push('missing neutral pattern');
+                        if (expected === 0) {
+                            if (Math.abs(track.fillHeightPercent - 5 / 72 * 100) > .1 || !track.endpoint) errors.push('missing exhaustion marker');
+                        } else if (expected === null ? track.fillHeightPercent !== null : track.fillHeightPercent === null || Math.abs(track.fillHeightPercent - expected) > .1) errors.push('fill proportion');
                     });
                     results.push({ theme, dpr, edge, scale, dual, grid, fixture, errors, ...metrics });
+                    if (dpr === 1 && grid && dual && edge === 'left' && scale === 250 && ['empty', 'missing'].includes(fixture)) {
+                        await page.screenshot({ path: `${output}/${theme}-${fixture}.png`, omitBackground: true });
+                    }
                     if (dpr === 1 && grid && dual && fixture === 'normal' && scale !== 175) {
                         await page.screenshot({ path: `${output}/${theme}-${edge}-${scale}.png`, omitBackground: true });
                     }

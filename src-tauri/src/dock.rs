@@ -1590,6 +1590,60 @@ pub fn install_native_window_hook(_window: &WebviewWindow, _app: &AppHandle) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "exercises real Windows tray and dock geometry in a temporary WebView"]
+    async fn native_quota_mode_switches_and_expansion() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-display-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { auto_edge_hide: true, ..Default::default() };
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        config.save_settings_checked(&settings).unwrap();
+        let state = Arc::new(AppState::for_test(config));
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.quota-display-test".into();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(
+            &app, "main", tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        ).visible(false).decorations(false).skip_taskbar(true)
+            .data_directory(dir.join("webview")).build().unwrap();
+        let tray = crate::tray::setup_tray(app.handle(), &settings).unwrap();
+        let monitors = window.available_monitors().unwrap();
+        assert!(!monitors.is_empty());
+        for monitor in monitors {
+            eprintln!("Native display scale {}", monitor.scale_factor());
+            let anchor = (monitor.position().x + (monitor.size().width / 2) as i32,
+                          monitor.position().y + (monitor.size().height / 2) as i32);
+            for (edge, mode) in [
+                (Edge::Left, QuotaDisplayMode::Both),
+                (Edge::Top, QuotaDisplayMode::WeeklyOnly),
+                (Edge::Right, QuotaDisplayMode::FiveHourOnly),
+                (Edge::Bottom, QuotaDisplayMode::Auto),
+            ] {
+                state.dock.finish_drag(Some(edge));
+                let patch = serde_json::json!({"providerPreferences":{"codex":{"quotaDisplayMode":mode}}});
+                let saved = crate::commands::apply_settings_patch(app.handle(), &state, patch, false).await.unwrap();
+                assert_eq!(saved.settings.preference(Provider::Codex).quota_display_mode, mode);
+                apply_pill(&window, edge, &saved.settings, anchor).unwrap();
+                let pill = window.outer_size().unwrap();
+                assert!(state.dock.enter_pill());
+                set_full_size(&window, &saved.settings).unwrap();
+                place_full_for_transition(&window, &state.dock, anchor).unwrap();
+                let full = window.outer_size().unwrap();
+                assert!(full.width > pill.width && full.height >= pill.height);
+            }
+        }
+        drop(tray);
+        drop(app.handle().remove_tray_by_id(crate::tray::TRAY_ID));
+        drop(window);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn hide_requires_a_tray_and_a_successful_native_hide_before_persisting() {
         let dir = std::env::temp_dir().join(format!("overlay-hide-{}", uuid::Uuid::new_v4()));

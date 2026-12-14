@@ -18,7 +18,7 @@ node scripts/display-controls-qa/check.cjs C:\path\to\node_modules\playwright --
 
 | Entry | Full | Smoke | Coverage | Output directory |
 | --- | ---: | ---: | --- | --- |
-| check | 1096 | 28 | 768 expanded layouts, 16 weekly pills, 32 overlay settings, 224 protection settings and 56 protection menus | display-qa |
+| check | 1480 | 28 | 1152 expanded layouts, 16 weekly pills, 32 overlay settings, 224 protection settings and 56 protection menus | display-qa |
 | multi-provider | 448 | 8 | 256 provider switches by mouse, Enter or Space and 192 settings pages with control reachability, translations and overflow checks | multi-provider-qa |
 | carousel | 544 | 10 | 512 capsules with rotation on/off and 32 interval sliders including range, translated accessible name and reachability | carousel-qa |
 | settings-navigation | 192 | 8 | Provider navigation, focus below sticky header, sidebar text, monitoring and 23% transparency | settings-navigation |
@@ -28,7 +28,7 @@ The navigation suite uses 1, 1.75 and 2.5 at 760×500 and 960×700. The other fu
 
 ## Overlay size reference
 
-`node scripts/display-controls-qa/check.cjs --bounds` runs just the 768 expanded cases. It checks layout and clipping, skips comparison to the committed reference and writes measured maxima to `output/display-qa/overlay-bounds.json`. The 32 rows group by provider, layout, five-hour quota, burn rate and credits. Dimensions are normalized for the app zoom. A smoke run produces only a subset.
+`node scripts/display-controls-qa/check.cjs --bounds` runs just the 1152 expanded cases. It checks layout and clipping, skips comparison to the committed reference and writes measured maxima to `output/display-qa/overlay-bounds.json`. The 48 rows group by provider, layout, resolved quota mode, burn rate and credits. Dimensions are normalized for the app zoom. A smoke run produces only a subset.
 
 Inspect the changes before updating `scripts/display-controls-qa/overlay-bounds.json`. Only use a full measurement. Run the regular check again to compare live dimensions against that file. The Rust dock regression reads the committed reference directly. CI running that regression does not regenerate measurements in Edge.
 

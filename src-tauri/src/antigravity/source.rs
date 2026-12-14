@@ -157,8 +157,7 @@ mod tests {
         assert_eq!(argon_sample.effective_pool, PoolKind::Argon);
         assert_eq!(argon_sample.usage.five_hour.used_percent, Some(20.0));
         assert_eq!(argon_sample.usage.weekly.used_percent, Some(80.0));
-        // Protection keeps acting on Argon's weekly window, but the WK reading
-        // still shows Gemini's weekly limit next to the Argon one.
+        // The projected limit drives the display. Legacy data remains available.
         let argon_ui = argon_sample.usage.to_ui(None, None);
         assert_eq!(argon_ui.week_remaining_percent, Some(20));
         assert!(argon_ui.antigravity.weekly_is_argon);
