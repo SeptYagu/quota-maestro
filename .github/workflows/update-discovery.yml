@@ -1,0 +1,46 @@
+name: Verify update discovery
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      stable_version:
+        description: Expected stable version without v (optional)
+        type: string
+      preview_version:
+        description: Expected version with previews enabled, without v (optional)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify public channels and signed downloads
+        shell: pwsh
+        env:
+          PUBLISHED_TAG: ${{ github.event.release.tag_name }}
+          EXPECTED_STABLE: ${{ inputs.stable_version }}
+          EXPECTED_PREVIEW: ${{ inputs.preview_version }}
+        run: |
+          # Public release metadata and downloads can propagate at different times.
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              ./scripts/Test-UpdateDiscovery.ps1 -PublishedTag $env:PUBLISHED_TAG `
+                -ExpectedStableVersion $env:EXPECTED_STABLE -ExpectedPreviewVersion $env:EXPECTED_PREVIEW
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning $_.Exception.Message
+              Start-Sleep -Seconds 30
+            }
+          }
