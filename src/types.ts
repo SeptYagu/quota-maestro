@@ -87,7 +87,7 @@ export type OrdinarySetting =
   | 'claudeLivePolling' | 'claudeCacheObservation'
   | 'antigravityLivePolling' | 'antigravityPool' | 'antigravityCliPath'
   | 'showProviderLogo' | 'overlayLayout' | 'theme' | 'scalePercent'
-  | 'backgroundTransparencyPercent' | 'showCredits' | 'showFiveHourQuota'
+  | 'backgroundTransparencyPercent' | 'showCredits'
   | 'showBurnRate' | 'language' | 'autoCheckUpdates' | 'autoInstallUpdates'
   | 'includePrereleaseUpdates' | 'autoEdgeHide' | 'mousePassthrough'
   | 'showPercentageGrid' | 'recordUsageHistory' | 'historyRetention' | 'historyShowUsed';
@@ -152,7 +152,6 @@ export interface OverlaySettings {
   scalePercent: number;
   backgroundTransparencyPercent: number;
   showCredits: boolean;
-  showFiveHourQuota: boolean;
   showBurnRate: boolean;
   language: string;
   autoStart: boolean;
@@ -216,7 +215,6 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   scalePercent: 175,
   backgroundTransparencyPercent: 23,
   showCredits: true,
-  showFiveHourQuota: true,
   showBurnRate: true,
   language: 'auto',
   autoStart: true,

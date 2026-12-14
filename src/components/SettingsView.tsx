@@ -331,7 +331,6 @@ function OverlayPage({ settings, savePatch, overlayHidden }: {
 
     </Section>
     <Section id="settings-show-on-overlay" title={t('sectionShowOnOverlay')}>
-      <Toggle label={t('showFiveHourQuota')} checked={settings.showFiveHourQuota} hintText={t('showFiveHourQuotaHint')} hintId="five-hour-quota-hint" onChange={v => update('showFiveHourQuota', v)} />
       <Toggle label={t('showProviderLogo')} checked={settings.showProviderLogo} onChange={v => update('showProviderLogo', v)} />
       {settings.provider !== 'claude' && <Toggle label={t('showCredits')} checked={settings.showCredits} onChange={v => update('showCredits', v)} />}
       <Toggle label={t('showBurnRate')} checked={settings.showBurnRate} hintText={t('showBurnRateHint')} hintId="burn-rate-hint" onChange={v => update('showBurnRate', v)} />
@@ -754,6 +753,19 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
       </Section>
 
       <Section id={sectionId('display')} title={t('sectionDisplay')}>
+        <div>
+          <label className={selectRow} htmlFor={`${provider}-quota-display`}>
+            <span className="text-xs">{t('quotaDisplay')}</span>
+            <select id={`${provider}-quota-display`} className={`${select} min-w-0 max-w-52`}
+              aria-describedby={`${provider}-quota-display-hint`}
+              value={preference.quotaDisplayMode ?? 'auto'}
+              onChange={event => patchPreference({ quotaDisplayMode: event.target.value as ProviderPreference['quotaDisplayMode'] })}>
+              {(['auto', 'both', 'fiveHourOnly', 'weeklyOnly'] as const).map(mode =>
+                <option key={mode} value={mode}>{t(`quotaDisplay_${mode}`)}</option>)}
+            </select>
+          </label>
+          <p id={`${provider}-quota-display-hint`} className={hint}>{t('quotaDisplayHint')}</p>
+        </div>
         <BurnRateOptions provider={provider} algorithm={preference.fiveHourBurnRateAlgorithm ?? 'legacy'} usage={monitors[provider]?.usage} onPatchSettings={onPatchSettings} />
       </Section>
     </div>
