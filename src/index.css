@@ -155,6 +155,13 @@ html, body, #root {
   border-radius: 999px;
   background: rgba(var(--overlay-rule), .58);
 }
+/* A missing reading and an exhausted quota would otherwise both look empty. */
+.overlay-pill-track[data-quota-state="unknown"] {
+  background: repeating-linear-gradient(135deg, rgba(var(--overlay-rule), .55) 0 3px, var(--overlay-secondary) 3px 5px);
+}
+.overlay-pill-track[data-quota-state="exhausted"] .overlay-pill-fill {
+  min-height: 5px;
+}
 .overlay-pill-fill {
   position: absolute;
   right: 0;

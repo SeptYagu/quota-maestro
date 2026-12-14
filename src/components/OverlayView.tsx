@@ -7,6 +7,7 @@ import { CodexUsage, DockStateInfo, OverlaySettings, MonitorSnapshot, Provider, 
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import i18n from '../i18n';
+import { providerPreference } from '../providerSettings';
 import { ProviderLogo } from './ProviderLogo';
 import { nextAvailableProvider, PROVIDER_LABEL_KEY } from '../providers';
 
@@ -57,27 +58,30 @@ const PERCENTAGE_GRID_TICKS = [10, 20, 30, 40, 50, 60, 70, 80, 90];
 
 function quotaReadings(settings: OverlaySettings, provider: Provider, usage: CodexUsage | null, t: TFunction) {
   const stacked = settings.overlayLayout === 'stacks';
-  const antigravity = provider === 'antigravity';
-  const argonPool = antigravity && usage?.weeklyIsArgon === true;
-  const projected = {
-    percent: usage?.weekRemainingPercent, reset: usage?.weekResetsAt,
-    burn: formatBurnRate(usage?.weekBurnRatePerHour),
-  };
-  const weekly = argonPool ? {
-    percent: usage.geminiWeekRemainingPercent, reset: usage.geminiWeekResetsAt, burn: '',
-  } : projected;
-  const argon = argonPool ? projected : antigravity && usage?.argonWeekRemainingPercent != null
-    ? { percent: usage.argonWeekRemainingPercent, reset: usage.argonWeekResetsAt, burn: '' }
-    : null;
-  return [
+  const mode = providerPreference(settings, provider).quotaDisplayMode ?? 'auto';
+  const layout = mode === 'auto' ? usage?.autoQuotaLayout ?? 'both' : mode;
+  const readings = [
     { key: 'five', name: t('fiveHourLabel'), label: stacked ? t('fiveHourLabel') : t('fiveHourShort'),
       percent: usage?.fiveHourRemainingPercent, reset: usage?.fiveHourResetsAt,
-      burn: formatBurnRate(usage?.fiveHourBurnRatePerHour), projected: true },
+      burn: formatBurnRate(usage?.fiveHourBurnRatePerHour) },
     { key: 'week', name: t('weeklyLabel'), label: stacked ? t('weeklyLabel') : t('weeklyShort'),
-      ...weekly, projected: !argonPool },
-    ...(argon ? [{ key: 'argon', name: t('argonLabel'), label: stacked ? t('argonLabel') : t('argonShort'),
-      ...argon, projected: argonPool }] : []),
-  ].filter(quota => quota.key !== 'five' || settings.showFiveHourQuota);
+      percent: usage?.weekRemainingPercent, reset: usage?.weekResetsAt,
+      burn: formatBurnRate(usage?.weekBurnRatePerHour) },
+  ];
+  return readings.filter(q => q.key === 'five' ? layout !== 'weeklyOnly' : layout !== 'fiveHourOnly');
+}
+
+function availabilityHint(quotas: ReturnType<typeof quotaReadings>, usage: CodexUsage | null, t: TFunction) {
+  if (!usage) return '';
+  const missing = quotas.filter(q => q.percent == null);
+  if (!missing.length) return '';
+  const hints = missing.map(q => t('quotaUnavailable', { quota: q.name }));
+  if (quotas.length === 1) {
+    const five = quotas[0].key === 'week';
+    const other = five ? usage.fiveHourRemainingPercent : usage.weekRemainingPercent;
+    if (other != null) hints.push(`${t(five ? 'fiveHourShort' : 'weeklyShort')} ${other}%`);
+  }
+  return hints.join(' · ');
 }
 
 // Retain all providers in the parent for instant switching, but only pass
@@ -126,11 +130,14 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   // badged, so it is not mistaken for a current one.
   const signInExpired = signInKind === 'expired';
   const readingTime = usage ? new Date(usage.fetchedAt * 1000).toLocaleTimeString() : '—';
+  const quotas = quotaReadings(settings, activeProvider, usage, t);
+  const hint = availabilityHint(quotas, usage, t);
   const surfaceTitle = signInExpired
     ? `${providerLabel(activeProvider)} · ${t('signInExpiredTooltip', { time: readingTime })}`
     : `${providerLabel(activeProvider)} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
       + (signInKind === 'expiring' && expiresAt
-        ? ` ${t('signInExpiringTooltip', { time: new Date(expiresAt * 1000).toLocaleString() })}` : '');
+        ? ` ${t('signInExpiringTooltip', { time: new Date(expiresAt * 1000).toLocaleString() })}` : '')
+      + (hint ? `\n${hint}` : '');
   const attentionBadge = signInExpired
     ? <span role="img" aria-label={t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
 
@@ -228,7 +235,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
       lastSizeRef.current = { width: 0, height: 0 };
     }
     void fitCapsuleSize();
-  }, [scale, layout, showCredits, activeProvider, showLogo, settings.showFiveHourQuota, settings.showBurnRate, settings.language, usage, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
+  }, [scale, layout, showCredits, activeProvider, showLogo, settings.providerPreferences, settings.showBurnRate, settings.language, usage, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -292,10 +299,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     if (dockState?.docked) void invoke('dock_mouse_leave').catch((err) => console.error(err));
   };
 
-  const quotas = quotaReadings(settings, activeProvider, usage, t);
   if (collapsed) {
-    // The fixed-size pill has room for 5H and the projected weekly pool.
-    const visibleQuotas = quotas.filter(quota => quota.projected);
     const edge = dockState?.edge ?? 'left';
     return (
       <div className="overlay-shell overlay-shell-pill">
@@ -304,9 +308,9 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
           className="overlay-surface overlay-pill-host"
           data-dock-edge={edge}
           data-attention={signInExpired ? 'sign-in' : undefined}
-          title={signInExpired ? surfaceTitle : undefined}
+          title={signInExpired ? surfaceTitle : hint || undefined}
           role="group"
-          aria-label={visibleQuotas.map(quota => quota.name).join(' / ')}
+          aria-label={quotas.map(quota => quota.name).join(' / ')}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
           onContextMenu={handleContextMenu}
@@ -316,13 +320,14 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
           } as React.CSSProperties}
         >
           <div className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
-            {visibleQuotas.map((quota) => {
+            {quotas.map((quota) => {
               const percent = quota.percent === null || quota.percent === undefined
                 ? null : Math.max(0, Math.min(100, quota.percent));
               return (
                 <div
                   key={quota.key}
                   className="overlay-pill-track"
+                  data-quota-state={percent === null ? 'unknown' : percent === 0 ? 'exhausted' : undefined}
                   role="progressbar"
                   aria-label={quota.name}
                   aria-valuemin={0}

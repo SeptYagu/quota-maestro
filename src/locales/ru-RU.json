@@ -96,6 +96,7 @@
   "transparency": "Прозрачность фона",
   "transparencyHint": "Прозрачность текста и шкал остаётся прежней.",
   "showCredits": "Показывать баланс кредитов",
+  "quotaUnavailable": "{{quota}} — нет данных",
   "showFiveHourQuota": "Показывать пятичасовой лимит",
   "showFiveHourQuotaHint": "Если выключить, останется только недельный лимит.",
   "showBurnRate": "Показывать скорость расхода (%/ч)",
