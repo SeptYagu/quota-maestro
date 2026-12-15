@@ -4,9 +4,10 @@ import russian from './locales/ru-RU.json';
 import weeklyActivation from './locales/weekly-activation';
 import workspaceSessions from './locales/workspace-sessions';
 import { agySetup } from './locales/agy-setup';
+import { claudeLogin } from './locales/claude-login';
 
 const resources = {
-  'ru-RU': { translation: { ...russian, weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'] } },
+  'ru-RU': { translation: { ...russian, weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'], claudeLogin: claudeLogin['ru-RU'] } },
   'en-US': {
     translation: {
       weeklyActivation: weeklyActivation['en-US'],
@@ -115,6 +116,7 @@ const resources = {
       weeklyWindowEvidenceTimes: "Previous window ended {{oldEnd}}. New window ends {{newEnd}}. Confirmed {{observed}}.",
       workspaceSessions: workspaceSessions['en-US'],
       agySetup: agySetup['en-US'],
+      claudeLogin: claudeLogin['en-US'],
       sec30: "30 seconds",
       sec60: "60 seconds (Default)",
       min2: "2 minutes",
@@ -568,6 +570,7 @@ const resources = {
       weeklyWindowEvidenceTimes: "旧窗口于 {{oldEnd}} 结束，新窗口于 {{newEnd}} 结束。观测时间为 {{observed}}。",
       workspaceSessions: workspaceSessions['zh-CN'],
       agySetup: agySetup['zh-CN'],
+      claudeLogin: claudeLogin['zh-CN'],
       sec30: "30 秒",
       sec60: "60 秒 (默认)",
       min2: "2 分钟",
@@ -1019,6 +1022,7 @@ const resources = {
       weeklyWindowEvidenceTimes: "舊視窗於 {{oldEnd}} 結束，新視窗於 {{newEnd}} 結束。觀測時間為 {{observed}}。",
       workspaceSessions: workspaceSessions['zh-Hant'],
       agySetup: agySetup['zh-Hant'],
+      claudeLogin: claudeLogin['zh-Hant'],
       sec30: "30 秒",
       sec60: "60 秒 (預設)",
       min2: "2 分鐘",

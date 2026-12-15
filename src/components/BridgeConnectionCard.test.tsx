@@ -32,7 +32,7 @@ const status = (provider: Bridge, revision: number, appliedRevision: number | nu
 
 function card(provider: Bridge) {
   const props = { settings: DEFAULT_SETTINGS, onPatchSettings: vi.fn() };
-  return render(provider === 'claude' ? <ClaudeConnectionView {...props} /> :
+  return render(provider === 'claude' ? <ClaudeConnectionView {...props} login={{ phase: null, error: null, revision: 0, open: vi.fn() }} /> :
     <AntigravityConnectionView {...props} setup={{
       stage: null, error: null, version: null, auth: null, refreshRevision: 0, dataRevision: 0,
       install: vi.fn(), signIn: vi.fn(), observeStatus: vi.fn(),

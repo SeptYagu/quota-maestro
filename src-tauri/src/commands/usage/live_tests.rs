@@ -25,6 +25,7 @@ fn claude_sample(at: i64) -> bridge::Snapshot {
 fn login() -> Option<claude::StoredLogin> {
     Some(claude::StoredLogin {
         refresh_expires_at: Some(reader::unix_now() + 3600),
+        ended: false,
     })
 }
 

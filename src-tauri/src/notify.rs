@@ -505,18 +505,18 @@ pub(crate) fn sign_in_notification_copy(
     let locale = crate::commands::resolve_locale(language);
     if alert.kind == SignInKind::Expired {
         return match locale {
-            "zh-CN" => ("Claude — 登录已过期", "Claude Code 终端登录已过期。请在终端运行 claude 并输入 /login。在此之前，悬浮窗显示上次读数。".into()),
-            "zh-Hant" => ("Claude — 登入已過期", "Claude Code 終端登入已過期。請在終端機執行 claude 並輸入 /login。在此之前，懸浮窗顯示上次讀數。".into()),
-            "ru-RU" => ("Claude — вход истёк", "Вход Claude Code в терминале истёк. Запустите claude в терминале и введите /login. До этого оверлей показывает последние данные.".into()),
-            _ => ("Claude — sign-in expired", "Claude Code's terminal sign-in has expired. Run claude in a terminal and type /login. Until then the overlay shows the last reading.".into()),
+            "zh-CN" => ("Claude — 登录已过期", "Claude Code 终端登录已过期。请在设置的“Claude Code 连接”中点“打开登录窗口”，或在终端运行 claude 并输入 /login。在此之前，悬浮窗显示上次读数。".into()),
+            "zh-Hant" => ("Claude — 登入已過期", "Claude Code 終端登入已過期。請在設定的「Claude Code 連線」中點「開啟登入視窗」，或在終端機執行 claude 並輸入 /login。在此之前，懸浮窗顯示上次讀數。".into()),
+            "ru-RU" => ("Claude — вход истёк", "Вход Claude Code в терминале истёк. Нажмите «Открыть окно входа» в разделе «Подключение Claude Code» настроек или запустите claude в терминале и введите /login. До этого оверлей показывает последние данные.".into()),
+            _ => ("Claude — sign-in expired", "Claude Code's terminal sign-in has expired. Click Open sign-in window under Claude Code connection in Settings, or run claude in a terminal and type /login. Until then the overlay shows the last reading.".into()),
         };
     }
     let time = alert.expires_at.map(format_time).unwrap_or_default();
     match locale {
-        "zh-CN" => ("Claude — 登录即将过期", format!("Claude Code 终端登录将于 {time} 停止续期。请在此之前在终端运行 /login，以保持实时读数。")),
-        "zh-Hant" => ("Claude — 登入即將過期", format!("Claude Code 終端登入將於 {time} 停止續期。請在此之前於終端機執行 /login，以保持即時讀數。")),
-        "ru-RU" => ("Claude — вход скоро истечёт", format!("Вход Claude Code в терминале перестанет продлеваться {time}. Выполните /login в терминале заранее, чтобы данные обновлялись.")),
-        _ => ("Claude — sign-in expires soon", format!("Claude Code's terminal sign-in stops renewing at {time}. Run /login in a terminal before then to keep live readings.")),
+        "zh-CN" => ("Claude — 登录即将过期", format!("Claude Code 终端登录将于 {time} 停止续期。请在此之前在设置中点“打开登录窗口”，或在终端运行 /login，以保持实时读数。")),
+        "zh-Hant" => ("Claude — 登入即將過期", format!("Claude Code 終端登入將於 {time} 停止續期。請在此之前於設定中點「開啟登入視窗」，或在終端機執行 /login，以保持即時讀數。")),
+        "ru-RU" => ("Claude — вход скоро истечёт", format!("Вход Claude Code в терминале перестанет продлеваться {time}. Заранее нажмите «Открыть окно входа» в настройках или выполните /login в терминале, чтобы данные обновлялись.")),
+        _ => ("Claude — sign-in expires soon", format!("Claude Code's terminal sign-in stops renewing at {time}. Before then, click Open sign-in window in Settings or run /login in a terminal to keep live readings.")),
     }
 }
 
@@ -906,11 +906,18 @@ mod tests {
         use crate::claude::live::{SignInAlert, SignInKind};
         let expired = SignInAlert { kind: SignInKind::Expired, expires_at: None };
         let expiring = SignInAlert { kind: SignInKind::Expiring, expires_at: Some(7) };
+        // The Settings button label, as `claudeLogin.open` spells it.
+        let button = |language: &str| match language {
+            "zh-CN" => "打开登录窗口",
+            "zh-Hant" => "開啟登入視窗",
+            "ru-RU" => "Открыть окно входа",
+            _ => "Open sign-in window",
+        };
         for language in ["en-US", "zh-CN", "zh-Hant", "ru-RU"] {
             let (title, body) = sign_in_notification_copy(expired, language, |_| unreachable!());
-            assert!(title.starts_with("Claude — ") && body.contains("/login"), "{language}");
+            assert!(title.starts_with("Claude — ") && body.contains("/login") && body.contains(button(language)), "{language}");
             let (title, body) = sign_in_notification_copy(expiring, language, |at| format!("<{at}>"));
-            assert!(title.starts_with("Claude — ") && body.contains("/login") && body.contains("<7>"), "{language}");
+            assert!(title.starts_with("Claude — ") && body.contains("/login") && body.contains("<7>") && body.contains(button(language)), "{language}");
         }
         assert_eq!(sign_in_notification_copy(expired, "en-US", |_| String::new()).0, "Claude — sign-in expired");
     }

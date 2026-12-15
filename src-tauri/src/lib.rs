@@ -192,6 +192,7 @@ pub fn run() {
             commands::claude_connection_status,
             commands::claude_connect,
             commands::claude_disconnect,
+            commands::sign_in_claude_cli,
             commands::antigravity_connection_status,
             commands::install_antigravity_cli,
             commands::sign_in_antigravity_cli,

@@ -792,6 +792,87 @@ describe('Claude Code sign-in', () => {
     const panel = await mountWith(null, 'authentication');
     expect(panel.getByRole('alert').textContent).toContain('No usable terminal login.');
   });
+
+  const mountLogin = async (signInResult: (args: { finished: { onmessage: (signedIn: boolean) => void } }) => unknown) => {
+    const state = { signIn: { kind: 'expired', expiresAt: null } as { kind: 'expired' | 'expiring'; expiresAt: number | null } | null };
+    const readStatus = vi.fn(async () => claudeStatus(state.signIn, state.signIn ? 'authentication' : null));
+    tauri.invoke.mockImplementation(async (command: string, args) => {
+      if (command === 'get_notification_status') return 'enabled';
+      if (command === 'claude_connection_status') return readStatus();
+      if (command === 'sign_in_claude_cli') return signInResult(args);
+      return null;
+    });
+    const view = await mount({ claudeLivePolling: true });
+    view.panel('claude');
+    await act(async () => {});
+    return { view, state, readStatus };
+  };
+  const loginButton = (panel: ReturnType<typeof within>) => panel.queryByRole('button', { name: 'Open sign-in window' }) as HTMLButtonElement | null;
+
+  it('opens claude auth login in one click and reads Claude again when the window closes', async () => {
+    let finish: (signedIn: boolean) => void = () => {};
+    const { view, state, readStatus } = await mountLogin(args => { finish = args.finished.onmessage; return null; });
+    let panel = view.panel('claude');
+    await act(async () => { fireEvent.click(loginButton(panel)!); });
+    expect(tauri.invoke).toHaveBeenCalledWith('sign_in_claude_cli', { finished: expect.anything() });
+    expect(panel.getByText(/Finish signing in in the Claude Code window and your browser/)).toBeTruthy();
+    expect(loginButton(panel)!.disabled).toBe(true);
+    // Switching provider pages keeps the open window's state.
+    view.panel('codex');
+    panel = view.panel('claude');
+    await act(async () => {});
+    expect(panel.getByText(/Finish signing in in the Claude Code window and your browser/)).toBeTruthy();
+    expect(loginButton(panel)!.disabled).toBe(true);
+    const reads = readStatus.mock.calls.length;
+    state.signIn = null;
+    await act(async () => { finish(true); });
+    expect(readStatus.mock.calls.length).toBeGreaterThan(reads);
+    expect(panel.getByText('Signed in to Claude Code. Live readings resume.')).toBeTruthy();
+    expect(panel.queryByText(/can no longer renew/)).toBeNull();
+    expect(loginButton(panel)).toBeNull();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === 'sign_in_claude_cli')).toHaveLength(1);
+  });
+
+  it('says so when the window closed without a login, and offers it again', async () => {
+    let finish: (signedIn: boolean) => void = () => {};
+    const { view } = await mountLogin(args => { finish = args.finished.onmessage; return null; });
+    const panel = view.panel('claude');
+    await act(async () => { fireEvent.click(loginButton(panel)!); });
+    await act(async () => { finish(false); });
+    expect(panel.getByText(/Claude Code is still not signed in\. If the window closed with an error, run claude auth login/)).toBeTruthy();
+    expect(panel.getByText(/can no longer renew/)).toBeTruthy();
+    expect(loginButton(panel)!.disabled).toBe(false);
+  });
+
+  it.each([
+    ['missing', 'Claude Code was not found. Install it, or run claude auth login in a terminal.'],
+    ['busy', 'A sign-in window is already open.'],
+    ['notAllowed', 'The sign-in window did not open. Run claude auth login in a terminal.'],
+  ])('explains a %s failure and lets the person retry', async (failure, text) => {
+    const { view } = await mountLogin(() => Promise.reject(failure));
+    const panel = view.panel('claude');
+    await act(async () => { fireEvent.click(loginButton(panel)!); });
+    expect(panel.getByText(text).getAttribute('role')).toBe('alert');
+    expect(loginButton(panel)!.disabled).toBe(false);
+  });
+
+  it('offers the sign-in window only while live reading needs a login', async () => {
+    expect(loginButton(await mountWith(null, 'authentication'))).toBeTruthy();
+    cleanup();
+    expect(loginButton(await mountWith({ kind: 'expiring', expiresAt: 1_800_100_000 }, null))).toBeTruthy();
+    cleanup();
+    expect(loginButton(await mountWith(null, null))).toBeNull();
+    cleanup();
+    expect(loginButton(await mountWith(null, 'transport'))).toBeNull();
+    cleanup();
+    tauri.invoke.mockImplementation(async (command: string) => command === 'claude_connection_status'
+      ? claudeStatus({ kind: 'expired', expiresAt: null }, 'authentication') : null);
+    const view = await mount({ claudeLivePolling: false });
+    const panel = view.panel('claude');
+    await act(async () => {});
+    expect(loginButton(panel)).toBeNull();
+    expect(tauri.invoke).not.toHaveBeenCalledWith('sign_in_claude_cli', expect.anything());
+  });
 });
 
 describe('weekly activation persistence', () => {
