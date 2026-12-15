@@ -296,6 +296,47 @@ impl DockManager {
         }
     }
 
+    fn settle(&self, outcome: DragOutcome) {
+        self.set_anchor_center(outcome.anchor_center);
+        self.finish_drag(outcome.edge);
+        self.save_docked(outcome.edge);
+    }
+
+    /// Enabling auto-hide uses the visible capsule, even if cursor events are
+    /// ignored. Unlike a drag, it must never replace the saved expanded position.
+    fn dock_on_enable(
+        &self,
+        win: PhysicalRect,
+        monitors: &[(PhysicalRect, f64)],
+        fallback: usize,
+        scale_percent: u32,
+        apply: impl Fn(PhysicalRect) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let info = self.info();
+        if info.hidden || info.docked || self.is_interacting() {
+            return Ok(false);
+        }
+        let Some((work, scale)) = select_monitor_by_overlap(win, monitors, fallback) else {
+            return Ok(false);
+        };
+        if win.intersection_area(&work) == 0 {
+            return Ok(false);
+        }
+        let outcome = resolve_drag_outcome(win, work, scale, monitors, true, scale_percent);
+        if outcome.edge.is_none() {
+            return Ok(false);
+        }
+        if let Err(error) = apply(outcome.rect) {
+            // set_size may have succeeded before set_position failed.
+            if let Err(restore) = apply(win) {
+                return Err(format!("{error}, restoring overlay failed: {restore}"));
+            }
+            return Err(error);
+        }
+        self.settle(outcome);
+        Ok(true)
+    }
+
     pub fn enter_pill(&self) -> bool {
         let mut runtime = lock(&self.runtime);
         runtime.pointer_inside = true;
@@ -693,23 +734,24 @@ fn monitor_index_for(
         .unwrap_or(0)
 }
 
-pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let Ok(position) = window.outer_position() else {
-        state.dock.cancel_drag();
-        return;
-    };
-    let Ok(size) = window.outer_size() else {
-        state.dock.cancel_drag();
-        return;
-    };
-    let win = PhysicalRect {
+fn window_rect(window: &WebviewWindow) -> Result<PhysicalRect, String> {
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    Ok(PhysicalRect {
         x: position.x,
         y: position.y,
         width: size.width,
         height: size.height,
+    })
+}
+
+pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(win) = window_rect(&window) else {
+        state.dock.cancel_drag();
+        return;
     };
     let settings = state.settings.lock().await.clone();
     let monitors = available_work_areas(&window);
@@ -718,7 +760,7 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         // reposition nothing and never panic (module 3 R-1's caller-side contract).
         state
             .config_manager
-            .save_position(&WindowPosition { left: position.x as f64, top: position.y as f64 });
+            .save_position(&WindowPosition { left: win.x as f64, top: win.y as f64 });
         state.dock.set_anchor_center(center_of(win));
         state.dock.finish_drag(None);
         state.dock.save_docked(None);
@@ -760,9 +802,7 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         left: outcome.anchor.0 as f64,
         top: outcome.anchor.1 as f64,
     });
-    state.dock.set_anchor_center(outcome.anchor_center);
-    state.dock.finish_drag(outcome.edge);
-    state.dock.save_docked(outcome.edge);
+    state.dock.settle(outcome);
     emit_state(app, &state.dock);
 }
 
@@ -850,7 +890,23 @@ pub async fn auto_hide_changed(
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _visibility = state.dock.visibility.lock().await;
     if enabled {
+        let Some(window) = app.get_webview_window("main") else {
+            return Ok(());
+        };
+        if state.dock.info().hidden || window.is_minimized().unwrap_or(false) {
+            return Ok(());
+        }
+        let scale_percent = state.settings.lock().await.scale_percent;
+        let win = window_rect(&window)?;
+        let monitors = available_work_areas(&window);
+        let fallback = monitor_index_for(&window, &monitors, win);
+        if state.dock.dock_on_enable(win, &monitors, fallback, scale_percent, |rect| {
+            apply_pill_rect(&window, rect)
+        })? {
+            emit_state(app, &state.dock);
+        }
         return Ok(());
     }
     let previous = state.dock.info();
@@ -1032,6 +1088,9 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
         }
         if !info.expanded {
             state.dock.drop_hover();
+            // A full-size write from the previous React frame can arrive after
+            // the native fold. Reassert the pill instead of leaving a large hitbox.
+            keep_in_work_area(&app, &state).await;
             return;
         }
         let Some(window) = app.get_webview_window("main") else {
@@ -1697,6 +1756,80 @@ mod tests {
     /// A single-monitor desktop: every edge of `work` is a physical outer boundary.
     fn solo(work: PhysicalRect, scale: f64) -> Vec<(PhysicalRect, f64)> {
         vec![(work, scale)]
+    }
+
+    #[test]
+    fn enabling_at_an_outer_edge_folds_in_place_without_rewriting_the_drag_anchor() {
+        let dir = std::env::temp_dir().join(format!("overlay-enable-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        config.save_position(&WindowPosition { left: -750.0, top: 0.0 });
+        let manager = DockManager::new(config.clone());
+        let area = work();
+        let monitors = solo(area, 1.5);
+        for (edge, x, y) in [
+            (Edge::Left, -1920, 400), (Edge::Right, -300, 400),
+            (Edge::Top, -900, 0), (Edge::Bottom, -900, 960),
+        ] {
+            let win = PhysicalRect { x, y, width: 300, height: 80 };
+            let pill = pill_geometry(edge, area, 1.5, 110, center_of(win));
+            assert!(manager.dock_on_enable(win, &monitors, 0, 110, |rect| {
+                assert_eq!(rect, pill);
+                Ok(())
+            }).unwrap());
+            assert_eq!(manager.anchor_center(), Some(center_of(pill)));
+            assert!(!manager.info().expanded);
+            let restored = DockManager::new(config.clone()).info();
+            assert!(restored.docked && !restored.expanded);
+            assert_eq!(restored.edge, Some(edge));
+            assert!(!manager.dock_on_enable(pill, &monitors, 0, 110, |_| panic!("already docked")).unwrap());
+            manager.disable_auto_hide();
+            assert!(manager.info().expanded && !manager.info().docked);
+        }
+        let anchor = config.load_position().unwrap();
+        assert_eq!((anchor.left, anchor.top), (-750.0, 0.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_respects_seams_dpi_interactions_and_manual_hide() {
+        let dir = std::env::temp_dir().join(format!("overlay-enable-{}", uuid::Uuid::new_v4()));
+        let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
+        let monitors = [(work(), 1.5), (PhysicalRect { x: 0, ..work() }, 1.0)];
+        let win = PhysicalRect { x: -900, y: 24, width: 300, height: 80 };
+        let skip = |rect| {
+            assert!(!manager.dock_on_enable(rect, &monitors, 1, 110, |_| panic!("unexpected resize")).unwrap());
+        };
+        skip(PhysicalRect { x: -300, y: 300, ..win }); // inter-monitor seam
+        skip(PhysicalRect { y: 25, ..win }); // just beyond 16 logical pixels
+        skip(PhysicalRect { x: 500, ..win }); // 24px at 100% is outside the margin
+        skip(PhysicalRect { x: -32000, y: -32000, ..win });
+        manager.begin_drag();
+        skip(win);
+        manager.cancel_drag();
+        manager.begin_menu();
+        skip(win);
+        manager.menu_closed();
+        manager.set_manual_hidden(true);
+        skip(win);
+        assert!(manager.info().hidden);
+        manager.set_manual_hidden(false);
+        assert!(manager.dock_on_enable(win, &monitors, 1, 110, |_| Ok(())).unwrap());
+        assert_eq!(manager.info().edge, Some(Edge::Top));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_fold_on_enable_restores_the_window_and_keeps_the_dock_free() {
+        let manager = manager_with(DockState::Free, true);
+        let win = PhysicalRect { x: -900, y: 0, width: 300, height: 80 };
+        let writes = std::cell::RefCell::new(Vec::new());
+        let result = manager.dock_on_enable(win, &solo(work(), 1.0), 0, 100, |rect| {
+            writes.borrow_mut().push(rect);
+            if rect == win { Ok(()) } else { Err("position failed".into()) }
+        });
+        assert_eq!(result.unwrap_err(), "position failed");
+        assert_eq!(writes.borrow().as_slice(), &[pill_geometry(Edge::Top, work(), 1.0, 100, center_of(win)), win]);
+        assert!(!manager.info().docked && manager.info().expanded);
     }
 
     #[test]

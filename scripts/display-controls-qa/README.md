@@ -20,7 +20,7 @@ node scripts/display-controls-qa/check.cjs C:\path\to\node_modules\playwright --
 | --- | ---: | ---: | --- | --- |
 | check | 1480 | 28 | 1152 expanded layouts, 16 weekly pills, 32 overlay settings, 224 protection settings and 56 protection menus | display-qa |
 | multi-provider | 448 | 8 | 256 provider switches by mouse, Enter or Space and 192 settings pages with control reachability, translations and overflow checks | multi-provider-qa |
-| carousel | 544 | 10 | 512 capsules with rotation on/off and 32 interval sliders including range, translated accessible name and reachability | carousel-qa |
+| carousel | 672 | 26 | 512 capsules with rotation on/off, 128 edge bars with provider logos and 32 interval sliders including range, translated accessible name and reachability | carousel-qa |
 | settings-navigation | 192 | 8 | Provider navigation, focus below sticky header, sidebar text, monitoring and 23% transparency | settings-navigation |
 | percentage-grid | 1152 | 6 | Four edges, light/dark, 100%/175%/250%, one/two quotas, grid on/off and partial/full/7%/1%/zero/unknown readings and the hollow 0% marker | percentage-grid |
 

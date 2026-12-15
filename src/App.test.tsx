@@ -624,6 +624,52 @@ describe('main usage startup', () => {
     expect(reports()).toHaveLength(1);
   });
 
+  it('rotates a click-through pill in place and expands on the same provider', async () => {
+    const dock: DockStateInfo = { docked: true, edge: 'top', expanded: false, hidden: false };
+    const settings = {
+      ...DEFAULT_SETTINGS, autoEdgeHide: true, mousePassthrough: true,
+      quotaCarouselEnabled: true, quotaCarouselIntervalSeconds: 4, showProviderLogo: true,
+    };
+    const candidates = (['codex', 'claude'] as const).map(provider => ({ provider, sourceKey: provider, sourceGeneration: 0 }));
+    const selected: DisplayState = {
+      revision: 1, settingsRevision: 0, effectiveProvider: 'codex', manualProvider: 'codex',
+      sourceKey: 'codex', sourceGeneration: 0, carouselEnabled: true, intervalSeconds: 4,
+      candidates, pauseReasons: [], status: 'rotating',
+    };
+    tauri.setSize.mockClear();
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') return { revision: 0, settings };
+      if (command === 'get_dock_state') return { ...dock, docked: false, expanded: true, edge: null };
+      if (command === 'get_display_state') return selected;
+      if (command === 'get_monitor_snapshots') return [
+        makeSnapshot('codex', cached, 1),
+        makeSnapshot('claude', { ...cached, fiveHourRemainingPercent: 41 }, 2),
+      ];
+      return null;
+    });
+    const { container } = render(<App />);
+    await screen.findByText('69%');
+    act(() => events.emit('dock_state_changed', dock));
+    const pill = screen.getByRole('group', { name: /Local Codex/ });
+    const reading = () => screen.getAllByRole('progressbar')[0].getAttribute('aria-valuenow');
+    expect(reading()).toBe('69');
+    expect(pill.querySelector('svg')?.getAttribute('data-provider')).toBe('codex');
+    const sizes = tauri.setSize.mock.calls.length;
+    act(() => events.emit('display_updated', {
+      ...selected, revision: 2, effectiveProvider: 'claude', sourceKey: 'claude',
+    }));
+    expect(screen.getByRole('group', { name: /Claude/ })).toBe(pill);
+    expect(reading()).toBe('41');
+    expect(pill.querySelector('svg')?.getAttribute('data-provider')).toBe('claude');
+    act(() => events.emit('monitor_updated', makeSnapshot('codex', { ...cached, fiveHourRemainingPercent: 1 }, 3)));
+    expect(reading()).toBe('41');
+    expect(tauri.setSize.mock.calls).toHaveLength(sizes);
+    expect(tauri.invoke).not.toHaveBeenCalledWith('fetch_usage');
+    act(() => events.emit('dock_state_changed', { ...dock, expanded: true }));
+    expect(await screen.findByText('41%')).toBeTruthy();
+    expect(container.querySelector('.overlay-provider svg')?.getAttribute('data-provider')).toBe('claude');
+  });
+
   it('switches to cached background readings immediately and never displays another provider’s late update', async () => {
     const codex = { ...cached, sourceKey: 'codex', sourceGeneration: 0 };
     const claude = { ...cached, fiveHourRemainingPercent: 41, sourceKey: 'claude', sourceGeneration: 0 };

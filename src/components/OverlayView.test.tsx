@@ -300,6 +300,31 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
   }
 });
 
+it.each(['left', 'right', 'top', 'bottom'] as const)('keeps the %s edge logo passive and respects rotation and logo preferences', edge => {
+  const dockState = { docked: true, edge, expanded: false, hidden: false };
+  const renderPill = (quotaCarouselEnabled: boolean, showProviderLogo: boolean) =>
+    <OverlayView settings={{ ...DEFAULT_SETTINGS, quotaCarouselEnabled, showProviderLogo, showPercentageGrid: true }}
+      dockState={dockState} usage={usage} isLoading={false} provider="dsh" />;
+  const { container, rerender } = render(renderPill(true, true));
+  const pill = screen.getByRole('group', { name: /DSH/ });
+  const logo = container.querySelector('.overlay-pill-logo svg')!;
+  expect(logo.getAttribute('data-provider')).toBe('dsh');
+  expect(logo.getAttribute('width')).toBe('14');
+  expect(pill.title).toContain('DSH');
+  expect(pill.querySelectorAll('.overlay-pill-tick')).toHaveLength(18);
+  expect(screen.queryByRole('button')).toBeNull();
+  fireEvent.mouseEnter(pill);
+  expect(tauri.invoke).toHaveBeenCalledWith('dock_mouse_enter');
+  expect(tauri.invoke).toHaveBeenCalledWith('set_display_interaction', { reason: 'hover', active: true });
+  rerender(renderPill(true, false));
+  expect(pill.querySelector('svg')).toBeNull();
+  expect(pill.title).toContain('DSH');
+  rerender(renderPill(false, true));
+  expect(pill.hasAttribute('data-provider-logo')).toBe(false);
+  expect(pill.querySelector('svg')).toBeNull();
+  expect(tauri.setSize).not.toHaveBeenCalled();
+});
+
 it('represents unknown quota data with empty neutral bars', () => {
   const { container } = render(
     <OverlayView

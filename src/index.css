@@ -99,6 +99,7 @@ html, body, #root {
 .overlay-pill-host {
   --pill-shift-x: 0px;
   --pill-shift-y: 0px;
+  --pill-length: 80px;
   position: relative;
   display: flex;
   width: 46px;
@@ -125,7 +126,7 @@ html, body, #root {
   top: 50%;
   left: 50%;
   width: 32px;
-  height: 80px;
+  height: var(--pill-length);
   box-sizing: border-box;
   border: 1px solid var(--overlay-border);
   border-radius: 10px;
@@ -134,7 +135,7 @@ html, body, #root {
   content: '';
 }
 .overlay-pill-host[data-dock-edge="top"]::before,
-.overlay-pill-host[data-dock-edge="bottom"]::before { width: 80px; height: 32px; }
+.overlay-pill-host[data-dock-edge="bottom"]::before { width: var(--pill-length); height: 32px; }
 .overlay-pill-bars {
   position: relative;
   display: flex;
@@ -146,6 +147,27 @@ html, body, #root {
   transform: translate(var(--pill-shift-x), var(--pill-shift-y));
 }
 .overlay-pill-bars.overlay-pill-rotated { transform: translate(var(--pill-shift-x), var(--pill-shift-y)) rotate(90deg); }
+/* The 14px mark and 4px gap use the long-axis margins of the existing
+   46 × 100 host. Keep all 72px of each track and the logo upright. */
+.overlay-pill-host[data-provider-logo] { --pill-length: 98px; }
+[data-provider-logo] .overlay-pill-bars { bottom: 9px; }
+[data-provider-logo] .overlay-pill-rotated { bottom: auto; left: 9px; }
+.overlay-pill-logo {
+  position: absolute;
+  bottom: 5px;
+  left: calc(50% - 7px + var(--pill-shift-x));
+  pointer-events: none;
+}
+.overlay-pill-rotated + .overlay-pill-logo {
+  bottom: auto;
+  top: calc(50% - 7px + var(--pill-shift-y));
+  left: 5px;
+}
+/* Keep the expired-login badge clear of both the tracks and provider. */
+[data-provider-logo][data-dock-edge="left"] .overlay-attention { left: auto; right: 1px; }
+[data-provider-logo][data-dock-edge="right"] .overlay-attention { left: 1px; }
+[data-provider-logo][data-dock-edge="top"] .overlay-attention { top: auto; bottom: 1px; }
+[data-provider-logo][data-dock-edge="bottom"] .overlay-attention { top: 1px; }
 .overlay-pill-track {
   position: relative;
   width: 9px;

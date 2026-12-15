@@ -22,6 +22,35 @@ run('output/carousel-qa', async (browser, openPage) => {
         }
         if(dpr===1&&theme==='dark'&&language==='zh-CN'&&overlayLayout==='grouped'&&!showProviderLogo)await page.screenshot({path:'output/carousel-qa/no-logo-zh-dark.png'});
       }
+      for (const edge of ['left', 'right', 'top', 'bottom']) for (const scalePercent of variants([100, 250])) {
+        const horizontal = edge === 'top' || edge === 'bottom';
+        const scale = scalePercent / 100;
+        await page.setViewportSize({ width: (horizontal ? 100 : 46) * scale, height: (horizontal ? 46 : 100) * scale });
+        for (const provider of ['codex', 'claude', 'dsh', 'antigravity']) {
+          await page.evaluate(({ edge, provider, scalePercent }) => window.qa.render({
+            provider, scalePercent, language: 'zh-CN', quotaCarouselEnabled: true,
+            showProviderLogo: true, showPercentageGrid: true,
+          }, edge, false, 'overlay', 'carousel'), { edge, provider, scalePercent });
+          const fits = await page.evaluate(({ horizontal, provider, scale }) => {
+            const logo = document.querySelector('.overlay-pill-logo svg');
+            const tracks = [...document.querySelectorAll('.overlay-pill-track')];
+            const mark = logo.getBoundingClientRect();
+            const inside = r => r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+            return logo.dataset.provider === provider && inside(mark) && mark.width === 14 * scale &&
+              tracks.length > 0 && tracks.every(track => {
+                const bar = track.getBoundingClientRect();
+                return inside(bar) && track.querySelectorAll('.overlay-pill-tick').length === 9 &&
+                  Math.max(bar.width, bar.height) === 72 * scale &&
+                  (horizontal ? mark.right < bar.left : mark.top > bar.bottom);
+              });
+          }, { horizontal, provider, scale });
+          if (!fits) throw Error('Edge logo placement failed ' + JSON.stringify({ edge, provider, scale, dpr, theme }));
+          if (dpr === 1 && provider === 'claude') {
+            await page.screenshot({ path: `output/carousel-qa/${theme}-${edge}-${scalePercent}.png`, omitBackground: true });
+          }
+          count++;
+        }
+      }
       for (const language of variants(languages)) for (const [width, height] of [[1320, 800], [760, 500]]) {
         await page.setViewportSize({ width, height });
         await page.evaluate(language => window.qa.render({ language, quotaCarouselEnabled: true }, null, false, 'settings'), language);

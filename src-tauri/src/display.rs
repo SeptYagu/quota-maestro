@@ -2,6 +2,7 @@
 use crate::{
     commands::AppState,
     config::{OverlaySettings, Provider},
+    dock::DockStateInfo,
     tray::TrayPresentationSink,
 };
 use serde::Serialize;
@@ -180,6 +181,27 @@ impl Controller {
             self.interactions.remove("focus");
         }
     }
+    fn dock_pauses(
+        &mut self,
+        dock: &DockStateInfo,
+        interacting: bool,
+        native_hidden: bool,
+    ) -> BTreeSet<String> {
+        // The visible pill has no focusable controls. Removing the expanded
+        // logo button can skip DOM blur while the native window retains focus.
+        if dock.docked && !dock.expanded {
+            self.interactions.remove("focus");
+        }
+        let mut reasons = BTreeSet::new();
+        if dock.hidden || native_hidden {
+            reasons.insert("hidden".into());
+        }
+        if interacting {
+            reasons.insert("interaction".into());
+        }
+        reasons
+    }
+
     fn advance(
         &mut self,
         candidates: Vec<Candidate>,
@@ -314,20 +336,6 @@ fn native_visibility(visible: Option<bool>, minimized: Option<bool>) -> Option<b
     }
 }
 
-fn pauses(owner: &AppState, native_hidden: bool) -> BTreeSet<String> {
-    let mut reasons = BTreeSet::new();
-    let dock = owner.dock.info();
-    if dock.hidden || native_hidden {
-        reasons.insert("hidden".into());
-    }
-    if dock.docked && !dock.expanded {
-        reasons.insert("collapsed".into());
-    }
-    if owner.dock.is_interacting() {
-        reasons.insert("interaction".into());
-    }
-    reasons
-}
 /// Caller owns the app settings operation gate. The display mutex itself is
 /// never held over I/O; its versioned result is published after committing.
 async fn update_locked<S: TrayPresentationSink>(
@@ -360,7 +368,8 @@ async fn update_locked<S: TrayPresentationSink>(
         native_visibility(window.is_visible().ok(), window.is_minimized().ok())
     });
     let native_hidden = (app.is_some() && window.is_none()) || visible == Some(false);
-    let reasons = pauses(owner, native_hidden);
+    let dock = owner.dock.info();
+    let interacting = owner.dock.is_interacting();
     let native = window.map(|window| {
         let hovered = if visible == Some(false) || settings.mouse_passthrough {
             Some(false)
@@ -390,6 +399,7 @@ async fn update_locked<S: TrayPresentationSink>(
         if let Some((saved, manual)) = commit {
             display.configure(saved, manual, now);
         }
+        let reasons = display.dock_pauses(&dock, interacting, native_hidden);
         display.advance(candidates, reasons, now, tick, resumed);
         let provider = display.snapshot.effective_provider;
         let selected = owner.monitors.get(provider);
@@ -597,6 +607,63 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn visible_pill_rotates_and_refolding_preserves_the_post_hover_deadline() {
+        for interval in 3..=30 {
+            let (mut c, start) = controller(interval);
+            let dwell = Duration::from_secs(interval as u64);
+            let mut dock = DockStateInfo {
+                docked: true, expanded: false, edge: Some(crate::dock::Edge::Right), hidden: false,
+            };
+            let mut tick = |at, expanded, hover| {
+                dock.expanded = expanded;
+                c.reconcile_native(Some(hover), Some(true), Some(true));
+                let pauses = c.dock_pauses(&dock, false, false);
+                c.advance(candidates(), pauses, at, true, false);
+                c.snapshot.clone()
+            };
+            let pill = tick(start + dwell, false, false);
+            assert_eq!(pill.status, "rotating");
+            assert_eq!(pill.effective_provider, Provider::Claude);
+            let hover = tick(start + dwell * 2, true, true);
+            assert!(hover.pause_reasons.contains("hover"));
+            let left = start + dwell * 3;
+            assert_eq!(tick(left, true, false).effective_provider, Provider::Claude);
+            tick(left + Duration::from_millis(400), false, false);
+            assert_eq!(tick(left + dwell - Duration::from_millis(1), false, false).effective_provider, Provider::Claude);
+            assert_eq!(tick(left + dwell, false, false).effective_provider, Provider::Dsh);
+        }
+    }
+
+    #[test]
+    fn folding_clears_only_stale_focus_and_preserves_manual_hold_and_real_pauses() {
+        let (mut c, now) = controller(4);
+        let mut dock = DockStateInfo {
+            docked: true, expanded: true, edge: Some(crate::dock::Edge::Top), hidden: false,
+        };
+        c.configure(&OverlaySettings {
+            provider: Provider::Claude, quota_carousel_enabled: true,
+            quota_carousel_interval_seconds: 4, ..Default::default()
+        }, true, now);
+        c.interactions.insert("focus".into());
+        c.reconcile_native(Some(false), Some(true), Some(true));
+        let pauses = c.dock_pauses(&dock, false, false);
+        c.advance(candidates(), pauses, now, true, false);
+        assert!(c.snapshot.pause_reasons.contains("focus"));
+        dock.expanded = false;
+        let pauses = c.dock_pauses(&dock, false, false);
+        c.advance(candidates(), pauses, now + Duration::from_millis(400), true, false);
+        assert_eq!(c.snapshot.status, "manualHold");
+        advance(&mut c, now + Duration::from_secs(29));
+        assert_eq!(c.snapshot.effective_provider, Provider::Claude);
+        advance(&mut c, now + Duration::from_secs(30));
+        assert_eq!(c.snapshot.effective_provider, Provider::Dsh);
+        assert!(c.dock_pauses(&dock, true, false).contains("interaction"));
+        assert!(c.dock_pauses(&dock, false, true).contains("hidden"));
+        dock.hidden = true;
+        assert!(c.dock_pauses(&dock, false, false).contains("hidden"));
+    }
+
     #[test]
     fn manual_selection_holds_exactly_thirty_seconds_without_an_extra_interval() {
         let (mut c, now) = controller(8);

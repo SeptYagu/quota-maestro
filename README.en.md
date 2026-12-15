@@ -43,7 +43,8 @@ You need Windows 10 or 11 with WebView2, plus at least one supported provider in
 - **Move** it by dragging with the left mouse button. **Right-click** for the menu: refresh, settings, usage history, hide, quit.
 - **Tray icon:** left-click shows or hides the overlay, and right-click opens the tray menu. The icon is a small quota ring for the provider on screen, and its tooltip shows the numbers.
 - **Switch providers** by clicking the logo at the start of the overlay. **Automatically rotate quotas** (Settings → Quota rotation) cycles through the providers you choose every 3–30 seconds, and pauses while you hover or interact.
-- **Auto hide at screen edge:** drag the overlay to the edge of a screen and it collapses into one or two quota bars, then expands when you hover. It works across multiple monitors. **Show 10% grid on edge bars** adds tick marks to the collapsed bars.
+- **Auto hide at screen edge** immediately collapses an overlay already at an outer edge, even with click-through on. You can also drag it to an outer edge. The seam between monitors stays clear. Turn off click-through to expand the bars on hover.
+- **Edge bars** keep rotating while collapsed. With rotation and **Show provider logo** enabled, the current provider appears below vertical bars or to the left of horizontal bars. The optional 10% grid works in both layouts. Hiding the overlay completely pauses rotation.
 - **Mouse click-through** lets clicks reach the windows behind the overlay. Turn it off again from the tray menu.
 - Under **Settings → Overlay**, choose the *Grouped capsule* or *Metric stacks* layout, a size from 100% to 250%, background transparency, and whether to show credits and burn rates.
 

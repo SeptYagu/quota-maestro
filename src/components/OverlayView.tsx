@@ -301,16 +301,19 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
 
   if (collapsed) {
     const edge = dockState?.edge ?? 'left';
+    const pillLogo = settings.quotaCarouselEnabled && showLogo;
+    const quotaLabel = quotas.map(quota => quota.name).join(' / ');
     return (
       <div className="overlay-shell overlay-shell-pill">
         <div
           ref={rootRef}
           className="overlay-surface overlay-pill-host"
           data-dock-edge={edge}
+          data-provider-logo={pillLogo || undefined}
           data-attention={signInExpired ? 'sign-in' : undefined}
-          title={signInExpired ? surfaceTitle : hint || undefined}
+          title={signInExpired || settings.quotaCarouselEnabled ? surfaceTitle : hint || undefined}
           role="group"
-          aria-label={quotas.map(quota => quota.name).join(' / ')}
+          aria-label={settings.quotaCarouselEnabled ? `${providerLabel(activeProvider)} · ${quotaLabel}` : quotaLabel}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
           onContextMenu={handleContextMenu}
@@ -319,7 +322,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
             transform: `scale(${scale / dprComp})`,
           } as React.CSSProperties}
         >
-          <div className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
+          <div key={activeProvider} className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
             {quotas.map((quota) => {
               const percent = quota.percent === null || quota.percent === undefined
                 ? null : Math.max(0, Math.min(100, quota.percent));
@@ -353,6 +356,11 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
               );
             })}
           </div>
+          {pillLogo && (
+            <span className="overlay-pill-logo" aria-hidden="true">
+              <ProviderLogo provider={activeProvider} size={14} />
+            </span>
+          )}
           {attentionBadge}
         </div>
       </div>
