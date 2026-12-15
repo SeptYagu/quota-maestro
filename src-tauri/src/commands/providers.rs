@@ -492,6 +492,71 @@ pub async fn claude_disconnect(state: State<'_, Arc<AppState>>) -> Result<crate:
     claude_connection_status(state).await
 }
 
+/// How long a closed sign-in window waits for the live read it asked for.
+#[cfg(windows)]
+const CLAUDE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads Claude again at once, without waiting out the live-read backoff,
+/// and waits a little for that live read so the caller sees its outcome.
+#[cfg(windows)]
+async fn refresh_claude_connection(state: &AppState) {
+    let runtime = state.monitors.get(Provider::Claude);
+    let live_polling = runtime.settings.lock().await.claude_live_polling;
+    runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner()).retry_now();
+    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+    runtime.poll_wake.notify_one();
+    // Without live reading or monitoring nothing records a live read.
+    if !live_polling || !runtime.monitor_enabled.load(Ordering::Acquire) { return; }
+    let deadline = std::time::Instant::now() + CLAUDE_READ_WAIT;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let live = runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner());
+        if live.answer.is_some() || live.failure.is_some() { return; }
+    }
+}
+
+/// One sign-in window at a time, also across Settings windows.
+#[cfg(windows)]
+static CLAUDE_LOGIN_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens `claude auth login` in its own console window. When the window
+/// closes, Claude is read again and `finished` says whether Claude Code now
+/// holds a usable login.
+#[tauri::command]
+pub async fn sign_in_claude_cli(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    finished: tauri::ipc::Channel<bool>,
+) -> Result<(), &'static str> {
+    if window.label() != "settings" { return Err("notAllowed"); }
+    #[cfg(windows)]
+    {
+        if CLAUDE_LOGIN_OPEN.swap(true, Ordering::AcqRel) { return Err("busy"); }
+        let opened = tokio::task::spawn_blocking(crate::claude::live::open_login_window)
+            .await
+            .map_err(|_| "launch")
+            .and_then(|opened| opened);
+        let mut child = match opened {
+            Ok(child) => child,
+            Err(error) => {
+                CLAUDE_LOGIN_OPEN.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            CLAUDE_LOGIN_OPEN.store(false, Ordering::Release);
+            let signed_in = crate::claude::live::signed_in(agent_bridge::unix_now());
+            refresh_claude_connection(&state).await;
+            let _ = finished.send(signed_in);
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, finished); Err("platform") }
+}
+
 #[tauri::command]
 pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> Result<crate::antigravity::install::AntigravityConnectionStatus, String> {
     let settings_path = crate::antigravity::install::cli_settings_path();

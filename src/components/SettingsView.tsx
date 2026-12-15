@@ -14,6 +14,7 @@ import { languageOptions } from '../i18n';
 import { CodexOptions } from './CodexOptions';
 import { type CatalogState, useWorkspaceCatalog, WorkspaceCatalogView, WorkspaceSessions } from './WorkspaceSessions';
 import { type AntigravityCliSetup, useAntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
+import { type ClaudeLogin, useClaudeLogin } from '../hooks/useClaudeLogin';
 import { WeeklyActivation } from './WeeklyActivation';
 import { PROVIDER_LABEL_KEY, PROVIDER_ORDER } from '../providers';
 import { BurnRateOptions } from './BurnRateOptions';
@@ -116,6 +117,7 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
   const weekly = { codex, dsh, antigravity };
   const antigravityWorkspaces = useWorkspaceCatalog('antigravity');
   const cliSetup = useAntigravityCliSetup(antigravityWorkspaces.refresh);
+  const claudeLogin = useClaudeLogin();
   const { retry: retryCodex, flushLatest: flushCodex, hasPending: pendingCodex, refresh: refreshCodex } = codex;
   const { retry: retryDsh, flushLatest: flushDsh, hasPending: pendingDsh, refresh: refreshDsh } = dsh;
   const { retry: retryAntigravity, flushLatest: flushAntigravity, hasPending: pendingAntigravity } = antigravity;
@@ -248,7 +250,7 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
       </nav>
       <main ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`} tabIndex={0} className="settings-content rounded-xl border border-slate-200 dark:border-slate-700 bg-white/60 dark:bg-slate-800/30">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
           : <div className="space-y-5 p-4" data-app-settings={page.id}>
             <h3 className="text-base font-semibold">{t(page.label)}</h3>
             {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
@@ -535,11 +537,12 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
   </>;
 }
 
-function ProviderPage({ provider, label, settings, savedSettings, savePatch, monitors, displayed, weeklyEditor, antigravityWorkspaces, cliSetup }: {
+function ProviderPage({ provider, label, settings, savedSettings, savePatch, monitors, displayed, weeklyEditor, antigravityWorkspaces, cliSetup, claudeLogin }: {
   savedSettings: OverlaySettings;
   weeklyEditor?: WeeklyActivationEditor;
   antigravityWorkspaces: CatalogState;
   cliSetup: AntigravityCliSetup;
+  claudeLogin: ClaudeLogin;
   provider: Provider;
   label: string;
   settings: OverlaySettings;
@@ -649,7 +652,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         <p role="status" className={hint}>
           {t(`monitorHealth.${monitors[provider]?.health ?? (preference.monitorEnabled ? 'checking' : 'disabled')}`)}
         </p>
-        {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} />}
+        {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} login={claudeLogin} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
         {dsh && <DshConnectionView settings={settings} onCatalogBinding={setDshBinding} />}
         <div className={selectRow}>
