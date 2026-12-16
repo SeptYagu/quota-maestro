@@ -205,6 +205,16 @@ impl DockManager {
         })
     }
 
+    /// True when a folded-pill correction from the frontend should be acted
+    /// on: the overlay is docked, shown and folded. Once a hover has started
+    /// expanding it the report is stale, and acting on it must not release the
+    /// hover's write-back guard before the measured capsule size arrives
+    /// (spec §3.4).
+    pub(crate) fn wants_pill_refold(&self) -> bool {
+        let info = self.info();
+        info.docked && !info.expanded && !info.hidden
+    }
+
     /// Releases the write-back guard. The pill itself is kept: the rest of the
     /// expanded session is still centred on it.
     fn finish_hover_resize(&self) {
@@ -1131,6 +1141,23 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
         if let Err(error) = result {
             eprintln!("Could not reposition docked overlay: {error}");
         }
+    });
+}
+
+/// The frontend found the folded pill inside a window of another size, such
+/// as a capsule size written by the expanded frame just before the fold. Folds
+/// the window to the pill again. Unlike `window_resized`, this never touches an
+/// expanding or expanded overlay: the report may predate a hover expand, whose
+/// own measured size write must stay the one that ends its guard.
+pub fn pill_mismatch(app: &AppHandle, state: &Arc<AppState>) {
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        if !state.dock.wants_pill_refold() {
+            return;
+        }
+        state.dock.drop_hover();
+        keep_in_work_area(&app, &state).await;
     });
 }
 
@@ -2421,6 +2448,28 @@ mod tests {
             None,
         );
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (1689, 400, 871, 211));
+    }
+
+    #[test]
+    fn a_pill_correction_cannot_end_a_hover_expand_early() {
+        let manager = manager_with(DockState::Docked(Edge::Left), false);
+        // Folded and shown: a stale capsule-sized window is worth refolding.
+        assert!(manager.wants_pill_refold());
+
+        // Hover opens the expanded session before the provisional resize, so a
+        // correction the frontend sent for that resize finds it expanding.
+        assert!(manager.enter_pill());
+        manager.begin_hover((40, 505), Some((10, 505)));
+        assert!(!manager.wants_pill_refold());
+        assert!(manager.is_awaiting_resize());
+
+        // Only the measured capsule write ends the guard.
+        manager.finish_hover_resize();
+        assert!(!manager.is_awaiting_resize());
+
+        // Free overlays have no pill to restore.
+        let free = manager_with(DockState::Free, true);
+        assert!(!free.wants_pill_refold());
     }
 
     #[test]

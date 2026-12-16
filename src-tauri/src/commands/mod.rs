@@ -537,6 +537,11 @@ pub fn dock_window_resized(app: AppHandle, state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
+pub fn dock_pill_mismatch(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    crate::dock::pill_mismatch(&app, state.inner());
+}
+
+#[tauri::command]
 pub fn exit_app(app: AppHandle) {
     crate::exit::request(&app);
 }

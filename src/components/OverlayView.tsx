@@ -230,8 +230,12 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   // right pill (100 tall) inside that capsule-sized window (about 70 tall) has
   // its bars cut off, and no later resize event would reveal it. When the
   // viewport does not match the pill, ask the backend to fold the window again.
-  // Each mismatched size is reported once, so a size the backend cannot change
-  // right now never turns into a request loop.
+  // This is a separate command from `dock_window_resized`: a hover expand
+  // resizes the window before React learns it is expanded, and that report must
+  // not end the hover's wait for the measured capsule size. The backend ignores
+  // it once the overlay is expanding. Each mismatched size is reported once, even
+  // across size invalidations, so a size the backend cannot change right now
+  // never turns into a request loop.
   const reportedPillMismatchRef = useRef<{ width: number; height: number } | null>(null);
   const checkPillWindow = useCallback(() => {
     if (!collapsed) return;
@@ -249,18 +253,20 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     const reported = reportedPillMismatchRef.current;
     if (reported && reported.width === viewportWidth && reported.height === viewportHeight) return;
     reportedPillMismatchRef.current = { width: viewportWidth, height: viewportHeight };
-    void invoke('dock_window_resized').catch((err) => console.error('Failed to refold overlay:', err));
+    void invoke('dock_pill_mismatch').catch((err) => console.error('Failed to refold overlay:', err));
   }, [collapsed]);
 
   useLayoutEffect(() => {
     // Collapse/expand, show/hide and backend invalidations all change the window
     // size programmatically: drop the cached measurement so the real capsule is
     // re-measured and its size written back (spec §3.4/§3.5).
+    if (lastDockStateRef.current !== dockState) {
+      reportedPillMismatchRef.current = null;
+    }
     if (lastDockStateRef.current !== dockState || lastInvalidationRef.current !== sizeInvalidation) {
       lastDockStateRef.current = dockState;
       lastInvalidationRef.current = sizeInvalidation;
       lastSizeRef.current = { width: 0, height: 0 };
-      reportedPillMismatchRef.current = null;
     }
     void fitCapsuleSize();
     checkPillWindow();
