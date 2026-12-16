@@ -302,6 +302,24 @@ impl DockManager {
         self.save_docked(outcome.edge);
     }
 
+    /// Commits `outcome` and only then writes its rectangle to the window.
+    ///
+    /// The order matters. Shrinking the window to a pill fires a `resize` in a
+    /// frontend that still renders the expanded capsule, and that frame writes
+    /// the capsule size straight back and reports it through
+    /// `dock_window_resized`. Only a state that is already folded lets
+    /// `window_resized` reassert the pill. Before it is committed, the report
+    /// meets a drag in progress or the old expanded/free state, and the pill
+    /// is left inside a capsule-sized window that cuts its bars off.
+    fn settle_then_apply(
+        &self,
+        outcome: DragOutcome,
+        apply: impl FnOnce(PhysicalRect) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.settle(outcome);
+        apply(outcome.rect)
+    }
+
     /// Enabling auto-hide uses the visible capsule, even if cursor events are
     /// ignored. Unlike a drag, it must never replace the saved expanded position.
     fn dock_on_enable(
@@ -326,14 +344,17 @@ impl DockManager {
         if outcome.edge.is_none() {
             return Ok(false);
         }
-        if let Err(error) = apply(outcome.rect) {
+        let previous_anchor = self.anchor_center();
+        if let Err(error) = self.settle_then_apply(outcome, &apply) {
+            // Undo the commit: the overlay stays free and expanded where it was.
+            self.disable_auto_hide();
+            lock(&self.runtime).anchor_center = previous_anchor;
             // set_size may have succeeded before set_position failed.
             if let Err(restore) = apply(win) {
                 return Err(format!("{error}, restoring overlay failed: {restore}"));
             }
             return Err(error);
         }
-        self.settle(outcome);
         Ok(true)
     }
 
@@ -783,26 +804,30 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         settings.scale_percent,
     );
 
-    if outcome.rect.width != win.width || outcome.rect.height != win.height {
-        if let Err(error) = window
-            .set_size(Size::Physical(PhysicalSize::new(outcome.rect.width, outcome.rect.height)))
-        {
-            eprintln!("Could not resize overlay after drag: {error}");
-        }
-    }
-    if let Err(error) = window
-        .set_position(Position::Physical(PhysicalPosition::new(outcome.rect.x, outcome.rect.y)))
-    {
-        eprintln!("Could not reposition overlay after drag: {error}");
-    }
-    // The anchor is written only here, after the host-screen arbitration, the seam/
-    // boundary decision and the reposition above — so what lands on disk is the
-    // authoritative final coordinate, and a restart cannot drift.
+    // The anchor is written only here, after the host-screen arbitration and the
+    // seam/boundary decision — so what lands on disk is the authoritative final
+    // coordinate, and a restart cannot drift.
     state.config_manager.save_position(&WindowPosition {
         left: outcome.anchor.0 as f64,
         top: outcome.anchor.1 as f64,
     });
-    state.dock.settle(outcome);
+    // Settle before touching the window, so a capsule size written back by the
+    // still-expanded frontend is folded again (see `settle_then_apply`).
+    let _ = state.dock.settle_then_apply(outcome, |rect| {
+        if rect.width != win.width || rect.height != win.height {
+            if let Err(error) =
+                window.set_size(Size::Physical(PhysicalSize::new(rect.width, rect.height)))
+            {
+                eprintln!("Could not resize overlay after drag: {error}");
+            }
+        }
+        if let Err(error) =
+            window.set_position(Position::Physical(PhysicalPosition::new(rect.x, rect.y)))
+        {
+            eprintln!("Could not reposition overlay after drag: {error}");
+        }
+        Ok(())
+    });
     emit_state(app, &state.dock);
 }
 
@@ -1774,6 +1799,12 @@ mod tests {
             let pill = pill_geometry(edge, area, 1.5, 110, center_of(win));
             assert!(manager.dock_on_enable(win, &monitors, 0, 110, |rect| {
                 assert_eq!(rect, pill);
+                // Already folded when the pill is written, so a capsule size the
+                // expanded frontend writes back is reasserted, not kept.
+                let info = manager.info();
+                assert!(info.docked && !info.expanded);
+                assert_eq!(info.edge, Some(edge));
+                assert_eq!(manager.anchor_center(), Some(center_of(pill)));
                 Ok(())
             }).unwrap());
             assert_eq!(manager.anchor_center(), Some(center_of(pill)));
@@ -1821,6 +1852,7 @@ mod tests {
     #[test]
     fn failed_fold_on_enable_restores_the_window_and_keeps_the_dock_free() {
         let manager = manager_with(DockState::Free, true);
+        manager.set_anchor_center((-750, 40));
         let win = PhysicalRect { x: -900, y: 0, width: 300, height: 80 };
         let writes = std::cell::RefCell::new(Vec::new());
         let result = manager.dock_on_enable(win, &solo(work(), 1.0), 0, 100, |rect| {
@@ -1830,6 +1862,40 @@ mod tests {
         assert_eq!(result.unwrap_err(), "position failed");
         assert_eq!(writes.borrow().as_slice(), &[pill_geometry(Edge::Top, work(), 1.0, 100, center_of(win)), win]);
         assert!(!manager.info().docked && manager.info().expanded);
+        assert_eq!(manager.docked_edge(), None);
+        assert_eq!(manager.anchor_center(), Some((-750, 40)));
+    }
+
+    #[test]
+    fn a_drag_release_is_settled_before_the_pill_is_written() {
+        let manager = manager_with(DockState::Docked(Edge::Left), true);
+        manager.begin_drag();
+        let pill = pill_geometry(Edge::Right, work(), 1.0, 100, (-200, 500));
+        let outcome = DragOutcome {
+            rect: pill,
+            anchor: (-400, 460),
+            anchor_center: center_of(pill),
+            edge: Some(Edge::Right),
+        };
+        let mut applied = false;
+        manager
+            .settle_then_apply(outcome, |rect| {
+                assert_eq!(rect, pill);
+                // A `dock_window_resized` arriving now must reach the folded
+                // branch: no drag in progress, docked on the new edge, collapsed.
+                assert!(!manager.is_interacting());
+                assert_eq!(manager.docked_edge(), Some(Edge::Right));
+                assert!(!manager.info().expanded);
+                assert_eq!(manager.anchor_center(), Some(center_of(pill)));
+                applied = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(applied);
+        assert_eq!(
+            manager.settle_then_apply(outcome, |_| Err("resize failed".into())),
+            Err("resize failed".to_string())
+        );
     }
 
     #[test]
