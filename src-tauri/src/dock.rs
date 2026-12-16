@@ -330,6 +330,31 @@ impl DockManager {
         apply(outcome.rect)
     }
 
+    /// Settles a drag release and writes its rectangle. If the write fails, the
+    /// window may be half updated, for example resized to the pill but still at
+    /// the release position, while the committed state says it is folded at an
+    /// edge. The release is then undone as a plain free drop: the overlay is
+    /// free and expanded, centred where it was released, and `apply(win)` puts
+    /// the window back to its release rectangle. The state is committed before
+    /// that restore for the same reason `settle_then_apply` commits first.
+    fn release_drag(
+        &self,
+        outcome: DragOutcome,
+        win: PhysicalRect,
+        apply: impl Fn(PhysicalRect) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Err(error) = self.settle_then_apply(outcome, &apply) else {
+            return Ok(());
+        };
+        self.set_anchor_center(center_of(win));
+        self.finish_drag(None);
+        self.save_docked(None);
+        if let Err(restore) = apply(win) {
+            return Err(format!("{error}, restoring overlay failed: {restore}"));
+        }
+        Err(error)
+    }
+
     /// Enabling auto-hide uses the visible capsule, even if cursor events are
     /// ignored. Unlike a drag, it must never replace the saved expanded position.
     fn dock_on_enable(
@@ -822,22 +847,24 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         top: outcome.anchor.1 as f64,
     });
     // Settle before touching the window, so a capsule size written back by the
-    // still-expanded frontend is folded again (see `settle_then_apply`).
-    let _ = state.dock.settle_then_apply(outcome, |rect| {
-        if rect.width != win.width || rect.height != win.height {
-            if let Err(error) =
-                window.set_size(Size::Physical(PhysicalSize::new(rect.width, rect.height)))
-            {
-                eprintln!("Could not resize overlay after drag: {error}");
-            }
-        }
-        if let Err(error) =
-            window.set_position(Position::Physical(PhysicalPosition::new(rect.x, rect.y)))
-        {
-            eprintln!("Could not reposition overlay after drag: {error}");
-        }
-        Ok(())
-    });
+    // still-expanded frontend is folded again (see `settle_then_apply`). A failed
+    // write leaves the overlay free where it was released (see `release_drag`).
+    let writer = TrackedRectWriter::new(
+        win,
+        |width, height| {
+            window
+                .set_size(Size::Physical(PhysicalSize::new(width, height)))
+                .map_err(|error| error.to_string())
+        },
+        |x, y| {
+            window
+                .set_position(Position::Physical(PhysicalPosition::new(x, y)))
+                .map_err(|error| error.to_string())
+        },
+    );
+    if let Err(error) = state.dock.release_drag(outcome, win, |rect| writer.write(rect)) {
+        eprintln!("Could not place overlay after drag: {error}");
+    }
     emit_state(app, &state.dock);
 }
 
@@ -1179,6 +1206,40 @@ fn apply_pill(
             .ok_or_else(|| "Monitor work area unavailable".to_string())?;
     let rect = pill_geometry(edge, work, scale, settings.scale_percent, anchor_center);
     apply_pill_rect(window, rect)
+}
+
+/// Writes rectangles to a window whose current size it tracks, resizing only
+/// when the size actually changes. A size that was written before a later
+/// position write failed is remembered, so writing the original rectangle back
+/// resizes the window again.
+struct TrackedRectWriter<S, P> {
+    size: std::cell::Cell<(u32, u32)>,
+    set_size: S,
+    set_position: P,
+}
+
+impl<S, P> TrackedRectWriter<S, P>
+where
+    S: Fn(u32, u32) -> Result<(), String>,
+    P: Fn(i32, i32) -> Result<(), String>,
+{
+    fn new(current: PhysicalRect, set_size: S, set_position: P) -> Self {
+        Self {
+            size: std::cell::Cell::new((current.width, current.height)),
+            set_size,
+            set_position,
+        }
+    }
+
+    fn write(&self, rect: PhysicalRect) -> Result<(), String> {
+        if self.size.get() != (rect.width, rect.height) {
+            (self.set_size)(rect.width, rect.height)
+                .map_err(|error| format!("could not resize overlay: {error}"))?;
+            self.size.set((rect.width, rect.height));
+        }
+        (self.set_position)(rect.x, rect.y)
+            .map_err(|error| format!("could not reposition overlay: {error}"))
+    }
 }
 
 fn apply_pill_rect(window: &WebviewWindow, rect: PhysicalRect) -> Result<(), String> {
@@ -1923,6 +1984,88 @@ mod tests {
             manager.settle_then_apply(outcome, |_| Err("resize failed".into())),
             Err("resize failed".to_string())
         );
+    }
+
+    #[test]
+    fn a_failed_pill_move_after_a_drag_resize_leaves_the_overlay_free_where_released() {
+        let manager = manager_with(DockState::Docked(Edge::Left), false);
+        manager.begin_drag();
+        let win = PhysicalRect { x: 2400, y: 480, width: 300, height: 80 };
+        let pill = pill_geometry(Edge::Right, work(), 1.0, 100, center_of(win));
+        let outcome = DragOutcome {
+            rect: pill,
+            anchor: (2260, 480),
+            anchor_center: center_of(pill),
+            edge: Some(Edge::Right),
+        };
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let positions = std::cell::RefCell::new(Vec::new());
+        let writer = TrackedRectWriter::new(
+            win,
+            |width, height| {
+                sizes.borrow_mut().push((width, height));
+                Ok(())
+            },
+            |x, y| {
+                positions.borrow_mut().push((x, y));
+                // The pill size took, but moving it to the edge fails.
+                if (x, y) == (pill.x, pill.y) { Err("move denied".into()) } else { Ok(()) }
+            },
+        );
+
+        let result = manager.release_drag(outcome, win, |rect| writer.write(rect));
+
+        assert_eq!(result, Err("could not reposition overlay: move denied".to_string()));
+        // The pill size was written, so restoring resizes back to the capsule.
+        assert_eq!(sizes.borrow().as_slice(), &[(pill.width, pill.height), (win.width, win.height)]);
+        assert_eq!(positions.borrow().as_slice(), &[(pill.x, pill.y), (win.x, win.y)]);
+        // State agrees with the window: free, expanded, centred on the release.
+        let info = manager.info();
+        assert!(!info.docked && info.expanded);
+        assert_eq!(manager.docked_edge(), None);
+        assert!(!manager.is_interacting());
+        assert_eq!(manager.anchor_center(), Some(center_of(win)));
+        assert!(!lock(&manager.persisted).docked);
+    }
+
+    #[test]
+    fn a_drag_release_reports_a_failed_restore_and_skips_needless_resizes() {
+        let manager = manager_with(DockState::Free, true);
+        manager.begin_drag();
+        let win = PhysicalRect { x: 100, y: 100, width: 300, height: 80 };
+        // A plain clamp keeps the size, so only the position is written.
+        let clamped = PhysicalRect { x: 120, ..win };
+        let outcome = DragOutcome {
+            rect: clamped,
+            anchor: (120, 100),
+            anchor_center: center_of(clamped),
+            edge: None,
+        };
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let writer = TrackedRectWriter::new(
+            win,
+            |width, height| {
+                sizes.borrow_mut().push((width, height));
+                Ok(())
+            },
+            |_, _| Err("no window".into()),
+        );
+        let result = manager.release_drag(outcome, win, |rect| writer.write(rect));
+        assert_eq!(
+            result,
+            Err("could not reposition overlay: no window, restoring overlay failed: \
+                 could not reposition overlay: no window"
+                .to_string())
+        );
+        assert!(sizes.borrow().is_empty());
+        assert!(!manager.info().docked && manager.info().expanded);
+        assert_eq!(manager.anchor_center(), Some(center_of(win)));
+
+        // A successful release keeps the settled outcome.
+        manager.begin_drag();
+        assert_eq!(manager.release_drag(outcome, win, |_| Ok(())), Ok(()));
+        assert_eq!(manager.anchor_center(), Some(center_of(clamped)));
+        assert!(!manager.is_interacting());
     }
 
     #[test]
