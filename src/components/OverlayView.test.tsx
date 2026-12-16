@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Profiler } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -252,8 +254,9 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
   const bars = screen.getAllByRole('progressbar');
   expect(bars[0].getAttribute('aria-valuenow')).toBe('19');
   expect(bars[1].getAttribute('aria-valuenow')).toBe('20');
-  expect(container.querySelector('.overlay-pill-fill.overlay-low')?.getAttribute('style')).toContain('19%');
-  expect(container.querySelector('.overlay-pill-fill.overlay-warning')?.getAttribute('style')).toContain('20%');
+  const fillHeights = () => Array.from(container.querySelectorAll<HTMLElement>('.overlay-pill-fill'))
+    .map((fill) => fill.style.height);
+  expect(fillHeights()).toEqual(['19%', '20%']);
   expect(tauri.setSize).not.toHaveBeenCalled();
   expect(screen.queryByText('16.8%/h')).toBeNull();
   expect(screen.queryByText('0.6%/h')).toBeNull();
@@ -278,11 +281,9 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
   );
   expect(container.querySelector('.overlay-pill-host')?.getAttribute('data-dock-edge')).toBe('top');
   expect(container.querySelector('.overlay-pill-bars')?.classList.contains('overlay-pill-rotated')).toBe(true);
-  expect(container.querySelectorAll('.overlay-pill-fill.overlay-healthy').length).toBe(2);
+  expect(fillHeights()).toEqual(['50%', '100%']);
 
-  for (const [percent, tone] of [
-    [7, 'low'], [1, 'low'], [0, 'low'], [19, 'low'], [20, 'warning'], [49, 'warning'], [50, 'healthy'], [100, 'healthy'],
-  ] as const) {
+  for (const percent of [7, 1, 0, 19, 20, 49, 50, 100]) {
     rerender(
       <OverlayView
         settings={DEFAULT_SETTINGS}
@@ -294,10 +295,36 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
     const fiveHourBar = screen.getAllByRole('progressbar')[0];
     expect(fiveHourBar.getAttribute('aria-valuenow')).toBe(String(percent));
     expect(fiveHourBar.getAttribute('data-quota-state')).toBe(percent === 0 ? 'exhausted' : null);
-    expect(fiveHourBar.querySelector(`.overlay-pill-fill.overlay-${tone}`)?.getAttribute('style'))
-      .toContain(`${percent}%`);
+    const fill = fiveHourBar.querySelector<HTMLElement>('.overlay-pill-fill');
+    expect(fill?.style.height).toBe(`${percent}%`);
+    // The colour comes from the track position bands in CSS, not from a level class.
+    expect(fill?.className).toBe('overlay-pill-fill');
     expect(screen.getAllByRole('progressbar')[1].getAttribute('aria-valuenow')).toBeNull();
   }
+});
+
+it('paints pill fills in five fixed 20% colour bands, red at the bottom, in both themes', () => {
+  const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+  const bands = (block: string | undefined) => [1, 2, 3, 4, 5]
+    .map((band) => block?.match(new RegExp(`--overlay-band-${band}:\\s*(#[0-9a-f]{6});`, 'i'))?.[1]);
+  const light = css.match(/^\.overlay-surface \{([^}]*)\}/m)?.[1];
+  const dark = css.match(/@media \(prefers-color-scheme: dark\) \{\s*\.overlay-surface \{([^}]*)\}/)?.[1];
+  expect(bands(light)).toEqual(['#c6001a', '#d36d00', '#dfb100', '#6aaf00', '#00773b']);
+  expect(bands(dark)).toEqual(['#fe4120', '#febb7c', '#fdff7a', '#90fe92', '#00ff55']);
+
+  // One band image the length of the whole track, pinned to its bottom: a partly
+  // filled bar shows only the bands it reaches, each at its own place on the track.
+  const fill = (css.match(/^\.overlay-pill-fill \{([^}]*)\}/m)?.[1] ?? '')
+    .replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')');
+  expect(fill).toContain(
+    'linear-gradient(to top, var(--overlay-band-1) 0 20%, var(--overlay-band-2) 20% 40%, '
+      + 'var(--overlay-band-3) 40% 60%, var(--overlay-band-4) 60% 80%, var(--overlay-band-5) 80%) '
+      + 'left bottom / 100% var(--pill-track-length) no-repeat',
+  );
+  expect(css).toMatch(/^\.overlay-pill-bars \{[^}]*--pill-track-length: 72px;[^}]*height: var\(--pill-track-length\);/m);
+  expect(css).not.toMatch(/\.overlay-pill-fill\.overlay-/);
+  // An exhausted bar's hollow endpoint takes the colour of the band it sits in.
+  expect(css).toMatch(/\[data-quota-state="exhausted"\]::after \{[^}]*border: 1px solid var\(--overlay-band-1\);/);
 });
 
 it.each(['left', 'right', 'top', 'bottom'] as const)('keeps the %s edge logo passive and respects rotation and logo preferences', edge => {

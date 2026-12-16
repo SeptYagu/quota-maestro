@@ -23,6 +23,12 @@ html, body, #root {
   --overlay-healthy: #16703a;
   --overlay-warning: #946000;
   --overlay-low: #bf3030;
+  /* Docked pill colour bands, one per 20% of the bar: 1 is 0–20%, 5 is 80–100%. */
+  --overlay-band-1: #c6001a;
+  --overlay-band-2: #d36d00;
+  --overlay-band-3: #dfb100;
+  --overlay-band-4: #6aaf00;
+  --overlay-band-5: #00773b;
 }
 
 .overlay-capsule {
@@ -50,6 +56,11 @@ html, body, #root {
     --overlay-healthy: #75d98e;
     --overlay-warning: #ffc857;
     --overlay-low: #ff7373;
+    --overlay-band-1: #fe4120;
+    --overlay-band-2: #febb7c;
+    --overlay-band-3: #fdff7a;
+    --overlay-band-4: #90fe92;
+    --overlay-band-5: #00ff55;
   }
 }
 
@@ -137,10 +148,12 @@ html, body, #root {
 .overlay-pill-host[data-dock-edge="top"]::before,
 .overlay-pill-host[data-dock-edge="bottom"]::before { width: var(--pill-length); height: 32px; }
 .overlay-pill-bars {
+  /* Each track's full length; the fill's colour bands are laid out against it. */
+  --pill-track-length: 72px;
   position: relative;
   display: flex;
   width: 24px;
-  height: 72px;
+  height: var(--pill-track-length);
   align-items: stretch;
   justify-content: center;
   gap: 6px;
@@ -193,15 +206,28 @@ html, body, #root {
   width: 5px;
   height: 5px;
   box-sizing: border-box;
-  border: 1px solid var(--overlay-low);
+  /* The colour of the 0–20% band, where the endpoint sits. */
+  border: 1px solid var(--overlay-band-1);
   border-radius: 50%;
 }
+/* The fill shows the five colour bands up to the remaining percentage. The band
+   image is the length of the whole track and pinned to its bottom, so each band
+   keeps its place on the track (red at 0–20%, green at 80–100%) whatever the
+   fill's height, rather than the whole fill taking one colour from the level. */
 .overlay-pill-fill {
   position: absolute;
   right: 0;
   bottom: 0;
   left: 0;
   border-radius: inherit;
+  background: linear-gradient(
+    to top,
+    var(--overlay-band-1) 0 20%,
+    var(--overlay-band-2) 20% 40%,
+    var(--overlay-band-3) 40% 60%,
+    var(--overlay-band-4) 60% 80%,
+    var(--overlay-band-5) 80%
+  ) left bottom / 100% var(--pill-track-length) no-repeat;
   transition: height .18s ease-out;
 }
 /* Percentage grid: nine hairlines that split each pill bar into ten 10% cells.
@@ -216,9 +242,6 @@ html, body, #root {
   z-index: 1;
   pointer-events: none;
 }
-.overlay-pill-fill.overlay-healthy { background: var(--overlay-healthy); }
-.overlay-pill-fill.overlay-warning { background: var(--overlay-warning); }
-.overlay-pill-fill.overlay-low { background: var(--overlay-low); }
 
 .tray-menu-item {
   display: flex;

@@ -339,10 +339,9 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
                   aria-valuetext={percent === null ? t('unknown') : `${percent}%`}
                 >
                   {percent !== null && (
-                    <span
-                      className={`overlay-pill-fill overlay-${usageTone(percent)}`}
-                      style={{ height: `${percent}%` }}
-                    />
+                    // Coloured by position on the track (five 20% bands, see index.css),
+                    // not by the remaining level like the expanded overlay's numbers.
+                    <span className="overlay-pill-fill" style={{ height: `${percent}%` }} />
                   )}
                   {settings.showPercentageGrid && PERCENTAGE_GRID_TICKS.map((bottom) => (
                     <span
