@@ -100,6 +100,15 @@ export const measureLongestTextWidth = (content: HTMLElement): number => {
   return longest;
 };
 
+/**
+ * WebView2 renders at `devicePixelRatio` = monitor scale x Windows text scaling,
+ * while Tauri sizes windows by the monitor scale alone. Multiplying CSS pixels by
+ * this ratio gives the logical size Tauri needs for the same physical size.
+ */
+const dprCompFor = (windowScale: number): number => (
+  windowScale > 0 && window.devicePixelRatio > 0 ? window.devicePixelRatio / windowScale : 1
+);
+
 type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
@@ -175,10 +184,17 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, [cancelRelease, scheduleRelease]);
   const recoveryRef = useRef(recovery);
   useLayoutEffect(() => { recoveryRef.current = recovery; }, [recovery]);
-  const dprCompRef = useRef(1);
+  // The window's own scale factor. The compensation for WebView2's pixel ratio
+  // (`devicePixelRatio / scale`, see `dprCompFor`) is derived from it at every
+  // measurement, because WebView2 can settle on its ratio after this was read.
+  const windowScaleRef = useRef(1);
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
+  // The CSS height last asked of the backend, and a viewport height already found
+  // taller than that (so one wrong size triggers one re-layout, not a loop).
+  const requestedCssHeight = useRef(0);
+  const reportedTallViewport = useRef(0);
   const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
 
   const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
@@ -212,10 +228,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     // The popup width follows the longest label's *net* text width only, so it is
     // free to shrink again when the label gets shorter (see `trayMenuWidthForText`).
     const width = trayMenuWidthForText(measureLongestTextWidth(content));
-    const dprComp = dprCompRef.current;
+    const dprComp = dprCompFor(windowScaleRef.current);
     const key = `${generation}:${height}:${width}:${dprComp}`;
     if (lastLayoutKey.current === key) return;
     lastLayoutKey.current = key;
+    requestedCssHeight.current = height;
     const revision = ++layoutRevision.current;
     try {
       const actualLogicalHeight = await invoke<number>('layout_tray_menu', {
@@ -242,19 +259,32 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     let unlistenScale: (() => void) | undefined;
     const updateScale = async () => {
       try {
-        const scale = await currentWindow.scaleFactor();
-        dprCompRef.current = window.devicePixelRatio > 0 ? window.devicePixelRatio / scale : 1;
+        windowScaleRef.current = await currentWindow.scaleFactor();
       } catch {
-        dprCompRef.current = 1;
+        windowScaleRef.current = 0;
       }
       scaleReadyRef.current = true;
       void measureMenu();
     };
+    // WebView2 can apply a new pixel ratio after Tauri reports the scale, or
+    // without any scale change at all. A size computed from the old ratio leaves
+    // the window taller or shorter than the menu, so measure again on any change.
+    let resolution: MediaQueryList | null = null;
+    const onResolutionChange = () => { watchResolution(); void measureMenu(); };
+    function watchResolution() {
+      resolution?.removeEventListener('change', onResolutionChange);
+      resolution = typeof window.matchMedia === 'function'
+        ? window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+        : null;
+      resolution?.addEventListener('change', onResolutionChange);
+    }
+    watchResolution();
     listen<number>('tray_menu_opened', (event) => {
       if (!active || event.payload <= generationRef.current) return;
       cancelRelease();
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
+      reportedTallViewport.current = 0;
       setMaxCssHeight(undefined);
       void refreshSnapshot();
       void measureMenu();
@@ -272,6 +302,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     document.fonts?.ready.then(() => { if (active) void measureMenu(); });
     return () => {
       active = false;
+      resolution?.removeEventListener('change', onResolutionChange);
       unlistenOpen?.();
       unlistenScale?.();
     };
@@ -285,6 +316,28 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, [measureMenu]);
 
   useLayoutEffect(() => { void measureMenu(); });
+
+  // The window should be exactly as tall as the menu that was measured. If it
+  // comes out taller, the space below the menu shows the window's white
+  // background, so lay the menu out again. A shorter window is fine: the backend
+  // caps it at the work area and the menu scrolls.
+  useEffect(() => {
+    const onResize = () => {
+      const requested = requestedCssHeight.current;
+      const viewport = window.innerHeight;
+      if (!requested || viewport <= 0 || document.visibilityState === 'hidden') return;
+      if (viewport <= requested + 1.5) {
+        reportedTallViewport.current = 0;
+        return;
+      }
+      if (reportedTallViewport.current === viewport) return;
+      reportedTallViewport.current = viewport;
+      lastLayoutKey.current = '';
+      void measureMenu();
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [measureMenu]);
 
   useEffect(() => {
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
@@ -470,7 +523,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   return (
-    <div className="overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
+    <div className="min-h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
       <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
         {notices}
         {recovery ? <>

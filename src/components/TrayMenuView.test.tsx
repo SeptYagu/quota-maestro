@@ -157,6 +157,79 @@ it('remeasures tray content when the language list opens and closes', async () =
   }));
 });
 
+const layoutCalls = () => tauri.invoke.mock.calls
+  .filter(([command]) => command === 'layout_tray_menu')
+  .map(([, args]) => args as { revision: number; heightLogical: number; widthLogical: number });
+
+const withWindowProperty = async (name: 'innerHeight' | 'devicePixelRatio', body: () => Promise<void>) => {
+  const original = Object.getOwnPropertyDescriptor(window, name);
+  try { await body(); } finally {
+    if (original) Object.defineProperty(window, name, original);
+  }
+};
+const setWindowProperty = (name: 'innerHeight' | 'devicePixelRatio', value: number) => {
+  Object.defineProperty(window, name, { configurable: true, writable: true, value });
+};
+
+it('lays the menu out again when the window comes out taller than the menu', async () => {
+  await withWindowProperty('innerHeight', async () => {
+    render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+    await waitFor(() => expect(layoutCalls()).toHaveLength(1));
+    expect(layoutCalls()[0].heightLogical).toBe(120);
+
+    // A window that matches the menu is left alone.
+    setWindowProperty('innerHeight', 120);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(layoutCalls()).toHaveLength(1);
+
+    // A window taller than the menu would show white space below it: the same
+    // size is requested again, under a new revision.
+    setWindowProperty('innerHeight', 160);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    await waitFor(() => expect(layoutCalls()).toHaveLength(2));
+    expect(layoutCalls()[1]).toMatchObject({ revision: 2, heightLogical: 120, widthLogical: 300 });
+
+    // The same wrong size is retried once, not on every event.
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(layoutCalls()).toHaveLength(2);
+
+    // Once it fits, a later wrong size is caught again.
+    setWindowProperty('innerHeight', 120);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    setWindowProperty('innerHeight', 160);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    await waitFor(() => expect(layoutCalls()).toHaveLength(3));
+  });
+});
+
+it('sizes the window from the pixel ratio WebView2 applies after loading', async () => {
+  const resolutionListeners = new Set<() => void>();
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    media: query,
+    matches: true,
+    addEventListener: (_: string, listener: () => void) => { resolutionListeners.add(listener); },
+    removeEventListener: (_: string, listener: () => void) => { resolutionListeners.delete(listener); },
+  })) as unknown as typeof window.matchMedia;
+  try {
+    await withWindowProperty('devicePixelRatio', async () => {
+      setWindowProperty('devicePixelRatio', 1);
+      render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+      await waitFor(() => expect(layoutCalls()).toHaveLength(1));
+      expect(layoutCalls()[0]).toMatchObject({ heightLogical: 120, widthLogical: 300 });
+
+      // Windows text scaling of 125% reaches the page after it measured. The
+      // window scale is unchanged, so only the ratio itself reveals it.
+      setWindowProperty('devicePixelRatio', 1.25);
+      act(() => { [...resolutionListeners].forEach((listener) => listener()); });
+      await waitFor(() => expect(layoutCalls()).toHaveLength(2));
+      expect(layoutCalls()[1]).toMatchObject({ heightLogical: 150, widthLogical: 375 });
+    });
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it('widens the tray popup to the measured net text width', async () => {
   // 340 + 40 = 380 logical px. A `+20` implementation would report 360 instead.
   injectedTextWidth = 340;
