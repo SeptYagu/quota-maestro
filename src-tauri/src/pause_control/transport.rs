@@ -764,6 +764,7 @@ pub(super) fn session_targets(threads: &[ActiveThread]) -> Vec<&ActiveThread> {
 }
 
 /// Sends a cooperative message to one thread on the specified bridge.
+/// A positive result only acknowledges the tool call, not a stopped turn or a timer.
 pub(super) async fn send_thread_message(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
