@@ -179,7 +179,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
-  const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
 
   const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
     if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
@@ -218,15 +217,12 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     lastLayoutKey.current = key;
     const revision = ++layoutRevision.current;
     try {
-      const actualLogicalHeight = await invoke<number>('layout_tray_menu', {
+      await invoke('layout_tray_menu', {
         generation,
         revision,
         heightLogical: height * dprComp,
         widthLogical: width * dprComp,
       });
-      if (generation === generationRef.current && revision === layoutRevision.current) {
-        setMaxCssHeight(actualLogicalHeight / dprComp);
-      }
     } catch (error) {
       if (generation === generationRef.current && revision === layoutRevision.current) {
         lastLayoutKey.current = '';
@@ -255,7 +251,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       cancelRelease();
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
-      setMaxCssHeight(undefined);
       void refreshSnapshot();
       void measureMenu();
     }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
@@ -470,7 +465,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   return (
-    <div className="overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
+    // Paint the whole native viewport, even while a shorter menu is waiting
+    // for a resize. Only the inner menu's intrinsic height is measured above.
+    <div className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
       <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
         {notices}
         {recovery ? <>

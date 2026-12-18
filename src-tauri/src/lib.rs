@@ -438,14 +438,10 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 window.is_minimized().unwrap_or(false),
             );
         }
-        tauri::WindowEvent::Focused(focused)
+        tauri::WindowEvent::Focused(false)
             if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
         {
-            if handle_tray_menu_focus_event(*focused, || {
-                tray::on_tray_menu_blur(window.app_handle())
-            }) {
-                tray::hide_tray_menu_window(window.app_handle());
-            }
+            tray::on_tray_menu_blur(window);
         }
         tauri::WindowEvent::ScaleFactorChanged { .. }
             if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
@@ -657,20 +653,6 @@ fn persist_settings_geometry(
         }
     }
 }
-
-/// Pure decision for tray menu focus events: hides only when the window has lost focus
-/// AND the blur evaluator (the focus grace period arbiter) determines it should hide.
-pub fn handle_tray_menu_focus_event(
-    is_focused: bool,
-    blur_evaluator: impl FnOnce() -> bool,
-) -> bool {
-    if !is_focused {
-        blur_evaluator()
-    } else {
-        false
-    }
-}
-
 
 pub(crate) async fn fetch_usage_background(handle: &AppHandle, state: &Arc<AppState>) {
     let provider = state.settings.lock().await.provider;
