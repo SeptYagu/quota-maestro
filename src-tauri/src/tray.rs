@@ -652,12 +652,12 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
     *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     TRAY_MENU_LAYOUT_REVISION.store(0, Ordering::SeqCst);
-    let window = if let Some(window) = app.get_webview_window("tray-menu") {
+    let window = if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         window
     } else {
         match WebviewWindowBuilder::new(
             app,
-            "tray-menu",
+            TRAY_MENU_WINDOW_LABEL,
             WebviewUrl::App("index.html#tray-menu".into()),
         )
         .title("Tray Menu")
@@ -668,6 +668,7 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
         .always_on_top(true)
         .skip_taskbar(true)
         .visible(false)
+        .focused(false)
         .shadow(true)
         .build()
         {
@@ -675,10 +676,12 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
                 crate::webview_recovery::watch(&window);
                 window
             }
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("Could not create the tray menu window: {error}");
+                return;
+            }
         }
     };
-    let _ = window.hide();
     drop(layout_anchor);
     let _ = window.emit("tray_menu_opened", generation);
 }
@@ -703,13 +706,29 @@ pub fn should_hide_on_tray_menu_blur(focus: &mut TrayMenuFocusState, now: Instan
     focus.on_blur(now) == TrayMenuFocusAction::Hide
 }
 
-/// Drives the grace period for a `Focused(false)` event on the tray popup.
-///
-/// Returns true when the caller must hide the popup right away — i.e. when the blur
-/// arrived *after* the grace window, or when no focus state is available at all.
-pub fn on_tray_menu_blur(app: &AppHandle) -> bool {
-    with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
+fn can_dismiss_tray_on_blur(generation: u64, shown: u64, dismissed: u64) -> bool {
+    generation != 0 && generation == shown && generation != dismissed
+}
+
+/// A WebView2 focus event can arrive while the popup is still hidden during cold
+/// creation, or after the previous popup was closed. Neither can cancel a new click.
+pub(crate) fn on_tray_menu_blur(window: &tauri::Window) {
+    let generation = tray_menu_generation();
+    if !can_dismiss_tray_on_blur(
+        generation,
+        TRAY_MENU_SHOWN_GENERATION.load(Ordering::SeqCst),
+        TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst),
+    ) || !window.is_visible().unwrap_or(false)
+        || window.is_focused().unwrap_or(false)
+    {
+        return;
+    }
+    let app = window.app_handle();
+    if with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
         .unwrap_or(true)
+    {
+        hide_tray_menu_window(app);
+    }
 }
 
 /// The grace timer: the only place where a blur *inside* the grace window can close
@@ -752,15 +771,13 @@ fn resolve_tray_menu_anchor<M>(
     (monitor_at(anchor.click.x, anchor.click.y), (click.x, click.y, 0, 0))
 }
 
-/// The physical rectangle the tray popup is placed at, plus the logical height it
-/// reports back to the frontend.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The physical rectangle the tray popup is placed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrayMenuPlacement {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub height_logical: f64,
 }
 
 /// Places the popup next to the given icon or click anchor inside its work area.
@@ -797,7 +814,6 @@ fn plan_tray_menu_placement(
         y,
         width: width as u32,
         height: height as u32,
-        height_logical: height as f64 / scale,
     }
 }
 
@@ -843,7 +859,7 @@ pub fn layout_tray_menu(
     revision: u64,
     height_logical: f64,
     width_logical: f64,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     let layout_anchor = TRAY_MENU_ANCHOR.lock().map_err(|e| e.to_string())?;
     if generation != tray_menu_generation()
         || revision <= TRAY_MENU_LAYOUT_REVISION.load(Ordering::SeqCst)
@@ -855,7 +871,7 @@ pub fn layout_tray_menu(
     }
     TRAY_MENU_LAYOUT_REVISION.store(revision, Ordering::SeqCst);
     if TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst) == generation {
-        return Ok(height_logical);
+        return Ok(());
     }
     let window = app.get_webview_window(TRAY_MENU_WINDOW_LABEL).ok_or("Tray menu window unavailable")?;
     let mode = plan_tray_menu_layout_mode(
@@ -865,7 +881,7 @@ pub fn layout_tray_menu(
     );
     if mode == TrayMenuLayoutMode::Skip {
         // Nothing to place; the next tray click starts a new generation.
-        return Ok(height_logical);
+        return Ok(());
     }
     // Every resize belongs to the original click, even after the shell closes
     // the overflow flyout and the icon rectangle is no longer available.
@@ -897,7 +913,7 @@ pub fn layout_tray_menu(
             schedule_tray_menu_grace_check(app);
         }).map_err(|error| error.to_string())?;
     }
-    Ok(placement.height_logical)
+    Ok(())
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -1736,6 +1752,16 @@ mod tests {
         assert!(harness.opens <= 1);
     }
 
+    #[test]
+    fn only_the_current_shown_and_undismissed_menu_can_blur() {
+        // A hidden new WebView or a queued event from the last open must not
+        // dismiss the click before the first layout has a chance to show it.
+        assert!(!can_dismiss_tray_on_blur(1, 0, 0));
+        assert!(!can_dismiss_tray_on_blur(4, 3, 3));
+        assert!(can_dismiss_tray_on_blur(4, 4, 3));
+        assert!(!can_dismiss_tray_on_blur(4, 4, 4));
+    }
+
     /// P3-1: the guard is `pending_blur == true && !is_focused`.
     #[test]
     fn grace_period_hides_only_after_an_observed_blur_and_a_lost_focus() {
@@ -1831,9 +1857,8 @@ mod tests {
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 100.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 280.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 900.0).width, 500);
-        // The reported logical height divides the clamped physical height back out.
         let scaled = plan_tray_menu_placement(icon, work, 2.0, 300.0, 300.0);
-        assert!((scaled.height_logical - 300.0).abs() < 0.001, "was {}", scaled.height_logical);
+        assert_eq!((scaled.width, scaled.height), (600, 600));
     }
 
     /// Primary display 1920x1080 @100% at the origin, secondary 2560x1440 @150%

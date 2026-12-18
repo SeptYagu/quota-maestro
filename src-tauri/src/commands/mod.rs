@@ -381,7 +381,7 @@ pub fn layout_tray_menu(
     revision: u64,
     height_logical: f64,
     width_logical: f64,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     crate::tray::layout_tray_menu(&app, generation, revision, height_logical, width_logical)
 }
 

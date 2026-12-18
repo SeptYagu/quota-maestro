@@ -195,7 +195,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   // taller than that (so one wrong size triggers one re-layout, not a loop).
   const requestedCssHeight = useRef(0);
   const reportedTallViewport = useRef(0);
-  const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
 
   const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
     if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
@@ -235,15 +234,12 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     requestedCssHeight.current = height;
     const revision = ++layoutRevision.current;
     try {
-      const actualLogicalHeight = await invoke<number>('layout_tray_menu', {
+      await invoke('layout_tray_menu', {
         generation,
         revision,
         heightLogical: height * dprComp,
         widthLogical: width * dprComp,
       });
-      if (generation === generationRef.current && revision === layoutRevision.current) {
-        setMaxCssHeight(actualLogicalHeight / dprComp);
-      }
     } catch (error) {
       if (generation === generationRef.current && revision === layoutRevision.current) {
         lastLayoutKey.current = '';
@@ -285,7 +281,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
       reportedTallViewport.current = 0;
-      setMaxCssHeight(undefined);
       void refreshSnapshot();
       void measureMenu();
     }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
@@ -318,9 +313,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   useLayoutEffect(() => { void measureMenu(); });
 
   // The window should be exactly as tall as the menu that was measured. If it
-  // comes out taller, the space below the menu shows the window's white
-  // background, so lay the menu out again. A shorter window is fine: the backend
-  // caps it at the work area and the menu scrolls.
+  // comes out taller, the menu sits above empty space, so lay it out again.
+  // A shorter window is fine: the backend caps it at the work area and the
+  // menu scrolls.
   useEffect(() => {
     const onResize = () => {
       const requested = requestedCssHeight.current;
@@ -523,7 +518,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   return (
-    <div className="min-h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
+    // Paint the whole native viewport, even while a shorter menu is waiting
+    // for a resize. Only the inner menu's intrinsic height is measured above.
+    <div className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
       <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
         {notices}
         {recovery ? <>
