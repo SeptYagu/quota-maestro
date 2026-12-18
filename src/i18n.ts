@@ -25,6 +25,10 @@ const resources = {
       carouselStatus_off: "Rotation off",
       carouselStatus_waiting: "Waiting for at least two eligible providers",
       carouselStatus_paused: "Rotation paused",
+      carouselStatus_paused_hidden: "Rotation paused (overlay hidden)",
+      carouselStatus_paused_interaction: "Rotation paused (dragging or menu open)",
+      carouselStatus_paused_focus: "Rotation paused (overlay control focused)",
+      carouselStatus_paused_hover: "Rotation paused (pointer over overlay)",
       carouselStatus_manualHold: "Manual selection · 30-second hold",
       carouselStatus_rotating: "Automatic rotation",
 
@@ -479,6 +483,10 @@ const resources = {
       carouselStatus_off: "轮播已关闭",
       carouselStatus_waiting: "待机：至少需要两个合格来源",
       carouselStatus_paused: "轮播已暂停",
+      carouselStatus_paused_hidden: "轮播已暂停（浮窗已隐藏）",
+      carouselStatus_paused_interaction: "轮播已暂停（正在拖动浮窗或使用菜单）",
+      carouselStatus_paused_focus: "轮播已暂停（浮窗控件已获得焦点）",
+      carouselStatus_paused_hover: "轮播已暂停（鼠标悬停在浮窗上）",
       carouselStatus_manualHold: "手动选择 · 停留 30 秒",
       carouselStatus_rotating: "自动轮播中",
 
@@ -931,6 +939,10 @@ const resources = {
       carouselStatus_off: "輪播已關閉",
       carouselStatus_waiting: "待機：至少需要兩個合格來源",
       carouselStatus_paused: "輪播已暫停",
+      carouselStatus_paused_hidden: "輪播已暫停（浮窗已隱藏）",
+      carouselStatus_paused_interaction: "輪播已暫停（正在拖曳浮窗或使用選單）",
+      carouselStatus_paused_focus: "輪播已暫停（浮窗控制項已取得焦點）",
+      carouselStatus_paused_hover: "輪播已暫停（滑鼠停留在浮窗上）",
       carouselStatus_manualHold: "手動選擇 · 停留 30 秒",
       carouselStatus_rotating: "自動輪播中",
 

@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, OrdinarySetting, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
 import { providerPreference } from '../providerSettings';
+import { carouselStatusKey } from '../carouselStatus';
 import { useProviderMonitors } from '../hooks/useProviderMonitors';
 import { useWindowVisible } from '../hooks/useWindowActivity';
 import { useWeeklyActivationEditor, useWeeklyActivationReservation, type WeeklyActivationEditor } from '../hooks/useWeeklyActivationEditor';
@@ -362,7 +363,9 @@ function RotationPage({ settings, savePatch, display }: { settings: OverlaySetti
       <Slider label={t('quotaCarouselInterval')} value={interval} unit={` ${t('seconds')}`} min={3} max={30} step={1} defaultValue={8}
         marks={[`3 ${t('seconds')}`, t('carouselDefault'), `30 ${t('seconds')}`]} onChange={quotaCarouselIntervalSeconds => savePatch({ quotaCarouselIntervalSeconds }, true)} />
       <p className={hint}>{t('carouselHint')}</p>
-      {display?.carouselEnabled && <p role="status" className="px-1 text-xs text-cyan-600">{t(`carouselStatus_${display.status}`)} · {display.candidates.length} {t('carouselSources')}</p>}
+      {display?.carouselEnabled && <p role="status" className="px-1 text-xs text-cyan-600">
+        {t(carouselStatusKey(display))} · {display.candidates.length} {t('carouselSources')}
+      </p>}
     </div>
     <Section id="settings-rotation-providers" title={t('sectionRotationProviders')}>
       {providerPages.map(({ provider, label }) => (

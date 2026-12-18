@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
-import { DEFAULT_SETTINGS } from '../types';
+import { DEFAULT_SETTINGS, DisplayState } from '../types';
 import { APP_VERSION } from '../version';
 import { TrayMenuView, trayMenuWidthForText } from './TrayMenuView';
 
@@ -72,6 +72,30 @@ const laidOutWidth = (call: number) => {
   expect(layouts.length).toBeGreaterThan(call - 1);
   return (layouts[call - 1][1] as { widthLogical: number }).widthLogical;
 };
+
+it('shows the provider and the reason rotation paused as one measurable tray label', async () => {
+  const display: DisplayState = {
+    revision: 1, settingsRevision: 1, effectiveProvider: 'claude', manualProvider: 'codex',
+    sourceKey: 'claude', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
+    candidates: [], status: 'paused', pauseReasons: [],
+  };
+  const menu = (pauseReasons: string[], status: DisplayState['status'] = 'paused') =>
+    <TrayMenuView settings={DEFAULT_SETTINGS} display={{ ...display, status, pauseReasons }} onPatchSettings={vi.fn()} />;
+  const view = render(menu(['hidden']));
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', expect.anything()));
+  const label = screen.getByText('Claude · Rotation paused (overlay hidden)');
+  expect(label.childNodes).toHaveLength(1);
+  view.rerender(menu(['hover']));
+  expect(label.textContent).toBe('Claude · Rotation paused (pointer over overlay)');
+  view.rerender(menu(['focus']));
+  expect(label.textContent).toBe('Claude · Rotation paused (overlay control focused)');
+  view.rerender(menu(['hover', 'interaction']));
+  expect(label.textContent).toBe('Claude · Rotation paused (dragging or menu open)');
+  view.rerender(menu(['unknown']));
+  expect(label.textContent).toBe('Claude · Rotation paused');
+  view.rerender(menu([], 'manualHold'));
+  expect(label.textContent).toBe('Claude · Manual selection · 30-second hold');
+});
 
 it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {
   const ready = vi.fn(() => true);

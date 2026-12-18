@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
-import { DEFAULT_SETTINGS, OverlaySettings } from '../types';
+import { DEFAULT_SETTINGS, DisplayState, OverlaySettings } from '../types';
 import { APP_VERSION } from '../version';
 import i18n from '../i18n';
 
@@ -535,6 +535,27 @@ describe('settings tabs', () => {
     fireEvent.click(antigravity.getByRole('checkbox', { name: 'Read limits live via Antigravity CLI (agy /usage)' }));
     expect(onPatchSettings).toHaveBeenCalledWith({ antigravityLivePolling: false }, false);
   });
+});
+
+it('explains a hidden overlay on the rotation page and clears the reason on resume', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const props = { settings: { ...DEFAULT_SETTINGS, quotaCarouselEnabled: true }, onPatchSettings: vi.fn() };
+  const display: DisplayState = {
+    revision: 1, settingsRevision: 1, effectiveProvider: 'codex', manualProvider: 'codex',
+    sourceKey: 'codex', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
+    candidates: [
+      { provider: 'codex', sourceKey: 'codex', sourceGeneration: 1 },
+      { provider: 'claude', sourceKey: 'claude', sourceGeneration: 1 },
+    ],
+    status: 'paused', pauseReasons: ['focus', 'hidden'],
+  };
+  const view = render(<SettingsView {...props} display={display} />);
+  await act(async () => {});
+  fireEvent.click(view.getByRole('tab', { name: '额度轮播' }));
+  expect(view.getByRole('status').textContent).toBe('轮播已暂停（浮窗已隐藏） · 2 个合格来源');
+  view.rerender(<SettingsView {...props} display={{ ...display, revision: 2, status: 'rotating', pauseReasons: [] }} />);
+  expect(view.getByRole('status').textContent).toBe('自动轮播中 · 2 个合格来源');
+  expect(props.onPatchSettings).not.toHaveBeenCalled();
 });
 
 it('keeps carousel participation separate and saves every slider second through debounce',async()=>{
