@@ -399,6 +399,109 @@ it('re-measures the capsule after a docked collapse and expand cycle', async () 
   expect(tauri.invoke).toHaveBeenCalledWith('dock_window_resized');
 });
 
+const invokeCount = (command: string) => tauri.invoke.mock.calls
+  .filter((call: unknown[]) => call[0] === command).length;
+const refoldRequests = () => invokeCount('dock_pill_mismatch');
+const resizeAcks = () => invokeCount('dock_window_resized');
+const withViewport = async (body: () => void | Promise<void>) => {
+  const original = { width: window.innerWidth, height: window.innerHeight };
+  try { await body(); } finally { setViewport(original.width, original.height); }
+};
+
+it('asks the backend to refold a pill left inside a capsule-sized window', async () => {
+  await withViewport(async () => {
+    const collapsed = { docked: true, edge: 'left' as const, expanded: false, hidden: false };
+    const expanded = { ...collapsed, expanded: true };
+    // The pill host measures 46 x 100 at 175%; the capsule is 498 x 121.
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() => ({
+      width: 80.5, height: 175,
+    } as DOMRect));
+    setViewport(498, 121);
+    const { rerender } = render(
+      <OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} dockState={expanded} />,
+    );
+    await waitFor(() => expect(resizeAcks()).toBeGreaterThan(0));
+    const beforeFold = refoldRequests();
+    const acksBeforeFold = resizeAcks();
+
+    // The expanded frame wrote the capsule size back after the native fold, so
+    // the collapsed pill renders inside a window that cuts its bars off.
+    rerender(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} dockState={collapsed} />);
+    expect(refoldRequests()).toBe(beforeFold + 1);
+
+    // The same wrong size is reported once, not on every event.
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(refoldRequests()).toBe(beforeFold + 1);
+
+    // Once the backend restores the pill size, nothing more is asked.
+    setViewport(81, 175);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(refoldRequests()).toBe(beforeFold + 1);
+
+    // A later stale write is caught again.
+    setViewport(498, 121);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(refoldRequests()).toBe(beforeFold + 2);
+    expect(tauri.setSize).not.toHaveBeenCalledWith(expect.objectContaining({ width: 80.5 }));
+    // Folded corrections never pose as the expanded capsule's size report.
+    expect(resizeAcks()).toBe(acksBeforeFold);
+  });
+});
+
+it('does not acknowledge a hover expand before the capsule is measured', async () => {
+  await withViewport(async () => {
+    const collapsed = { docked: true, edge: 'left' as const, expanded: false, hidden: false };
+    const expanded = { ...collapsed, expanded: true };
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() => ({
+      width: 80.5, height: 175,
+    } as DOMRect));
+    setViewport(81, 175);
+    const { rerender } = render(
+      <OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} dockState={collapsed} />,
+    );
+    expect(refoldRequests()).toBe(0);
+
+    // Hover: the backend writes its provisional size while React still renders
+    // the pill, then invalidates the size at that same viewport.
+    setViewport(749, 175);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    act(() => { tauri.listeners.get('overlay_size_invalidated')?.({ payload: null }); });
+    // One folded correction at most, which the backend ignores while
+    // expanding, and none repeated by the invalidation.
+    expect(refoldRequests()).toBe(1);
+    expect(resizeAcks()).toBe(0);
+
+    // The expanded state arrives and the measured capsule is written back. Only
+    // that write may end the backend's hover guard.
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() => ({
+      width: 498, height: 121,
+    } as DOMRect));
+    rerender(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} dockState={expanded} />);
+    await waitFor(() => expect(resizeAcks()).toBe(1));
+    const measuredWrite = tauri.setSize.mock.calls.findIndex((call: unknown[]) =>
+      (call[0] as { width: number }).width === 498);
+    expect(measuredWrite).toBeGreaterThanOrEqual(0);
+    const ackIndex = tauri.invoke.mock.calls.findIndex((call: unknown[]) => call[0] === 'dock_window_resized');
+    expect(tauri.invoke.mock.invocationCallOrder[ackIndex])
+      .toBeGreaterThan(tauri.setSize.mock.invocationCallOrder[measuredWrite]);
+    expect(refoldRequests()).toBe(1);
+  });
+});
+
+it('leaves a correctly sized pill alone', async () => {
+  await withViewport(() => {
+    const collapsed = { docked: true, edge: 'right' as const, expanded: false, hidden: false };
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() => ({
+      width: 80.5, height: 175,
+    } as DOMRect));
+    setViewport(81, 175);
+    render(<OverlayView settings={DEFAULT_SETTINGS} usage={usage} isLoading={false} dockState={collapsed} />);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(refoldRequests()).toBe(0);
+    expect(tauri.setSize).not.toHaveBeenCalled();
+  });
+});
+
 it('re-measures the capsule when the backend invalidates the window size', async () => {
   vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(() => ({
     width: 320, height: 96,
