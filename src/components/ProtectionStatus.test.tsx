@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProtectionStatusView } from './ProtectionStatus';
+import { WindowActivity } from '../hooks/useWindowActivity';
 import { DEFAULT_SETTINGS, ProtectionStatus } from '../types';
 import i18n from '../i18n';
 
@@ -37,6 +38,89 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('protection status', () => {
+  it('shares one visible clock for sample age and retries, and stops when neither is shown', async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      tauri.invoke.mockResolvedValue(snapshot({ lastSuccessfulSampleAt: null }));
+      const panel = (visible: boolean) => <WindowActivity.Provider value={{ visible }}>
+        <ProtectionStatusView settings={settings} />
+      </WindowActivity.Provider>;
+      const view = render(panel(true));
+      await act(async () => {});
+      expect(vi.getTimerCount()).toBe(0);
+      const update = (payload: ProtectionStatus) => act(() => {
+        tauri.listeners.get('auto_pause_status_changed')!({ payload });
+      });
+      const error = snapshot({
+        revision: 2, nextPollAt: now + 5, lastSuccessfulSampleAt: now - 3,
+        reader: { phase: 'error', attempt: 1, lastFailure: null, lastSuccess: null },
+      });
+      update(error);
+      expect(vi.getTimerCount()).toBe(1);
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(screen.getByText('Next quota check in 3s.')).toBeTruthy();
+      expect(screen.getByText(/Quota sample 5s ago/)).toBeTruthy();
+      view.rerender(panel(false));
+      expect(vi.getTimerCount()).toBe(0);
+      act(() => { vi.advanceTimersByTime(10000); });
+      tauri.invoke.mockResolvedValue(error);
+      view.rerender(panel(true));
+      await act(async () => {});
+      expect(screen.getByText('Next quota check in 0s.')).toBeTruthy();
+      expect(screen.getByText(/Quota sample 15s ago/)).toBeTruthy();
+      update(snapshot({ revision: 3, lastSuccessfulSampleAt: null }));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for guard confirmation when the local setting changes first', async () => {
+    const provider = 'claude';
+    const current = snapshot({ provider, enabled: true, summary: 'armed', reason: null,
+      guardSync: { desiredRevision: 5, appliedRevision: 5, error: null } });
+    tauri.invoke.mockResolvedValue(current);
+    const on = { ...settings, providerPreferences: { ...settings.providerPreferences,
+      claude: { ...settings.providerPreferences.claude, protectionEnabled: true } } };
+    const view = render(<ProtectionStatusView settings={on} provider={provider} compact />);
+    await screen.findByText('Protection armed');
+    view.rerender(<ProtectionStatusView settings={DEFAULT_SETTINGS} provider={provider} compact />);
+    expect(screen.queryByText('Protection off')).toBeNull();
+    await act(async () => {
+      tauri.listeners.get('auto_pause_status_changed')!({ payload: {
+        ...current, revision: 2, enabled: false, summary: 'off',
+        guardSync: { desiredRevision: 6, appliedRevision: 5, error: null },
+      } });
+    });
+    expect(screen.getByText(/Guard settings are out of sync/)).toBeTruthy();
+    tauri.invoke.mockResolvedValueOnce({ ...current, revision: 3, enabled: false, summary: 'off',
+      guardSync: { desiredRevision: 6, appliedRevision: 6, error: null } });
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('retry_guard_config', { provider });
+    expect(screen.getByText('Protection off')).toBeTruthy();
+  });
+
+  it.each([true, false])('does not claim settings are applied before guard sync (enabled=%s)', async enabled => {
+    const provider = 'antigravity';
+    const preferences = { ...settings.providerPreferences, antigravity: {
+      ...settings.providerPreferences.antigravity, monitorEnabled: enabled, protectionEnabled: enabled,
+    } };
+    const current = snapshot({ provider, enabled, summary: enabled ? 'armed' : 'off',
+      guardSync: { desiredRevision: 12, appliedRevision: null, error: 'Write failed' } });
+    tauri.invoke.mockResolvedValue(current);
+    render(<ProtectionStatusView settings={{ ...settings, providerPreferences: preferences }} provider={provider} compact />);
+    const status = await screen.findByText(/Guard settings are out of sync/);
+    expect(status.textContent).toContain('12');
+    expect(status.textContent).toContain('unknown');
+    expect(screen.queryByText(enabled ? 'Protection armed' : 'Protection off')).toBeNull();
+    await act(async () => {
+      tauri.listeners.get('auto_pause_status_changed')!({ payload: {
+        ...current, revision: 2, guardSync: { desiredRevision: 12, appliedRevision: 12, error: null },
+      } });
+    });
+    expect(screen.getByText(enabled ? 'Protection armed' : 'Protection off')).toBeTruthy();
+  });
   it.each([
     ['resumeDeliveryUncertain', 'Check the chat before trying again.'],
     ['noResumePlanAvailable', 'Could not confirm the original chat to resume.'],
@@ -52,6 +136,23 @@ describe('protection status', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Resume chat' }));
     expect((await screen.findByRole('alert')).textContent).toContain(message);
     expect(tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'resume_chat')).toHaveLength(1);
+  });
+  it('keeps paused chats manageable with protection off and blocks resume while monitoring is off', async () => {
+    tauri.invoke.mockResolvedValue(snapshot({ enabled: false, summary: 'off', pausedThreads: ['chat-1'] }));
+    const off = { ...settings, providerPreferences: { ...settings.providerPreferences,
+      codex: { ...settings.providerPreferences.codex, protectionEnabled: false, monitorEnabled: false } } };
+    const view = render(<ProtectionStatusView settings={off} />);
+    await screen.findByText(/Chats awaiting manual review: 1/);
+    fireEvent.click(screen.getByText('Protection details'));
+    const resume = () => screen.getByRole('button', { name: 'Resume chat' }) as HTMLButtonElement;
+    expect(resume().disabled).toBe(true);
+    fireEvent.click(resume());
+    view.rerender(<ProtectionStatusView settings={{ ...off, providerPreferences: { ...off.providerPreferences,
+      codex: { ...off.providerPreferences.codex, monitorEnabled: true } } }} />);
+    expect(resume().disabled).toBe(false);
+    expect(tauri.invoke.mock.calls.some(([cmd]) => cmd === 'resume_chat')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear paused chats' }));
+    expect(tauri.invoke).toHaveBeenCalledWith('cancel_resume_plans', { provider: 'codex' });
   });
   it('shows quota recovery in progress', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ summary: 'needsAttention', reason: 'quotaReadRetrying', quotaHealth: 'error',
@@ -91,9 +192,9 @@ describe('protection status', () => {
   it('directs the user to the original chat after a Codex relay is accepted', async () => {
     tauri.invoke.mockResolvedValue(snapshot({ reason: 'codexRelayAccepted' }));
     render(<ProtectionStatusView settings={settings} />);
-    const warning = await screen.findByText(/stopping and any timer are unverified/);
+    const warning = await screen.findByText(/Pause request delivered/);
     expect(warning.textContent).toContain('Check the original Codex chat');
-    expect(warning.textContent).toContain('use Steer if available, not Queue');
+    expect(warning.textContent).toContain('stop it manually');
     expect(tauri.invoke.mock.calls.every(([command]) => command === 'get_auto_pause_status')).toBe(true);
   });
   it('keeps DSH cooperative-only even when stale paused chats are present', async () => {

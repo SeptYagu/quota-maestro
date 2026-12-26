@@ -1,46 +1,38 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ClaudeConnectionStatus, OverlaySettings } from '../types';
+import { ClaudeConnectionStatus, OverlaySettings, SettingsPatch } from '../types';
+import type { ClaudeLogin } from '../hooks/useClaudeLogin';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 
 interface ClaudeConnectionViewProps {
   settings: OverlaySettings;
-  onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
+  onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
+  login: ClaudeLogin;
 }
 
 /**
  * Connects the bundled `claude-usage-bridge` helper to Claude Code (statusline +
  * guard hooks) and shows what it last reported.
  */
-export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ settings, onPatchSettings }) => {
+export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ settings, onPatchSettings, login }) => {
   const { t, i18n } = useTranslation();
   const live = settings.claudeLivePolling;
   const observe = settings.claudeCacheObservation;
   const locale = i18n.resolvedLanguage;
   const formatTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(locale);
   const formatTokens = (tokens: number) => tokens.toLocaleString(locale);
+  // Only live reading uses the terminal login, so only it asks for one.
+  const needsLogin = (status: ClaudeConnectionStatus | null) =>
+    live && !!status && (!!status.signIn || status.readFailure === 'authentication');
+  const windowOpen = login.phase === 'launching' || login.phase === 'opened';
 
   return (
-    <BridgeConnectionCard<ClaudeConnectionStatus>
+    <BridgeConnectionCard
       settings={settings}
       provider="claude"
-      statusCommand="claude_connection_status"
-      connectCommand="claude_connect"
-      disconnectCommand="claude_disconnect"
       liveChecked={live}
+      refreshRevision={login.revision}
       onToggleLive={(checked) => onPatchSettings({ claudeLivePolling: checked })}
-      titleKey="claudeConnection"
-      connectedKey="claudeConnected"
-      partlyConnectedKey="claudePartlyConnected"
-      notConnectedKey="claudeNotConnected"
-      bridgeMissingKey="claudeBridgeMissing"
-      workingKey="claudeWorking"
-      connectKey="claudeConnect"
-      disconnectKey="claudeDisconnect"
-      livePollingKey="claudeLivePolling"
-      livePollingHintKey="claudeLivePollingHint"
-      protectionSummariesPrefix="claudeProtectionSummaries"
-      blockedKey="claudeBlocked"
       renderConnectHint={(status) =>
         status.settingsPath ? (
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed break-all">
@@ -72,9 +64,18 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
             : t('claudeSnapshot', { time: formatTime(status.snapshotCapturedAt) })
           : t('claudeNoSnapshot')
       }
-      noSnapshotKey="claudeNoSnapshot"
     >
-      {(status) => (
+      {(status) => (<>
+        {(needsLogin(status) || login.phase || login.error) && (
+          <div className="space-y-1 text-xs">
+            {(needsLogin(status) || windowOpen) && (
+              <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={windowOpen}
+                onClick={() => void login.open()}>{t('claudeLogin.open')}</button>
+            )}
+            {login.phase && login.phase !== 'launching' && <p role="status">{t(`claudeLogin.${login.phase}`)}</p>}
+            {login.error && <p role="alert">{t(`claudeLogin.error.${login.error}`)}</p>}
+          </div>
+        )}
         <div className="space-y-1.5 border-t border-slate-200 dark:border-slate-700 pt-2">
           <label className="flex items-center justify-between gap-3 text-sm font-medium">
             {t('claudeCacheObserve')}
@@ -116,7 +117,7 @@ export const ClaudeConnectionView: React.FC<ClaudeConnectionViewProps> = ({ sett
             </div>
           )}
         </div>
-      )}
+      </>)}
     </BridgeConnectionCard>
   );
 };

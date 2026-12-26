@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::codex::{BurnRateTracker, CodexClient, CodexUsage};
 use crate::codex::reader::ReaderState;
-use crate::config::{ConfigManager, OverlaySettings, Provider};
+use crate::config::{ConfigManager, OverlaySettings, Provider, ProviderConfig};
 use crate::notify::{PendingResetFetches, ResetStateFile};
 use crate::tray::{open_settings_window as show_settings_win, TrayReadStatus};
 
@@ -33,15 +33,10 @@ pub struct AppServices {
     pub dsh_auto: crate::dsh::auto::Controller,
     pub dock: crate::dock::DockManager,
     pub last_valid_settings_geometry: StdMutex<Option<crate::config::SettingsWindowGeometry>>,
+    pub settings_open: Mutex<()>,
     pub tray_menu_focus: StdMutex<crate::tray::TrayMenuFocusState>,
     pub autostart_update: Mutex<()>,
-    pub update_operation: Mutex<()>,
-    pub update_installing: AtomicBool,
-    pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
-    pub prepared_update: StdMutex<Option<PreparedUpdate>>,
-    pub available_update: Mutex<Option<AvailableUpdate>>,
-    pub update_error: Mutex<Option<String>>,
-    pub last_auto_notified_version: Mutex<Option<String>>,
+    updates: updater::UpdateService,
     #[cfg(windows)]
     pub audio: OnceLock<crate::audio::AudioHandle>,
     pub displayed_provider: std::sync::atomic::AtomicU8,
@@ -64,6 +59,7 @@ pub struct ProviderRuntime {
     pub monitor_enabled: AtomicBool,
     pub has_reading: AtomicBool,
     pub client: Mutex<CodexClient>,
+    pub codex_read_invalidated: tokio::sync::Notify,
     pub refresh_guard: Mutex<()>,
     pub source_generation: AtomicU64,
     pub dsh_control: StdMutex<crate::dsh_control::ControlState>,
@@ -74,8 +70,7 @@ pub struct ProviderRuntime {
     pub protection_status: StdMutex<crate::pause_control::status::StatusCache>,
     pub burn_rate: Mutex<BurnRateTracker>,
     pub source_commit: Mutex<()>,
-    pub config_manager: ConfigManager,
-    pub last_usage: Mutex<Option<CodexUsage>>,
+    pub config_manager: ProviderConfig,
     pub presentation: StdMutex<crate::presentation::Cache>,
     pub applied_settings_revision: AtomicU64,
     pub claude_live: StdMutex<crate::claude::live::LiveState>,
@@ -97,8 +92,8 @@ impl std::ops::Deref for ProviderRuntime {
 impl ProviderRuntime {
     /// Claude's terminal-login alert. Only live reading uses that login, so
     /// there is none while live reading or monitoring is off.
-    pub fn claude_sign_in(&self, settings: &OverlaySettings) -> Option<crate::claude::live::SignInAlert> {
-        (self.provider == Provider::Claude && settings.claude_live_polling && self.monitor_enabled.load(Ordering::Acquire))
+    pub fn claude_sign_in(&self, live_polling: bool) -> Option<crate::claude::live::SignInAlert> {
+        (self.provider == Provider::Claude && live_polling && self.monitor_enabled.load(Ordering::Acquire))
             .then(|| self.claude_live.lock().unwrap_or_else(|p| p.into_inner()).sign_in)
             .flatten()
     }
@@ -129,6 +124,7 @@ impl ProviderRuntime {
             monitor_enabled: AtomicBool::new(monitor_enabled),
             has_reading: AtomicBool::new(false),
             client: Mutex::new(CodexClient::new()),
+            codex_read_invalidated: Default::default(),
             refresh_guard: Mutex::new(()),
             source_generation: AtomicU64::new(generation),
             dsh_control: StdMutex::new(Default::default()),
@@ -140,7 +136,6 @@ impl ProviderRuntime {
             burn_rate: Mutex::new(BurnRateTracker::load(&scoped_config)),
             source_commit: Mutex::new(()),
             config_manager: scoped_config.clone(),
-            last_usage: Mutex::new(None),
             presentation: StdMutex::new(Default::default()),
             applied_settings_revision: AtomicU64::new(applied_settings_revision),
             claude_live: StdMutex::new(Default::default()),
@@ -153,6 +148,37 @@ impl ProviderRuntime {
             pending_reset_fetches: Mutex::new(PendingResetFetches::default()),
             auto_pause: StdMutex::new(crate::pause_control::AutoPauseController::new()),
         }
+    }
+
+    /// Copy just the timestamp, never the balance strings, on carousel ticks.
+    pub(crate) fn displayable_reading_at(&self) -> Option<i64> {
+        let cache = self.presentation.lock().unwrap_or_else(|p| p.into_inner());
+        let usage = &cache.published.as_ref()?.usage;
+        (usage.five_hour_remaining_percent.is_some()
+            || usage.week_remaining_percent.is_some()
+            || (usage.has_credits && usage.credits_balance.is_some()))
+        .then_some(usage.fetched_at)
+    }
+
+    /// Staleness applies to every published reading, even one with no
+    /// displayable quota or balance. Do not use the carousel filter here.
+    pub(crate) fn last_reading_at(&self) -> Option<i64> {
+        self.presentation.lock().unwrap_or_else(|p| p.into_inner())
+            .published.as_ref().map(|p| p.usage.fetched_at)
+    }
+
+    /// Most recent successful reading, even if a later refresh failed.
+    pub(crate) fn last_usage(&self) -> Option<CodexUsage> {
+        self.presentation.lock().unwrap_or_else(|p| p.into_inner())
+            .published.as_ref().map(|p| p.usage.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_usage(&self, usage: CodexUsage) {
+        self.presentation.lock().unwrap().published = Some(crate::presentation::Published {
+            usage,
+            metadata: Default::default(),
+        });
     }
 
     pub(crate) fn is_displayed(&self) -> bool {
@@ -213,15 +239,10 @@ impl AppState {
             dsh_auto: Default::default(),
             dock: crate::dock::DockManager::new(config_manager.clone()),
             last_valid_settings_geometry: StdMutex::new(None),
+            settings_open: Mutex::new(()),
             tray_menu_focus: StdMutex::new(crate::tray::TrayMenuFocusState::default()),
             autostart_update: Mutex::new(()),
-            update_operation: Mutex::new(()),
-            update_installing: AtomicBool::new(false),
-            pending_update: Mutex::new(None),
-            prepared_update: StdMutex::new(None),
-            available_update: Mutex::new(None),
-            update_error: Mutex::new(None),
-            last_auto_notified_version: Mutex::new(None),
+            updates: Default::default(),
             #[cfg(windows)]
             audio: OnceLock::new(),
             displayed_provider: std::sync::atomic::AtomicU8::new(settings.provider.index()),
@@ -247,14 +268,23 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn for_test(config_manager: ConfigManager) -> Self {
         let settings = config_manager.load_settings();
-        config_manager.set_source(&settings);
         Self::new(config_manager, settings)
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsEffects {
+    pub rolled_back: Vec<&'static str>,
+    pub rollback_persistence_failed: bool,
+    pub history_cleanup_incomplete: bool,
+    pub guard_sync_failed: Vec<Provider>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsEnvelope {
+    pub effects: SettingsEffects,
     pub revision: u64,
     pub settings: OverlaySettings,
     pub source_key: String,
@@ -264,6 +294,7 @@ pub struct SettingsEnvelope {
 impl SettingsEnvelope {
     pub(crate) fn new(state: &AppState, revision: u64, settings: OverlaySettings) -> Self {
         Self {
+            effects: SettingsEffects::default(),
             source_key: crate::config::source_key(&settings),
             source_generation: state.monitors.get(settings.provider).source_generation.load(Ordering::Acquire),
             revision,
@@ -280,12 +311,7 @@ pub struct AvailableUpdate {
     pub notes: Option<String>,
 }
 
-pub struct PreparedUpdate {
-    update: tauri_plugin_updater::Update,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProgress {
     downloaded: u64,
@@ -334,8 +360,8 @@ pub(crate) fn set_main_mouse_passthrough(app: &AppHandle, enabled: bool) -> Resu
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: AppHandle) {
-    show_settings_win(&app);
+pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    show_settings_win(&app).await
 }
 
 #[tauri::command]
@@ -355,7 +381,7 @@ pub fn layout_tray_menu(
     revision: u64,
     height_logical: f64,
     width_logical: f64,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     crate::tray::layout_tray_menu(&app, generation, revision, height_logical, width_logical)
 }
 
@@ -386,17 +412,34 @@ pub async fn pick_sound_file(kind: crate::notify::QuotaKind, app: AppHandle) -> 
     }
 }
 
+// The client names the expected selection, but only a saved path may play.
+#[cfg(any(windows, test))]
+fn checked_preview_path(saved: Option<String>, expected: Option<&str>) -> Result<String, String> {
+    saved.filter(|path| expected.is_none_or(|expected| path == expected))
+        .ok_or_else(|| "sound_path_missing".to_string())
+}
+
+#[test]
+fn previews_require_the_selected_saved_path_and_allow_old_clients() {
+    assert!(checked_preview_path(None, Some("a.wav")).is_err());
+    assert!(checked_preview_path(Some("a.wav".into()), Some("b.wav")).is_err());
+    assert_eq!(checked_preview_path(Some("a.wav".into()), Some("a.wav")).unwrap(), "a.wav");
+    assert_eq!(checked_preview_path(Some("b.wav".into()), None).unwrap(), "b.wav");
+}
+
 #[tauri::command]
-pub async fn preview_sound(kind: crate::notify::QuotaKind, provider: Option<Provider>, playback_id: Option<String>, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn preview_sound(
+    kind: crate::notify::QuotaKind, provider: Option<Provider>, playback_id: Option<String>,
+    expected_path: Option<String>, state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let provider = provider.unwrap_or_else(||crate::display::effective(&state));
         let pref = state.settings.lock().await.preference(provider);
-        let path = match kind {
+        let path = checked_preview_path(match kind {
             crate::notify::QuotaKind::FiveHour => pref.five_hour_sound_path.clone(),
             crate::notify::QuotaKind::Week => pref.weekly_sound_path.clone(),
-        }
-        .ok_or_else(|| "sound_path_missing".to_string())?;
+        }, expected_path.as_deref())?;
         let audio = state.audio.get().ok_or_else(|| "sound_audio_busy".to_string())?.clone();
         tauri::async_runtime::spawn_blocking(move || audio.preview(path.into(), kind, crate::audio::PlaybackContext { provider, playback_id: playback_id.unwrap_or_default() }))
             .await
@@ -405,7 +448,7 @@ pub async fn preview_sound(kind: crate::notify::QuotaKind, provider: Option<Prov
     }
     #[cfg(not(windows))]
     {
-        let _ = (kind, state, provider, playback_id);
+        let _ = (kind, state, provider, playback_id, expected_path);
         Err("sound_audio_busy".into())
     }
 }
@@ -495,8 +538,7 @@ pub fn dock_window_resized(app: AppHandle, state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
-    shutdown_audio(&app);
-    app.exit(0);
+    crate::exit::request(&app);
 }
 
 #[tauri::command]
@@ -523,7 +565,8 @@ pub async fn show_overlay_menu(
     let settings_i = MenuItem::with_id(&app, "open_settings", settings_str, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep1 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
-    let hide_i = MenuItem::with_id(&app, "toggle_overlay", hide_str, true, None::<&str>)
+    let can_hide = app.tray_by_id(crate::tray::TRAY_ID).is_some();
+    let hide_i = MenuItem::with_id(&app, "toggle_overlay", hide_str, can_hide, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
     let exit_i = MenuItem::with_id(&app, "exit_app", exit_str, true, None::<&str>)

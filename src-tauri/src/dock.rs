@@ -85,6 +85,7 @@ struct Hover {
 #[derive(Clone)]
 pub struct DockManager {
     config: ConfigManager,
+    visibility: Arc<tokio::sync::Mutex<()>>,
     persisted: Arc<Mutex<DockPersistence>>,
     runtime: Arc<Mutex<Runtime>>,
     #[cfg(all(test, windows))]
@@ -118,6 +119,7 @@ impl DockManager {
         let hidden = persisted.hidden;
         Self {
             config,
+            visibility: Default::default(),
             persisted: Arc::new(Mutex::new(persisted)),
             runtime: Arc::new(Mutex::new(Runtime {
                 state: if hidden { DockState::ManualHidden } else { state },
@@ -294,6 +296,47 @@ impl DockManager {
         }
     }
 
+    fn settle(&self, outcome: DragOutcome) {
+        self.set_anchor_center(outcome.anchor_center);
+        self.finish_drag(outcome.edge);
+        self.save_docked(outcome.edge);
+    }
+
+    /// Enabling auto-hide uses the visible capsule, even if cursor events are
+    /// ignored. Unlike a drag, it must never replace the saved expanded position.
+    fn dock_on_enable(
+        &self,
+        win: PhysicalRect,
+        monitors: &[(PhysicalRect, f64)],
+        fallback: usize,
+        scale_percent: u32,
+        apply: impl Fn(PhysicalRect) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let info = self.info();
+        if info.hidden || info.docked || self.is_interacting() {
+            return Ok(false);
+        }
+        let Some((work, scale)) = select_monitor_by_overlap(win, monitors, fallback) else {
+            return Ok(false);
+        };
+        if win.intersection_area(&work) == 0 {
+            return Ok(false);
+        }
+        let outcome = resolve_drag_outcome(win, work, scale, monitors, true, scale_percent);
+        if outcome.edge.is_none() {
+            return Ok(false);
+        }
+        if let Err(error) = apply(outcome.rect) {
+            // set_size may have succeeded before set_position failed.
+            if let Err(restore) = apply(win) {
+                return Err(format!("{error}, restoring overlay failed: {restore}"));
+            }
+            return Err(error);
+        }
+        self.settle(outcome);
+        Ok(true)
+    }
+
     pub fn enter_pill(&self) -> bool {
         let mut runtime = lock(&self.runtime);
         runtime.pointer_inside = true;
@@ -353,6 +396,15 @@ impl DockManager {
         runtime.expanded = false;
         runtime.hover = None;
         Some(edge)
+    }
+
+    fn hide_overlay(&self, has_tray: bool, hide: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if !has_tray {
+            return Err("System tray is unavailable".into());
+        }
+        hide()?;
+        self.set_manual_hidden(true);
+        Ok(())
     }
 
     pub(crate) fn set_manual_hidden(&self, hidden: bool) -> Option<Edge> {
@@ -682,23 +734,24 @@ fn monitor_index_for(
         .unwrap_or(0)
 }
 
-pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let Ok(position) = window.outer_position() else {
-        state.dock.cancel_drag();
-        return;
-    };
-    let Ok(size) = window.outer_size() else {
-        state.dock.cancel_drag();
-        return;
-    };
-    let win = PhysicalRect {
+fn window_rect(window: &WebviewWindow) -> Result<PhysicalRect, String> {
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    Ok(PhysicalRect {
         x: position.x,
         y: position.y,
         width: size.width,
         height: size.height,
+    })
+}
+
+pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(win) = window_rect(&window) else {
+        state.dock.cancel_drag();
+        return;
     };
     let settings = state.settings.lock().await.clone();
     let monitors = available_work_areas(&window);
@@ -707,7 +760,7 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         // reposition nothing and never panic (module 3 R-1's caller-side contract).
         state
             .config_manager
-            .save_position(&WindowPosition { left: position.x as f64, top: position.y as f64 });
+            .save_position(&WindowPosition { left: win.x as f64, top: win.y as f64 });
         state.dock.set_anchor_center(center_of(win));
         state.dock.finish_drag(None);
         state.dock.save_docked(None);
@@ -749,9 +802,7 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         left: outcome.anchor.0 as f64,
         top: outcome.anchor.1 as f64,
     });
-    state.dock.set_anchor_center(outcome.anchor_center);
-    state.dock.finish_drag(outcome.edge);
-    state.dock.save_docked(outcome.edge);
+    state.dock.settle(outcome);
     emit_state(app, &state.dock);
 }
 
@@ -839,7 +890,23 @@ pub async fn auto_hide_changed(
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _visibility = state.dock.visibility.lock().await;
     if enabled {
+        let Some(window) = app.get_webview_window("main") else {
+            return Ok(());
+        };
+        if state.dock.info().hidden || window.is_minimized().unwrap_or(false) {
+            return Ok(());
+        }
+        let scale_percent = state.settings.lock().await.scale_percent;
+        let win = window_rect(&window)?;
+        let monitors = available_work_areas(&window);
+        let fallback = monitor_index_for(&window, &monitors, win);
+        if state.dock.dock_on_enable(win, &monitors, fallback, scale_percent, |rect| {
+            apply_pill_rect(&window, rect)
+        })? {
+            emit_state(app, &state.dock);
+        }
         return Ok(());
     }
     let previous = state.dock.info();
@@ -869,19 +936,27 @@ pub async fn auto_hide_changed(
 }
 
 pub async fn toggle_overlay_window(app: &AppHandle, state: &Arc<AppState>) {
+    let _visibility = state.dock.visibility.lock().await;
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        state.dock.set_manual_hidden(true);
-        let _ = window.hide();
-        emit_state(app, &state.dock);
-    } else if let Err(error) = show_overlay_window(app, state).await {
+        let has_tray = app.tray_by_id(crate::tray::TRAY_ID).is_some();
+        match state.dock.hide_overlay(has_tray, || window.hide().map_err(|error| error.to_string())) {
+            Ok(()) => emit_state(app, &state.dock),
+            Err(error) => eprintln!("Could not hide overlay: {error}"),
+        }
+    } else if let Err(error) = show_overlay_locked(app, state).await {
         eprintln!("Could not show overlay: {error}");
     }
 }
 
 pub async fn show_overlay_window(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    let _visibility = state.dock.visibility.lock().await;
+    show_overlay_locked(app, state).await
+}
+
+async fn show_overlay_locked(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("overlay window unavailable")?;
     let settings = state.settings.lock().await.clone();
     if window.is_visible().unwrap_or(false) && !state.dock.info().hidden {
@@ -979,6 +1054,11 @@ pub fn display_layout_changed(app: &AppHandle, state: &Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(DISPLAY_SETTLE_DELAY).await;
         keep_in_work_area(&app, &state).await;
+        for label in ["settings", crate::tray::HISTORY_WINDOW_LABEL] {
+            if let Some(window) = app.get_webview_window(label) {
+                crate::tray::fit_panel(&window);
+            }
+        }
         // Windows may have resized the window while re-laying out the displays
         // (it restores the rectangle remembered for the new topology), which
         // leaves the content measurement stale. Have the frontend re-measure
@@ -1008,6 +1088,9 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
         }
         if !info.expanded {
             state.dock.drop_hover();
+            // A full-size write from the previous React frame can arrive after
+            // the native fold. Reassert the pill instead of leaving a large hitbox.
+            keep_in_work_area(&app, &state).await;
             return;
         }
         let Some(window) = app.get_webview_window("main") else {
@@ -1027,6 +1110,9 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
 }
 
 fn emit_state(app: &AppHandle, manager: &DockManager) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.display_wake.notify_one();
+    }
     let _ = app.emit("dock_state_changed", manager.info());
 }
 
@@ -1088,7 +1174,14 @@ fn provisional_expanded_base_size(settings: &OverlaySettings) -> (f64, f64) {
     // grouped Weekly block measures 108.58px). Stacks add padding/gaps and a
     // vertically stacked reading, so reserve extra width and height.
     // ResizeObserver remains authoritative once the content is measured.
-    let quotas = if settings.show_five_hour_quota { 2.0 } else { 1.0 };
+    use crate::config::QuotaDisplayMode;
+    // Auto may expand on the next sample. Rotation can show any provider.
+    let mode = settings.preference(settings.provider).quota_display_mode;
+    let quotas = if settings.quota_carousel_enabled || matches!(mode, QuotaDisplayMode::Both | QuotaDisplayMode::Auto) {
+        2.0
+    } else {
+        1.0
+    };
     let quota_width = if settings.show_burn_rate { 140.0 } else { 120.0 };
     // Provider marks add 43px in grouped layout and 45px in stacks (including
     // divider/gaps). Reserve their space before the measured size arrives.
@@ -1556,6 +1649,79 @@ pub fn install_native_window_hook(_window: &WebviewWindow, _app: &AppHandle) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "exercises real Windows tray and dock geometry in a temporary WebView"]
+    async fn native_quota_mode_switches_and_expansion() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-display-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { auto_edge_hide: true, ..Default::default() };
+        for provider in Provider::ALL {
+            settings.preference_mut(provider).monitor_enabled = false;
+        }
+        config.save_settings_checked(&settings).unwrap();
+        let state = Arc::new(AppState::for_test(config));
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = "com.quotamaestro.quota-display-test".into();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(
+            &app, "main", tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        ).visible(false).decorations(false).skip_taskbar(true)
+            .data_directory(dir.join("webview")).build().unwrap();
+        let tray = crate::tray::setup_tray(app.handle(), &settings).unwrap();
+        let monitors = window.available_monitors().unwrap();
+        assert!(!monitors.is_empty());
+        for monitor in monitors {
+            eprintln!("Native display scale {}", monitor.scale_factor());
+            let anchor = (monitor.position().x + (monitor.size().width / 2) as i32,
+                          monitor.position().y + (monitor.size().height / 2) as i32);
+            for (edge, mode) in [
+                (Edge::Left, QuotaDisplayMode::Both),
+                (Edge::Top, QuotaDisplayMode::WeeklyOnly),
+                (Edge::Right, QuotaDisplayMode::FiveHourOnly),
+                (Edge::Bottom, QuotaDisplayMode::Auto),
+            ] {
+                state.dock.finish_drag(Some(edge));
+                let patch = serde_json::json!({"providerPreferences":{"codex":{"quotaDisplayMode":mode}}});
+                let saved = crate::commands::apply_settings_patch(app.handle(), &state, patch, false).await.unwrap();
+                assert_eq!(saved.settings.preference(Provider::Codex).quota_display_mode, mode);
+                apply_pill(&window, edge, &saved.settings, anchor).unwrap();
+                let pill = window.outer_size().unwrap();
+                assert!(state.dock.enter_pill());
+                set_full_size(&window, &saved.settings).unwrap();
+                place_full_for_transition(&window, &state.dock, anchor).unwrap();
+                let full = window.outer_size().unwrap();
+                assert!(full.width > pill.width && full.height >= pill.height);
+            }
+        }
+        drop(tray);
+        drop(app.handle().remove_tray_by_id(crate::tray::TRAY_ID));
+        drop(window);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hide_requires_a_tray_and_a_successful_native_hide_before_persisting() {
+        let dir = std::env::temp_dir().join(format!("overlay-hide-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let manager = DockManager::new(config.clone());
+        manager.save_docked(Some(Edge::Left));
+        assert!(manager.hide_overlay(false, || panic!("cannot hide without a tray")).is_err());
+        assert!(!manager.info().hidden);
+        assert!(!config.load_dock_state().unwrap().hidden);
+        assert!(manager.hide_overlay(true, || Err("native hide failed".into())).is_err());
+        assert!(!manager.info().hidden);
+        assert!(!config.load_dock_state().unwrap().hidden);
+        assert_eq!(manager.info().edge, Some(Edge::Left));
+        manager.hide_overlay(true, || Ok(())).unwrap();
+        assert!(manager.info().hidden);
+        assert!(config.load_dock_state().unwrap().hidden);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn manual_visibility_survives_restart_and_docking_changes() {
         let dir = std::env::temp_dir().join(format!("overlay-visibility-{}", std::process::id()));
@@ -1593,6 +1759,80 @@ mod tests {
     }
 
     #[test]
+    fn enabling_at_an_outer_edge_folds_in_place_without_rewriting_the_drag_anchor() {
+        let dir = std::env::temp_dir().join(format!("overlay-enable-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        config.save_position(&WindowPosition { left: -750.0, top: 0.0 });
+        let manager = DockManager::new(config.clone());
+        let area = work();
+        let monitors = solo(area, 1.5);
+        for (edge, x, y) in [
+            (Edge::Left, -1920, 400), (Edge::Right, -300, 400),
+            (Edge::Top, -900, 0), (Edge::Bottom, -900, 960),
+        ] {
+            let win = PhysicalRect { x, y, width: 300, height: 80 };
+            let pill = pill_geometry(edge, area, 1.5, 110, center_of(win));
+            assert!(manager.dock_on_enable(win, &monitors, 0, 110, |rect| {
+                assert_eq!(rect, pill);
+                Ok(())
+            }).unwrap());
+            assert_eq!(manager.anchor_center(), Some(center_of(pill)));
+            assert!(!manager.info().expanded);
+            let restored = DockManager::new(config.clone()).info();
+            assert!(restored.docked && !restored.expanded);
+            assert_eq!(restored.edge, Some(edge));
+            assert!(!manager.dock_on_enable(pill, &monitors, 0, 110, |_| panic!("already docked")).unwrap());
+            manager.disable_auto_hide();
+            assert!(manager.info().expanded && !manager.info().docked);
+        }
+        let anchor = config.load_position().unwrap();
+        assert_eq!((anchor.left, anchor.top), (-750.0, 0.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_respects_seams_dpi_interactions_and_manual_hide() {
+        let dir = std::env::temp_dir().join(format!("overlay-enable-{}", uuid::Uuid::new_v4()));
+        let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
+        let monitors = [(work(), 1.5), (PhysicalRect { x: 0, ..work() }, 1.0)];
+        let win = PhysicalRect { x: -900, y: 24, width: 300, height: 80 };
+        let skip = |rect| {
+            assert!(!manager.dock_on_enable(rect, &monitors, 1, 110, |_| panic!("unexpected resize")).unwrap());
+        };
+        skip(PhysicalRect { x: -300, y: 300, ..win }); // inter-monitor seam
+        skip(PhysicalRect { y: 25, ..win }); // just beyond 16 logical pixels
+        skip(PhysicalRect { x: 500, ..win }); // 24px at 100% is outside the margin
+        skip(PhysicalRect { x: -32000, y: -32000, ..win });
+        manager.begin_drag();
+        skip(win);
+        manager.cancel_drag();
+        manager.begin_menu();
+        skip(win);
+        manager.menu_closed();
+        manager.set_manual_hidden(true);
+        skip(win);
+        assert!(manager.info().hidden);
+        manager.set_manual_hidden(false);
+        assert!(manager.dock_on_enable(win, &monitors, 1, 110, |_| Ok(())).unwrap());
+        assert_eq!(manager.info().edge, Some(Edge::Top));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_fold_on_enable_restores_the_window_and_keeps_the_dock_free() {
+        let manager = manager_with(DockState::Free, true);
+        let win = PhysicalRect { x: -900, y: 0, width: 300, height: 80 };
+        let writes = std::cell::RefCell::new(Vec::new());
+        let result = manager.dock_on_enable(win, &solo(work(), 1.0), 0, 100, |rect| {
+            writes.borrow_mut().push(rect);
+            if rect == win { Ok(()) } else { Err("position failed".into()) }
+        });
+        assert_eq!(result.unwrap_err(), "position failed");
+        assert_eq!(writes.borrow().as_slice(), &[pill_geometry(Edge::Top, work(), 1.0, 100, center_of(win)), win]);
+        assert!(!manager.info().docked && manager.info().expanded);
+    }
+
+    #[test]
     fn collapsed_pill_stays_at_its_anchor_across_display_changes_and_refreshes() {
         let dir = std::env::temp_dir().join(format!("codex-pill-anchor-{}", std::process::id()));
         let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
@@ -1608,10 +1848,15 @@ mod tests {
                         for burn in [true, false] {
                             for credits in [true, false] {
                                 for layout in [crate::config::OverlayLayout::Grouped, crate::config::OverlayLayout::Stacks] {
-                                    let settings = OverlaySettings {
-                                        scale_percent, show_five_hour_quota: five,
+                                    let mut settings = OverlaySettings {
+                                        scale_percent,
                                         show_burn_rate: burn, show_credits: credits,
                                         overlay_layout: layout, ..Default::default()
+                                    };
+                                    settings.preference_mut(settings.provider).quota_display_mode = if five {
+                                        crate::config::QuotaDisplayMode::Both
+                                    } else {
+                                        crate::config::QuotaDisplayMode::WeeklyOnly
                                     };
                                     for _ in 0..2 {
                                         let rect = collapsed_pill_geometry(&manager, edge, &settings,
@@ -1644,43 +1889,59 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Composition {
+        provider: crate::config::Provider,
+        overlay_layout: crate::config::OverlayLayout,
+        mode: crate::config::QuotaDisplayMode,
+        burn: bool,
+        credit: bool,
+        groups: usize,
+        width: f64,
+        height: f64,
+    }
+
+    impl Composition {
+        fn fits(&self, available: (f64, f64)) -> bool {
+            self.width <= available.0 && self.height <= available.1
+        }
+    }
+
     #[test]
     fn display_compositions_cover_measured_content_and_pill_on_all_edges_and_scales() {
-        // Worst CSS dimensions measured in Edge across en-US/zh-CN/zh-Hant,
-        // default fixture plus 100% readings. These are content bounds, not a
-        // restatement of the provisional sizing formula.
-        let measured = [
-            (true, true, true, 324.74, 318.42),
-            (true, true, false, 225.27, 237.27),
-            (true, false, true, 308.47, 257.05),
-            (true, false, false, 209.0, 175.91),
-            (false, true, true, 210.05, 201.72),
-            (false, true, false, 110.58, 120.58),
-            (false, false, true, 208.05, 175.60),
-            (false, false, false, 108.58, 94.46),
-        ];
+        // Edge maxima from check.cjs --bounds, including logo, all four
+        // languages and each resolved quota layout. No budget constants in JS.
+        let measured: Vec<Composition> = serde_json::from_str(include_str!(
+            "../../scripts/display-controls-qa/overlay-bounds.json"
+        )).unwrap();
+        assert_eq!(measured.len(), 48);
+        assert!(measured.iter().all(|row| row.groups == if row.mode == crate::config::QuotaDisplayMode::Both { 2 } else { 1 }));
         let work = PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 };
         let anchor = (1920, 1080);
-        for (five, burn, credits, grouped, stacks) in measured {
-            for layout in [crate::config::OverlayLayout::Grouped, crate::config::OverlayLayout::Stacks] {
-                let settings = OverlaySettings {
-                    show_five_hour_quota: five, show_burn_rate: burn, show_credits: credits,
-                    overlay_layout: layout.clone(), ..Default::default()
-                };
-                let (width, height) = provisional_expanded_base_size(&settings);
-                let stacked = layout == crate::config::OverlayLayout::Stacks;
-                // Defaults include the provider logo: measured content grows by
-                // its 18px mark plus layout gaps and the grouped divider.
-                assert!(width >= if stacked { stacks + 45.0 } else { grouped + 43.0 });
-                assert!(height >= if stacked { 99.64 } else { 69.0 });
-                for scale_percent in [100, 250] {
-                    for monitor_scale in [1.0, 1.75, 2.5] {
-                        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                            let pill = pill_geometry(edge, work, monitor_scale, scale_percent, anchor);
-                            let size = provisional_size(PhysicalSize::new(pill.width, pill.height),
-                                monitor_scale * scale_percent as f64 / 100.0, &settings);
-                            assert!(contains(transition_rect(edge, work, size, anchor), pill));
-                        }
+        for row in measured {
+            let mut settings = OverlaySettings {
+                provider: row.provider,
+                show_burn_rate: row.burn, show_credits: row.credit,
+                overlay_layout: row.overlay_layout.clone(), ..Default::default()
+            };
+            settings.preference_mut(row.provider).quota_display_mode = row.mode;
+            assert!(row.fits(provisional_expanded_base_size(&settings)), "{row:?}");
+            assert!(!row.fits((row.width - 1.0, row.height)), "undersized budget went undetected");
+            if row.provider == crate::config::Provider::Antigravity {
+                settings.provider = crate::config::Provider::Codex;
+                settings.quota_carousel_enabled = true;
+                assert!(row.fits(provisional_expanded_base_size(&settings)), "carousel: {row:?}");
+            }
+            for scale_percent in [100, 250] {
+                for monitor_scale in [1.0, 1.75, 2.5] {
+                    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                        let pill = pill_geometry(edge, work, monitor_scale, scale_percent, anchor);
+                        let scale = monitor_scale * scale_percent as f64 / 100.0;
+                        let size = provisional_size(PhysicalSize::new(pill.width, pill.height), scale, &settings);
+                        assert!(size.width >= (row.width * scale).round() as u32);
+                        assert!(size.height >= (row.height * scale).round() as u32);
+                        assert!(contains(transition_rect(edge, work, size, anchor), pill));
                     }
                 }
             }
@@ -2232,6 +2493,7 @@ mod tests {
         };
         DockManager {
             config,
+            visibility: Default::default(),
             persisted: Arc::new(Mutex::new(persisted)),
             runtime: Arc::new(Mutex::new(Runtime {
                 state,

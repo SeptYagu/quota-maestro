@@ -9,13 +9,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicU64, Ordering}, Mutex};
 
 use chrono::{DateTime, Datelike, Months, NaiveDate};
 use serde::Serialize;
 
-use super::{should_record, valid_series, Record, RETENTION_SECS};
+use super::{should_record, valid_series, Record, FUTURE_SKEW_SECS, RETENTION_SECS};
 use crate::config::HistoryRetention;
+
+struct Preview {
+    files: Vec<(PathBuf, u64)>,
+    revision: u64,
+    info: StorageInfo,
+}
 
 /// Files are pruned at most this often while the app runs.
 const PRUNE_INTERVAL_SECS: i64 = 24 * 60 * 60;
@@ -24,14 +30,53 @@ const PRUNE_RETRY_SECS: i64 = 60;
 pub struct Store {
     dir: PathBuf,
     inner: Mutex<Inner>,
+    revision: AtomicU64,
+    #[cfg(all(test, windows))]
+    pub(crate) timing: std::sync::OnceLock<StoreTiming>,
+}
+
+// Per-store so an offline benchmark cannot intercept unrelated tests.
+#[cfg(all(test, windows))]
+#[derive(Debug)]
+pub(crate) struct StoreTiming {
+    pub preview_started: std::sync::mpsc::Sender<()>,
+    pub append_wait_us: AtomicU64,
 }
 
 #[derive(Default)]
 struct Inner {
-    series: HashMap<String, Vec<Record>>,
+    series: HashMap<String, CachedSeries>,
     last_prune: Option<i64>,
     retention: HistoryRetention,
     cleanup_error: Option<String>,
+}
+
+#[derive(Default)]
+struct CachedSeries {
+    rows: Vec<Record>,
+    loaded_from: Option<i64>,
+    retry_months: BTreeSet<NaiveDate>,
+}
+
+#[derive(Default)]
+pub struct SeriesRead {
+    pub rows: Vec<Record>,
+    pub partial: bool,
+}
+
+fn view_cutoff(retention: HistoryRetention, now: i64) -> i64 {
+    now.saturating_sub(RETENTION_SECS).max(retention.cutoff(now).unwrap_or(i64::MIN))
+}
+
+fn read_month(path: &Path, cutoff: i64, rows: &mut Vec<Record>) -> std::io::Result<()> {
+    let file = fs::File::open(path)?;
+    for line in BufReader::new(file).split(b'\n') {
+        // A torn final JSON line is permanent. Only I/O failures need a retry.
+        if let Ok(record) = serde_json::from_slice::<Record>(&line?) {
+            if record.t >= cutoff { rows.push(record); }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,13 +193,22 @@ impl Store {
     }
 
     pub fn with_retention(dir: PathBuf, retention: HistoryRetention) -> Self {
-        Self { dir, inner: Mutex::new(Inner { retention, ..Inner::default() }) }
+        Self {
+            dir, inner: Mutex::new(Inner { retention, ..Inner::default() }), revision: AtomicU64::new(0),
+            #[cfg(all(test, windows))]
+            timing: Default::default(),
+        }
+    }
+
+    /// Process-local invalidations only. Ordinary appends use monitor_updated.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     fn entries(&self) -> std::io::Result<Vec<fs::DirEntry>> {
         match fs::read_dir(&self.dir) {
             Ok(entries) => entries.collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.dir.try_exists()? => Ok(Vec::new()),
             Err(error) => Err(error),
         }
     }
@@ -193,53 +247,59 @@ impl Store {
         }).collect())
     }
 
-    fn load(&self, series: &str, now: i64, retention: HistoryRetention) -> Vec<Record> {
-        let mut files: Vec<_> = self.files().unwrap_or_default().into_iter().filter(|(s, _, _)| s == series).collect();
-        files.sort_by_key(|(_, month, _)| *month);
-        let cutoff = (now - RETENTION_SECS).max(retention.cutoff(now).unwrap_or(i64::MIN));
-        let mut records: Vec<Record> = Vec::new();
-        for (_, month, path) in files {
-            if month_end(month) <= cutoff { continue; }
-            let Ok(file) = fs::File::open(&path) else {
-                eprintln!("Could not open history file {}", path.display());
-                continue;
-            };
-            for line in BufReader::new(file).split(b'\n') {
-                match line {
-                    Ok(line) => {
-                        if let Ok(record) = serde_json::from_slice::<Record>(&line) {
-                            if record.t >= cutoff { records.push(record); }
-                        }
-                    }
-                    Err(error) => { eprintln!("Could not read history file {}: {error}", path.display()); break; }
-                }
+    fn series_mut<'a>(&self, inner: &'a mut Inner, series: &str, now: i64) -> &'a mut CachedSeries {
+        let cutoff = view_cutoff(inner.retention, now);
+        let cache = inner.series.entry(series.to_owned()).or_default();
+        // A failed directory scan leaves the covered range unknown. A clock
+        // rollback can also extend the requested range before the cached start.
+        let scan_all = cache.loaded_from.is_none_or(|start| cutoff < start);
+        if !scan_all && cache.retry_months.is_empty() { return cache; }
+        let files = match self.files() {
+            Ok(files) => files,
+            Err(error) => {
+                eprintln!("Could not enumerate usage history: {error}");
+                cache.loaded_from = None;
+                return cache;
+            }
+        };
+        if scan_all { cache.loaded_from = Some(cutoff); }
+        // Only a successful directory scan can retire a missing month. Carry
+        // forward failures for files that are still present and unreadable.
+        let retry_months = std::mem::take(&mut cache.retry_months);
+        let previous_len = cache.rows.len();
+        for (name, month, path) in files {
+            if name != series || month_end(month) <= cutoff { continue; }
+            if !scan_all && !retry_months.contains(&month) { continue; }
+            if let Err(error) = read_month(&path, cutoff, &mut cache.rows) {
+                eprintln!("Could not read history file {}: {error}", path.display());
+                cache.retry_months.insert(month);
             }
         }
-        records.sort_by_key(|record| record.t);
-        records.dedup_by_key(|record| record.t);
-        records
-    }
-
-    fn series_mut<'a>(&self, inner: &'a mut Inner, series: &str, now: i64) -> &'a mut Vec<Record> {
-        if !inner.series.contains_key(series) {
-            let loaded = self.load(series, now, inner.retention);
-            inner.series.insert(series.to_string(), loaded);
+        if cache.rows.len() != previous_len {
+            // Preserve both readable prefixes and successful interim appends.
+            cache.rows.sort_by_key(|record| record.t);
+            cache.rows.dedup_by_key(|record| record.t);
         }
-        inner.series.get_mut(series).expect("series was just loaded")
+        cache
     }
 
     fn prune_if_due(&self, inner: &mut Inner, now: i64) {
         let interval = if inner.cleanup_error.is_some() { PRUNE_RETRY_SECS } else { PRUNE_INTERVAL_SECS };
-        if inner.last_prune.is_some_and(|last| now.saturating_sub(last) < interval) {
+        if inner.last_prune.is_some_and(|last| now >= last && now.saturating_sub(last) < interval) {
             return;
         }
         inner.last_prune = Some(now);
-        match self.prune(inner.retention, now) {
+        let mut changed = false;
+        let result = self.prune(inner.retention, now, &mut changed);
+        // Deletions before the first error have already taken effect.
+        if changed { self.revision.fetch_add(1, Ordering::Release); }
+        match result {
             Ok(()) => {
                 inner.cleanup_error = None;
-                let view_cutoff = (now - RETENTION_SECS).max(inner.retention.cutoff(now).unwrap_or(i64::MIN));
-                for records in inner.series.values_mut() {
-                    records.retain(|record| record.t >= view_cutoff);
+                let cutoff = view_cutoff(inner.retention, now);
+                for cache in inner.series.values_mut() {
+                    cache.rows.retain(|record| record.t >= cutoff);
+                    cache.loaded_from = cache.loaded_from.map(|start| start.max(cutoff));
                 }
             }
             Err(error) => {
@@ -249,22 +309,23 @@ impl Store {
         }
     }
 
-    fn prune(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
+    fn prune(&self, retention: HistoryRetention, now: i64, changed: &mut bool) -> std::io::Result<()> {
         self.recover_interrupted_rewrites()?;
         let Some(cutoff) = retention.cutoff(now) else { return Ok(()) };
         for (_, month, path) in self.files()? {
             if month_end(month) <= cutoff {
                 fs::remove_file(&path)?;
+                *changed = true;
                 continue;
             }
             if month.and_hms_opt(0, 0, 0).is_some_and(|start| start.and_utc().timestamp() < cutoff) {
-                self.rewrite_boundary(&path, cutoff)?;
+                *changed |= self.rewrite_boundary(&path, cutoff)?;
             }
         }
         Ok(())
     }
 
-    fn rewrite_boundary(&self, path: &Path, cutoff: i64) -> std::io::Result<()> {
+    fn rewrite_boundary(&self, path: &Path, cutoff: i64) -> std::io::Result<bool> {
         let source = fs::File::open(path)?;
         let mut retained = Vec::new();
         let mut changed = false;
@@ -277,52 +338,100 @@ impl Store {
                 changed = true;
             }
         }
-        if !changed { return Ok(()); }
+        if !changed { return Ok(false); }
         let temporary = path.with_extension("jsonl.rewrite");
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let written = file.write_all(&retained).and_then(|()| file.sync_all());
         drop(file);
         written.and_then(|()| agent_bridge::rename_with_retry(&temporary, path)).inspect_err(|_| {
             let _ = fs::remove_file(&temporary);
-        })
+        })?;
+        Ok(true)
     }
 
     pub fn set_retention(&self, retention: HistoryRetention, now: i64) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = inner.retention != retention;
+        let before = self.revision();
         inner.retention = retention;
         inner.last_prune = None;
         inner.series.clear();
         self.prune_if_due(&mut inner, now);
+        if changed && self.revision() == before {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
         inner.cleanup_error.as_ref().map_or(Ok(()), |error| Err(std::io::Error::other(error.clone())))
     }
 
-    pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
-        let cutoff = target.cutoff(now);
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+    fn preview_snapshot(&self, inner: &mut Inner, target: HistoryRetention, now: i64) -> std::io::Result<Preview> {
         if inner.cleanup_error.is_some() {
-            self.prune_if_due(&mut inner, now);
+            self.prune_if_due(inner, now);
         }
-        let mut info = StorageInfo {
-            as_of: now,
-            total_bytes: 0, first_at: None, last_at: None, delete_bytes_estimate: 0,
-            delete_records: 0, delete_before: cutoff,
-            cleanup_error: inner.cleanup_error.clone(),
-        };
+        // Appends do not change the history revision. Bound every read by the
+        // original file length so a preview describes one point in time.
+        let mut files = Vec::new();
         for (_, _, path) in self.files()? {
+            let len = fs::metadata(&path)?.len();
+            files.push((path, len));
+        }
+        Ok(Preview {
+            files, revision: self.revision(),
+            info: StorageInfo {
+                as_of: now, total_bytes: 0, first_at: None, last_at: None,
+                delete_bytes_estimate: 0, delete_records: 0, delete_before: target.cutoff(now),
+                cleanup_error: inner.cleanup_error.clone(),
+            },
+        })
+    }
+
+    fn scan_preview(&self, preview: Preview) -> std::io::Result<StorageInfo> {
+        #[cfg(all(test, windows))]
+        if let Some(probe) = self.timing.get() { let _ = probe.preview_started.send(()); }
+        let mut info = preview.info;
+        for (path, len) in preview.files {
             let file = fs::File::open(&path)?;
-            info.total_bytes += file.metadata()?.len();
-            for line in BufReader::new(file).split(b'\n') {
+            info.total_bytes += len;
+            let mut input = BufReader::new(file.take(len));
+            for line in input.by_ref().split(b'\n') {
                 let line = line?;
                 let Ok(record) = serde_json::from_slice::<Record>(&line) else { continue };
                 info.first_at = Some(info.first_at.map_or(record.t, |first| first.min(record.t)));
                 info.last_at = Some(info.last_at.map_or(record.t, |last| last.max(record.t)));
-                if cutoff.is_some_and(|cutoff| record.t < cutoff) {
+                if info.delete_before.is_some_and(|cutoff| record.t < cutoff) {
                     info.delete_records += 1;
                     info.delete_bytes_estimate += line.len() as u64 + 1;
                 }
             }
+            if input.get_ref().limit() > 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "History file was truncated"));
+            }
         }
         Ok(info)
+    }
+
+    fn inspect_if_current(&self, snapshot: Preview) -> Option<std::io::Result<StorageInfo>> {
+        let revision = snapshot.revision;
+        let result = self.scan_preview(snapshot);
+        // Pruning and clearing can also make open/read fail. Wait for any
+        // mutation to finish before deciding whether the result is current.
+        let _guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (self.revision() == revision).then_some(result)
+    }
+
+    pub fn storage_info(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
+        for _ in 0..2 {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshot = self.preview_snapshot(&mut inner, target, now)?;
+            drop(inner);
+            if let Some(result) = self.inspect_if_current(snapshot) { return result; }
+        }
+        Err(std::io::Error::other("Usage history changed during inspection"))
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn locked_preview_for_timing(&self, target: HistoryRetention, now: i64) -> std::io::Result<StorageInfo> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.scan_preview(self.preview_snapshot(&mut inner, target, now)?)
     }
 
     /// Appends `record` to `series` when it is new information. Returns whether
@@ -331,15 +440,26 @@ impl Store {
         if !valid_series(series) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid history series"));
         }
+        let latest = now.saturating_add(FUTURE_SKEW_SECS);
+        if record.t > latest { return Ok(false); }
+        #[cfg(all(test, windows))]
+        let waiting = self.timing.get().map(|probe| (probe, std::time::Instant::now()));
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(all(test, windows))]
+        if let Some((probe, start)) = waiting {
+            probe.append_wait_us.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         self.prune_if_due(&mut inner, now);
         let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
         if let Err(error) = recover_month(&path) {
             inner.cleanup_error = Some(error.to_string());
             return Err(error);
         }
-        let records = self.series_mut(&mut inner, series, now);
-        if !should_record(records.last(), &record) {
+        let records = &mut self.series_mut(&mut inner, series, now).rows;
+        // Keep rows from a faster clock on disk and in sorted order. They
+        // must not set the high-water mark until the clock catches up.
+        let position = records.partition_point(|row| row.t <= latest);
+        if !should_record(records[..position].last(), &record) {
             return Ok(false);
         }
         fs::create_dir_all(&self.dir)?;
@@ -351,37 +471,69 @@ impl Store {
             line.insert(0, '\n');
         }
         file.write_all(line.as_bytes())?;
-        records.push(record);
+        records.insert(position, record);
         Ok(true)
     }
 
-    /// The series' records from the last 90 days, oldest first.
-    pub fn records(&self, series: &str, now: i64) -> Vec<Record> {
+    // Keep the cutoff and partial-read rules identical for tabs and charts.
+    // This callback runs under the store lock. Only take a summary or an
+    // owned snapshot here, never run the chart calculations under the lock.
+    fn with_visible_rows<T: Default>(
+        &self,
+        series: &str,
+        now: i64,
+        project: impl FnOnce(&[Record], bool) -> T,
+    ) -> T {
         if !valid_series(series) {
-            return Vec::new();
+            return T::default();
         }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.prune_if_due(&mut inner, now);
-        let cutoff = (now - RETENTION_SECS).max(inner.retention.cutoff(now).unwrap_or(i64::MIN));
-        self.series_mut(&mut inner, series, now)
-            .iter()
-            .filter(|record| record.t >= cutoff)
-            .cloned()
-            .collect()
+        let cutoff = view_cutoff(inner.retention, now);
+        let cache = self.series_mut(&mut inner, series, now);
+        let start = cache.rows.partition_point(|row| row.t < cutoff);
+        let end = cache.rows.partition_point(|row| row.t <= now);
+        let partial = cache.loaded_from.is_none() || !cache.retry_months.is_empty();
+        project(&cache.rows[start..end], partial)
+    }
+
+    pub fn series_info(&self, series: &str, now: i64) -> Option<super::query::SeriesInfo> {
+        self.with_visible_rows(series, now, |rows, partial| {
+            let mut info = super::query::series_info(series, rows)?;
+            info.partial = partial;
+            Some(info)
+        })
+    }
+
+    /// The series' records from the last 90 days, oldest first.
+    pub fn read(&self, series: &str, now: i64) -> SeriesRead {
+        self.with_visible_rows(series, now, |rows, partial| SeriesRead {
+            rows: rows.to_vec(),
+            partial,
+        })
+    }
+
+    #[cfg(test)]
+    fn records(&self, series: &str, now: i64) -> Vec<Record> {
+        self.read(series, now).rows
     }
 
     /// Every series that has history files or was recorded this session.
-    pub fn series(&self) -> Vec<String> {
-        let mut names: BTreeSet<String> = self.files().unwrap_or_default().into_iter().map(|(series, _, _)| series).collect();
+    pub fn series(&self) -> std::io::Result<Vec<String>> {
+        let mut names = self.cached_series();
+        names.extend(self.files()?.into_iter().map(|(series, _, _)| series));
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn cached_series(&self) -> BTreeSet<String> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        names.extend(inner.series.iter().filter(|(_, r)| !r.is_empty()).map(|(s, _)| s.clone()));
-        names.into_iter().collect()
+        inner.series.iter().filter(|(_, cache)| !cache.rows.is_empty()).map(|(s, _)| s.clone()).collect()
     }
 
     /// Deletes every history file and forgets the cached records.
-    pub fn clear(&self) -> std::io::Result<()> {
+    pub fn clear(&self) -> std::io::Result<usize> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.series.clear();
+        let mut removed = 0;
         let mut first_error = None;
         // Clear the remnants too, including a backup without its primary file.
         for entry in self.entries()? {
@@ -389,13 +541,20 @@ impl Store {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
             let original = name.strip_suffix(".backup").or_else(|| name.strip_suffix(".rewrite")).unwrap_or(name);
             if parse_file_name(original).is_some() {
-                if let Err(error) = remove_if_present(&path) {
-                    first_error.get_or_insert(error);
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => { first_error.get_or_insert(error); }
                 }
             }
         }
+        if removed > 0 || first_error.is_none() {
+            let changed = removed > 0 || inner.series.values().any(|cache| !cache.rows.is_empty());
+            inner.series.clear();
+            if changed { self.revision.fetch_add(1, Ordering::Release); }
+        }
         inner.cleanup_error = first_error.as_ref().map(ToString::to_string);
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(removed), Err)
     }
 }
 
@@ -433,6 +592,54 @@ mod tests {
     }
 
     #[test]
+    fn tab_summary_matches_detail_across_cutoff_rollback_and_clear() {
+        let dir = temp_dir("tab-summary");
+        let store = Store::new(dir.clone());
+        let check = |now| {
+            let info = store.series_info("codex", now).unwrap();
+            let read = store.read("codex", now);
+            assert_eq!(info.partial, read.partial);
+            assert_eq!(info.first_at, read.rows.first().map(|r| r.t));
+            assert_eq!(info.last_at, read.rows.last().map(|r| r.t));
+            assert_eq!(info.records, read.rows.len());
+            info.records
+        };
+        for (t, u) in [(NOW - RETENTION_SECS, 1.0), (NOW, 2.0), (NOW + 1, 3.0)] {
+            assert!(store.append("codex", record(t, u), t).unwrap());
+        }
+        assert_eq!(check(NOW), 2);
+        assert_eq!(check(NOW + 1), 2);
+        assert_eq!(check(NOW - 1), 1);
+        store.clear().unwrap();
+        assert_eq!(check(NOW), 0);
+        assert!(store.series_info("../invalid", NOW).is_none());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn previews_ignore_later_appends_and_invalidate_on_clear_or_retention_change() {
+        let dir = temp_dir("preview-snapshot");
+        let store = Store::new(dir.clone());
+        let snapshot = || store.preview_snapshot(&mut store.inner.lock().unwrap(), HistoryRetention::All, NOW).unwrap();
+        store.append("codex", record(NOW - 1, 3.0), NOW).unwrap();
+        let before = snapshot();
+        let size = before.files[0].1;
+        store.append("codex", record(NOW, 4.0), NOW).unwrap();
+        let info = store.inspect_if_current(before).unwrap().unwrap();
+        assert_eq!(info.total_bytes, size);
+        assert_eq!(info.last_at, Some(NOW - 1));
+        let older = snapshot();
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert!(store.inspect_if_current(older).is_none());
+        let pending = snapshot();
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(store.inspect_if_current(pending).is_none());
+        assert_eq!(store.storage_info(HistoryRetention::All, NOW).unwrap().last_at, None);
+        assert_eq!(store.read("codex", NOW).rows.len(), 0);
+        cleanup_fixture(dir);
+    }
+
+    #[test]
     fn file_names_parse_only_history_files() {
         let (series, month) = parse_file_name("dsh-burn-0123456789abcdef-2026-11.jsonl").unwrap();
         assert_eq!(series, "dsh-burn-0123456789abcdef");
@@ -459,12 +666,140 @@ mod tests {
         let reloaded = Store::new(dir.clone());
         let records = reloaded.records("codex", NOW + 7_200);
         assert_eq!(records.iter().map(|r| r.t).collect::<Vec<_>>(), vec![NOW, NOW + 120, NOW + 120 + HEARTBEAT_SECS]);
-        assert_eq!(reloaded.series(), vec!["codex".to_string()]);
+        assert_eq!(reloaded.series().unwrap(), vec!["codex".to_string()]);
         // The next line after a cut-off one is still readable.
         let next = NOW + 120 + 2 * HEARTBEAT_SECS;
         assert!(reloaded.append("codex", record(next, 3.0), next).unwrap());
         assert_eq!(Store::new(dir.clone()).records("codex", next).last().map(|r| r.t), Some(next));
         cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn missing_and_unreadable_directories_are_distinct_and_recover_without_restart() {
+        let root = temp_dir("directory-retry");
+        let dir = root.join("history");
+        let store = Store::new(dir.clone());
+        assert!(store.series().unwrap().is_empty());
+        assert!(!dir.exists());
+        fs::write(&dir, "not a directory").unwrap();
+        assert!(store.series().is_err());
+        assert!(store.read("codex", NOW).partial);
+        fs::remove_file(&dir).unwrap();
+        Store::new(dir.clone()).append("codex", record(NOW, 1.0), NOW).unwrap();
+        assert_eq!(store.series().unwrap(), ["codex"]);
+        let recovered = store.read("codex", NOW);
+        assert!(!recovered.partial);
+        assert_eq!(recovered.rows, [record(NOW, 1.0)]);
+        cleanup_fixture(root);
+    }
+
+    #[test]
+    fn missing_month_is_retired_only_after_a_successful_directory_scan() {
+        let root = temp_dir("retire-missing");
+        let dir = root.join("history");
+        let hidden = root.join("hidden");
+        fs::create_dir(&dir).unwrap();
+        let blocked = dir.join("codex-2026-10.jsonl");
+        fs::create_dir(&blocked).unwrap();
+        let good = record(NOW, 1.0);
+        fs::write(dir.join("codex-2026-11.jsonl"), serde_json::to_string(&good).unwrap()).unwrap();
+        // A different series' file in the same month cannot keep this retry alive.
+        fs::write(dir.join("claude-2026-10.jsonl"), "").unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.read("codex", NOW).partial);
+        fs::remove_dir(&blocked).unwrap();
+        fs::rename(&dir, &hidden).unwrap();
+        fs::write(&dir, "blocked").unwrap();
+        let failed = store.read("codex", NOW);
+        assert!(failed.partial);
+        assert_eq!(failed.rows, [good.clone()]);
+        assert_eq!(store.inner.lock().unwrap().series["codex"].retry_months.len(), 1);
+        fs::remove_file(&dir).unwrap();
+        fs::rename(&hidden, &dir).unwrap();
+        let recovered = store.read("codex", NOW);
+        assert!(!recovered.partial);
+        assert_eq!(recovered.rows, [good]);
+        cleanup_fixture(root);
+    }
+
+    #[test]
+    fn partial_month_is_retried_and_merged_with_later_appends_without_duplicates() {
+        let dir = temp_dir("retry-month");
+        let october = NOW - 30 * 86_400;
+        let blocked = dir.join("codex-2026-10.jsonl");
+        // A directory at the monthly path fails on open or read across platforms.
+        fs::create_dir(&blocked).unwrap();
+        let november = dir.join("codex-2026-11.jsonl");
+        fs::write(&november, format!("{}\n{{truncated", serde_json::to_string(&record(NOW, 2.0)).unwrap())).unwrap();
+        let store = Store::new(dir.clone());
+        let first = store.read("codex", NOW);
+        assert!(first.partial);
+        assert_eq!(first.rows, [record(NOW, 2.0)]);
+        assert!(store.append("codex", record(NOW + 60, 3.0), NOW + 60).unwrap());
+        fs::remove_dir(&blocked).unwrap();
+        fs::write(&blocked, serde_json::to_string(&record(october, 1.0)).unwrap()).unwrap();
+        let recovered = store.read("codex", NOW + 60);
+        assert!(!recovered.partial);
+        assert_eq!(recovered.rows, [record(october, 1.0), record(NOW, 2.0), record(NOW + 60, 3.0)]);
+        assert_eq!(Store::new(dir.clone()).records("codex", NOW + 60), recovered.rows);
+        cleanup_fixture(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_month_recovers_after_file_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("locked-month");
+        let path = dir.join("codex-2026-11.jsonl");
+        fs::write(&path, serde_json::to_string(&record(NOW, 1.0)).unwrap()).unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let store = Store::new(dir.clone());
+        let inaccessible = store.read("codex", NOW);
+        assert!(inaccessible.partial && inaccessible.rows.is_empty());
+        drop(lock);
+        let complete = store.read("codex", NOW);
+        assert!(!complete.partial);
+        assert_eq!(complete.rows, [record(NOW, 1.0)]);
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn rollback_reloads_the_part_of_the_query_range_that_was_outside_the_cache() {
+        let dir = temp_dir("rollback-range");
+        let store = Store::new(dir.clone());
+        assert!(store.append("codex", record(NOW, 1.0), NOW).unwrap());
+        let fast_clock = NOW + RETENTION_SECS + 1;
+        assert!(store.records("codex", fast_clock).is_empty());
+        assert!(!store.append("codex", record(NOW, 1.0), NOW).unwrap());
+        assert_eq!(store.records("codex", NOW), [record(NOW, 1.0)]);
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn clock_rollback_isolates_future_rows_without_losing_them_or_replaying_snapshots() {
+        for skew in [300, 86_400, 31 * 86_400] {
+            let dir = temp_dir("rollback");
+            let store = Store::new(dir.clone());
+            let future = NOW + skew;
+            assert!(store.append("codex", record(NOW - 60, 1.0), NOW - 60).unwrap());
+            assert!(store.append("codex", record(future, 2.0), future).unwrap());
+            assert_eq!(store.records("codex", NOW), [record(NOW - 60, 1.0)]);
+            assert!(!store.append("codex", record(NOW, 1.0), NOW).unwrap());
+            assert!(store.append("codex", record(NOW, 3.0), NOW).unwrap());
+            assert!(!store.append("codex", record(NOW, 3.0), NOW).unwrap());
+
+            let restarted = Store::new(dir.clone());
+            assert_eq!(restarted.records("codex", NOW), [record(NOW - 60, 1.0), record(NOW, 3.0)]);
+            assert!(restarted.append("codex", record(NOW + 60, 4.0), NOW + 60).unwrap());
+            assert!(!restarted.append("codex", record(future, 2.0), future).unwrap());
+            assert_eq!(restarted.records("codex", future), [
+                record(NOW - 60, 1.0), record(NOW, 3.0), record(NOW + 60, 4.0), record(future, 2.0)
+            ]);
+            let lines: usize = restarted.files().unwrap().iter()
+                .map(|(_, _, path)| fs::read_to_string(path).unwrap().lines().count()).sum();
+            assert_eq!(lines, 4);
+            cleanup_fixture(dir);
+        }
     }
 
     #[test]
@@ -597,6 +932,42 @@ mod tests {
     }
 
     #[test]
+    fn clear_invalidates_partial_removal_and_restarts_recording_without_tombstones() {
+        let dir = temp_dir("clear-partial");
+        let store = Store::new(dir.clone());
+        assert_eq!(store.clear().unwrap(), 0);
+        assert_eq!(store.revision(), 0);
+        store.append("codex", record(NOW, 1.0), NOW).unwrap();
+        assert_eq!(store.revision(), 0);
+        let blocked = dir.join("claude-2026-11.jsonl");
+        fs::create_dir(&blocked).unwrap();
+        assert!(store.clear().is_err());
+        assert_eq!(store.revision(), 1);
+        assert!(store.records("codex", NOW).is_empty());
+        fs::remove_dir(&blocked).unwrap();
+        assert!(store.append("codex", record(NOW + 60, 1.0), NOW + 60).unwrap());
+        assert_eq!(store.clear().unwrap(), 1);
+        assert_eq!(store.revision(), 2);
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn retention_changes_and_later_automatic_pruning_advance_the_revision() {
+        let dir = temp_dir("prune-revision");
+        let store = Store::new(dir.clone());
+        let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
+        let file = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
+        store.append("codex", record(cutoff + 60, 1.0), cutoff + 60).unwrap();
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert_eq!(store.revision(), 1);
+        assert!(!fs::read_to_string(&file).unwrap().is_empty());
+        store.read("codex", NOW + PRUNE_INTERVAL_SECS);
+        assert!(fs::read_to_string(file).unwrap().is_empty());
+        assert_eq!(store.revision(), 2);
+        cleanup_fixture(dir);
+    }
+
+    #[test]
     fn clear_removes_files_and_cached_records() {
         let dir = temp_dir("clear");
         let store = Store::new(dir.clone());
@@ -608,9 +979,9 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(store.records("antigravity", NOW).is_empty());
-        assert!(store.series().is_empty());
+        assert!(store.series().unwrap().is_empty());
         assert!(dir.join("unrelated.txt").is_file());
-        assert!(Store::new(dir.clone()).series().is_empty());
+        assert!(Store::new(dir.clone()).series().unwrap().is_empty());
         // Recording starts again from scratch after a clear.
         assert!(store.append("antigravity", record(NOW + 60, 1.0), NOW + 60).unwrap());
         cleanup_fixture(dir);

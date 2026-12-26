@@ -1,9 +1,12 @@
 //! One polling policy for background, manual and reset-triggered reads.
 use crate::{codex::CodexUsage, config::ProviderPreference};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct PollState {
+    #[cfg(test)]
+    pub(crate) immediate_requests: usize,
     fast: bool,
     recovery_samples: u8,
     failures: u32,
@@ -110,6 +113,8 @@ impl PollState {
     }
 
     pub fn request_now(&mut self, now: Instant) {
+        #[cfg(test)]
+        { self.immediate_requests += 1; }
         self.deadline = Some(now.max(self.server_not_before.unwrap_or(now)));
     }
 
@@ -160,6 +165,15 @@ pub async fn wait_until_due(state: &crate::commands::ProviderRuntime) {
         let wake = state.poll_wake.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
+        // Subscribe first: a replacement or re-enable must not be lost between
+        // checking the flags and parking. Disabled retries have no deadline.
+        if !state.is_current() {
+            return;
+        }
+        if !state.monitor_enabled.load(Ordering::Acquire) {
+            wake.await;
+            continue;
+        }
         let deadline = state
             .polling
             .lock()

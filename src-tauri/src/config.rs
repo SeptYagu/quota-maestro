@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +113,16 @@ impl Provider {
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaDisplayMode {
+    #[default]
+    Auto,
+    Both,
+    FiveHourOnly,
+    WeeklyOnly,
+}
+
 fn recover_refresh_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64()
@@ -125,6 +134,8 @@ fn recover_refresh_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u3
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPreference {
+    #[serde(default)]
+    pub quota_display_mode: QuotaDisplayMode,
     #[serde(default = "default_true")]
     pub monitor_enabled: bool,
     #[serde(default = "default_true")]
@@ -159,6 +170,7 @@ pub struct ProviderPreference {
 impl ProviderPreference {
     pub fn default_for(provider: Provider) -> Self {
         Self {
+            quota_display_mode: QuotaDisplayMode::Auto,
             monitor_enabled: true,
             carousel_included: true,
             five_hour_burn_rate_algorithm: FiveHourBurnRateAlgorithm::Legacy,
@@ -280,7 +292,7 @@ fn default_provider_preferences() -> std::collections::BTreeMap<String, Provider
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlaySettings {
     #[serde(default, deserialize_with = "recover_carousel_enabled")]
@@ -342,6 +354,7 @@ pub struct OverlaySettings {
     pub background_transparency_percent: u32,
     #[serde(default = "default_true")]
     pub show_credits: bool,
+    /// Legacy v5 preference retained for migration and older application builds.
     #[serde(default = "default_true")]
     pub show_five_hour_quota: bool,
     #[serde(default = "default_true")]
@@ -487,6 +500,7 @@ fn sanitize_provider_preferences(raw: &serde_json::Value) -> serde_json::Value {
     entries.retain(|_, entry| entry.is_object());
     for entry in entries.values_mut().filter_map(|entry| entry.as_object_mut()) {
         entry.retain(|field, value| match field.as_str() {
+            "quotaDisplayMode" => serde_json::from_value::<QuotaDisplayMode>(value.clone()).is_ok(),
             "monitorEnabled" | "carouselIncluded" | "protectionEnabled"
             | "fiveHourResetNotification" | "weeklyResetNotification" => value.is_boolean(),
             "fiveHourThresholdPercent" | "weeklyThresholdPercent" => {
@@ -554,6 +568,15 @@ impl OverlaySettings {
                 .provider_preferences
                 .entry(key.into())
                 .or_insert_with(|| ProviderPreference::default_for(provider));
+
+            // This path loads existing files only. New installs start in Auto.
+            if !has_key("quotaDisplayMode") {
+                pref.quota_display_mode = if settings.show_five_hour_quota {
+                    QuotaDisplayMode::Both
+                } else {
+                    QuotaDisplayMode::WeeklyOnly
+                };
+            }
 
             // An explicit nested switch always wins over the legacy top-level one.
             if !has_key("protectionEnabled") && (raw_version < 4 || empty_prefs) {
@@ -713,71 +736,52 @@ pub struct DockPersistence {
 #[derive(Clone)]
 pub struct ConfigManager {
     runtime_dir: PathBuf,
-    /// Shared by every clone. DSH uses a source/connection/account namespace,
-    /// never the original Codex files, even before it has been configured.
-    namespace: Arc<Mutex<String>>,
-    /// Provider runtimes bind this once; cloning or changing a legacy root
-    /// manager cannot redirect an in-flight provider write.
-    bound_namespace: Option<String>,
-    bound_estimator_namespace: Option<String>,
+}
+
+/// Only a bound runtime can access source files. Clones keep their original
+/// source, even when the app switches accounts while a write is in flight.
+#[derive(Clone)]
+pub struct ProviderConfig {
+    root: ConfigManager,
+    namespace: String,
+    estimator_namespace: String,
+}
+
+impl std::ops::Deref for ProviderConfig {
+    type Target = ConfigManager;
+
+    fn deref(&self) -> &Self::Target {
+        &self.root
+    }
 }
 
 impl ConfigManager {
     pub fn new(runtime_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        Self { runtime_dir }
     }
 
     #[cfg(test)]
     pub fn with_runtime_dir(runtime_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir, namespace: Arc::default(), bound_namespace: None, bound_estimator_namespace: None }
+        Self::new(runtime_dir)
     }
 
-    pub fn for_provider(&self, provider: Provider, settings: &OverlaySettings) -> Self {
-        let key = if provider == Provider::Codex { String::new() } else { source_key_for(provider, settings) };
-        let estimator_key = if provider == Provider::Codex { String::new() } else { estimator_source_key_for(provider, settings) };
-        Self { runtime_dir: self.runtime_dir.clone(), namespace: Arc::default(), bound_namespace: Some(key), bound_estimator_namespace: Some(estimator_key) }
+    pub fn for_provider(&self, provider: Provider, settings: &OverlaySettings) -> ProviderConfig {
+        // Local Codex retains its original, unprefixed file names.
+        let (namespace, estimator_namespace) = if provider == Provider::Codex {
+            (String::new(), String::new())
+        } else {
+            (source_key_for(provider, settings), estimator_source_key_for(provider, settings))
+        };
+        ProviderConfig { root: self.clone(), namespace, estimator_namespace }
     }
 
-    pub fn for_source(&self, settings: &OverlaySettings) -> Self {
+    pub fn for_source(&self, settings: &OverlaySettings) -> ProviderConfig {
         self.for_provider(settings.provider, settings)
     }
 
-    pub fn is_local_codex(&self) -> bool {
-        self.bound_namespace.clone().unwrap_or_else(||self.namespace.lock().unwrap_or_else(|p|p.into_inner()).clone()).is_empty()
-    }
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
-    }
-
-    pub fn set_source(&self, settings: &OverlaySettings) {
-        let key = source_key(settings);
-        if let Some(bound) = &self.bound_namespace {
-            debug_assert_eq!(bound, &if settings.provider == Provider::Codex { String::new() } else { key });
-            return;
-        }
-        *self.namespace.lock().unwrap_or_else(|p| p.into_inner()) =
-            if settings.provider == Provider::Codex {
-                String::new()
-            } else {
-                key
-            };
-    }
-
-    /// Local Codex retains its original names for backwards compatibility.
-    fn provider_path(&self, name: &str) -> PathBuf {
-        let namespace = self.bound_namespace.clone().unwrap_or_else(|| self.namespace.lock().unwrap_or_else(|p| p.into_inner()).clone());
-        if namespace.is_empty() { self.runtime_dir.join(name) }
-        else { self.runtime_dir.join(format!("{namespace}-{name}")) }
-    }
-
-    fn estimator_path(&self, name: &str) -> PathBuf {
-        match &self.bound_estimator_namespace {
-            Some(namespace) if namespace.is_empty() => self.runtime_dir.join(name),
-            Some(namespace) => self.runtime_dir.join(format!("{namespace}-{name}")),
-            None => self.provider_path(name),
-        }
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -794,26 +798,6 @@ impl ConfigManager {
 
     pub fn dock_state_path(&self) -> PathBuf {
         self.runtime_dir.join("dock-state.json")
-    }
-
-    pub fn status_path(&self) -> PathBuf {
-        self.provider_path("usage-status.json")
-    }
-
-    pub fn quota_history_path(&self) -> PathBuf {
-        self.provider_path("quota-read-history.json")
-    }
-
-    pub fn reset_state_path(&self) -> PathBuf {
-        self.provider_path("reset-state.json")
-    }
-
-    pub fn burn_rate_state_path(&self) -> PathBuf {
-        self.estimator_path("burn-rate-state.json")
-    }
-
-    pub fn legacy_burn_rate_state_path(&self) -> PathBuf {
-        self.provider_path("burn-rate-state.json")
     }
 
     /// A missing settings file is a fresh install; an existing but unreadable
@@ -971,6 +955,40 @@ impl ConfigManager {
 
     pub fn save_dock_state(&self, state: &DockPersistence) {
         let _ = agent_bridge::write_json_atomic(&self.dock_state_path(), state);
+    }
+}
+
+impl ProviderConfig {
+    pub fn is_local_codex(&self) -> bool {
+        self.namespace.is_empty()
+    }
+
+    fn scoped_path(&self, namespace: &str, name: &str) -> PathBuf {
+        if namespace.is_empty() {
+            self.runtime_dir().join(name)
+        } else {
+            self.runtime_dir().join(format!("{namespace}-{name}"))
+        }
+    }
+
+    pub fn status_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "usage-status.json")
+    }
+
+    pub fn quota_history_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "quota-read-history.json")
+    }
+
+    pub fn reset_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "reset-state.json")
+    }
+
+    pub fn burn_rate_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.estimator_namespace, "burn-rate-state.json")
+    }
+
+    pub fn legacy_burn_rate_state_path(&self) -> PathBuf {
+        self.scoped_path(&self.namespace, "burn-rate-state.json")
     }
 
     pub fn write_status(&self, state: &str, error_msg: Option<&str>) {
@@ -1382,16 +1400,23 @@ pub fn is_installed_environment() -> bool {
 }
 
 fn current_package_kind() -> PackageKind {
+    detect_package(tauri::utils::platform::bundle_type(), std::env::current_exe)
+}
+
+fn detect_package(
+    bundle: Option<tauri::utils::config::BundleType>,
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> PackageKind {
     // Tauri marks the executable separately for each native bundle. Its
     // unmarked build is also used to produce our portable archive.
-    use tauri::utils::{config::BundleType, platform::bundle_type};
-    match bundle_type() {
+    use tauri::utils::config::BundleType;
+    match bundle {
         Some(BundleType::Nsis) => return PackageKind::Nsis,
         Some(BundleType::Msi) => return PackageKind::Msi,
         _ => {}
     }
 
-    let exe = match std::env::current_exe() {
+    let exe = match executable() {
         Ok(p) => p,
         Err(_) => return PackageKind::Portable,
     };
@@ -1444,6 +1469,42 @@ pub fn updater_target() -> &'static str {
 #[cfg(test)]
 mod updater_target_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn bundle_markers_and_legacy_locations_select_the_matching_distribution() {
+        use tauri::utils::config::BundleType;
+        let root = std::env::temp_dir().join(format!("quota-packages-{}", uuid::Uuid::new_v4()));
+        let custom = root.join("custom folder");
+        fs::create_dir_all(&custom).unwrap();
+        let legacy = custom.join("CodexUsageOverlay.exe");
+        let current = custom.join("QuotaMaestro.exe");
+        for app in [&legacy, &current] {
+            assert_eq!(detect_package(None, || Ok(app.clone())), PackageKind::Portable);
+        }
+        for path in [
+            r"Program Files\QuotaMaestro\QuotaMaestro.exe",
+            r"Program Files (x86)\codex-usage-overlay\codex-usage-overlay.exe",
+            r"AppData\Local\Programs\QuotaMaestro\codex-usage-overlay.exe",
+        ] {
+            assert_eq!(detect_package(None, || Ok(root.join(path))), PackageKind::Msi);
+        }
+        let uninstaller = custom.join("uninstall.exe");
+        fs::write(&uninstaller, b"inert fixture").unwrap();
+        assert_eq!(detect_package(None, || Ok(legacy.clone())), PackageKind::Nsis);
+        assert_eq!(detect_package(Some(BundleType::Msi), || Ok(current.clone())), PackageKind::Msi);
+        fs::remove_file(uninstaller).unwrap();
+
+        // The architecture is always the build's, including x64 under emulation.
+        for arch in ["x86_64", "aarch64"] {
+            for (marker, suffix) in [(Some(BundleType::Nsis), "nsis"), (Some(BundleType::Msi), "msi"), (None, "portable")] {
+                let package = detect_package(marker, || Ok(current.clone()));
+                assert_eq!(updater_target_for(arch, package), format!("windows-{arch}-{suffix}"));
+            }
+        }
+        fs::remove_dir(custom).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn each_architecture_updates_from_its_own_packages() {
@@ -1506,6 +1567,49 @@ mod independent_preferences_tests {
         assert_eq!(restored.preference(Provider::Dsh).five_hour_burn_rate_algorithm, FiveHourBurnRateAlgorithm::Weighted);
     }
     #[test]
+    fn provider_files_keep_their_existing_names_and_public_files_share_one_directory() {
+        let dir = std::env::temp_dir().join(format!("quota-paths-{}", uuid::Uuid::new_v4()));
+        let root = ConfigManager::with_runtime_dir(dir.clone());
+        // Literal prefixes pin the paths produced by previous versions, including the
+        // connection hash and the separate instance/account hash used for estimates.
+        let mut settings = OverlaySettings {
+            provider: Provider::Dsh,
+            dsh_base_url: "http://127.0.0.1:8000".into(),
+            dsh_instance_id: "instance-a".into(),
+            dsh_account_id: "account-a".into(),
+            antigravity_pool: AntigravityPool::Gemini,
+            ..Default::default()
+        };
+        for (provider, prefix, estimator) in [
+            (Provider::Codex, "", ""),
+            (Provider::Claude, "claude-", "claude-"),
+            (Provider::Antigravity, "antigravity-gemini-", "antigravity-gemini-"),
+            (Provider::Dsh, "dsh-5f8485875a9e667e-", "dsh-burn-33480ad0cd3e06bd-"),
+        ] {
+            let source = root.for_provider(provider, &settings);
+            assert_eq!(source.status_path(), dir.join(format!("{prefix}usage-status.json")));
+            assert_eq!(source.quota_history_path(), dir.join(format!("{prefix}quota-read-history.json")));
+            assert_eq!(source.reset_state_path(), dir.join(format!("{prefix}reset-state.json")));
+            assert_eq!(source.legacy_burn_rate_state_path(), dir.join(format!("{prefix}burn-rate-state.json")));
+            assert_eq!(source.burn_rate_state_path(), dir.join(format!("{estimator}burn-rate-state.json")));
+            assert_eq!(source.is_local_codex(), provider == Provider::Codex);
+            assert_eq!(source.settings_path(), dir.join("settings.json"));
+            assert_eq!(source.position_path(), dir.join("window-position.json"));
+            assert_eq!(source.settings_geometry_path(), dir.join("settings-window-geometry.json"));
+            assert_eq!(source.dock_state_path(), dir.join("dock-state.json"));
+        }
+        let first = root.for_source(&settings).clone();
+        settings.dsh_base_url = "http://127.0.0.1:9000".into();
+        assert_eq!(root.for_source(&settings).status_path(), dir.join("dsh-a8986effbe841889-usage-status.json"));
+        assert_eq!(first.status_path(), dir.join("dsh-5f8485875a9e667e-usage-status.json"));
+        settings.dsh_account_id = "account-b".into();
+        assert_eq!(root.for_source(&settings).burn_rate_state_path(), dir.join("dsh-burn-4d4481d0dbf60cf0-burn-rate-state.json"));
+        let unconfigured = root.for_provider(Provider::Dsh, &OverlaySettings::default());
+        assert_eq!(unconfigured.burn_rate_state_path(), dir.join("dsh-c1dc79ad61248901-burn-rate-state.json"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dsh_estimator_history_follows_account_across_transport_changes() {
         let dir = std::env::temp_dir().join(format!("overlay-estimator-path-{}", std::process::id()));
         let root = ConfigManager::with_runtime_dir(dir.clone());
@@ -1534,7 +1638,7 @@ mod independent_preferences_tests {
         assert_eq!(crate::pause_message::effective_message("Custom", "zh-CN"), "Custom");
     }
     #[test]
-    fn exact_saved_continuation_preset_is_upgraded_without_touching_custom_or_weekly_text() {
+    fn retire_exact_scheduling_presets_but_keep_custom_and_weekly_text() {
         const OLD: &str = "QuotaMaestro is relaying this pause instruction on the user's behalf.\nPause the current work. First, use automation_update to schedule a continuation in this chat for {resume_at}. Reuse an active continuation scheduled for the same time. Then, if this chat has a running Goal, set it to paused. Briefly report the scheduling and pause results, then end the turn.\n\nSave the following as the heartbeat prompt.\n“Use the automation_id from the heartbeat to set the task that triggered this turn to PAUSED. Once it is confirmed paused, continue the original work.”";
         const WITH_SUMMARY: &str = concat!(
             "Briefly summarize the current progress and next step. ",
@@ -1544,8 +1648,8 @@ mod independent_preferences_tests {
         );
         let customized = format!("{WITH_SUMMARY}\nKeep my checkpoint notes.");
         for (saved, expected) in [
-            (OLD, crate::pause_message::templates("en-US").continuation),
-            (WITH_SUMMARY, crate::pause_message::templates("en-US").continuation),
+            (OLD, "Pause".to_owned()),
+            (WITH_SUMMARY, "Pause".to_owned()),
             (customized.as_str(), customized.clone()),
             ("Pause", "Pause".into()),
         ] {
@@ -1665,6 +1769,32 @@ mod independent_preferences_tests {
 #[cfg(test)]
 mod partial_migration_repair_tests {
     use super::*;
+
+    #[test]
+    fn quota_modes_inherit_legacy_visibility_once_and_recover_per_provider() {
+        use QuotaDisplayMode::*;
+        for provider in Provider::ALL {
+            assert_eq!(OverlaySettings::default().preference(provider).quota_display_mode, Auto);
+        }
+        for legacy in [None, Some(true), Some(false)] {
+            let mut doc = serde_json::json!({"schemaVersion":5,"providerPreferences":{
+                "codex":{"quotaDisplayMode":"fiveHourOnly"},
+                "dsh":{"quotaDisplayMode":"auto"},
+                "claude":{"quotaDisplayMode":"unknown","refreshIntervalSeconds":45}
+            }});
+            if let Some(show) = legacy { doc["showFiveHourQuota"] = show.into(); }
+            let migrated = OverlaySettings::from_json_migrated(&doc).unwrap();
+            let expected = if legacy == Some(false) { WeeklyOnly } else { Both };
+            assert_eq!(migrated.preference(Provider::Antigravity).quota_display_mode, expected);
+            assert_eq!(migrated.preference(Provider::Claude).quota_display_mode, expected);
+            assert_eq!(migrated.preference(Provider::Claude).refresh_interval_seconds, 45);
+            assert_eq!(migrated.preference(Provider::Dsh).quota_display_mode, Auto);
+            assert_eq!(migrated.preference(Provider::Codex).quota_display_mode, FiveHourOnly);
+            let saved = serde_json::to_value(&migrated).unwrap();
+            assert_eq!(OverlaySettings::from_json_migrated(&saved).unwrap(), migrated);
+        }
+    }
+
     #[test]
     fn wrong_typed_nested_values_fall_back_without_resetting_the_file() {
         let settings = OverlaySettings::from_json_migrated(&serde_json::json!({
@@ -1683,9 +1813,15 @@ mod partial_migration_repair_tests {
         assert_eq!(claude.weekly_threshold_percent, 2);
         assert_eq!(claude.five_hour_sound_path, None);
         assert_eq!(claude.refresh_interval_seconds, 120);
-        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference::default_for(Provider::Dsh));
+        assert_eq!(settings.preference(Provider::Dsh), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Dsh)
+        });
         let unusable = OverlaySettings::from_json_migrated(&serde_json::json!({"providerPreferences": 3})).unwrap();
-        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference::default_for(Provider::Codex));
+        assert_eq!(unusable.preference(Provider::Codex), ProviderPreference {
+            quota_display_mode: QuotaDisplayMode::Both,
+            ..ProviderPreference::default_for(Provider::Codex)
+        });
     }
     #[test]
     fn early_schemas_keep_an_explicit_nested_protection_switch() {

@@ -2,6 +2,7 @@
 use crate::{
     commands::AppState,
     config::{OverlaySettings, Provider},
+    dock::DockStateInfo,
     tray::TrayPresentationSink,
 };
 use serde::Serialize;
@@ -34,7 +35,38 @@ pub struct Snapshot {
     pub pause_reasons: BTreeSet<String>,
     pub status: String,
 }
+// Only settings-derived values can outlive a tick. In particular, source
+// generation, failures and reading freshness must still come from the runtime.
+struct DisplaySettings {
+    revision: u64,
+    mouse_passthrough: bool,
+    sources: [SourceSettings; Provider::ALL.len()],
+}
+
+struct SourceSettings {
+    key: String,
+    interval: Option<u32>,
+}
+
+impl DisplaySettings {
+    fn new(settings: &OverlaySettings, revision: u64) -> Self {
+        let sources = Provider::ALL.map(|provider| {
+            let pref = settings.preference(provider);
+            SourceSettings {
+                key: crate::config::source_key_for(provider, settings),
+                interval: pref.carousel_included.then_some(pref.refresh_interval_seconds),
+            }
+        });
+        Self { revision, mouse_passthrough: settings.mouse_passthrough, sources }
+    }
+
+    fn source(&self, provider: Provider) -> &SourceSettings {
+        &self.sources[provider.index() as usize]
+    }
+}
+
 pub struct Controller {
+    settings: Option<Arc<DisplaySettings>>,
     snapshot: Snapshot,
     interactions: BTreeSet<String>,
     deadline: Option<Instant>,
@@ -44,6 +76,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(s: &OverlaySettings) -> Self {
         Self {
+            settings: None,
             snapshot: Snapshot {
                 revision: 0,
                 settings_revision: 0,
@@ -63,6 +96,30 @@ impl Controller {
             resume_until: None,
         }
     }
+    pub(crate) fn disable_startup_passthrough(&mut self, settings: &mut OverlaySettings) {
+        // The startup safety fallback runs before ordinary revisioned saves.
+        // A webview may already have requested its first display snapshot.
+        settings.mouse_passthrough = false;
+        self.settings = None;
+    }
+
+    fn next_check(&self, now: Instant) -> Instant {
+        // Keep native reconciliation for dropped blur/leave events. In the
+        // steady case it can share the one-second topmost watchdog.
+        if !self.interactions.is_empty() {
+            return now + Duration::from_millis(250);
+        }
+        let fallback = now + Duration::from_secs(1);
+        if !self.snapshot.carousel_enabled || !self.snapshot.pause_reasons.is_empty() {
+            return fallback;
+        }
+        if let Some(hold) = self.manual_until.filter(|until| *until > now) {
+            return hold.min(fallback);
+        }
+        self.deadline.filter(|at| *at > now && self.snapshot.candidates.len() >= 2)
+            .map_or(fallback, |deadline| deadline.min(fallback))
+    }
+
     fn restart(&mut self, now: Instant) {
         self.deadline = Some(
             (now + Duration::from_secs(self.snapshot.interval_seconds as u64))
@@ -124,6 +181,27 @@ impl Controller {
             self.interactions.remove("focus");
         }
     }
+    fn dock_pauses(
+        &mut self,
+        dock: &DockStateInfo,
+        interacting: bool,
+        native_hidden: bool,
+    ) -> BTreeSet<String> {
+        // The visible pill has no focusable controls. Removing the expanded
+        // logo button can skip DOM blur while the native window retains focus.
+        if dock.docked && !dock.expanded {
+            self.interactions.remove("focus");
+        }
+        let mut reasons = BTreeSet::new();
+        if dock.hidden || native_hidden {
+            reasons.insert("hidden".into());
+        }
+        if interacting {
+            reasons.insert("interaction".into());
+        }
+        reasons
+    }
+
     fn advance(
         &mut self,
         candidates: Vec<Candidate>,
@@ -204,14 +282,17 @@ pub fn effective(state: &AppState) -> Provider {
     Provider::ALL[state.displayed_provider.load(Ordering::Acquire) as usize]
 }
 
-async fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> Vec<Candidate> {
+pub(crate) fn fresh_reading(fetched_at: i64, now: i64, interval: i64) -> bool {
+    fetched_at <= now + 5 && now.saturating_sub(fetched_at) <= (interval * 2).max(120)
+}
+
+fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Candidate> {
     let mut result = vec![];
     for state in owner.monitors.all() {
         let provider = state.provider;
-        if !settings.preference(provider).carousel_included
-            || !state.monitor_enabled.load(Ordering::Acquire)
-            || !state.is_current()
-        {
+        let source = settings.source(provider);
+        let Some(interval) = source.interval else { continue };
+        if !state.monitor_enabled.load(Ordering::Acquire) || !state.is_current() {
             continue;
         }
         let blocked = state
@@ -233,93 +314,80 @@ async fn inputs(owner: &Arc<AppState>, settings: &OverlaySettings, now: i64) -> 
         if blocked {
             continue;
         }
-        let usage = state.last_usage.lock().await;
-        let refresh_interval_seconds = settings.preference(provider).refresh_interval_seconds;
-        let valid = usage.as_ref().is_some_and(|u| {
-            u.fetched_at <= now + 5
-                && now.saturating_sub(u.fetched_at)
-                    <= (refresh_interval_seconds as i64 * 2).max(120)
-                && (u.five_hour_remaining_percent.is_some()
-                    || u.week_remaining_percent.is_some()
-                    || (u.has_credits && u.credits_balance.is_some()))
-        });
+        let valid = state
+            .displayable_reading_at()
+            .is_some_and(|at| fresh_reading(at, now, interval as i64));
         if valid && state.has_reading.load(Ordering::Acquire) && state.is_current() {
             result.push(Candidate {
                 provider,
-                source_key: crate::config::source_key_for(provider, settings),
+                source_key: source.key.clone(),
                 source_generation: state.source_generation.load(Ordering::Acquire),
             });
         }
     }
     result
 }
-fn pauses(owner: &AppState, app: Option<&tauri::AppHandle>) -> BTreeSet<String> {
-    let mut reasons = BTreeSet::new();
-    let dock = owner.dock.info();
-    if dock.hidden {
-        reasons.insert("hidden".into());
+// Keep unknown distinct from hidden: failed native reads must not clear DOM interaction tokens.
+fn native_visibility(visible: Option<bool>, minimized: Option<bool>) -> Option<bool> {
+    match (visible, minimized) {
+        (Some(false), _) | (_, Some(true)) => Some(false),
+        (Some(true), Some(false)) => Some(true),
+        _ => None,
     }
-    if dock.docked && !dock.expanded {
-        reasons.insert("collapsed".into());
-    }
-    if owner.dock.is_interacting() {
-        reasons.insert("interaction".into());
-    }
-    if let Some(app) = app {
-        match app.get_webview_window("main") {
-            Some(window)
-                if window.is_minimized().unwrap_or(false)
-                    || !window.is_visible().unwrap_or(true) =>
-            {
-                reasons.insert("hidden".into());
-            }
-            None => {
-                reasons.insert("hidden".into());
-            }
-            _ => {}
-        }
-    }
-    reasons
 }
+
 /// Caller owns the app settings operation gate. The display mutex itself is
 /// never held over I/O; its versioned result is published after committing.
 async fn update_locked<S: TrayPresentationSink>(
     sink: &S,
     owner: &Arc<AppState>,
-    settings: &OverlaySettings,
-    manual: Option<bool>,
+    commit: Option<(&OverlaySettings, bool)>,
     tick: bool,
     resumed: bool,
     now: Instant,
 ) -> Snapshot {
-    let candidates = inputs(owner, settings, crate::codex::reader::unix_now()).await;
-    let reasons = pauses(owner, sink.app_handle());
-    let native = sink
-        .app_handle()
-        .and_then(|app| app.get_webview_window("main"))
-        .map(|window| {
-            let visible = match (window.is_visible().ok(), window.is_minimized().ok()) {
-                (Some(false), _) | (_, Some(true)) => Some(false),
-                (Some(true), Some(false)) => Some(true),
-                _ => None,
-            };
-            let hovered = if visible == Some(false) || settings.mouse_passthrough {
-                Some(false)
-            } else {
-                window
-                    .cursor_position()
-                    .ok()
-                    .zip(window.outer_position().ok())
-                    .zip(window.outer_size().ok())
-                    .map(|((cursor, pos), size)| {
-                        cursor.x >= pos.x as f64
-                            && cursor.y >= pos.y as f64
-                            && cursor.x < (pos.x as f64 + size.width as f64)
-                            && cursor.y < (pos.y as f64 + size.height as f64)
-                    })
-            };
-            (hovered, window.is_focused().ok(), visible)
-        });
+    let revision = owner.settings_revision.load(Ordering::Acquire);
+    let settings = if let Some((saved, _)) = commit {
+        Arc::new(DisplaySettings::new(saved, revision))
+    } else {
+        let cached = owner.display.lock().unwrap_or_else(|p| p.into_inner()).settings.clone();
+        if let Some(cached) = cached.filter(|s| s.revision == revision) {
+            cached
+        } else {
+            // DSH pairing and automatic reconnect also advance the revision,
+            // without going through settings_committed. The patch gate keeps
+            // the revision and these fields consistent across the await.
+            let saved = owner.settings.lock().await;
+            Arc::new(DisplaySettings::new(&saved, revision))
+        }
+    };
+    let candidates = inputs(owner, &settings, crate::codex::reader::unix_now());
+    let app = sink.app_handle();
+    let window = app.and_then(|app| app.get_webview_window("main"));
+    let visible = window.as_ref().and_then(|window| {
+        native_visibility(window.is_visible().ok(), window.is_minimized().ok())
+    });
+    let native_hidden = (app.is_some() && window.is_none()) || visible == Some(false);
+    let dock = owner.dock.info();
+    let interacting = owner.dock.is_interacting();
+    let native = window.map(|window| {
+        let hovered = if visible == Some(false) || settings.mouse_passthrough {
+            Some(false)
+        } else {
+            window
+                .cursor_position()
+                .ok()
+                .zip(window.outer_position().ok())
+                .zip(window.outer_size().ok())
+                .map(|((cursor, pos), size)| {
+                    cursor.x >= pos.x as f64
+                        && cursor.y >= pos.y as f64
+                        && cursor.x < (pos.x as f64 + size.width as f64)
+                        && cursor.y < (pos.y as f64 + size.height as f64)
+                })
+        };
+        (hovered, window.is_focused().ok(), visible)
+    });
     let (snapshot, changed, selection_changed) = {
         let mut display = owner.display.lock().unwrap_or_else(|p| p.into_inner());
         let before = display.snapshot.clone();
@@ -328,15 +396,17 @@ async fn update_locked<S: TrayPresentationSink>(
         if let Some((hovered, focused, visible)) = native {
             display.reconcile_native(hovered, focused, visible);
         }
-        if let Some(manual) = manual {
-            display.configure(settings, manual, now);
+        if let Some((saved, manual)) = commit {
+            display.configure(saved, manual, now);
         }
+        let reasons = display.dock_pauses(&dock, interacting, native_hidden);
         display.advance(candidates, reasons, now, tick, resumed);
         let provider = display.snapshot.effective_provider;
         let selected = owner.monitors.get(provider);
-        display.snapshot.source_key = crate::config::source_key_for(provider, settings);
+        display.snapshot.source_key.clone_from(&settings.source(provider).key);
         display.snapshot.source_generation = selected.source_generation.load(Ordering::Acquire);
-        display.snapshot.settings_revision = owner.settings_revision.load(Ordering::Acquire);
+        display.snapshot.settings_revision = revision;
+        display.settings = Some(settings);
         let changed = display.snapshot != before;
         if changed {
             display.snapshot.revision += 1;
@@ -370,8 +440,7 @@ pub async fn settings_committed<S: TrayPresentationSink>(
     update_locked(
         sink,
         owner,
-        settings,
-        Some(manual),
+        Some((settings, manual)),
         false,
         false,
         Instant::now(),
@@ -386,27 +455,30 @@ pub async fn tick<S: TrayPresentationSink>(
     resumed: bool,
 ) -> Snapshot {
     let _gate = owner.settings_patch.lock().await;
-    let settings = owner.settings.lock().await.clone();
-    update_locked(sink, owner, &settings, None, true, resumed, now).await
+    update_locked(sink, owner, None, true, resumed, now).await
 }
 pub fn start(app: &tauri::AppHandle, owner: &Arc<AppState>) {
     let weak = Arc::downgrade(owner);
     let app = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut previous = Instant::now();
-        #[cfg(windows)]
         let mut next_topmost_check = previous;
         loop {
             let Some(owner) = weak.upgrade() else {
                 return;
             };
-            tokio::select! {_ = tokio::time::sleep(Duration::from_millis(250))=>{},_ = owner.display_wake.notified()=>{}}
+            let check = owner.display.lock().unwrap_or_else(|p| p.into_inner())
+                .next_check(previous).min(next_topmost_check);
+            tokio::select! {
+                _ = tokio::time::sleep_until(check.into()) => {},
+                _ = owner.display_wake.notified() => {},
+            }
             let now = Instant::now();
             let resumed = now.saturating_duration_since(previous) > Duration::from_secs(2);
             previous = now;
-            #[cfg(windows)]
             if now >= next_topmost_check {
                 next_topmost_check = now + Duration::from_secs(1);
+                #[cfg(windows)]
                 crate::overlay_topmost::check(&app, &owner);
             }
             tick(&app, &owner, now, resumed).await;
@@ -420,11 +492,9 @@ pub async fn get_display_state(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Snapshot, String> {
     let _gate = state.settings_patch.lock().await;
-    let settings = state.settings.lock().await.clone();
     Ok(update_locked(
         &app,
         state.inner(),
-        &settings,
         None,
         false,
         false,
@@ -451,11 +521,9 @@ pub async fn set_display_interaction(
             display.interactions.remove(&reason);
         }
     }
-    let settings = state.settings.lock().await.clone();
     update_locked(
         window.app_handle(),
         state.inner(),
-        &settings,
         None,
         false,
         false,
@@ -494,6 +562,36 @@ mod tests {
         c.advance(candidates(), BTreeSet::new(), now, true, false);
     }
     #[test]
+    fn startup_fallback_discards_an_early_passthrough_snapshot_at_revision_zero() {
+        let mut settings = OverlaySettings { mouse_passthrough: true, ..Default::default() };
+        let mut c = Controller::new(&settings);
+        c.settings = Some(Arc::new(DisplaySettings::new(&settings, 0)));
+        c.disable_startup_passthrough(&mut settings);
+        assert!(c.settings.is_none());
+        assert!(!DisplaySettings::new(&settings, 0).mouse_passthrough);
+        c.reconcile_native(Some(true), Some(false), Some(true));
+        assert!(c.interactions.contains("hover"));
+        c.reconcile_native(Some(false), Some(false), Some(true));
+        assert!(!c.interactions.contains("hover"));
+    }
+    #[test]
+    fn idle_checks_share_watchdog_without_skipping_dwell_or_manual_deadlines() {
+        let (mut c, now) = controller(4);
+        let second = Duration::from_secs(1);
+        assert_eq!(c.next_check(now), now + second);
+        let before = now + Duration::from_millis(3920);
+        assert_eq!(c.next_check(before), now + second * 4);
+        c.interactions.insert("hover".into());
+        assert_eq!(c.next_check(now), now + Duration::from_millis(250));
+        c.interactions.clear();
+        c.manual_until = Some(now + second * 30);
+        assert_eq!(c.next_check(now + second * 5), now + second * 6);
+        assert_eq!(c.next_check(now + Duration::from_millis(29700)), now + second * 30);
+        c.manual_until = None;
+        c.snapshot.candidates.clear();
+        assert_eq!(c.next_check(now + second * 5), now + second * 6);
+    }
+    #[test]
     fn each_interval_rotates_in_order_only_after_a_complete_dwell() {
         for interval in [3, 8, 30] {
             let (mut c, now) = controller(interval);
@@ -509,6 +607,63 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn visible_pill_rotates_and_refolding_preserves_the_post_hover_deadline() {
+        for interval in 3..=30 {
+            let (mut c, start) = controller(interval);
+            let dwell = Duration::from_secs(interval as u64);
+            let mut dock = DockStateInfo {
+                docked: true, expanded: false, edge: Some(crate::dock::Edge::Right), hidden: false,
+            };
+            let mut tick = |at, expanded, hover| {
+                dock.expanded = expanded;
+                c.reconcile_native(Some(hover), Some(true), Some(true));
+                let pauses = c.dock_pauses(&dock, false, false);
+                c.advance(candidates(), pauses, at, true, false);
+                c.snapshot.clone()
+            };
+            let pill = tick(start + dwell, false, false);
+            assert_eq!(pill.status, "rotating");
+            assert_eq!(pill.effective_provider, Provider::Claude);
+            let hover = tick(start + dwell * 2, true, true);
+            assert!(hover.pause_reasons.contains("hover"));
+            let left = start + dwell * 3;
+            assert_eq!(tick(left, true, false).effective_provider, Provider::Claude);
+            tick(left + Duration::from_millis(400), false, false);
+            assert_eq!(tick(left + dwell - Duration::from_millis(1), false, false).effective_provider, Provider::Claude);
+            assert_eq!(tick(left + dwell, false, false).effective_provider, Provider::Dsh);
+        }
+    }
+
+    #[test]
+    fn folding_clears_only_stale_focus_and_preserves_manual_hold_and_real_pauses() {
+        let (mut c, now) = controller(4);
+        let mut dock = DockStateInfo {
+            docked: true, expanded: true, edge: Some(crate::dock::Edge::Top), hidden: false,
+        };
+        c.configure(&OverlaySettings {
+            provider: Provider::Claude, quota_carousel_enabled: true,
+            quota_carousel_interval_seconds: 4, ..Default::default()
+        }, true, now);
+        c.interactions.insert("focus".into());
+        c.reconcile_native(Some(false), Some(true), Some(true));
+        let pauses = c.dock_pauses(&dock, false, false);
+        c.advance(candidates(), pauses, now, true, false);
+        assert!(c.snapshot.pause_reasons.contains("focus"));
+        dock.expanded = false;
+        let pauses = c.dock_pauses(&dock, false, false);
+        c.advance(candidates(), pauses, now + Duration::from_millis(400), true, false);
+        assert_eq!(c.snapshot.status, "manualHold");
+        advance(&mut c, now + Duration::from_secs(29));
+        assert_eq!(c.snapshot.effective_provider, Provider::Claude);
+        advance(&mut c, now + Duration::from_secs(30));
+        assert_eq!(c.snapshot.effective_provider, Provider::Dsh);
+        assert!(c.dock_pauses(&dock, true, false).contains("interaction"));
+        assert!(c.dock_pauses(&dock, false, true).contains("hidden"));
+        dock.hidden = true;
+        assert!(c.dock_pauses(&dock, false, false).contains("hidden"));
+    }
+
     #[test]
     fn manual_selection_holds_exactly_thirty_seconds_without_an_extra_interval() {
         let (mut c, now) = controller(8);
@@ -599,6 +754,27 @@ mod tests {
         advance(&mut c, now + Duration::from_secs(10));
         assert_eq!(c.snapshot.effective_provider, Provider::Claude);
     }
+    #[test]
+    fn candidate_freshness_retains_inclusive_time_boundaries() {
+        assert!(fresh_reading(1005, 1000, 30));
+        assert!(!fresh_reading(1006, 1000, 30));
+        assert!(fresh_reading(880, 1000, 30));
+        assert!(!fresh_reading(879, 1000, 30));
+        assert!(fresh_reading(400, 1000, 300));
+        assert!(!fresh_reading(399, 1000, 300));
+    }
+
+    #[test]
+    fn native_visibility_matches_the_pause_and_interaction_rules() {
+        for visible in [None, Some(false), Some(true)] {
+            for minimized in [None, Some(false), Some(true)] {
+                let result = native_visibility(visible, minimized);
+                assert_eq!(result == Some(false), minimized.unwrap_or(false) || !visible.unwrap_or(true));
+                assert_eq!(result == Some(true), visible == Some(true) && minimized == Some(false));
+            }
+        }
+    }
+
     #[test]
     fn failed_native_queries_preserve_dom_tokens_and_explicit_visibility_clears_them() {
         let (mut c, _) = controller(8);

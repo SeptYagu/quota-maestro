@@ -72,7 +72,16 @@ impl Telemetry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GuardSync {
+    pub desired_revision: u64,
+    pub applied_revision: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoPauseStatus {
+    pub guard_sync: Option<GuardSync>,
     pub revision: u64,
     pub enabled: bool,
     /// Claude protection runs in Claude Code's hooks, so its status only
@@ -101,6 +110,7 @@ pub struct AutoPauseStatus {
 impl AutoPauseStatus {
     pub(super) fn from_controller(controller: &AutoPauseController, enabled: bool) -> Self {
         Self {
+            guard_sync: None,
             revision: 0,
             enabled,
             provider: Provider::Codex,
@@ -132,16 +142,25 @@ impl AutoPauseStatus {
                     target
                 })
                 .collect(),
-            paused_threads: if enabled {
-                controller.paused_threads()
-            } else {
-                Vec::new()
-            },
+            // Turning the guard off does not dismiss accepted requests.
+            paused_threads: controller.paused_threads(),
         }
+    }
+
+    pub fn guard_sync_failed(&self) -> bool {
+        self.guard_sync.as_ref().is_some_and(|sync| sync.error.is_some())
     }
 
     pub fn tooltip(&self, language: &str) -> &'static str {
         let zh = crate::commands::resolve_locale(language);
+        if self.guard_sync_failed() {
+            return match zh {
+                "zh-CN" => "额度保护配置写入失败，请在设置中重试",
+                "zh-Hant" => "額度保護設定寫入失敗，請在設定中重試",
+                "ru-RU" => "Не удалось сохранить настройки защиты. Повторите попытку в настройках.",
+                _ => "Could not save quota guard settings. Retry in Settings.",
+            };
+        }
         if zh == "ru-RU" {
             return match self.summary.as_str() {
                 "off" => "Защита выключена",
@@ -207,6 +226,7 @@ impl AutoPauseStatus {
 
 #[derive(Default, Clone)]
 pub struct StatusCache {
+    pub(crate) guard_sync: Option<GuardSync>,
     latest: Option<AutoPauseStatus>,
     emitted_revision: u64,
 }
@@ -215,7 +235,7 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     // Keep the same settings-first ordering as the presentation pipeline.
     let settings = state.settings.lock().await;
     let read = *state.tray_read_status.lock().await;
-    let usage = state.last_usage.lock().await.clone();
+    let usage = state.last_usage();
     let pref = settings.preference(settings.provider);
     let (mut status, running, account_known) = {
         let controller = state.auto_pause.lock().unwrap_or_else(|p| p.into_inner());
@@ -235,7 +255,9 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         } else {
             polling.effective_interval_seconds
         };
-        status.next_poll_at = polling.next_poll_at(std::time::Instant::now(), now);
+        if state.monitor_enabled.load(std::sync::atomic::Ordering::Acquire) {
+            status.next_poll_at = polling.next_poll_at(std::time::Instant::now(), now);
+        }
     }
     status.provider = settings.provider;
     if matches!(settings.provider, Provider::Claude | Provider::Antigravity) {
@@ -263,7 +285,10 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     .into();
     if settings.provider == Provider::Dsh {
         let control = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner());
-        status.targets.clear();
+        status.targets = control.targets(now);
+        if !status.enabled || status.quota_health != "success" {
+            for target in &mut status.targets { target.active = false; }
+        }
         status.paused_threads.clear();
         status.reader = None;
         status.mode = "cooperative".into();
@@ -281,9 +306,16 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
             else if !bound { status.reason = Some("dshBindingRequired".into()); "needsAttention" }
             else if status.quota_health == "error" { status.reason = Some("quotaReadFailed".into()); "needsAttention" }
             else if status.quota_health == "stale" { status.reason = Some("quotaStale".into()); "needsAttention" }
-            else if control.failed { status.reason = Some("deliveryFailed".into()); "needsAttention" }
-            else if control.running || control.accepted > 0 { "pauseRequested" }
-            else if usage.is_none() { "checking" } else { "armed" }.into();
+            else if usage.is_none() || status.quota_health == "pending" { "checking" }
+            else if control.ledger_full { status.reason = Some("ledgerFull".into()); "needsAttention" }
+            else if status.targets.iter().any(|t| t.active && t.phase == "unknown") {
+                status.reason = Some("submissionUnknown".into()); "needsAttention"
+            }
+            else if status.targets.iter().any(|t| t.active && t.phase == "failed") {
+                status.reason = Some("deliveryFailed".into()); "needsAttention"
+            }
+            else if status.targets.iter().any(|t| t.active && t.phase == "accepted") { "pauseRequested" }
+            else if control.running { "checking" } else { "armed" }.into();
     } else {
         derive_summary(&mut status, &settings, usage.as_ref(), running, account_known);
     }
@@ -291,6 +323,12 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         .protection_status
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    status.guard_sync = cache.guard_sync.clone();
+    if status.guard_sync_failed() {
+        // A failed disarm can leave the last enabled file in force.
+        status.summary = "needsAttention".into();
+        status.reason = Some("guardConfigWriteFailed".into());
+    }
     if let Some(previous) = &cache.latest {
         status.revision = previous.revision;
         if *previous == status {
@@ -323,7 +361,7 @@ fn derive_summary(
                 "needsAttention"
             }
             None => "checking",
-            Some(usage) if !triggered_quotas(settings, usage).is_empty() => "quotaLow",
+            Some(usage) if !triggered_quotas(settings, usage, unix_now()).is_empty() => "quotaLow",
             Some(_) => "armed",
         }
         .into();
@@ -356,7 +394,7 @@ fn derive_summary(
         return;
     }
     if let Some(usage) = usage {
-        if !triggered_quotas(settings, usage).is_empty() {
+        if !triggered_quotas(settings, usage, unix_now()).is_empty() {
             if status
                 .targets
                 .iter()
@@ -453,7 +491,7 @@ mod tests {
         // matters for the hook-based guard.
         let mut old = usage(Some(40));
         old.fetched_at = unix_now() - 6 * 3600;
-        *state.last_usage.lock().await = Some(old.clone());
+        state.seed_usage(old.clone());
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         let status = snapshot(&state).await;
         assert_eq!((status.provider, status.summary.as_str(), status.reason.as_deref()), (Provider::Claude, "armed", None));
@@ -461,7 +499,7 @@ mod tests {
         assert_eq!(status.tooltip("ru-RU"), "Защита включена");
 
         old.five_hour_remaining_percent = Some(3);
-        *state.last_usage.lock().await = Some(old);
+        state.seed_usage(old);
         assert_eq!(snapshot(&state).await.summary, "quotaLow");
 
         state.reader.lock().unwrap().failure = Some(crate::codex::reader::ReadFailure::new(
@@ -480,7 +518,7 @@ mod tests {
         assert_eq!(first.summary, "off");
         assert_eq!(snapshot(&state).await.revision, first.revision);
         state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = true;
-        *state.last_usage.lock().await = Some(usage(Some(3)));
+        state.seed_usage(usage(Some(3)));
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         {
             let mut controller = state.auto_pause.lock().unwrap();
@@ -538,18 +576,18 @@ mod tests {
             controller.connection = BridgeConnection::Available;
             controller.telemetry.account_known = true;
         }
-        *state.last_usage.lock().await = Some(usage(None));
+        state.seed_usage(usage(None));
         assert_eq!(
             snapshot(&state).await.reason.as_deref(),
             Some("quotaUnavailable")
         );
         let mut old = usage(Some(80));
         old.fetched_at -= 1000;
-        *state.last_usage.lock().await = Some(old);
+        state.seed_usage(old);
         assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaStale"));
         let mut future = usage(Some(80));
         future.fetched_at += 1000;
-        *state.last_usage.lock().await = Some(future);
+        state.seed_usage(future);
         assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaStale"));
         *state.tray_read_status.lock().await = TrayReadStatus::Error;
         assert_eq!(
@@ -562,7 +600,7 @@ mod tests {
     async fn delayed_response_and_retry_are_not_armed_even_with_recent_receipt() {
         let (_owner, state, dir) = state("delayed-health");
         state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = true;
-        *state.last_usage.lock().await = Some(usage(Some(80)));
+        state.seed_usage(usage(Some(80)));
         *state.tray_read_status.lock().await = TrayReadStatus::Success;
         {
             let mut controller = state.auto_pause.lock().unwrap();

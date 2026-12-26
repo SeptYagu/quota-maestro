@@ -52,12 +52,13 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             pool != PoolKind::Auto
                 || (snapshot.active_model_from_sample && snapshot.detected_pool().is_some())
         })
-        .and_then(|_| windows.five_hour)
-        .map(|window| QuotaSnapshot {
+        // As in the Claude adapter, distinguish a verified reading with
+        // no 5h window (weekly-only) from an unverified display projection.
+        .map(|_| windows.five_hour.map_or_else(QuotaSnapshot::default, |window| QuotaSnapshot {
             used_percent: Some(window.used_percent),
             resets_at: window.resets_at,
             window_duration_mins: Some(FIVE_HOUR_MINS),
-        });
+        }));
     let map_window = |window: Option<shared::WindowSnapshot>, minutes: u32| {
         window.map(|w| w.at(now)).map_or_else(QuotaSnapshot::default, |w| QuotaSnapshot {
             used_percent: Some(w.used_percent),
@@ -65,10 +66,13 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             window_duration_mins: Some(minutes),
         })
     };
+    // Check age again on every projection, including cache hits and file
+    // fallback. The quota may be newer than the balance displayed alongside it.
+    let has_credits = snapshot.credits_fresh(now);
     let credits_display = snapshot
         .credits_display
         .as_deref()
-        .filter(|_| snapshot.has_credits)
+        .filter(|_| has_credits)
         .unwrap_or("—")
         .to_string();
     AntigravitySample {
@@ -80,12 +84,12 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             five_hour: map_window(windows.five_hour, FIVE_HOUR_MINS),
             weekly: map_window(windows.weekly, SEVEN_DAY_MINS),
             credits_display,
-            credits_balance: if snapshot.has_credits {
+            credits_balance: if has_credits {
                 snapshot.credits_balance.clone()
             } else {
                 None
             },
-            has_credits: snapshot.has_credits,
+            has_credits,
             fetched_at: snapshot.captured_at,
             antigravity_weekly: antigravity_weeklies(snapshot, effective_pool, &map_window),
             quota_pool: Some(effective_pool.key()), notification_five_hour,
@@ -95,9 +99,8 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
     }
 }
 
-/// The overlay shows 5H, Gemini's weekly limit and Argon's weekly (WTU) limit
-/// for every pool. When Argon is projected, `weekly` is Argon's own window (it is
-/// what protection acts on), so Gemini's weekly window rides along for the WK reading.
+/// Retain separate legacy weekly data for history. Live displays and protection
+/// always use the effective pool's projected weekly window.
 fn antigravity_weeklies(
     snapshot: &shared::Snapshot,
     effective_pool: PoolKind,
@@ -154,8 +157,7 @@ mod tests {
         assert_eq!(argon_sample.effective_pool, PoolKind::Argon);
         assert_eq!(argon_sample.usage.five_hour.used_percent, Some(20.0));
         assert_eq!(argon_sample.usage.weekly.used_percent, Some(80.0));
-        // Protection keeps acting on Argon's weekly window, but the WK reading
-        // still shows Gemini's weekly limit next to the Argon one.
+        // The projected limit drives the display. Legacy data remains available.
         let argon_ui = argon_sample.usage.to_ui(None, None);
         assert_eq!(argon_ui.week_remaining_percent, Some(20));
         assert!(argon_ui.antigravity.weekly_is_argon);

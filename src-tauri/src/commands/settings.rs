@@ -12,12 +12,47 @@ use super::{
     AppState, SettingsEnvelope,
 };
 
+#[tauri::command]
+pub fn open_project_repository(window: tauri::Window) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("The project repository can only be opened from Settings.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        // SAFETY: The verb and URL are static null-terminated strings.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://github.com/SeptYagu/quota-maestro"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let status = result.0 as isize;
+        if status > 32 {
+            Ok(())
+        } else {
+            Err(format!("Could not open the project repository (ShellExecuteW: {status})."))
+        }
+    }
+    #[cfg(not(windows))]
+    Err("Opening the Windows default browser requires Windows.".into())
+}
+
 pub(crate) fn overlay_geometry_changed(previous: &OverlaySettings, next: &OverlaySettings) -> bool {
     previous.scale_percent != next.scale_percent
         || previous.show_provider_logo != next.show_provider_logo
         || previous.provider != next.provider
         || previous.show_credits != next.show_credits
-        || previous.show_five_hour_quota != next.show_five_hour_quota
+        || Provider::ALL.into_iter().any(|p| {
+            previous.preference(p).quota_display_mode != next.preference(p).quota_display_mode
+        })
         || previous.show_burn_rate != next.show_burn_rate
         || previous.overlay_layout != next.overlay_layout
         || previous.language != next.language
@@ -110,6 +145,8 @@ fn deserialize_present_some<'de, T: serde::Deserialize<'de>, D: serde::Deseriali
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderPreferencePatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub quota_display_mode: Option<crate::config::QuotaDisplayMode>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub monitor_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub carousel_included: Option<bool>,
@@ -139,7 +176,8 @@ pub struct ProviderPreferencePatch {
 
 impl ProviderPreferencePatch {
     fn is_empty(&self) -> bool {
-        self.monitor_enabled.is_none()
+        self.quota_display_mode.is_none()
+            && self.monitor_enabled.is_none()
             && self.carousel_included.is_none()
             && self.five_hour_burn_rate_algorithm.is_none()
             && self.protection_enabled.is_none()
@@ -181,6 +219,9 @@ impl ProviderPreferencePatch {
     }
 
     fn apply_to(&self, pref: &mut crate::config::ProviderPreference) {
+        if let Some(v) = self.quota_display_mode {
+            pref.quota_display_mode = v;
+        }
         if let Some(v) = self.monitor_enabled {
             pref.monitor_enabled = v;
         }
@@ -268,8 +309,6 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub show_credits: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
-    pub show_five_hour_quota: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub show_burn_rate: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub language: Option<String>,
@@ -356,9 +395,6 @@ impl SettingsPatch {
         if let Some(v) = self.show_credits {
             settings.show_credits = v;
         }
-        if let Some(v) = self.show_five_hour_quota {
-            settings.show_five_hour_quota = v;
-        }
         if let Some(v) = self.show_burn_rate {
             settings.show_burn_rate = v;
         }
@@ -443,7 +479,7 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     if parsed
         .background_transparency_percent
-        .is_some_and(|n| n > 80 || n % 5 != 0)
+        .is_some_and(|n| n > 80)
     {
         return Err("Invalid settings field: backgroundTransparencyPercent".into());
     }
@@ -514,23 +550,137 @@ mod settings_patch_tests {
     use crate::config::ConfigManager;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn ordinary_settings_reject_managed_fields_but_accept_nullable_sound_paths() {
+        let (owner, dir) = settings_fixture();
+        for patch in [
+            serde_json::json!({}), serde_json::json!({"futureField": true}),
+            serde_json::json!({"schemaVersion": 5}), serde_json::json!({"autoStart": true}),
+            serde_json::json!({"dshBaseUrl": ""}), serde_json::json!({"dshInstanceId": ""}),
+            serde_json::json!({"dshAccountId": ""}), serde_json::json!({"dshSessionIds": []}),
+            serde_json::json!({"theme": null}), serde_json::json!({"scalePercent": 255}),
+            serde_json::json!({"providerPreferences": {"claude": {}}}),
+            serde_json::json!({"providerPreferences": {"codex": {"monitorEnabled": null}}}),
+            serde_json::json!({"providerPreferences": {"codex": {"fiveHourThresholdPercent": 0}}}),
+        ] {
+            assert!(apply_settings_patch(&Silent, &owner, patch.clone(), false).await.is_err(), "{patch}");
+        }
+        assert_eq!(owner.settings_revision.load(Ordering::Acquire), 0);
+        let saved = apply_settings_patch(&Silent, &owner, serde_json::json!({
+            "providerPreferences": {
+                "claude": {"weeklySoundPath": null},
+                "dsh": {"fiveHourThresholdPercent": 0}
+            },
+            "scalePercent": 205
+        }), false).await.unwrap();
+        assert_eq!(saved.settings.scale_percent, 205);
+        assert_eq!(saved.settings.preference(Provider::Claude).weekly_sound_path, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct Silent;
+    impl TrayPresentationSink for Silent {
+        fn present(&self, _: crate::tray::TrayPresentation) {}
+        fn app_handle(&self) -> Option<&AppHandle> { None }
+    }
+
+    fn settings_fixture() -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("quota-settings-effects-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings::default();
+        settings.migrate();
+        (Arc::new(AppState::new(config, settings)), dir)
+    }
+
+    #[tokio::test]
+    async fn cleanup_and_hook_failures_keep_the_saved_retention_and_only_retry_cleanup() {
+        use std::fs;
+        let (owner, dir) = settings_fixture();
+        let history = dir.join("history");
+        fs::create_dir_all(&history).unwrap();
+        let blocked = history.join("codex-2001-01.jsonl");
+        fs::create_dir(&blocked).unwrap();
+        fs::create_dir(dir.join(crate::claude::shared::GUARD_FILE)).unwrap();
+        let result = apply_settings_patch(&Silent, &owner,
+            serde_json::json!({"historyRetention":"3m","theme":"dark"}), false).await.unwrap();
+        assert!(result.effects.history_cleanup_incomplete);
+        assert_eq!(result.effects.guard_sync_failed, [Provider::Claude]);
+        assert!(result.effects.rolled_back.is_empty());
+        assert_eq!(result.revision, 1);
+        let persisted = owner.config_manager.load_settings_checked().unwrap();
+        assert_eq!(persisted.history_retention, crate::config::HistoryRetention::ThreeMonths);
+        assert_eq!(persisted.theme, crate::config::ThemePreference::Dark);
+        let settings = fs::read(dir.join("settings.json")).unwrap();
+        fs::remove_dir(&blocked).unwrap();
+        fs::write(&blocked, "{}").unwrap();
+        super::super::history::retry_cleanup(None, &owner).await.unwrap();
+        assert!(!blocked.exists());
+        assert_eq!(owner.settings_revision.load(Ordering::Acquire), 1);
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), settings);
+        assert_eq!(owner.config_manager.load_settings_checked().unwrap(), persisted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_window_rollback_marks_memory_only_and_restores_just_the_failed_fields() {
+        let (owner, dir) = settings_fixture();
+        let mut current = owner.settings.lock().await.clone();
+        current.auto_edge_hide = false;
+        current.mouse_passthrough = true;
+        current.theme = crate::config::ThemePreference::Dark;
+        let mut envelope = SettingsEnvelope::new(&owner, 0, current);
+        std::fs::create_dir(dir.join("settings.json")).unwrap();
+        restore_window_options(&owner, &mut envelope, vec![
+            WindowRollback::AutoEdgeHide(true), WindowRollback::MousePassthrough(false)
+        ]).await;
+        assert!(envelope.effects.rollback_persistence_failed);
+        assert_eq!(envelope.effects.rolled_back, ["autoEdgeHide", "mousePassthrough"]);
+        assert_eq!(envelope.revision, 1);
+        let settings = owner.settings.lock().await;
+        assert!(settings.auto_edge_hide && !settings.mouse_passthrough);
+        assert_eq!(settings.theme, crate::config::ThemePreference::Dark);
+        assert_eq!(*settings, envelope.settings);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
-    fn display_patches_require_booleans_and_invalidate_geometry() {
-        for key in ["showFiveHourQuota", "showBurnRate"] {
-            for value in [serde_json::json!(true), serde_json::json!(false)] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_ok());
-            }
-            for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
-                assert!(validate_settings_patch(&serde_json::json!({key: value}), false).is_err());
-            }
-            let previous = OverlaySettings::default();
-            let mut next = previous.clone();
-            merge_settings_patch(&mut next, &serde_json::json!({key: false})).unwrap();
-            assert!(overlay_geometry_changed(&previous, &next));
-            assert!(!overlay_geometry_changed(&next, &next));
+    fn transparency_accepts_the_factory_default_and_whole_percent_steps() {
+        for n in 0..=81 {
+            let patch = serde_json::json!({"backgroundTransparencyPercent": n});
+            assert_eq!(validate_settings_patch(&patch, false).is_ok(), n <= 80);
         }
     }
 
+    #[test]
+    fn quota_display_is_a_strict_independent_provider_patch() {
+        use crate::config::QuotaDisplayMode;
+        let previous = OverlaySettings::default();
+        let mut settings = previous.clone();
+        for value in [serde_json::json!("bad"), Value::Null, serde_json::json!(false), serde_json::json!(0)] {
+            let patch = serde_json::json!({"providerPreferences":{"claude":{"quotaDisplayMode":value}}});
+            assert!(validate_settings_patch(&patch, false).is_err());
+        }
+        let patch = serde_json::json!({"providerPreferences":{"claude":{"quotaDisplayMode":"fiveHourOnly"}}});
+        merge_settings_patch(&mut settings, &patch).unwrap();
+        assert_eq!(settings.preference(Provider::Claude).quota_display_mode, QuotaDisplayMode::FiveHourOnly);
+        assert_eq!(settings.preference(Provider::Codex).quota_display_mode, QuotaDisplayMode::Auto);
+        assert!(overlay_geometry_changed(&previous, &settings));
+    }
+
+    #[test]
+    fn display_patches_require_booleans_and_invalidate_geometry() {
+        for value in [serde_json::json!(true), serde_json::json!(false)] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_ok());
+        }
+        for value in [serde_json::json!("false"), serde_json::json!(0), Value::Null, serde_json::json!([])] {
+            assert!(validate_settings_patch(&serde_json::json!({"showBurnRate": value}), false).is_err());
+        }
+        let previous = OverlaySettings::default();
+        let mut next = previous.clone();
+        merge_settings_patch(&mut next, &serde_json::json!({"showBurnRate": false})).unwrap();
+        assert!(overlay_geometry_changed(&previous, &next));
+        assert!(!overlay_geometry_changed(&next, &next));
+    }
 
     #[test]
     fn rejects_entire_patch_when_one_field_is_invalid() {
@@ -601,43 +751,6 @@ mod settings_patch_tests {
         }), false).is_err());
     }
 
-    #[tokio::test]
-    async fn changing_update_channel_does_not_wait_for_network_check_or_clear_msi_warning() {
-        struct NoWindow;
-        impl TrayPresentationSink for NoWindow {
-            fn present(&self, _: crate::tray::TrayPresentation) {}
-            fn app_handle(&self) -> Option<&tauri::AppHandle> { None }
-        }
-
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let dir = temp.join(format!("quota-channel-change-{}", uuid::Uuid::new_v4()));
-        let state = Arc::new(AppState::new(ConfigManager::with_runtime_dir(dir.clone()), OverlaySettings::default()));
-        *state.available_update.lock().await = Some(crate::commands::AvailableUpdate {
-            version: "2.0.0".into(), current_version: "1.0.0".into(), notes: None,
-        });
-        *state.update_error.lock().await = Some("update-msi-detected".into());
-        let in_flight_check = state.update_operation.lock().await;
-        {
-            let pending_handoff = state.pending_update.lock().await;
-            let mut change = std::pin::pin!(apply_settings_patch(
-                &NoWindow, &state, serde_json::json!({"includePrereleaseUpdates": true}), false,
-            ));
-            assert!(futures_util::poll!(&mut change).is_pending());
-            assert!(!dir.join("settings.json").exists(), "the old package can still be handed off");
-            drop(pending_handoff);
-            let result = tokio::time::timeout(Duration::from_secs(2), change)
-                .await.expect("the channel change must not wait for the network check").unwrap();
-            assert!(result.settings.include_prerelease_updates);
-        }
-        assert!(state.available_update.lock().await.is_none());
-        assert_eq!(state.update_error.lock().await.as_deref(), Some("update-msi-detected"));
-        drop(in_flight_check);
-        drop(state);
-        let resolved = dir.canonicalize().unwrap();
-        assert_eq!(resolved.parent(), Some(temp.as_path()));
-        std::fs::remove_dir_all(resolved).unwrap();
-    }
-
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "uses an isolated native Windows webview"]
@@ -683,10 +796,10 @@ mod settings_patch_tests {
             false,
         )
         .await;
-        let Err(error) = failed else {
-            panic!("Mouse passthrough requires a tray icon");
-        };
-        assert!(error.contains("System tray is unavailable"), "{error}");
+        let partial = failed.expect("other settings are saved");
+        assert_eq!(partial.effects.rolled_back, ["mousePassthrough"]);
+        assert!(!partial.effects.rollback_persistence_failed);
+        assert_eq!(partial.revision, state.settings_revision.load(Ordering::Acquire));
         assert_eq!(window.theme().unwrap(), tauri::Theme::Dark);
         let saved = state.config_manager.load_settings();
         assert_eq!(saved.theme, ThemePreference::Dark);
@@ -700,10 +813,10 @@ mod settings_patch_tests {
             false,
         )
         .await;
-        let Err(error) = failed else {
-            panic!("Disabling auto hide should report the injected resize error");
-        };
-        assert_eq!(error, "Could not update docked overlay: Injected overlay resize error");
+        let partial = failed.expect("the theme remains saved");
+        assert_eq!(partial.effects.rolled_back, ["autoEdgeHide"]);
+        assert!(!partial.effects.rollback_persistence_failed);
+        assert_eq!(partial.revision, state.settings_revision.load(Ordering::Acquire));
         assert_eq!(window.theme().unwrap(), tauri::Theme::Light);
         let saved = state.config_manager.load_settings();
         assert_eq!(saved.theme, ThemePreference::Light);
@@ -711,6 +824,12 @@ mod settings_patch_tests {
 
         window.show().unwrap();
         assert!(window.is_visible().unwrap());
+        crate::dock::toggle_overlay_window(app.handle(), &state).await;
+        assert!(window.is_visible().unwrap(), "without the tray, the overlay is the only entry point");
+        assert!(!state.dock.info().hidden);
+        assert!(!state.config_manager.load_dock_state().unwrap_or_default().hidden);
+
+        let tray = crate::tray::setup_tray(app.handle(), &saved).unwrap();
         crate::dock::toggle_overlay_window(app.handle(), &state).await;
         assert!(!window.is_visible().unwrap());
         assert!(state.config_manager.load_dock_state().unwrap().hidden);
@@ -722,6 +841,8 @@ mod settings_patch_tests {
         assert!(window.is_visible().unwrap());
         assert!(!state.config_manager.load_dock_state().unwrap().hidden);
 
+        drop(tray);
+        drop(app.handle().remove_tray_by_id(crate::tray::TRAY_ID));
         drop(window);
         drop(app);
         let resolved = dir.canonicalize().unwrap();
@@ -858,6 +979,40 @@ mod settings_patch_tests {
 }
 
 
+enum WindowRollback {
+    AutoEdgeHide(bool),
+    MousePassthrough(bool),
+}
+
+// Caller holds settings_patch. Both failed options get one final revision,
+// one persistence attempt and the same final broadcast as a normal save.
+async fn restore_window_options(
+    state: &Arc<AppState>,
+    envelope: &mut SettingsEnvelope,
+    rollback: Vec<WindowRollback>,
+) {
+    for option in rollback {
+        let field = match option {
+            WindowRollback::AutoEdgeHide(previous) => {
+                envelope.settings.auto_edge_hide = previous;
+                "autoEdgeHide"
+            }
+            WindowRollback::MousePassthrough(previous) => {
+                envelope.settings.mouse_passthrough = previous;
+                "mousePassthrough"
+            }
+        };
+        envelope.effects.rolled_back.push(field);
+    }
+    let mut settings = state.settings.lock().await;
+    if let Err(error) = state.config_manager.save_settings_checked(&envelope.settings) {
+        envelope.effects.rollback_persistence_failed = true;
+        eprintln!("Could not persist restored window settings: {error}");
+    }
+    *settings = envelope.settings.clone();
+    envelope.revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+}
+
 pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
     sink: &S,
     state: &Arc<AppState>,
@@ -904,33 +1059,18 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         reconcile_update_preferences(&mut next, &changes);
         let channel_changed = settings.include_prerelease_updates != next.include_prerelease_updates;
         let auto_install_disabled = settings.auto_install_updates && !next.auto_install_updates;
-        // Installers hold pending_update while handing a checked package to
-        // the installer. Order a channel change before or after that handoff.
-        let mut pending = if channel_changed {
-            Some(state.pending_update.lock().await)
-        } else {
-            None
-        };
-        state.config_manager.save_settings_checked(&next)?;
+        let update_snapshot = state.services.updates.save_preferences(
+            channel_changed,
+            auto_install_disabled,
+            || state.config_manager.save_settings_checked(&next),
+        )?;
         let auto_check_just_enabled = !settings.auto_check_updates && next.auto_check_updates;
         let auto_install_just_enabled = !settings.auto_install_updates && next.auto_install_updates;
         *settings = next.clone();
-        if let Some(pending) = pending.as_mut() {
-            **pending = None;
-            *state.available_update.lock().await = None;
-            let mut error = state.update_error.lock().await;
-            if !error.as_deref().is_some_and(super::updater::is_msi_issue) {
-                *error = None;
-            }
-            if let Some(app) = sink.app_handle() {
-                let _ = app.emit("update_channel_changed", ());
-            }
+        if let (Some(snapshot), Some(app)) = (update_snapshot, sink.app_handle()) {
+            snapshot.publish_preferences(app, channel_changed);
         }
-        if channel_changed || auto_install_disabled {
-            if let Ok(mut prepared) = state.prepared_update.lock() {
-                *prepared = None;
-            }
-        }
+
         let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
         (
             SettingsEnvelope::new(state, revision, next.clone()),
@@ -945,16 +1085,48 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         )
     };
 
-    let retention_cleanup_error = retention_changed.and_then(|retention| {
-        state.history.set_retention(retention, crate::codex::reader::unix_now())
-            .err().map(|error| format!("History retention saved, but cleanup is incomplete: {error}"))
-    });
+    // A saved theme, successful native option, or completed file deletion
+    // must survive a failure applying a different field.
+    if let Some(app) = sink.app_handle() {
+        if changes.theme.is_some() {
+            app.set_theme(envelope.settings.theme.window_theme());
+        }
+        let mut rollback = Vec::new();
+        if auto_edge_hide_changed {
+            if let Err(error) = crate::dock::auto_hide_changed(app, state, envelope.settings.auto_edge_hide).await {
+                eprintln!("Could not apply auto hide: {error}");
+                rollback.push(WindowRollback::AutoEdgeHide(previous_auto_edge_hide));
+            }
+        }
+        if mouse_passthrough_changed {
+            if let Err(error) = set_main_mouse_passthrough(app, envelope.settings.mouse_passthrough) {
+                eprintln!("Could not apply mouse passthrough: {error}");
+                rollback.push(WindowRollback::MousePassthrough(previous_mouse_passthrough));
+            }
+        }
+        if !rollback.is_empty() {
+            restore_window_options(state, &mut envelope, rollback).await;
+        }
+    }
+    if let Some(retention) = retention_changed {
+        envelope.effects.history_cleanup_incomplete =
+            super::history::track_history_changes(sink.app_handle(), &state.history, || {
+                state.history.set_retention(retention, crate::codex::reader::unix_now())
+            }).is_err();
+    }
 
     let next_dsh_enabled = dsh_monitor_enabled(&envelope.settings);
     if previous_dsh_enabled != next_dsh_enabled {
         state.dsh_auto.provider_selected(&state.dsh, if next_dsh_enabled { Provider::Dsh } else { Provider::Codex });
     }
     let changed_providers = state.monitors.synchronize(state, &envelope.settings).await;
+    envelope.effects.guard_sync_failed = [Provider::Claude, Provider::Antigravity].into_iter()
+        .filter(|provider| {
+            let runtime = state.monitors.get(*provider);
+            let cache = runtime.protection_status.lock().unwrap_or_else(|p| p.into_inner());
+            cache.guard_sync.as_ref().is_some_and(|status| status.error.is_some())
+        })
+        .collect();
     crate::display::settings_committed(sink, state, &envelope.settings, changes.provider.is_some()).await;
     let mut reprojected = Vec::new();
     if let Some(prefs) = &changes.provider_preferences {
@@ -974,62 +1146,8 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
     }
     envelope.source_generation = state.monitors.get(envelope.settings.provider).source_generation.load(Ordering::Acquire);
 
-    if let Some(app) = sink.app_handle() {
-        // Only the window option that fails is rolled back. Apply the already
-        // persisted theme before those partial rollback paths can return.
-        if changes.theme.is_some() {
-            app.set_theme(envelope.settings.theme.window_theme());
-        }
-        if auto_edge_hide_changed {
-            if let Err(error) = crate::dock::auto_hide_changed(
-                app,
-                state,
-                envelope.settings.auto_edge_hide,
-            )
-            .await
-            {
-                let rollback = {
-                    let mut settings = state.settings.lock().await;
-                    let mut reverted = settings.clone();
-                    reverted.auto_edge_hide = previous_auto_edge_hide;
-                    let persistence_error = state
-                        .config_manager
-                        .save_settings_checked(&reverted)
-                        .err();
-                    *settings = reverted.clone();
-                    let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
-                    (SettingsEnvelope::new(state, revision, reverted), persistence_error)
-                };
-                let _ = app.emit("settings_updated", &rollback.0);
-                return Err(match rollback.1 {
-                    Some(write_error) => format!(
-                        "Could not update docked overlay: {error}; could not persist rollback: {write_error}"
-                    ),
-                    None => format!("Could not update docked overlay: {error}"),
-                });
-            }
-        }
-        if mouse_passthrough_changed {
-            if let Err(error) = set_main_mouse_passthrough(app, envelope.settings.mouse_passthrough) {
-                let rollback = {
-                    let mut settings = state.settings.lock().await;
-                    let mut reverted = settings.clone();
-                    reverted.mouse_passthrough = previous_mouse_passthrough;
-                    let persistence_error = state.config_manager.save_settings_checked(&reverted).err();
-                    *settings = reverted.clone();
-                    let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
-                    (SettingsEnvelope::new(state, revision, reverted), persistence_error)
-                };
-                let _ = app.emit("settings_updated", &rollback.0);
-                return Err(match rollback.1 {
-                    Some(write_error) => format!(
-                        "Could not change mouse passthrough: {error}; could not persist rollback: {write_error}"
-                    ),
-                    None => format!("Could not change mouse passthrough: {error}"),
-                });
-            }
-        }
-        if geometry_changed {
+    if geometry_changed {
+        if let Some(app) = sink.app_handle() {
             crate::dock::keep_in_work_area(app, state).await;
         }
     }
@@ -1056,7 +1174,6 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
             });
         }
     }
-    if let Some(error) = retention_cleanup_error { return Err(error) }
     Ok(envelope)
 }
 

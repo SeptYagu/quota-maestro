@@ -175,8 +175,11 @@ where
 
     if include_credits {
         if let Ok(credits_json) = run("/credits").await {
-            if let Some((display, balance)) = shared::parse_credits_command(&credits_json) {
+            if let Some((display, balance)) = shared::parse_credits_command(
+                &credits_json, snapshot.account_id.as_deref(),
+            ) {
                 snapshot.has_credits = true;
+                snapshot.credits_captured_at = Some(now);
                 snapshot.credits_display = display;
                 snapshot.credits_balance = balance;
             }
@@ -280,7 +283,22 @@ Usage of agy.exe:"));
         .unwrap();
         assert!((ok.gemini.five_hour.unwrap().used_percent - 10.0).abs() < 1e-6);
         assert!(ok.has_credits);
+        assert_eq!(ok.credits_captured_at, Some(now));
         assert_eq!(ok.credits_display.as_deref(), Some("150"));
+
+        let mut identified = usage.clone();
+        identified["command"]["data"]["accountId"] = json!("account-a");
+        for (account, accepted) in [("account-a", true), ("account-b", false)] {
+            let mut balance = credits.clone();
+            balance["command"]["data"]["accountId"] = json!(account);
+            let result = fetch_with(now, true, |prompt| {
+                let reply = if prompt == "/usage" { identified.clone() } else { balance.clone() };
+                async move { Ok(reply) }
+            }).await.unwrap();
+            assert_eq!(result.has_credits, accepted);
+            assert_eq!(result.credits_captured_at, accepted.then_some(now));
+            assert!(result.gemini.five_hour.is_some());
+        }
 
         let degraded = fetch_with(now, true, |prompt| {
             let usage = usage.clone();
@@ -295,6 +313,7 @@ Usage of agy.exe:"));
         .await
         .unwrap();
         assert!(!degraded.has_credits);
+        assert_eq!(degraded.credits_captured_at, None);
         assert!((degraded.gemini.five_hour.unwrap().used_percent - 10.0).abs() < 1e-6);
     }
 

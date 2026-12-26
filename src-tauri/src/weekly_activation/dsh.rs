@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::commands::ProviderRuntime;
+use crate::dsh::{WeeklyFailure, WEEKLY_ACTIVATE, WEEKLY_MODELS};
 
 use super::{
     choose_model, normalized_efforts, valid_text, Binding, Delivery, Model, ResultState, Rule,
@@ -23,7 +24,7 @@ async fn catalog(
         .dsh
         .weekly_rpc(
             &instance,
-            "quota-maestro/weekly/models",
+            WEEKLY_MODELS,
             json!({"accountId":bound_account}),
             &|| true,
         )
@@ -107,13 +108,13 @@ impl Prepared {
         request_id: Uuid,
         may_submit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Delivery {
-        let result = source.dsh.weekly_rpc(&self.instance, "quota-maestro/weekly/activate", json!({
+        let result = source.dsh.weekly_rpc(&self.instance, WEEKLY_ACTIVATE, json!({
             "accountId": self.account, "requestId": request_id, "model": self.selection.model, "effort": self.selection.effort,
         }), may_submit).await;
         let result = match result {
             Ok(result) => result,
-            Err(false) => return Delivery::new(ResultState::Unavailable),
-            Err(true) => return Delivery::new(ResultState::Unknown),
+            Err(WeeklyFailure::NotSent) => return Delivery::new(ResultState::Unavailable),
+            Err(WeeklyFailure::Unknown) => return Delivery::new(ResultState::Unknown),
         };
         match result["status"].as_str() {
             Some("unavailable") => Delivery::new(ResultState::Unavailable),

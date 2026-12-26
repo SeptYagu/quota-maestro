@@ -1,0 +1,25 @@
+import type { Provider } from './types';
+
+// Keep this order aligned with config::Provider::ALL. Rust chooses the actual
+// destination. The overlay uses this order only for the next-provider hint.
+export const PROVIDER_LABEL_KEY = Object.freeze({
+  codex: 'providerCodex',
+  claude: 'providerClaude',
+  dsh: 'providerDsh',
+  antigravity: 'providerAntigravity',
+} as const satisfies Record<Provider, string>);
+
+export const PROVIDER_ORDER = Object.freeze(Object.keys(PROVIDER_LABEL_KEY) as Provider[]);
+
+export function isProvider(value: unknown): value is Provider {
+  return PROVIDER_ORDER.some(provider => provider === value);
+}
+
+export function nextAvailableProvider(current: Provider, available: (provider: Provider) => boolean) {
+  const start = PROVIDER_ORDER.indexOf(current);
+  for (let offset = 1; offset < PROVIDER_ORDER.length; offset++) {
+    const candidate = PROVIDER_ORDER[(start + offset) % PROVIDER_ORDER.length];
+    if (available(candidate)) return candidate;
+  }
+  return undefined;
+}

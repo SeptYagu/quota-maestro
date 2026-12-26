@@ -1,12 +1,18 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WindowKind, formatDateTime, formatDuration, formatPercent } from '../../history';
+import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, historyDateFormatter, formatDuration, formatPercent } from '../../history';
 
-export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind[] }> = ({ windows, kinds }) => {
+interface WindowTableProps {
+  windows: HistoryWindow[];
+  filter: WindowKind | 'all';
+  onFilterChange: (filter: WindowKind | 'all') => void;
+}
+
+export const WindowTable = React.memo(function WindowTable({ windows, filter, onFilterChange }: WindowTableProps) {
   const { t, i18n } = useTranslation();
-  const locale = i18n.resolvedLanguage;
-  const [filter, setFilter] = useState<WindowKind | 'all'>('all');
-  const shown = windows.filter(window => kinds.includes(window.kind) && (filter === 'all' || window.kind === filter));
+  const formatDateTime = historyDateFormatter(i18n.resolvedLanguage, 'dateTime');
+  const kinds = WINDOW_KINDS.filter(kind => windows.some(window => window.kind === kind));
+  const shown = filter === 'all' ? windows : windows.filter(window => window.kind === filter);
   const filters: (WindowKind | 'all')[] = ['all', ...kinds];
 
   return (
@@ -17,7 +23,7 @@ export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind
             key={option}
             type="button"
             aria-pressed={filter === option}
-            onClick={() => setFilter(option)}
+            onClick={() => onFilterChange(option)}
             className={`text-xs rounded-full px-2.5 py-0.5 border ${filter === option ? 'border-cyan-600 text-cyan-700 dark:text-cyan-300' : 'border-slate-300 dark:border-slate-600'}`}
           >
             {option === 'all' ? t('historyFilterAll') : t(KIND_LABEL_KEY[option])}
@@ -49,8 +55,8 @@ export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind
                       {t(KIND_LABEL_KEY[window.kind])}{window.pool ? ` · ${window.pool}` : ''}
                     </span>
                   </td>
-                  <td className="py-1 pr-3">{formatDateTime(window.start, locale)}</td>
-                  <td className="py-1 pr-3">{formatDateTime(window.resetsAt, locale)}</td>
+                  <td className="py-1 pr-3">{formatDateTime(window.start)}</td>
+                  <td className="py-1 pr-3">{formatDateTime(window.resetsAt)}</td>
                   <td className="py-1 pr-3 text-right">{formatPercent(window.peak)}</td>
                   <td className="py-1 pr-3">{window.hitLimit ? t('historyYes') : t('historyNo')}</td>
                   <td className="py-1 pr-3 text-right">{window.timeToLimitSecs !== null ? formatDuration(window.timeToLimitSecs, t) : '—'}</td>
@@ -63,4 +69,4 @@ export const WindowTable: React.FC<{ windows: HistoryWindow[]; kinds: WindowKind
       )}
     </div>
   );
-};
+});

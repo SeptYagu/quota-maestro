@@ -25,6 +25,8 @@ pub const HEARTBEAT_SECS: i64 = 30 * 60;
 /// A reading captured longer ago than this is a stale snapshot (an idle
 /// statusline or bridge file), not a fresh observation, and is not recorded.
 pub const MAX_READING_AGE_SECS: i64 = 10 * 60;
+/// Allow the same small clock skew as reset notifications.
+const FUTURE_SKEW_SECS: i64 = 5;
 
 /// One quota window as recorded: used percent and, when known, its reset time.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -49,8 +51,7 @@ pub struct Record {
     /// Five-hour window.
     #[serde(default)]
     pub fh: Option<WindowReading>,
-    /// Weekly window. For Antigravity it is always the pool's weekly limit
-    /// shown as WK, never Argon's.
+    /// Historical weekly series. Separate legacy Argon samples stay in `ar`.
     #[serde(default)]
     pub wk: Option<WindowReading>,
     /// Antigravity's Argon weekly (WTU) window, while agy still reports one.
@@ -97,15 +98,11 @@ impl Record {
             && same(self.ar, other.ar)
     }
 
-    /// The record with each window [`WindowReading::normalized`]; lines
-    /// written before normalization existed read the same as new ones.
-    pub fn normalized(&self, provider: Provider) -> Record {
-        Record {
-            fh: self.fh.map(|w| w.normalized(provider)),
-            wk: self.wk.map(|w| w.normalized(provider)),
-            ar: self.ar.map(|w| w.normalized(provider)),
-            ..self.clone()
-        }
+    /// Normalize old and new readings alike without copying account or pool strings.
+    fn normalize(&mut self, provider: Provider) {
+        self.fh = self.fh.map(|w| w.normalized(provider));
+        self.wk = self.wk.map(|w| w.normalized(provider));
+        self.ar = self.ar.map(|w| w.normalized(provider));
     }
 
     pub fn window(&self, kind: WindowKind) -> Option<WindowReading> {
@@ -209,7 +206,8 @@ fn window_reading(snapshot: Option<&QuotaSnapshot>) -> Option<WindowReading> {
 /// Builds the line a successful read would record, or `None` when the reading
 /// is too old to count as an observation or carries no window at all.
 pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<Record> {
-    if raw.fetched_at <= 0 || now.saturating_sub(raw.fetched_at) > MAX_READING_AGE_SECS {
+    if raw.fetched_at <= 0 || raw.fetched_at > now.saturating_add(FUTURE_SKEW_SECS)
+        || now.saturating_sub(raw.fetched_at) > MAX_READING_AGE_SECS {
         return None;
     }
     // Claude's five-hour window is projected to 0% once its reset passes; the
@@ -225,7 +223,7 @@ pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<R
         Some(extra) => (Some(&raw.weekly), extra.argon.as_ref()),
         None => (Some(&raw.weekly), None),
     };
-    let record = Record {
+    let mut record = Record {
         t: raw.fetched_at,
         acct: raw.account_id.as_deref().filter(|id| !id.is_empty()).map(account_key),
         pool: raw.quota_pool.map(str::to_string),
@@ -233,7 +231,7 @@ pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<R
         wk: window_reading(weekly),
         ar: window_reading(argon),
     };
-    let record = record.normalized(provider);
+    record.normalize(provider);
     (record.fh.is_some() || record.wk.is_some() || record.ar.is_some()).then_some(record)
 }
 
@@ -298,6 +296,8 @@ mod tests {
         assert_eq!(acct.len(), 16);
         assert!(!acct.contains("account"));
         assert!(record_for(Provider::Codex, &raw(NOW - MAX_READING_AGE_SECS - 1, 1.0, 1.0), NOW).is_none());
+        assert!(record_for(Provider::Codex, &raw(NOW + 5, 1.0, 1.0), NOW).is_some());
+        assert!(record_for(Provider::Codex, &raw(NOW + 6, 1.0, 1.0), NOW).is_none());
     }
 
     #[test]

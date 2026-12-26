@@ -1,4 +1,6 @@
-//! Frozen sample candidates and pure display selection; never accepts observations.
+//! Only a committed reading updates availability. Reprojection is a pure display change.
+mod availability;
+pub use availability::QuotaLayout;
 use crate::{codex::CodexUsage, config::FiveHourBurnRateAlgorithm as Algorithm};
 use serde::Serialize;
 
@@ -9,6 +11,7 @@ pub struct Sample { pub usage:CodexUsage, pub candidates:Candidates }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Metadata {
+    pub auto_quota_layout: QuotaLayout,
     pub presentation_revision:u64,
     pub settings_revision:u64,
     pub requested_algorithm:Option<Algorithm>,
@@ -16,8 +19,20 @@ pub struct Metadata {
     pub fallback_reason:Option<&'static str>,
     pub personal_learning_status:Option<&'static str>,
 }
+/// The last successful projection and the metadata describing exactly that value.
+/// A failed refresh leaves this pair intact, including its revision.
+#[derive(Clone, Debug)]
+pub struct Published {
+    pub usage: CodexUsage,
+    pub metadata: Metadata,
+}
+
 #[derive(Default)]
-pub struct Cache { pub source:Option<Sample>, pub current:Option<CodexUsage>, pub metadata:Metadata }
+pub struct Cache {
+    availability: availability::Availability,
+    pub source: Option<Sample>,
+    pub published: Option<Published>,
+}
 
 impl Sample {
     pub fn project(&self, requested:Algorithm)->(CodexUsage,Option<Algorithm>,Option<&'static str>) {
@@ -35,12 +50,27 @@ impl Sample {
     }
 }
 impl Cache {
+    pub fn reset_availability(&mut self) {
+        self.availability = Default::default();
+        if let Some(published) = &mut self.published {
+            published.metadata.auto_quota_layout = QuotaLayout::Both;
+        }
+    }
+
+    pub fn accept(&mut self, sample: Sample, raw: &crate::codex::RawCodexUsage, generation: u64, fresh: bool) {
+        self.availability.observe(generation, raw.account_id.as_deref(), raw.quota_pool,
+            &sample.usage, fresh);
+        self.source = Some(sample);
+    }
+
     pub fn project(&mut self, requested:Algorithm, settings_revision:u64, slow:bool)->Option<CodexUsage> {
         let source=self.source.as_ref()?;let (usage,effective,reason)=source.project(requested);
-        self.metadata=Metadata{presentation_revision:self.metadata.presentation_revision+1,settings_revision,
+        let presentation_revision = self.published.as_ref().map_or(1, |p| p.metadata.presentation_revision + 1);
+        let metadata=Metadata{presentation_revision,settings_revision,
+            auto_quota_layout: self.availability.layout,
             requested_algorithm:Some(requested),effective_algorithm:effective,fallback_reason:reason,
             personal_learning_status:Some(if slow && matches!(source.candidates.learning,"active"|"accumulating") {"observationGap"}else{source.candidates.learning})};
-        self.current=Some(usage.clone());
+        self.published = Some(Published { usage: usage.clone(), metadata });
         Some(usage)
     }
 }
@@ -49,14 +79,17 @@ impl Cache {
 pub async fn reproject_locked<S:crate::tray::TrayPresentationSink>(sink:&S,state:&std::sync::Arc<crate::commands::ProviderRuntime>) {
     let settings=state.settings.lock().await.clone();
     let pref = settings.preference(state.provider);
-    let usage=state.presentation.lock().unwrap_or_else(|p|p.into_inner()).project(pref.five_hour_burn_rate_algorithm,
-        state.applied_settings_revision.load(std::sync::atomic::Ordering::Acquire),state.polling.lock().unwrap_or_else(|p|p.into_inner()).healthy_interval_seconds(&pref)>90);
-    let Some(_usage)=usage else{return;};
-    *state.last_usage.lock().await=Some(_usage.clone());
+    let slow = state.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref) > 90;
+    let usage = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).project(
+        pref.five_hour_burn_rate_algorithm,
+        state.applied_settings_revision.load(std::sync::atomic::Ordering::Acquire),
+        slow,
+    );
+    if usage.is_none() { return; }
     let status=*state.tray_read_status.lock().await;
     {
         let _tray=state.tray_gate.lock().unwrap_or_else(|p|p.into_inner());
-        if state.is_displayed(){sink.present(crate::tray::runtime_presentation(state,&settings,Some(&_usage),status));}
+        if state.is_displayed(){sink.present(crate::tray::runtime_presentation(state, &settings, status));}
     }
     crate::monitor::publish_runtime(sink, state).await;
 }

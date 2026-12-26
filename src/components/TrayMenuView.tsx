@@ -4,8 +4,10 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
-import { OverlaySettings, DisplayState } from '../types';
+import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
 import { APP_VERSION } from '../version';
+import { PROVIDER_LABEL_KEY } from '../providers';
+import { carouselStatusKey } from '../carouselStatus';
 import { ProtectionStatusView } from './ProtectionStatus';
 
 interface UpdateInfo {
@@ -19,10 +21,24 @@ interface UpdateProgress {
   total: number | null;
 }
 
+interface UpdateSnapshot {
+  revision: number;
+  checked: boolean;
+  available: UpdateInfo | null;
+  ready: boolean;
+  installing: boolean;
+  progress: UpdateProgress | null;
+  error: string | null;
+}
+
 interface TrayMenuViewProps {
+  canRelease?: () => boolean;
+  recovery?: { failed: boolean; retry: () => void };
+  notices?: React.ReactNode;
+  setAutostart?: (enable: boolean) => void;
   settings: OverlaySettings;
   display?: DisplayState;
-  onPatchSettings: (patch: Partial<OverlaySettings>) => void;
+  onPatchSettings: (patch: SettingsPatch) => void;
 }
 
 // Logical width bounds for the tray popup, mirroring `TRAY_MENU_MIN_WIDTH` /
@@ -102,20 +118,89 @@ const ownershipIssue = (error: unknown): 'msi' | 'unavailable' | undefined => {
   return undefined;
 };
 
-export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display }) => {
+const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
+  const { available, error, ready, installing, progress, checked } = snapshot;
+  const reason = ownershipIssue(error);
+  if (reason) return { kind: 'ownership', reason };
+  if (installing) return { kind: 'installing', progress: progress ?? { downloaded: 0, total: null } };
+  if (error) return { kind: 'error', update: checked ? available ?? undefined : undefined, message: error };
+  if (available) return { kind: ready ? 'ready' : 'available', update: available };
+  return { kind: checked ? 'current' : 'idle' };
+};
+
+export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, setAutostart, recovery, canRelease }) => {
   const { t } = useTranslation();
   const [isInstalled, setIsInstalled] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
-  const [updateState, setUpdateState] = useState<UpdateState>({ kind: 'idle' });
+  const [updateState, setUpdateState] = useState<UpdateState & { revision?: number }>({ kind: 'idle' });
+  const latestUpdate = useRef<UpdateSnapshot | null>(null);
+  const [legacyUpdates, setLegacyUpdates] = useState(false);
   const updateActionRevision = useRef(0);
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
+  const idleTimer = useRef<number>();
+  const actions = useRef(0);
+  const safeToRelease = useRef<() => boolean>(() => false);
+  useLayoutEffect(() => {
+    safeToRelease.current = () => !recovery && !notices && !document.body.inert && actions.current === 0
+      && updateState.kind !== 'checking' && updateState.kind !== 'installing' && !!canRelease?.();
+  });
+  const cancelRelease = useCallback(() => {
+    window.clearTimeout(idleTimer.current);
+    idleTimer.current = undefined;
+  }, []);
+  const scheduleRelease = useCallback((generation: number) => {
+    if (!generation || generation !== generationRef.current) return;
+    cancelRelease();
+    idleTimer.current = window.setTimeout(() => {
+      if (generation === generationRef.current && safeToRelease.current()) {
+        void invoke('release_idle_tray', { generation }).catch(console.error);
+      }
+    }, 60_000);
+  }, [cancelRelease]);
+  const closeMenu = useCallback(() => {
+    const generation = generationRef.current;
+    void getCurrentWindow().hide().then(() => scheduleRelease(generation)).catch(console.error);
+  }, [scheduleRelease]);
+  useEffect(() => {
+    let active = true;
+    const stop = listen<number>('tray_menu_hidden', ({ payload }) => {
+      if (active) scheduleRelease(payload);
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      cancelRelease();
+      void stop.then(unlisten => unlisten?.());
+    };
+  }, [cancelRelease, scheduleRelease]);
+  const recoveryRef = useRef(recovery);
+  useLayoutEffect(() => { recoveryRef.current = recovery; }, [recovery]);
   const dprCompRef = useRef(1);
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
-  const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
+
+  const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
+    if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
+    latestUpdate.current = snapshot;
+    updateInvalidation.current += 1;
+    setLegacyUpdates(false);
+    setUpdateState({ ...updateFromSnapshot(snapshot), revision: snapshot.revision });
+  }, []);
+
+  const refreshSnapshot = useCallback(async () => {
+    const action = updateActionRevision.current;
+    try {
+      const snapshot = await invoke<UpdateSnapshot>('get_update_snapshot');
+      if (!snapshot) return false;
+      if (action === updateActionRevision.current) applySnapshot(snapshot);
+      return true;
+    } catch (error) {
+      if (latestUpdate.current) console.error('Could not load update status:', error);
+      return false;
+    }
+  }, [applySnapshot]);
 
   const measureMenu = useCallback(async () => {
     const content = menuRef.current;
@@ -123,25 +208,22 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     if (!content || !generation || !scaleReadyRef.current) return;
     // 20px covers the outer `p-2.5` padding on both axes.
     const height = Math.ceil(content.getBoundingClientRect().height + 20);
+    if (height <= 20) return;
     // The popup width follows the longest label's *net* text width only, so it is
     // free to shrink again when the label gets shorter (see `trayMenuWidthForText`).
     const width = trayMenuWidthForText(measureLongestTextWidth(content));
-    if (height <= 20) return;
     const dprComp = dprCompRef.current;
     const key = `${generation}:${height}:${width}:${dprComp}`;
     if (lastLayoutKey.current === key) return;
     lastLayoutKey.current = key;
     const revision = ++layoutRevision.current;
     try {
-      const actualLogicalHeight = await invoke<number>('layout_tray_menu', {
+      await invoke('layout_tray_menu', {
         generation,
         revision,
         heightLogical: height * dprComp,
         widthLogical: width * dprComp,
       });
-      if (generation === generationRef.current && revision === layoutRevision.current) {
-        setMaxCssHeight(actualLogicalHeight / dprComp);
-      }
     } catch (error) {
       if (generation === generationRef.current && revision === layoutRevision.current) {
         lastLayoutKey.current = '';
@@ -165,18 +247,23 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       scaleReadyRef.current = true;
       void measureMenu();
     };
-    void invoke<number>('get_tray_menu_generation').then((generation) => {
-      if (!active) return;
-      generationRef.current = Math.max(generationRef.current, generation);
-      void measureMenu();
-    }).catch(console.error);
     listen<number>('tray_menu_opened', (event) => {
-      generationRef.current = Math.max(generationRef.current, event.payload);
-      setMaxCssHeight(undefined);
+      if (!active || event.payload <= generationRef.current) return;
+      cancelRelease();
+      generationRef.current = event.payload;
+      recoveryRef.current?.retry();
+      void refreshSnapshot();
       void measureMenu();
-    }).then((fn) => { unlistenOpen = fn; }).catch(console.error);
+    }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
+      .then(async () => {
+        if (!active) return;
+        const generation = await invoke<number>('get_tray_menu_generation');
+        if (!active || generation <= generationRef.current) return;
+        generationRef.current = generation;
+        void measureMenu();
+      }).catch(console.error);
     currentWindow.onScaleChanged(() => { void updateScale(); })
-      .then((fn) => { unlistenScale = fn; }).catch(console.error);
+      .then((fn) => { if (active) unlistenScale = fn; else fn(); }).catch(console.error);
     void updateScale();
     document.fonts?.ready.then(() => { if (active) void measureMenu(); });
     return () => {
@@ -184,7 +271,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       unlistenOpen?.();
       unlistenScale?.();
     };
-  }, [measureMenu]);
+  }, [measureMenu, refreshSnapshot, cancelRelease]);
 
   useEffect(() => {
     if (!menuRef.current || typeof ResizeObserver === 'undefined') return;
@@ -197,57 +284,81 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
 
   useEffect(() => {
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
+    let active = true;
+    let stop: (() => void) | undefined;
+    const subscribe = async () => {
+      try {
+        const unlisten = await listen<UpdateSnapshot>('update_snapshot', ({ payload }) => {
+          if (active) applySnapshot(payload);
+        });
+        if (!active) return unlisten();
+        stop = unlisten;
+      } catch (error) {
+        console.error('Could not listen for update status:', error);
+      }
+      if (!active) return;
+      const supported = await refreshSnapshot();
+      if (active && !supported && !latestUpdate.current) setLegacyUpdates(true);
+    };
+    void subscribe();
+    return () => { active = false; stop?.(); };
+  }, [applySnapshot, refreshSnapshot]);
+
+  // Older backends have no revisioned snapshot. Only use the separate reads
+  // and events when the new command is unavailable.
+  useEffect(() => {
+    if (!legacyUpdates) return;
+    let active = true;
     let eventSeen = false;
-    const snapshotRevision = updateActionRevision.current;
-    const updateAvailable = listen<UpdateInfo>('update_available', (event) => {
-      eventSeen = true;
+    const legacy = <T,>(name: string, handle: (event: { payload: T }) => void) =>
+      listen<T>(name, (event) => {
+        // A callback can already be queued when React tears down this effect.
+        if (!active || latestUpdate.current) return;
+        if (name !== 'update_progress') eventSeen = true;
+        handle(event);
+      });
+    const updateAvailable = legacy<UpdateInfo>('update_available', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'available', update: event.payload });
     });
-    const updateStarted = listen('update_install_started', () => {
-      eventSeen = true;
+    const updateStarted = legacy('update_install_started', () => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'installing', progress: { downloaded: 0, total: null } });
     });
-    const updateReady = listen<UpdateInfo>('update_ready', (event) => {
-      eventSeen = true;
+    const updateReady = legacy<UpdateInfo>('update_ready', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'ready', update: event.payload });
     });
-    const updateFailed = listen<UpdateInfo>('update_install_failed', (event) => {
-      eventSeen = true;
+    const updateFailed = legacy<UpdateInfo>('update_install_failed', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', update: event.payload });
     });
-    const updateBlocked = listen<string>('update_check_blocked', (event) => {
+    const updateBlocked = legacy<string>('update_check_blocked', (event) => {
       const reason = ownershipIssue(event.payload);
       if (!reason) return;
-      eventSeen = true;
       updateInvalidation.current += 1;
       setUpdateState({ kind: 'ownership', reason });
     });
-    const updateUnblocked = listen('update_check_unblocked', () => {
-      eventSeen = true;
+    const updateUnblocked = legacy('update_check_unblocked', () => {
       setUpdateState((current) => current.kind === 'ownership' ? { kind: 'idle' } : current);
     });
-    const channelChanged = listen('update_channel_changed', () => {
-      eventSeen = true;
+    const channelChanged = legacy('update_channel_changed', () => {
       updateInvalidation.current += 1;
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'idle' });
     });
-    const updateCheckFailed = listen<string>('update_check_failed', (event) => {
-      eventSeen = true;
+    const updateCheckFailed = legacy<string>('update_check_failed', (event) => {
       setUpdateState((current) => current.kind === 'ownership' ? current : { kind: 'error', message: event.payload });
     });
-    const updateProgress = listen<UpdateProgress>('update_progress', (event) => {
+    const updateProgress = legacy<UpdateProgress>('update_progress', (event) => {
       setUpdateState((current) => current.kind === 'installing'
         ? { kind: 'installing', progress: event.payload } : current);
     });
-    void Promise.all([updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged])
+    const subscriptions = [updateAvailable, updateStarted, updateReady, updateFailed, updateCheckFailed, updateProgress, updateBlocked, updateUnblocked, channelChanged];
+    void Promise.all(subscriptions)
       .then(() => Promise.all([
         invoke<UpdateInfo | null>('get_available_update'),
         invoke<string | null>('get_update_error'),
         invoke<boolean>('get_update_installing'),
         invoke<boolean>('get_update_ready'),
-      ]))
+      ] as const))
       .then(([update, error, installing, ready]) => {
-        if (eventSeen || updateActionRevision.current !== snapshotRevision) return;
+        if (!active || eventSeen || latestUpdate.current || updateActionRevision.current !== 0) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
         else if (ownershipIssue(error)) setUpdateState({ kind: 'ownership', reason: ownershipIssue(error)! });
         else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
@@ -256,34 +367,43 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       })
       .catch((error) => console.error('Could not load update status:', error));
     return () => {
-      updateAvailable.then((unlisten) => unlisten());
-      updateStarted.then((unlisten) => unlisten());
-      updateReady.then((unlisten) => unlisten());
-      updateFailed.then((unlisten) => unlisten());
-      updateCheckFailed.then((unlisten) => unlisten());
-      updateProgress.then((unlisten) => unlisten());
-      updateBlocked.then((unlisten) => unlisten());
-      updateUnblocked.then((unlisten) => unlisten());
-      channelChanged.then((unlisten) => unlisten());
+      active = false;
+      for (const registered of subscriptions) void registered.then((unlisten) => unlisten()).catch(console.error);
     };
-  }, []);
+  }, [legacyUpdates]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') getCurrentWindow().hide().catch(console.error);
+      if (event.key === 'Escape') {
+        closeMenu();
+        return;
+      }
+      if (event.altKey || event.metaKey || event.ctrlKey || !menuRef.current) return;
+      const items = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const index = items.findIndex(item => item === document.activeElement);
+      const last = items.length - 1;
+      if (last < 0) return;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+        : event.key === 'ArrowDown' ? (index + 1) % items.length
+        : event.key === 'ArrowUp' ? (index <= 0 ? last : index - 1) : -1;
+      if (next >= 0) {
+        event.preventDefault();
+        items[next].focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  const closeMenu = () => getCurrentWindow().hide().catch(console.error);
+  }, [closeMenu]);
 
   const runMenuAction = async (action: () => Promise<unknown>) => {
+    actions.current++;
     closeMenu();
     try {
       await action();
     } catch (error) {
       console.error(error);
+    } finally {
+      actions.current--;
     }
   };
 
@@ -294,6 +414,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     try {
       const update = await invoke<UpdateInfo | null>('check_for_updates');
       if (updateInvalidation.current !== revision) return;
+      if (latestUpdate.current) {
+        await refreshSnapshot();
+        if (updateInvalidation.current === revision) setUpdateState({ kind: 'error' });
+        return;
+      }
       if (!update) setUpdateState({ kind: 'current' });
       else {
         const ready = await invoke<boolean>('get_update_ready');
@@ -303,7 +428,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     } catch (error) {
       console.error('Update check failed:', error);
       if (updateInvalidation.current !== revision) return;
-      const reason = ownershipIssue(error);
+      const reason = ownershipIssue(error) ?? ownershipIssue(latestUpdate.current?.error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', message: String(error) });
     }
   };
@@ -313,14 +438,19 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     const revision = updateInvalidation.current;
     const update = updateState.kind === 'available' || updateState.kind === 'ready' || updateState.kind === 'error'
       ? updateState.update : undefined;
+    // Bind the click to the offer that was actually rendered. An invalidation
+    // may have reached the listener while React is still rendering the change.
+    const expectedRevision = updateState.revision;
     setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
     try {
-      await invoke('install_update');
+      if (expectedRevision === undefined) await invoke('install_update');
+      else await invoke('install_update', { expectedRevision });
     } catch (error) {
       console.error('Update installation failed:', error);
+      if (latestUpdate.current) await refreshSnapshot();
       if (updateInvalidation.current !== revision) return;
       const reason = ownershipIssue(error);
-      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update, message: String(error) });
+      setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', update, message: String(error), revision: expectedRevision });
     }
   };
 
@@ -336,9 +466,23 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   return (
-    <div className="overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
+    // Paint the whole native viewport, even while a shorter menu is waiting
+    // for a resize. Only the inner menu's intrinsic height is measured above.
+    <div className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
       <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
-        {display?.carouselEnabled&&<div className="tray-menu-item text-xs text-slate-500" role="status">{t((display?.effectiveProvider??settings.provider)==='codex'?'providerCodex':(display?.effectiveProvider??settings.provider)==='claude'?'providerClaude':(display?.effectiveProvider??settings.provider)==='antigravity'?'providerAntigravity':'providerDsh')} · {t(`carouselStatus_${display.status}`)}</div>}
+        {notices}
+        {recovery ? <>
+          <p role={recovery.failed ? 'alert' : 'status'} className="px-2.5 py-1 text-xs">
+            {t(recovery.failed ? 'settingsLoadFailed' : 'settingsLoading')}
+          </p>
+          <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
+          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+            {t('menuSettings')}
+          </button>
+        </> : <>
+        {display?.carouselEnabled && <div className="tray-menu-item text-xs text-slate-500" role="status">
+          {`${t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · ${t(carouselStatusKey(display))}`}
+        </div>}
         <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
         <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
           {t('menuToggleOverlay')}
@@ -396,6 +540,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
               <button
                 key={language}
                 role="menuitemradio"
+                autoFocus={settings.language === language}
                 aria-checked={settings.language === language}
                 className="tray-menu-item justify-between"
                 onClick={() => chooseLanguage(language)}
@@ -427,19 +572,18 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         </button>
 
         {isInstalled && (
-          <label className="tray-menu-item cursor-pointer justify-between">
+          <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
+            aria-checked={settings.autoStart} onClick={() => {
+              const enable = !settings.autoStart;
+              if (setAutostart) return setAutostart(enable);
+              invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
+            }}>
             <span>{t('menuAutoStart')}</span>
-            <input
-              type="checkbox"
-              checked={settings.autoStart}
-              onChange={(event) => {
-                invoke('set_autostart', { enable: event.target.checked }).catch((error) => console.error('Autostart update failed:', error));
-              }}
-              className="h-4 w-4 accent-cyan-600"
-            />
-          </label>
+            <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
+          </button>
         )}
 
+        </>}
         <div className="tray-menu-separator" />
         <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
           {t('menuExit')}

@@ -341,6 +341,33 @@ impl Tracker {
         Ok(self.current_activation(now))
     }
 
+    pub(crate) fn confirm_codex_preflight(
+        &mut self,
+        window: &ActivationWindow,
+        quota: Option<RawCodexUsage>,
+        now: i64,
+    ) -> bool {
+        if !self.still_current(window, now) {
+            return false;
+        }
+        let at = quota.as_ref().map_or(now, |raw| raw.fetched_at);
+        if !sample_is_fresh(at, now) || self.saved.observed_at.is_some_and(|last| last > at) {
+            return false;
+        }
+        if quota
+            .as_ref()
+            .and_then(Reading::codex)
+            .is_some_and(|reading| reading.confirms_activation(window, at, now))
+        {
+            return true;
+        }
+        // Keep rollover history, but require a strictly newer poll after a conflicting
+        // preflight. Eligibility is in-memory only and never restored on restart.
+        self.latest_activation = None;
+        self.saved.observed_at = Some(at);
+        false
+    }
+
     pub(crate) fn still_current(&self, window: &ActivationWindow, now: i64) -> bool {
         self.current_activation(now).as_ref() == Some(window)
     }
@@ -457,6 +484,58 @@ mod tests {
                 now,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn codex_preflight_requires_current_week_and_withdraws_conflicting_evidence() {
+        let config = config();
+        let end = END + WEEK_SECONDS;
+        let at = END + 300;
+        for (deadline, accepted) in [
+            (None, false),
+            (Some(END), false),
+            (Some(end - 121), false),
+            (Some(end - 120), true),
+            (Some(end), true),
+            (Some(end + 120), true),
+            (Some(end + 121), false),
+        ] {
+            let mut tracker = Tracker::default();
+            let sample = |deadline, at| codex(Some("a"), deadline, at);
+            use_codex(&mut tracker, &config, sample(Some(END), END - 1), END - 1);
+            use_codex(&mut tracker, &config, sample(Some(end), at), at);
+            let window = tracker.current_activation(at).unwrap();
+            assert_eq!(
+                tracker.confirm_codex_preflight(&window, Some(sample(deadline, at + 1)), at + 1),
+                accepted,
+                "{deadline:?}"
+            );
+            if !accepted {
+                assert!(!tracker.still_current(&window, at + 1));
+                // Neither another queued attempt nor a tied poll can restore the claim.
+                assert!(!tracker.confirm_codex_preflight(
+                    &window,
+                    Some(sample(Some(end), at + 1)),
+                    at + 1
+                ));
+                use_codex(&mut tracker, &config, sample(Some(end), at + 1), at + 1);
+                assert!(!tracker.still_current(&window, at + 1));
+                use_codex(&mut tracker, &config, sample(Some(end), at + 2), at + 2);
+                assert!(tracker.confirm_codex_preflight(
+                    &window,
+                    Some(sample(Some(end), at + 2)),
+                    at + 2
+                ));
+            }
+            // A different account in the same second also withdraws eligibility.
+            assert!(!tracker.confirm_codex_preflight(
+                &window,
+                Some(codex(Some("b"), Some(end), at + 2)),
+                at + 2
+            ));
+            assert!(!tracker.still_current(&window, at + 2));
+        }
+        fs::remove_dir_all(config.runtime_dir()).unwrap();
     }
 
     #[test]

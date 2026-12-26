@@ -1,22 +1,27 @@
-import {act,cleanup,fireEvent,render} from '@testing-library/react';
-import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {CodexOptions} from './CodexOptions';
-import {DEFAULT_SETTINGS} from '../types';
+import { cleanup, fireEvent, render } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { CodexOptions } from './CodexOptions';
+import { DEFAULT_SETTINGS } from '../types';
 import i18n from '../i18n';
-const api=vi.hoisted(()=>({invoke:vi.fn()}));
-vi.mock('@tauri-apps/api/core',()=>({invoke:api.invoke}));
-beforeEach(async()=>{await i18n.changeLanguage('en-US');api.invoke.mockResolvedValue({pause:'Pause',continuation:'At {resume_at}, create a task whose prompt pauses its automation_id before continuing.'});});
+
+beforeEach(async () => { await i18n.changeLanguage('en-US'); });
 afterEach(cleanup);
-it('disables the continuation preset when protection controls are disabled', async () => {
-  const patch = vi.fn();
-  const view = render(<CodexOptions settings={DEFAULT_SETTINGS} disabled onPatchSettings={patch} />);
-  await act(async () => {});
-  expect((view.getByRole('button', { name: 'Use scheduled-continuation template' }) as HTMLButtonElement).disabled).toBe(true);
+
+it('keeps both message editors disabled with protection controls', () => {
+  const view = render(<CodexOptions settings={DEFAULT_SETTINGS} disabled onPatchSettings={vi.fn()} />);
+  for (const control of [...view.getAllByRole('button'), ...view.getAllByRole('textbox')]) {
+    expect(control.hasAttribute('disabled')).toBe(true);
+  }
 });
-it('applies the authoritative continuation preset only after explicit action',async()=>{
-  const patch=vi.fn();const view=render(<CodexOptions settings={DEFAULT_SETTINGS} disabled={false} onPatchSettings={patch}/>);
-  await act(async()=>{});expect(patch).not.toHaveBeenCalled();
-  fireEvent.click(view.getByRole('button',{name:'Use scheduled-continuation template'}));
-  expect(patch).toHaveBeenCalledWith({autoPauseFiveHourMessage:expect.stringContaining('{resume_at}')});
-  expect(patch.mock.calls[0][0].autoPauseWeeklyMessage).toBeUndefined();
+
+it('preserves custom text until restore and only restores a pause for that window', () => {
+  const patch = vi.fn();
+  const settings = { ...DEFAULT_SETTINGS, autoPauseFiveHourMessage: 'Wait until {resume_at}' };
+  const view = render(<CodexOptions settings={settings} disabled={false} onPatchSettings={patch} />);
+  expect(view.getByDisplayValue(settings.autoPauseFiveHourMessage)).toBeTruthy();
+  expect(view.getByText(/Resume manually/)).toBeTruthy();
+  expect(view.getAllByRole('button')).toHaveLength(2);
+  expect(patch).not.toHaveBeenCalled();
+  fireEvent.click(view.getAllByRole('button', { name: 'Restore default' })[0]);
+  expect(patch).toHaveBeenCalledWith({ autoPauseFiveHourMessage: 'Pause' });
 });

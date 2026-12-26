@@ -9,6 +9,9 @@ use crate::tray::{TrayPresentationSink, TrayReadStatus};
 
 use super::{AppState, ProviderRuntime};
 
+#[cfg(test)]
+mod live_tests;
+
 /// Inject only the usage fetch at the production refresh boundary. The guard,
 /// acceptance, persistence, error and success paths remain the real pipeline.
 pub(crate) trait UsageSource: TrayPresentationSink {
@@ -21,8 +24,10 @@ impl UsageSource for AppHandle {
         let settings = state.settings.lock().await.clone();
         match state.provider {
             Provider::Claude => {
-                let result = read_claude_usage(state, generation).await;
-                crate::notify::announce_claude_sign_in(self, state).await;
+                let result = read_claude_usage(state, generation, settings.claude_live_polling).await;
+                if let Ok(_commit) = claude_live_commit(state, generation).await {
+                    crate::notify::announce_claude_sign_in(self, state).await;
+                }
                 return result;
             }
             Provider::Antigravity => return read_antigravity_usage(self, state, &settings, generation).await,
@@ -101,19 +106,25 @@ impl UsageSource for AppHandle {
 /// the answer is also stored in that file so the guard hooks see it. While the
 /// endpoint fails or asks to wait, that file still holds the last reading; it
 /// is shown with its age and Settings reports the live failure.
-async fn read_claude_usage(state: &ProviderRuntime, generation: u64) -> Result<RawCodexUsage, String> {
+async fn read_claude_usage(state: &ProviderRuntime, generation: u64, live_enabled: bool) -> Result<RawCodexUsage, String> {
+    use crate::claude::live;
     let now = reader::unix_now();
     let dir = state.config_manager.runtime_dir();
-    let result = if state.settings.lock().await.claude_live_polling {
-        match read_claude_live(state, now).await {
+    let result = if live_enabled {
+        let login = || live::credentials_path().as_deref().and_then(live::stored_login);
+        let renew = || live::renew_login(move || claude_read_current(state, generation));
+        match read_claude_live(state, generation, now, live::fetch, login, renew).await {
             Ok(snapshot) => Ok(crate::claude::source::sample(&snapshot, now)),
+            Err(failure) if failure.kind == FailureKind::Cancelled => {
+                return Err("Usage source changed during the read".into());
+            }
             Err(failure) => crate::claude::source::read_usage(dir, now).map_err(|_| failure),
         }
     } else {
         crate::claude::source::read_usage(dir, now)
     };
     let _source_commit = state.source_commit.lock().await;
-    if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
+    if !claude_read_current(state, generation) { return Err("Usage source changed during the read".into()); }
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     status.observation = None;
     match result {
@@ -135,12 +146,13 @@ async fn read_antigravity_usage(app: &AppHandle, state: &ProviderRuntime, settin
     let dir = state.config_manager.runtime_dir();
     let mut fresh_weekly = None;
     let result = if settings.antigravity_live_polling {
-        match read_antigravity_live(state, settings, now, generation).await {
+        let fetch = crate::antigravity::live::fetch(now, settings.show_credits, &settings.antigravity_cli_path);
+        match read_antigravity_live(state, settings, generation, fetch).await {
             Ok(live) => {
                 fresh_weekly = live.weekly;
-                Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, now))
+                Ok(crate::antigravity::source::sample(&live.snapshot, settings.antigravity_pool, reader::unix_now()))
             }
-            Err(failure) => crate::antigravity::source::read_usage(dir, settings.antigravity_pool, now).map_err(|_| failure),
+            Err(failure) => crate::antigravity::source::read_usage(dir, settings.antigravity_pool, reader::unix_now()).map_err(|_| failure),
         }
     } else {
         crate::antigravity::source::read_usage(dir, settings.antigravity_pool, now)
@@ -194,10 +206,10 @@ struct AntigravityLiveRead {
 async fn read_antigravity_live(
     state: &ProviderRuntime,
     settings: &OverlaySettings,
-    now: i64,
     generation: u64,
+    fetch: impl std::future::Future<Output = Result<crate::antigravity::shared::Snapshot, ReadFailure>>,
 ) -> Result<AntigravityLiveRead, ReadFailure> {
-    use crate::antigravity::live::{self, LiveStep};
+    use crate::antigravity::live::LiveStep;
     use crate::antigravity::shared;
     let dir = state.config_manager.runtime_dir();
     let cancelled = || ReadFailure::new(ReadStage::Quota, FailureKind::Cancelled);
@@ -226,48 +238,43 @@ async fn read_antigravity_live(
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let result = live::fetch(now, settings.show_credits, &settings.antigravity_cli_path).await;
+    let mut result = fetch.await;
     let _commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation {
         return Err(cancelled());
     }
+    // Determine weekly evidence on the raw response, before adding any
+    // display-only fields from the bridge. Publish the same enriched reading
+    // to the throttle cache, the file and the first caller.
+    let weekly = result.as_mut().ok().map(|snapshot| {
+        let reading = crate::weekly_window::Reading::antigravity(snapshot, settings.antigravity_pool);
+        if let Some(previous) = shared::read_snapshot(dir) {
+            if snapshot.active_model_id.is_none() && snapshot.active_model_name.is_none() {
+                snapshot.copy_display_model_from(&previous);
+            }
+            snapshot.reuse_credits_from(&previous, reader::unix_now());
+            if snapshot.cli_version.is_none() {
+                snapshot.cli_version = previous.cli_version;
+            }
+        }
+        (snapshot.captured_at, reading)
+    });
     state
         .antigravity_live
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .record(std::time::Instant::now(), &result);
-    let mut stored = result?;
-    // Older local snapshots can fill display fields below. Keep them out of
-    // the live observation's account and pool identity.
-    let weekly = crate::weekly_window::Reading::antigravity(&stored, settings.antigravity_pool);
-    if let Some(previous) = shared::read_snapshot(dir) {
-        if stored.active_model_id.is_none() && stored.active_model_name.is_none() {
-            stored.copy_display_model_from(&previous);
-        }
-        if stored.cli_version.is_none() {
-            stored.cli_version = previous.cli_version;
-        }
-        if !stored.has_credits && previous.has_credits {
-            stored.has_credits = true;
-            stored.credits_display = previous.credits_display;
-            stored.credits_balance = previous.credits_balance;
-        }
-    }
+    let stored = result?;
     if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Antigravity limits: {error}");
     }
-    Ok(AntigravityLiveRead { weekly: Some((stored.captured_at, weekly)), snapshot: stored })
+    Ok(AntigravityLiveRead { weekly, snapshot: stored })
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
-    let result = async {
-        let connection = state.dsh.status().await;
-        if !connection.connected || connection.instance_id.as_deref() != Some(settings.dsh_instance_id.as_str())
-            || state.dsh.origin().await.as_deref() != Some(settings.dsh_base_url.as_str()) {
-            return Err("DSH is disconnected or its instance binding changed; reconnect the selected bridge".into());
-        }
-        state.dsh.read_usage(&settings.dsh_account_id).await
-    }.await;
+    let result = state.dsh.read_bound_usage(
+        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url,
+    ).await;
     let _source_commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
@@ -277,27 +284,65 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
     result
 }
 
-async fn read_claude_live(state: &ProviderRuntime, now: i64) -> Result<crate::claude::shared::Snapshot, ReadFailure> {
+// A mode change increments source_generation even if the user switches back.
+fn claude_read_current(state: &ProviderRuntime, generation: u64) -> bool {
+    state.is_current()
+        && state.monitor_enabled.load(Ordering::Acquire)
+        && state.source_generation.load(Ordering::Acquire) == generation
+}
+
+async fn claude_live_commit(
+    state: &ProviderRuntime,
+    generation: u64,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, ReadFailure> {
+    let commit = state.source_commit.lock().await;
+    if !claude_read_current(state, generation) || !state.settings.lock().await.claude_live_polling {
+        return Err(ReadFailure::new(ReadStage::Quota, FailureKind::Cancelled));
+    }
+    Ok(commit)
+}
+
+// Only the I/O is injectable. The real generation checks protect both the
+// renewal reservation and the final live state / bridge-file publication.
+async fn read_claude_live<F, R>(
+    state: &ProviderRuntime,
+    generation: u64,
+    now: i64,
+    mut fetch: impl FnMut(i64) -> F,
+    login: impl Fn() -> Option<crate::claude::live::StoredLogin>,
+    renew: impl FnOnce() -> R,
+) -> Result<crate::claude::shared::Snapshot, ReadFailure>
+where
+    F: std::future::Future<Output = Result<crate::claude::shared::Snapshot, ReadFailure>>,
+    R: std::future::Future<Output = bool>,
+{
     use crate::claude::live::{self, LiveStep};
     use crate::claude::shared;
-    let step = state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).step(std::time::Instant::now());
+    let step = {
+        let _commit = claude_live_commit(state, generation).await?;
+        state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).step(std::time::Instant::now())
+    };
     match step {
         LiveStep::Answer(snapshot) => return Ok(snapshot),
         LiveStep::Failure(failure) => return Err(failure),
         LiveStep::Request => {}
     }
-    let mut result = live::fetch(now).await;
-    let credentials = live::credentials_path();
-    let login = || credentials.as_deref().and_then(live::stored_login);
+    let mut result = fetch(now).await;
+    let mut commit = claude_live_commit(state, generation).await?;
     let mut renewal_failed = false;
     if let Err(failure) = &result {
         // Past the login's renewal end date only `/login` helps, so Claude
         // Code is not started every ten minutes for nothing.
-        let renew = live::renewable(login(), now) && state.claude_live.lock().unwrap_or_else(|p| p.into_inner())
+        let can_renew = live::renewable(login(), reader::unix_now()) && state.claude_live.lock().unwrap_or_else(|p| p.into_inner())
             .take_renewal(std::time::Instant::now(), failure);
-        if renew {
-            if live::renew_login().await {
-                result = live::fetch(reader::unix_now()).await;
+        if can_renew {
+            drop(commit);
+            let renewed = renew().await;
+            commit = claude_live_commit(state, generation).await?;
+            if renewed {
+                drop(commit);
+                result = fetch(reader::unix_now()).await;
+                commit = claude_live_commit(state, generation).await?;
             }
             renewal_failed = result.is_err();
         }
@@ -317,6 +362,7 @@ async fn read_claude_live(state: &ProviderRuntime, now: i64) -> Result<crate::cl
     if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
         eprintln!("Could not store the live Claude limits: {error}");
     }
+    drop(commit);
     Ok(snapshot)
 }
 
@@ -423,7 +469,24 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
 
     state.polling.lock().unwrap_or_else(|p| p.into_inner()).started(std::time::Instant::now());
     state.config_manager.write_status("reading", None);
-    let raw_result = sink.read_usage(state).await;
+    let raw_result = if state.provider == Provider::Codex {
+        // Subscribe before rechecking the generation. Dropping the read also
+        // drops its kill-on-drop CLI child, stderr drain and pending retries.
+        let invalidated = state.codex_read_invalidated.notified();
+        tokio::pin!(invalidated);
+        invalidated.as_mut().enable();
+        if generation != state.source_generation.load(Ordering::Acquire) || !state.is_current() {
+            Err("Usage source changed before the read".into())
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut invalidated => Err("Usage source changed during the read".into()),
+                result = sink.read_usage(state) => result,
+            }
+        }
+    } else {
+        sink.read_usage(state).await
+    };
 
     // Source changes may proceed while network I/O is in flight, but no old
     // result may commit to a new namespace, train its learner or send control.
@@ -447,23 +510,33 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
                 let candidates=tracker.candidates(&estimate);
                 (estimate,candidates)
             };
-            crate::history::record_reading(&state.history, state.provider, &source_settings, &raw, reader::unix_now());
+            super::history::track_history_changes(sink.app_handle(), &state.history, || {
+                crate::history::record_reading(&state.history, state.provider, &source_settings, &raw, reader::unix_now());
+            });
             let (estimate,candidates)=estimate;
-            let mut usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
+            let usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
             // Smart Pause acts on Codex sessions only; the Claude
             // guard runs inside Claude Code's hooks instead.
             let pref = source_settings.preference(state.provider);
+            let (display_only, stale) = {
+                let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
+                (reader.display_only(), reader.phase == "stale")
+            };
             {
-                let display_only = state.reader.lock().unwrap_or_else(|p| p.into_inner()).display_only();
                 state.polling.lock().unwrap_or_else(|p| p.into_inner())
                     .completed_with_recovery(&pref, Some(&usage), std::time::Instant::now(), crate::polling::ReadRecovery { display_only, ..Default::default() });
             }
             state.poll_wake.notify_one();
-            {
-                let mut cache=state.presentation.lock().unwrap_or_else(|p|p.into_inner());
-                cache.source=Some(crate::presentation::Sample{usage:usage.clone(),candidates});
-                usage=cache.project(pref.five_hour_burn_rate_algorithm,state.applied_settings_revision.load(Ordering::Acquire),state.polling.lock().unwrap_or_else(|p|p.into_inner()).healthy_interval_seconds(&pref)>90).expect("sample was just stored");
-            }
+            let slow = state.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref) > 90;
+            let usage = {
+                let mut cache = state.presentation.lock().unwrap_or_else(|p| p.into_inner());
+                let fresh = !stale && !display_only && crate::display::fresh_reading(
+                    raw.fetched_at, reader::unix_now(), i64::from(pref.refresh_interval_seconds));
+                cache.accept(crate::presentation::Sample { usage, candidates }, &raw, generation, fresh);
+                cache.project(pref.five_hour_burn_rate_algorithm,
+                    state.applied_settings_revision.load(Ordering::Acquire), slow)
+                    .expect("sample was just stored")
+            };
             state.config_manager.write_status("ok", None);
             *state.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(usage.clone()));
             crate::notify::process_usage_success(sink, state, &usage, &raw).await;
@@ -500,6 +573,7 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
         }
     };
     completion.completed = true;
+    state.display_wake.notify_one();
     state.status_wake.notify_one();
     result
 }
@@ -512,10 +586,9 @@ pub(crate) async fn process_usage_error<S: TrayPresentationSink>(sink: &S, state
     let settings = state.settings.lock().await;
     let mut status = state.tray_read_status.lock().await;
     *status = TrayReadStatus::Error;
-    let cached = state.last_usage.lock().await.clone();
     {
         let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
-        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state,&settings, cached.as_ref(), *status)); }
+        if state.is_displayed() { sink.present(crate::tray::runtime_presentation(state, &settings, *status)); }
     }
     drop(status);
     drop(settings);
@@ -558,12 +631,30 @@ mod refresh_coalescing_tests {
         RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), antigravity_weekly: None, quota_pool: None, notification_five_hour: None }
     }
     #[tokio::test]
+    async fn disabled_codex_releases_the_read_without_waiting_for_a_cli_timeout() {
+        let dir = std::env::temp_dir().join(format!("quota-cancel-{}", uuid::Uuid::new_v4()));
+        let owner = Arc::new(AppState::for_test(ConfigManager::with_runtime_dir(dir.clone())));
+        let state = owner.monitors.get(Provider::Codex);
+        let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: Ok(sample()) };
+        let mut read = Box::pin(refresh_usage(&source, &state));
+        poll_fn(|cx| { assert!(read.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+        let mut settings = owner.settings.lock().await.clone();
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        owner.monitors.synchronize(&owner, &settings).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), read).await.unwrap();
+        assert!(result.unwrap_err().contains("source changed"));
+        assert!(state.refresh_guard.try_lock().is_ok());
+        assert!(state.last_usage().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
     async fn concurrent_callers_share_success_or_failure_even_with_cached_usage() {
         for failed in [false, true] {
             let dir = std::env::temp_dir().join(format!("quota-coalescing-{}-{failed}", std::process::id()));
             let owner = AppState::for_test(ConfigManager::with_runtime_dir(dir.clone()));
             let state = owner.monitors.get(Provider::Codex);
-            *state.last_usage.lock().await = Some(sample().to_ui(None, None));
+            state.seed_usage(sample().to_ui(None, None));
             let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: if failed { Err("shared failure".into()) } else { Ok(sample()) } };
             let mut leader = Box::pin(refresh_usage(&source, &state));
             poll_fn(|cx| { assert!(leader.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
@@ -582,7 +673,7 @@ mod refresh_coalescing_tests {
         let dir = std::env::temp_dir().join(format!("quota-cancel-leader-{}", std::process::id()));
         let owner = AppState::for_test(ConfigManager::with_runtime_dir(dir.clone()));
         let state = owner.monitors.get(Provider::Codex);
-        *state.last_usage.lock().await = Some(sample().to_ui(None, None));
+        state.seed_usage(sample().to_ui(None, None));
         let source = WaitingSource { release: Default::default(), reads: AtomicU64::new(0), result: Ok(sample()) };
         let mut leader = Box::pin(refresh_usage(&source, &state));
         poll_fn(|cx| { assert!(leader.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
@@ -672,22 +763,20 @@ mod shadow_refresh_tests {
             .collect()
     }
 
-    fn temp_state(tag: &str) -> (Arc<ProviderRuntime>, ConfigManager, std::path::PathBuf) {
+    fn temp_state(tag: &str) -> (Arc<ProviderRuntime>, crate::config::ProviderConfig, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "codex-usage-overlay-shadow-refresh-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let config = ConfigManager::with_runtime_dir(dir.clone());
-        let owner = Arc::new(AppState::for_test(config.clone()));
-        (
-            owner.monitors.get(Provider::Codex),
-            config,
-            dir,
-        )
+        let owner = AppState::for_test(config);
+        let runtime = owner.monitors.get(Provider::Codex);
+        let scoped = runtime.config_manager.clone();
+        (runtime, scoped, dir)
     }
 
-    fn shadow_state(config: &ConfigManager) -> serde_json::Value {
+    fn shadow_state(config: &crate::config::ProviderConfig) -> serde_json::Value {
         let raw = std::fs::read_to_string(config.burn_rate_state_path()).unwrap();
         let state: serde_json::Value =
             serde_json::from_str(&raw).expect("the state must be JSON");

@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { OverlaySettings, Provider } from './types';
 import { providerPreference } from './providerSettings';
+import { PROVIDER_LABEL_KEY, PROVIDER_ORDER } from './providers';
 
 export type HistoryRange = '24h' | '7d' | '30d' | '90d';
 export const HISTORY_RANGES: HistoryRange[] = ['24h', '7d', '30d', '90d'];
@@ -15,6 +16,7 @@ export type WindowKind = 'fiveHour' | 'weekly' | 'argon';
 export const WINDOW_KINDS: WindowKind[] = ['fiveHour', 'weekly', 'argon'];
 
 export interface HistorySeriesInfo {
+  partial?: boolean;
   series: string;
   provider: Provider;
   firstAt: number | null;
@@ -59,6 +61,7 @@ export interface HistoryWindow {
 }
 
 export interface HistoryViewData {
+  partial?: boolean;
   series: string;
   provider: Provider;
   from: number;
@@ -85,14 +88,6 @@ export const KIND_COLOR: Record<WindowKind, string> = {
   argon: 'var(--viz-series-3)',
 };
 
-const PROVIDER_ORDER: Provider[] = ['codex', 'claude', 'dsh', 'antigravity'];
-const PROVIDER_LABEL_KEY: Record<Provider, string> = {
-  codex: 'providerCodex',
-  claude: 'providerClaude',
-  dsh: 'providerDsh',
-  antigravity: 'providerAntigravity',
-};
-
 export function sortSeries(list: HistorySeriesInfo[]): HistorySeriesInfo[] {
   return [...list].sort((a, b) =>
     PROVIDER_ORDER.indexOf(a.provider) - PROVIDER_ORDER.indexOf(b.provider)
@@ -114,10 +109,11 @@ export function seriesLabels(list: HistorySeriesInfo[], t: TFunction): Record<st
 /** Protection thresholds as used percent, for the kinds that are protected. */
 export function usedThresholds(settings: OverlaySettings, provider: Provider): Partial<Record<WindowKind, number>> {
   const pref = providerPreference(settings, provider);
-  if (!pref.protectionEnabled) return {};
+  if (!pref.monitorEnabled || !pref.protectionEnabled) return {};
   const out: Partial<Record<WindowKind, number>> = {};
-  if (pref.fiveHourThresholdPercent > 0) out.fiveHour = 100 - pref.fiveHourThresholdPercent;
-  if (pref.weeklyThresholdPercent > 0) out.weekly = 100 - pref.weeklyThresholdPercent;
+  const minimum = provider === 'dsh' ? 0 : 1;
+  if (pref.fiveHourThresholdPercent >= minimum) out.fiveHour = 100 - pref.fiveHourThresholdPercent;
+  if (pref.weeklyThresholdPercent >= minimum) out.weekly = 100 - pref.weeklyThresholdPercent;
   return out;
 }
 
@@ -133,14 +129,14 @@ export function formatDuration(seconds: number, t: TFunction): string {
   return t('durationHoursMinutes', { h: hours, m: minutes % 60 });
 }
 
-export function formatDateTime(t: number, locale: string | undefined, withDate = true): string {
-  return new Intl.DateTimeFormat(locale, withDate
-    ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-    : { hour: '2-digit', minute: '2-digit' }).format(new Date(t * 1000));
-}
-
-export function formatDay(start: number, locale: string | undefined): string {
-  return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(new Date(start * 1000));
+// Scope ICU formatters to the current data and language. A fresh query picks
+// up a changed system time zone without a process-wide cache.
+export function historyDateFormatter(locale: string | undefined, style: 'day' | 'time' | 'dateTime') {
+  const formatter = new Intl.DateTimeFormat(locale, {
+    ...(style !== 'time' && { month: 'short', day: 'numeric' }),
+    ...(style !== 'day' && { hour: '2-digit', minute: '2-digit' }),
+  });
+  return (seconds: number) => formatter.format(seconds * 1000);
 }
 
 export interface TimeTick { t: number; label: string }
@@ -158,12 +154,14 @@ export function timeTicks(from: number, to: number, locale: string | undefined, 
   if (days) d.setHours(0);
   else d.setHours(Math.ceil(d.getHours() / (step / HOUR)) * (step / HOUR));
   const ticks: TimeTick[] = [];
+  const dayLabel = historyDateFormatter(locale, 'day');
+  const timeLabel = days ? null : historyDateFormatter(locale, 'time');
   for (let guard = 0; guard < 200; guard += 1) {
     const t = Math.floor(d.getTime() / 1000);
     if (t > to) break;
     if (t >= from) {
       const midnight = d.getHours() === 0;
-      ticks.push({ t, label: days || midnight ? formatDay(t, locale) : formatDateTime(t, locale, false) });
+      ticks.push({ t, label: !timeLabel || midnight ? dayLabel(t) : timeLabel(t) });
     }
     if (days) d.setDate(d.getDate() + days);
     else d.setHours(d.getHours() + step / HOUR);

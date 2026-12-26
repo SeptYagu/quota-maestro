@@ -11,5 +11,10 @@ describe('display event ordering',()=>{
   it('keeps current selection on malformed startup replies',()=>{
     expect(mergeDisplayState(fixture,null as unknown as DisplayState)).toBe(fixture);
     expect(mergeDisplayState(fixture,{...fixture,revision:NaN})).toBe(fixture);
+    const unknown = 'unknown' as DisplayState['effectiveProvider'];
+    expect(mergeDisplayState(fixture,{...fixture,revision:5,effectiveProvider:unknown})).toBe(fixture);
+    expect(mergeDisplayState(fixture,{...fixture,revision:5,manualProvider:unknown})).toBe(fixture);
+    expect(mergeDisplayState(fixture,{...fixture,revision:5,
+      candidates:[{provider:unknown,sourceKey:'unknown',sourceGeneration:1}]})).toBe(fixture);
   });
 });

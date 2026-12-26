@@ -273,6 +273,24 @@ pub(crate) fn start(app: tauri::AppHandle, state: Arc<AppState>) {
     });
 }
 
+// Only the selected connection needs a session catalog. In particular,
+// probing two live profiles for ambiguity must not fetch either catalog.
+async fn probe_candidate(candidate: Candidate, directory: &Path) -> Option<Candidate> {
+    let probe = async {
+        let record = bridge::read_record_in_directory(&candidate.path, directory).await.ok()?;
+        if record.instance_id != candidate.id || record.profile_id != candidate.profile_id
+            || record.origin.origin().ascii_serialization() != candidate.origin
+        {
+            return None;
+        }
+        let connection = super::bridge_connection(record).ok()?;
+        let value = connection.rpc("codex-subscription/status", serde_json::json!({})).await.ok()?;
+        super::parser::accounts(&value).ok()?;
+        Some(candidate)
+    };
+    tokio::time::timeout(Duration::from_secs(8), probe).await.ok().flatten()
+}
+
 /// Testable production entry point. Tests disable only installation of the real
 /// companion; the actual discovery, preparation, commit and source gates run.
 pub(crate) async fn reconcile<S: TrayPresentationSink>(
@@ -299,32 +317,43 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
             return;
         }
     };
+    // A known profile cannot fall back to another profile. Avoid contacting
+    // unrelated companions, without treating a different profile as no install.
+    let discovery_empty = candidates.is_empty();
+    if !settings.dsh_profile_id.is_empty() {
+        candidates.retain(|c| c.profile_id.as_deref() == Some(settings.dsh_profile_id.as_str()));
+    }
     // Crash leftovers must not turn a unique live profile into permanent ambiguity.
     // Authentication is read-only and bounded; never delete another Host's record.
     if candidates.len() > 1 {
-        let checks = stream::iter(candidates.into_iter().map(|candidate| {
-            let directory = &directory;
-            let manager = &state.dsh;
-            async move {
-                let healthy = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    manager.prepare_bridge_in_directory(&candidate.path, directory),
-                )
-                .await;
-                match healthy {
-                    Ok(Ok(prepared)) if prepared.status().error.is_none() => Some(candidate),
-                    _ => None,
+        let cached = state.dsh.cached_status();
+        let current = candidates.iter().position(|c| cached.connected
+            && cached.instance_id.as_ref() == Some(&c.id)
+            && cached.origin.as_ref() == Some(&c.origin))
+            .map(|index| candidates.swap_remove(index));
+        let checks = async {
+            let mut live = stream::iter(candidates.into_iter()
+                .map(|candidate| probe_candidate(candidate, &directory)))
+                .buffer_unordered(4)
+                .filter_map(|candidate| async move { candidate })
+                .collect::<Vec<_>>().await;
+            if let Some(current) = current {
+                // With no live alternatives the existing connection is checked
+                // below under the manager lock. Never install a probe connection.
+                if live.is_empty() {
+                    live.push(current);
+                } else if let Some(verified) = probe_candidate(current, &directory).await {
+                    live.push(verified);
                 }
             }
-        }))
-        .buffer_unordered(4)
-        .collect::<Vec<_>>();
+            live
+        };
         let checked = tokio::select! { biased;
             _ = state.dsh_auto.cancelled(epoch) => return,
             result = tokio::time::timeout(Duration::from_secs(20), checks) => result,
         };
         match checked {
-            Ok(results) => candidates = results.into_iter().flatten().collect(),
+            Ok(results) => candidates = results,
             Err(_) => {
                 state.dsh_auto.phase(
                     epoch,
@@ -351,7 +380,7 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
             return;
         }
         Selection::Missing => {
-            if allow_setup && candidates.is_empty() {
+            if allow_setup && (discovery_empty || (settings.dsh_profile_id.is_empty() && candidates.is_empty())) {
                 setup(sink, state, false).await;
             } else {
                 let control = state
@@ -507,11 +536,11 @@ async fn commit<S: TrayPresentationSink>(
         (next, source_changed, settings_changed)
     };
     drop(source_commit);
+    let revision = settings_changed.then(|| state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1);
     if source_changed || replacing_connection {
-        crate::commands::synchronize_dsh_runtime(state, &next).await;
+        state.monitors.synchronize(state, &next).await;
     }
-    if settings_changed {
-        let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(revision) = revision {
         if let Some(app) = sink.app_handle() {
             let _ = app.emit(
                 "settings_updated",
@@ -520,13 +549,6 @@ async fn commit<S: TrayPresentationSink>(
         }
     }
     if source_changed {
-        let runtime = state.monitors.get(Provider::Dsh);
-        runtime
-            .polling
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .request_now(std::time::Instant::now());
-        runtime.poll_wake.notify_one();
         crate::tray::repaint_tray(sink, state).await;
     }
     let restart_required = {
@@ -565,7 +587,7 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
         let frozen = crate::commands::freeze_dsh_connection(&runtime).await;
         state.dsh_auto.retry(&state.dsh);
         drop(frozen);
-        crate::commands::synchronize_dsh_runtime(state, &settings).await;
+        state.monitors.synchronize(state, &settings).await;
     }
     let Some(before) = state.dsh_auto.ticket() else {
         return;

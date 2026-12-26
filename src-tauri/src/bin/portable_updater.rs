@@ -56,39 +56,78 @@ impl<'a> StagedUpdate<'a> {
 
 }
 
-struct ReplacedFile<'a> {
-    target: &'a Path,
-    staged: &'a Path,
+struct ReplacedFile {
+    target: PathBuf,
+    // The alternate name is a copy. Only the original payload goes back to staging.
+    staged: Option<PathBuf>,
     backup: Option<PathBuf>,
+    installed_digest: [u8; 32],
 }
 
-impl<'a> ReplacedFile<'a> {
-    fn install(target: &'a Path, staged: &'a Path) -> io::Result<Self> {
-        let backup = match fs::symlink_metadata(target) {
-            Ok(_) => {
-                let backup = target.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
-                move_with_retry(target, &backup)?;
-                Some(backup)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+impl ReplacedFile {
+    fn install(target: &Path, staged: &Path) -> io::Result<Self> {
+        let installed_digest = executable_digest(staged)?;
+        let replace = match fs::symlink_metadata(target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
-        if let Err(error) = move_with_retry(staged, target) {
-            if let Some(backup) = &backup {
-                restore_backup_if_absent(target, backup, &error)?;
-            }
-            return Err(error);
-        }
-        Ok(Self { target, staged, backup })
+        let backup = publish_with_backup(target, replace, |_| move_with_retry(staged, target))?;
+        Ok(Self {
+            target: target.to_owned(),
+            staged: Some(staged.to_owned()),
+            backup,
+            installed_digest,
+        })
     }
 
     fn rollback(&self) -> io::Result<()> {
-        move_with_retry(self.target, self.staged)?;
+        verify_contents(&self.target, self.installed_digest)?;
+        let destination = self.staged.clone().unwrap_or_else(|| {
+            self.target.with_extension(format!("exe.update-{}", uuid::Uuid::new_v4().simple()))
+        });
+        move_with_retry(&self.target, &destination)?;
+        // Another writer could replace the file between inspection and rename.
+        if let Err(error) = verify_contents(&destination, self.installed_digest) {
+            restore_backup_if_absent(&self.target, &destination, &error)?;
+            return Err(error);
+        }
         if let Some(backup) = &self.backup {
-            move_with_retry(backup, self.target)?;
+            move_with_retry(backup, &self.target)?;
+        }
+        if self.staged.is_none() {
+            fs::remove_file(destination)?;
         }
         Ok(())
     }
+}
+
+fn verify_contents(path: &Path, expected: [u8; 32]) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() || executable_digest(path)? != expected {
+        return Err(io::Error::other(format!("File changed during the update: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn publish_with_backup(
+    target: &Path,
+    replace: bool,
+    publish: impl FnOnce(Option<&Path>) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    let backup = if replace {
+        let path = target.with_extension(format!("exe.previous-{}", uuid::Uuid::new_v4().simple()));
+        move_with_retry(target, &path)?;
+        Some(path)
+    } else {
+        None
+    };
+    if let Err(error) = publish(backup.as_deref()) {
+        if let Some(backup) = &backup {
+            restore_backup_if_absent(target, backup, &error)?;
+        }
+        return Err(error);
+    }
+    Ok(backup)
 }
 
 fn move_with_retry(from: &Path, to: &Path) -> io::Result<()> {
@@ -128,7 +167,8 @@ fn publish_executable_copy(
 
 /// Keep the old standard entry usable and start the branded entry on future
 /// updates. A different executable at either name belongs to the user.
-fn sync_portable_names(current: &Path, backup: Option<&Path>) -> io::Result<PathBuf> {
+fn sync_portable_names(app: &ReplacedFile) -> io::Result<Option<ReplacedFile>> {
+    let current = &app.target;
     let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let from_legacy = name.eq_ignore_ascii_case(PORTABLE_APP);
     let alternate = if from_legacy {
@@ -136,25 +176,37 @@ fn sync_portable_names(current: &Path, backup: Option<&Path>) -> io::Result<Path
     } else if name.eq_ignore_ascii_case(NEW_APP) {
         current.with_file_name(PORTABLE_APP)
     } else {
-        return Ok(current.to_path_buf());
+        return Ok(None);
     };
-    let replace = match fs::symlink_metadata(&alternate) {
+    let previous_digest = match fs::symlink_metadata(&alternate) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Ok(current.to_path_buf());
+                return Ok(None);
             }
-            let Some(backup) = backup else { return Ok(current.to_path_buf()); };
-            if executable_digest(&alternate)? != executable_digest(backup)? {
-                return Ok(current.to_path_buf());
+            let Some(backup) = &app.backup else { return Ok(None); };
+            let previous = executable_digest(backup)?;
+            if executable_digest(&alternate)? != previous {
+                return Ok(None);
             }
-            true
+            Some(previous)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => false,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && from_legacy => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    publish_executable_copy(current, &alternate, replace)?;
-    Ok(if from_legacy { alternate } else { current.to_path_buf() })
+    let backup = publish_with_backup(&alternate, previous_digest.is_some(), |backup| {
+        if let (Some(path), Some(expected)) = (backup, previous_digest) {
+            verify_contents(path, expected)?;
+        }
+        // Never overwrite a file that appeared after the ownership check.
+        publish_executable_copy(current, &alternate, false)
+    })?;
+    Ok(Some(ReplacedFile {
+        target: alternate,
+        staged: None,
+        backup,
+        installed_digest: app.installed_digest,
+    }))
 }
 
 #[cfg(windows)]
@@ -314,6 +366,46 @@ fn install_update_checked(
     staging: Option<&StagedUpdate<'_>>,
     expected_base: Option<[u8; 32]>,
 ) -> Result<(), Box<dyn Error>> {
+    install_with_restart(
+        current, staged, helper_target, restart_args, staging, expected_base,
+        |mut command, ready| {
+            let mut updated_app = command.spawn()?;
+            wait_for_startup(ready, || updated_app.try_wait(), thread::sleep)
+        },
+    )
+}
+
+fn wait_for_startup(
+    ready: Option<&Path>,
+    mut poll: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+    mut wait: impl FnMut(Duration),
+) -> Result<bool, Box<dyn Error>> {
+    for _ in 0..80 {
+        if let Some(status) = poll()? {
+            if !status.success() {
+                return Err(format!("Updated application exited with {status}").into());
+            }
+            return Ok(false);
+        }
+        if ready.is_some_and(|path| path.is_file()) {
+            return Ok(true);
+        }
+        wait(Duration::from_millis(100));
+    }
+    // A running process may be displaying a startup error. Leave the
+    // backups available unless the application actually completed setup.
+    Ok(false)
+}
+
+fn install_with_restart(
+    current: &Path,
+    staged: &Path,
+    helper_target: &Path,
+    restart_args: Option<&[std::ffi::OsString]>,
+    staging: Option<&StagedUpdate<'_>>,
+    expected_base: Option<[u8; 32]>,
+    restart: impl FnOnce(Command, Option<&Path>) -> Result<bool, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let _update_lock = acquire_update_lock(current)?;
     if let Some(expected) = expected_base {
         if portable_update_archive::executable_digest(current)? != expected {
@@ -325,11 +417,10 @@ fn install_update_checked(
     }
     // Keep enough evidence for recovery before starting the new version.
     if !current.is_file() { return Err("Could not locate the portable executable to replace".into()); }
-    let installed_app = ReplacedFile::install(current, staged)?;
+    let mut installed = vec![ReplacedFile::install(current, staged)?];
     let sources: Vec<_> = staging.into_iter().flat_map(|staging| {
         BRIDGES.map(|bridge| (staging.install_directory.join(bridge), staging.directory.join(bridge)))
     }).collect();
-    let mut installed_bridges = Vec::new();
     let outcome = (|| -> Result<bool, Box<dyn Error>> {
         for (target, source) in &sources {
             match fs::symlink_metadata(source) {
@@ -337,12 +428,18 @@ fn install_update_checked(
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
             }
-            let installed = ReplacedFile::install(target, source)
+            let bridge = ReplacedFile::install(target, source)
                 .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
-            installed_bridges.push(installed);
+            installed.push(bridge);
         }
 
-        let launch = sync_portable_names(current, installed_app.backup.as_deref())?;
+        let mut launch = current.to_owned();
+        if let Some(alternate) = sync_portable_names(&installed[0])? {
+            if alternate.target.file_name().and_then(|name| name.to_str()) == Some(NEW_APP) {
+                launch = alternate.target.clone();
+            }
+            installed.push(alternate);
+        }
         let Some(restart_args) = restart_args else { return Ok(false); };
         let mut command = Command::new(&launch);
         command.args(restart_args).env_remove(STARTUP_STAGE_ENV);
@@ -350,29 +447,14 @@ fn install_update_checked(
         if let Some(name) = staging.and_then(|staging| staging.directory.file_name()) {
             command.env(STARTUP_STAGE_ENV, name);
         }
-        let mut updated_app = command.spawn()?;
-        for _ in 0..80 {
-            if let Some(status) = updated_app.try_wait()? {
-                if !status.success() {
-                    return Err(format!("Updated application exited with {status}").into());
-                }
-                return Ok(false);
-            }
-            if ready.as_ref().is_some_and(|path| path.is_file()) {
-                return Ok(true);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        // A running process may be displaying a startup error. Leave the
-        // backups available unless the application actually completed setup.
-        Ok(false)
+        restart(command, ready.as_deref())
     })();
 
     let healthy = match outcome {
         Ok(healthy) => healthy,
         Err(error) => {
             let mut rollback_errors = Vec::new();
-            for file in installed_bridges.iter().rev().chain(std::iter::once(&installed_app)) {
+            for file in installed.iter().rev() {
                 if let Err(rollback) = file.rollback() {
                     let detail = format!("Could not roll back {}: {rollback}", file.target.display());
                     eprintln!("{detail}");
@@ -476,7 +558,8 @@ mod tests {
                 path.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with(&prefix)
+                    .strip_prefix(&prefix)
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
             })
             .collect()
     }
@@ -555,6 +638,97 @@ mod tests {
         install_update(&branded, &staged, &helper, None, None).unwrap();
         assert_eq!(fs::read(&legacy).unwrap(), b"other executable");
         assert_eq!(fs::read(&branded).unwrap(), b"newer build");
+    }
+
+    fn fixture_files(staging: &StagedUpdate<'_>) -> std::collections::BTreeMap<PathBuf, [u8; 32]> {
+        [staging.install_directory, staging.directory]
+            .into_iter()
+            .flat_map(|dir| fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), executable_digest(&path).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn failed_restarts_restore_both_portable_names_and_allow_a_retry() {
+        let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let args = ["/D".into(), "/C".into(), "exit 59".into()];
+        for (name, alternate, old_contents, sync) in [
+            (PORTABLE_APP, NEW_APP, Some("old executable"), true),
+            (NEW_APP, PORTABLE_APP, Some("old executable"), true),
+            (PORTABLE_APP, NEW_APP, None, true),
+            (NEW_APP, PORTABLE_APP, None, false),
+            (PORTABLE_APP, NEW_APP, Some("user file"), false),
+            (NEW_APP, PORTABLE_APP, Some("user file"), false),
+            ("CustomOverlay.exe", NEW_APP, Some("old executable"), false),
+        ] {
+            let (fixture, original, staged) = Fixture::new();
+            let current = fixture.0.join(name);
+            if original != current {
+                fs::rename(original, &current).unwrap();
+            }
+            let alternate = fixture.0.join(alternate);
+            if let Some(contents) = old_contents {
+                fs::write(&alternate, contents).unwrap();
+            }
+            let staging = StagedUpdate::new(&staged, &current).unwrap();
+            let helper = fixture.0.join("helper.exe");
+            fs::write(&helper, b"old helper").unwrap();
+            drop(acquire_update_lock(&current).unwrap());
+            for early_exit in [false, true] {
+                if early_exit {
+                    fs::copy(&cmd, &staged).unwrap();
+                } else {
+                    fs::write(&staged, b"invalid executable").unwrap();
+                }
+                let before = fixture_files(&staging);
+                let error = install_update(&current, &staged, &helper, Some(&args), Some(&staging))
+                    .unwrap_err();
+                if early_exit {
+                    assert!(error.to_string().contains("exit code: 59"), "{error}");
+                } else {
+                    assert!(error.downcast_ref::<io::Error>().is_some(), "{error}");
+                }
+                assert_eq!(fixture_files(&staging), before, "{name} {old_contents:?}");
+            }
+
+            fs::write(&staged, b"retry").unwrap();
+            install_update(&current, &staged, &helper, None, Some(&staging)).unwrap();
+            assert_eq!(fs::read(&current).unwrap(), b"retry");
+            if sync {
+                assert_eq!(fs::read(&alternate).unwrap(), b"retry");
+                if old_contents.is_some() {
+                    assert_eq!(fs::read(only_backup(&alternate)).unwrap(), b"old executable");
+                }
+            } else {
+                assert_eq!(fs::read_to_string(&alternate).ok().as_deref(), old_contents);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_remove_a_changed_alternate_or_lose_its_backup() {
+        for existed in [true, false] {
+            let (fixture, original, staged) = Fixture::new();
+            let legacy = fixture.0.join(PORTABLE_APP);
+            let branded = fixture.0.join(NEW_APP);
+            fs::rename(original, &legacy).unwrap();
+            if existed {
+                fs::copy(&legacy, &branded).unwrap();
+            }
+            fs::write(&staged, b"update").unwrap();
+            let app = ReplacedFile::install(&legacy, &staged).unwrap();
+            let alternate = sync_portable_names(&app).unwrap().unwrap();
+            fs::write(&branded, b"user replacement").unwrap();
+            assert!(alternate.rollback().is_err());
+            app.rollback().unwrap();
+            assert_eq!(fs::read(&branded).unwrap(), b"user replacement");
+            assert_eq!(fs::read(&legacy).unwrap(), b"old executable");
+            if existed {
+                assert_eq!(fs::read(only_backup(&branded)).unwrap(), b"old executable");
+            }
+        }
     }
 
     #[test]
@@ -755,6 +929,56 @@ mod tests {
     }
 
     #[test]
+    fn running_update_cleans_backups_only_after_confirming_startup() {
+        for report_ready in [false, true] {
+            let (fixture, original, staged) = Fixture::new();
+            let current = fixture.0.join(NEW_APP);
+            fs::rename(original, &current).unwrap();
+            fs::copy(&current, fixture.0.join(PORTABLE_APP)).unwrap();
+            fs::write(&staged, b"new executable").unwrap();
+            let staging = StagedUpdate::new(&staged, &current).unwrap();
+            let ready = staging.directory.join(STARTUP_READY_FILE);
+            let previous_stage = fixture.0.join(format!(".quota-maestro-update-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir(&previous_stage).unwrap();
+            let mut elapsed = Duration::ZERO;
+            install_with_restart(
+                &current, &staged, &fixture.0.join("helper.exe"), Some(&[]), Some(&staging),
+                Some(executable_digest(&current).unwrap()),
+                |command, marker| {
+                    assert_eq!(command.get_program(), current.as_os_str());
+                    assert!(command.get_envs().any(|(key, value)| {
+                        key == STARTUP_STAGE_ENV && value == staging.directory.file_name()
+                    }));
+                    assert_eq!(marker, Some(ready.as_path()));
+                    // The child stays alive for the whole observation period.
+                    // Advance a virtual clock instead of sleeping or starting an app.
+                    wait_for_startup(marker, || Ok(None), |delay| {
+                        elapsed += delay;
+                        if report_ready && elapsed == Duration::from_millis(300) {
+                            assert_eq!(fs::read(only_backup(&current)).unwrap(), b"old executable");
+                            fs::write(&ready, b"").unwrap();
+                        }
+                    })
+                },
+            ).unwrap();
+            assert_eq!(elapsed, if report_ready { Duration::from_millis(300) } else { Duration::from_secs(8) });
+            assert!(staging.directory.is_dir());
+            assert!(!ready.exists());
+            assert_eq!(previous_stage.is_dir(), !report_ready);
+            for name in [NEW_APP, PORTABLE_APP].into_iter().chain(BRIDGES) {
+                let entry = fixture.0.join(name);
+                let kind = if BRIDGES.contains(&name) { "bridge" } else { "executable" };
+                assert_eq!(fs::read_to_string(&entry).unwrap(), format!("new {kind}"));
+                if report_ready {
+                    assert!(retained_backups(&entry).is_empty());
+                } else {
+                    assert_eq!(fs::read_to_string(only_backup(&entry)).unwrap(), format!("old {kind}"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_helper_is_refused_until_the_lock_is_released() {
         let (fixture, current, staged) = Fixture::new();
         let staging = StagedUpdate::new(&staged, &current).unwrap();
@@ -796,6 +1020,61 @@ mod tests {
         assert_eq!(fs::read(lock).unwrap(), b"unrecognized user data");
         assert_eq!(fs::read(&current).unwrap(), b"old executable");
         assert_eq!(fs::read(&staged).unwrap(), b"new executable");
+    }
+
+    #[test]
+    fn bound_portable_upgrade_preserves_local_data_through_rollback_retry_and_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (fixture, original, staged) = Fixture::new();
+        let current = fixture.0.join(NEW_APP);
+        let legacy = fixture.0.join(PORTABLE_APP);
+        fs::rename(original, &current).unwrap();
+        fs::copy(&current, &legacy).unwrap();
+        fs::write(&staged, b"new executable").unwrap();
+        let helper = fixture.0.join("CodexUsageUpdater.exe");
+        let settings = fixture.0.join("settings.json");
+        let history = fixture.0.join("history");
+        fs::create_dir(&history).unwrap();
+        let month = history.join("codex-2001-01.jsonl");
+        let unrelated = fixture.0.join("QuotaMaestro.exe.previous-personal");
+        let data = [(&settings, "settings"), (&month, "history"), (&unrelated, "user file")];
+        for (path, value) in data { fs::write(path, value).unwrap(); }
+        let check_data = || {
+            for (path, value) in data { assert_eq!(fs::read_to_string(path).unwrap(), value); }
+        };
+        let staging = StagedUpdate::new(&staged, &current).unwrap();
+        let install = |digest| install_update_checked(&current, &staged, &helper, None, Some(&staging), Some(digest));
+        let base = executable_digest(&current).unwrap();
+        let mut stale = base;
+        stale[0] ^= 1;
+        drop(acquire_update_lock(&current).unwrap());
+        let before = fixture_files(&staging);
+        assert!(retained_backups(&current).is_empty());
+        assert!(install(stale).unwrap_err().to_string().contains("program changed"));
+        assert_eq!(fixture_files(&staging), before);
+        check_data();
+
+        // Fail after publishing both the main program and the first bridge.
+        let busy = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(fixture.0.join(BRIDGES[1])).unwrap();
+        assert!(install(base).unwrap_err().to_string().contains(BRIDGES[1]));
+        drop(busy);
+        assert_eq!(fixture_files(&staging), before);
+        check_data();
+
+        install(base).unwrap();
+        for entry in [&current, &legacy] {
+            assert_eq!(fs::read(entry).unwrap(), b"new executable");
+            assert_eq!(fs::read(only_backup(entry)).unwrap(), b"old executable");
+        }
+        for bridge in BRIDGES {
+            assert_eq!(fs::read(fixture.0.join(bridge)).unwrap(), b"new bridge");
+        }
+        check_data();
+        portable_update::cleanup_previous_updates(&current);
+        assert!(!portable_update::has_previous_updates(&current));
+        check_data();
     }
 
     #[test]

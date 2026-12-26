@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Provider } from '../types';
+import { useCoalescedRead, useWindowVisible } from './useWindowActivity';
 
 export type WeeklySource = Exclude<Provider, 'claude'>;
 
@@ -19,13 +20,14 @@ export interface WeeklyPreferences {
 
 export interface WeeklyState {
   preferences: WeeklyPreferences;
+  retryMatches?: boolean;
   session: string | null;
   last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
   verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
 }
 
 const errors = new Set(['accountUnavailable', 'catalogUnavailable', 'cliUnavailable', 'invalidTarget',
-  'modelUnavailable', 'targetUnavailable', 'sourceChanged', 'storageUnavailable']);
+  'modelUnavailable', 'targetUnavailable', 'sourceChanged', 'storageUnavailable', 'retryChanged']);
 export const weeklyError = (failure: unknown) =>
   typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable';
 
@@ -66,6 +68,12 @@ type Pending = {
   modelOnly: boolean;
 };
 
+// A local model write preserves the saved switch, so it cannot replace a
+// pending or failed switch edit. Antigravity always saves the full draft.
+function blocksModelEdit(provider: WeeklySource, pending: Pending | null) {
+  return provider !== 'antigravity' && pending?.modelOnly === false;
+}
+
 export type WeeklyActivationEditor = ReturnType<typeof useWeeklyActivationEditor>;
 
 /** This hook lives in the settings window, not in the tab that presents its fields. */
@@ -79,7 +87,8 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     readVersion: 0,
   }).current;
 
-  const refresh = useCallback(async () => {
+  const visible = useWindowVisible();
+  const read = useCallback(async () => {
     const version = ++record.readVersion;
     try {
       const view = await invoke<WeeklyState>('weekly_activation_status', { provider });
@@ -92,13 +101,14 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     }
     redraw();
   }, [provider, record]);
+  const refresh = useCoalescedRead('weekly_activation_status:' + provider, read);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !visible) return;
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 4_000);
     return () => { window.clearInterval(timer); };
-  }, [active, refresh]);
+  }, [active, refresh, visible]);
 
   const flush = useCallback((): Promise<boolean> => {
     const pending = record.pending;
@@ -132,6 +142,7 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
 
   const edit = useCallback((change: (value: WeeklyPreferences) => WeeklyPreferences,
     timing: 'now' | 'debounce' | 'compose' = 'now', modelOnly = false) => {
+    if (modelOnly && blocksModelEdit(provider, record.pending)) return;
     const current = record.pending?.preferences ?? record.confirmed?.preferences;
     if (!current) return;
     window.clearTimeout(record.pending?.timer);
@@ -156,12 +167,16 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     return false;
   }, [flush, record]);
 
+  const retry = useCallback(() => {
+    if (record.writeError && record.pending) edit(value => value, 'now', record.pending.modelOnly);
+  }, [edit, record]);
   const hasPending = useCallback(() => record.pending !== null, [record]);
 
   return {
     status: record.confirmed,
     draft: record.pending?.preferences ?? record.confirmed?.preferences,
     pending: !!record.pending,
+    modelDisabled: blocksModelEdit(provider, record.pending),
     readError: record.readError,
     writeError: record.writeError,
     edit,
@@ -169,7 +184,7 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     flushLatest,
     hasPending,
     refresh,
-    retry: () => edit(value => value, 'now', record.pending?.modelOnly),
+    retry,
     discard: () => {
       if (!record.writeError) return;
       record.pending = null;

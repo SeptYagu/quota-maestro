@@ -115,7 +115,7 @@ async fn source_switch_advances_generation_and_clears_cached_observation() {
     let state = &fixture.state;
     let first = select_source(state, Provider::Dsh, ACCOUNT).await;
     let old = sample().to_ui(None, None);
-    *first.last_usage.lock().await = Some(old.clone());
+    first.seed_usage(old.clone());
     *first.last_refresh_result.lock().unwrap() = Some(Ok(old));
     *first.tray_read_status.lock().await = TrayReadStatus::Success;
     {
@@ -128,7 +128,7 @@ async fn source_switch_advances_generation_and_clears_cached_observation() {
     let second = select_source(state, Provider::Dsh, OTHER_ACCOUNT).await;
     assert!(!first.is_current());
     assert_eq!(second.source_generation.load(Ordering::Acquire), generation + 1);
-    assert!(second.last_usage.lock().await.is_none());
+    assert!(second.last_usage().is_none());
     assert!(second.last_refresh_result.lock().unwrap().is_none());
     assert_eq!(*second.tray_read_status.lock().await, TrayReadStatus::Pending);
     let reader = second.reader.lock().unwrap();
@@ -142,8 +142,9 @@ async fn source_switch_advances_generation_and_clears_cached_observation() {
 async fn dsh_account_namespaces_are_distinct_from_local_and_each_other() {
     let fixture = Fixture::new();
     let state = &fixture.state;
-    let local = state.config_manager.status_path();
-    state.config_manager.write_status("local-only", None);
+    let codex = state.monitors.get(Provider::Codex);
+    let local = codex.config_manager.status_path();
+    codex.config_manager.write_status("local-only", None);
     let original = std::fs::read(&local).unwrap();
 
     let first_runtime = select_source(state, Provider::Dsh, ACCOUNT).await;
@@ -185,8 +186,8 @@ async fn late_fetch_and_its_coalesced_waiter_cannot_populate_the_new_source() {
     assert!(leader.unwrap_err().contains("source changed"));
     assert!(follower.is_err(), "a waiter must not receive the discarded old success");
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-    assert!(runtime.last_usage.lock().await.is_none());
-    assert!(replacement.last_usage.lock().await.is_none());
+    assert!(runtime.last_usage().is_none());
+    assert!(replacement.last_usage().is_none());
     assert!(!replacement.config_manager.burn_rate_state_path().exists());
     assert_eq!(replacement.reader.lock().unwrap().phase, "idle");
 }
@@ -246,7 +247,7 @@ async fn low_dsh_usage_never_schedules_the_local_codex_bridge() {
         assert_eq!(workers.load(Ordering::SeqCst), u64::from(provider == Provider::Codex));
         assert_eq!(probes.load(Ordering::SeqCst), 0);
         assert!(transport.calls().is_empty());
-        assert!(runtime.last_usage.lock().await.is_some());
+        assert!(runtime.last_usage().is_some());
     }
 }
 
@@ -258,8 +259,11 @@ async fn dsh_snapshot_and_settings_envelopes_carry_the_current_source_identity()
     let settings = state.settings.lock().await.clone();
     let generation = runtime.source_generation.load(Ordering::Acquire);
     let expected_key = crate::config::source_key_for(Provider::Dsh, &settings);
-    let usage = sample().to_ui(None, None);
-    let json = serde_json::to_value(crate::monitor::snapshot_usage(&runtime, &settings, usage)).unwrap();
+    runtime.seed_usage(sample().to_ui(None, None));
+    let snapshot = state.monitors.snapshot(Provider::Dsh).await.unwrap();
+    assert_eq!(snapshot.source_key, expected_key);
+    assert_eq!(snapshot.source_generation, generation);
+    let json = serde_json::to_value(snapshot.usage.unwrap()).unwrap();
     assert_eq!(json["sourceKey"], expected_key);
     assert_eq!(json["sourceGeneration"], generation);
     assert_eq!(json["fiveHourRemainingPercent"], 0);

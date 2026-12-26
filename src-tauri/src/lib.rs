@@ -8,6 +8,7 @@ mod config;
 mod dock;
 mod dsh;
 mod dsh_control;
+mod exit;
 mod geometry;
 mod history;
 mod live_poll;
@@ -18,6 +19,8 @@ mod presentation;
 mod display;
 mod polling;
 mod monitor;
+#[cfg(all(test, windows))]
+mod native_lifecycle;
 mod tray;
 mod update_channel;
 mod portable_update;
@@ -45,14 +48,6 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
         Ok(settings) => settings,
         Err(error) => abort_settings_startup(&error, config_manager.runtime_dir()),
     };
-    // Before any provider-specific state is loaded below.
-    config_manager.set_source(&initial_settings);
-    if let Err(error) = claude::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
-        eprintln!("Could not write the Claude guard preferences: {error}");
-    }
-    if let Err(error) = antigravity::install::write_guard_config(config_manager.runtime_dir(), &initial_settings) {
-        eprintln!("Could not write the Antigravity guard preferences: {error}");
-    }
     if let (Some(settings_path), Some(hooks_path), Some(bridge)) = (
         antigravity::install::cli_settings_path(),
         antigravity::install::hooks_path(),
@@ -64,6 +59,9 @@ fn prepare_user_state() -> (Arc<AppState>, config::OverlaySettings) {
     }
 
     let app_state = Arc::new(AppState::new(config_manager, initial_settings.clone()));
+    for provider in [config::Provider::Claude, config::Provider::Antigravity] {
+        monitor::sync_guard(&app_state.monitors.get(provider), &initial_settings, 0);
+    }
     (app_state, initial_settings)
 }
 
@@ -83,82 +81,16 @@ fn settings_close_delegation_ready(window: tauri::Window, delegate: tauri::State
 pub fn run() {
     tauri::Builder::default()
         .manage(SettingsCloseDelegation::default())
+        .manage(exit::ExitCoordinator::default())
         .on_page_load(|webview, payload| {
-            if webview.label() == "settings" && payload.event() == tauri::webview::PageLoadEvent::Started {
-                webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview_recovery::page_started(webview.label());
+                if webview.label() == "settings" {
+                    webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
+                }
             }
         })
-        .on_window_event(|window, event| {
-            let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
-                return;
-            };
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
-                    api.prevent_close();
-                    let cached = cached_settings_geometry(window_state.inner());
-                    persist_settings_geometry(
-                        &window_state.config_manager,
-                        window.outer_position(),
-                        window.inner_size(),
-                        window.scale_factor().unwrap_or(1.0),
-                        window.is_minimized().unwrap_or(false),
-                        cached.as_ref(),
-                    );
-                    // The registered settings listener waits for weekly edits before hiding.
-                    // Keep the startup fallback when the webview isn't ready yet.
-                    if !window.state::<SettingsCloseDelegation>().0.load(Ordering::Acquire) {
-                        let _ = window.hide();
-                    }
-                }
-                tauri::WindowEvent::CloseRequested { api, .. }
-                    if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-                // Nothing recreates the overlay once it is destroyed, so a close
-                // request must never reach it. It has no close button, but it takes
-                // focus whenever the tray shows it, so Alt+F4 lands here, as does a
-                // WM_CLOSE from `taskkill` without /F. Hiding and exiting go through
-                // the tray and the overlay menu instead.
-                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
-                    api.prevent_close();
-                }
-                // The only point where the "pre-minimize" geometry can still be
-                // observed. A minimized window reports a 0x0 client rect (and
-                // fires a degenerate `Resized`), so the reading is filtered and
-                // only a healthy one refreshes the cache.
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
-                    if window.label() == "settings" =>
-                {
-                    remember_valid_settings_geometry(
-                        window_state.inner(),
-                        window.outer_position(),
-                        window.inner_size(),
-                        window.scale_factor().unwrap_or(1.0),
-                        window.is_minimized().unwrap_or(false),
-                    );
-                }
-                tauri::WindowEvent::Focused(focused)
-                    if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
-                {
-                    if handle_tray_menu_focus_event(*focused, || {
-                        tray::on_tray_menu_blur(window.app_handle())
-                    }) {
-                        let _ = window.hide();
-                    }
-                }
-                tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
-                    let app = window.app_handle().clone();
-                    let state = window_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        dock::keep_in_work_area(&app, &state).await;
-                    });
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(handle_window_event)
         .on_menu_event(|app, event| {
             tray::handle_menu_action(app, event.id().as_ref());
         })
@@ -167,7 +99,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let Some(state) = app.try_state::<Arc<AppState>>().map(|value| value.inner().clone()) else { return; };
                 if let Some(window) = app.get_webview_window("main") {
-                    if !window.is_visible().unwrap_or(false) { dock::toggle_overlay_window(&app, &state).await; }
+                    if let Err(error) = dock::show_overlay_window(&app, &state).await {
+                        eprintln!("Could not restore overlay for second instance: {error}");
+                    }
                     let _ = window.set_focus();
                 }
             });
@@ -197,10 +131,10 @@ pub fn run() {
             weekly_activation::set_local_weekly_model,
             weekly_activation::configure_weekly_activation,
             settings_close_delegation_ready,
+            webview_recovery::webview_ready,
             weekly_activation::retry_antigravity_weekly_activation,
             commands::fetch_usage,
             commands::get_settings,
-            pause_message::get_pause_templates,
             monitor::get_monitor_snapshots,
             display::get_display_state,
             display::set_display_interaction,
@@ -213,19 +147,24 @@ pub fn run() {
             commands::dsh_auto_setup,
             commands::dsh_bind_targets,
             commands::get_auto_pause_status,
+            commands::retry_guard_config,
             pause_control::workspace::list_codex_workspaces,
             antigravity::workspace::list_antigravity_workspaces,
             commands::cancel_resume_plans,
             commands::resume_chat,
             commands::patch_settings,
             commands::open_settings_window,
+            commands::open_project_repository,
             commands::open_history_window,
+            commands::get_usage_history_revision,
             commands::get_usage_history_series,
             commands::get_usage_history,
             commands::clear_usage_history,
             commands::preview_usage_history_retention,
+            commands::retry_history_cleanup,
             commands::is_installed_version,
             commands::get_tray_menu_generation,
+            tray::release_idle_tray,
             commands::layout_tray_menu,
             notify::get_notification_status,
             commands::pick_sound_file,
@@ -238,10 +177,12 @@ pub fn run() {
             commands::dock_mouse_leave,
             commands::dock_window_resized,
             commands::exit_app,
+            exit::settings_exit_ack,
             commands::show_overlay_menu,
             commands::toggle_overlay_window,
             commands::show_overlay_window,
             commands::check_for_updates,
+            commands::get_update_snapshot,
             commands::get_available_update,
             commands::get_update_error,
             commands::get_update_installing,
@@ -250,6 +191,7 @@ pub fn run() {
             commands::claude_connection_status,
             commands::claude_connect,
             commands::claude_disconnect,
+            commands::sign_in_claude_cli,
             commands::antigravity_connection_status,
             commands::install_antigravity_cli,
             commands::sign_in_antigravity_cli,
@@ -278,12 +220,6 @@ pub fn run() {
                 Err(error) => eprintln!("Could not start audio worker: {error}"),
             }
 
-            // Set initial settings window title based on language
-            if let Some(settings_win) = app.get_webview_window("settings") {
-                let _ = settings_win.set_title(commands::settings_window_title(&initial_settings.language));
-                webview_recovery::watch(&settings_win);
-            }
-
             // Setup main overlay window position and initial size
             if let Some(main_win) = app.get_webview_window("main") {
                 dock::restore_startup(&main_win, &app_state_clone.dock, &initial_settings);
@@ -303,23 +239,16 @@ pub fn run() {
                     eprintln!(
                         "Saved mouse passthrough was not restored; keeping the overlay interactive"
                     );
-                    let mut safe_settings = initial_settings.clone();
-                    safe_settings.mouse_passthrough = false;
-                    if let Err(error) = app_state_clone
-                        .config_manager
-                        .save_settings_checked(&safe_settings)
-                    {
-                        eprintln!("Could not persist the safe mouse passthrough fallback: {error}");
-                    }
-                    if let Ok(mut settings) = app_state_clone.settings.try_lock() {
-                        *settings = safe_settings;
-                    }
+                    restore_interactive_startup(&app_state_clone);
                 }
             }
 
             // Capture the actual end of a native drag, plus native menu open/close locks.
             let drag_state = app_state_clone.clone();
-            app.listen("window_drag_started", move |_| drag_state.dock.begin_drag());
+            app.listen("window_drag_started", move |_| {
+                drag_state.dock.begin_drag();
+                drag_state.display_wake.notify_one();
+            });
             let drag_state = app_state_clone.clone();
             let drag_app = app.handle().clone();
             app.listen("window_drag_ended", move |_| {
@@ -327,14 +256,19 @@ pub fn run() {
                 let app = drag_app.clone();
                 tauri::async_runtime::spawn(async move {
                     dock::drag_ended(&app, &state).await;
+                    state.display_wake.notify_one();
                 });
             });
             let menu_state = app_state_clone.clone();
-            app.listen("overlay_menu_opened", move |_| menu_state.dock.begin_menu());
+            app.listen("overlay_menu_opened", move |_| {
+                menu_state.dock.begin_menu();
+                menu_state.display_wake.notify_one();
+            });
             let menu_state = app_state_clone.clone();
             let menu_app = app.handle().clone();
             app.listen("overlay_menu_closed", move |_| {
                 dock::menu_changed(&menu_app, &menu_state, false);
+                menu_state.display_wake.notify_one();
             });
             // Display and taskbar changes re-place the overlay right away instead
             // of waiting for the next usage refresh.
@@ -355,9 +289,8 @@ pub fn run() {
                     // reading is due to expire instead of on the 15 s fallback.
                     let mut fallback = 15u64;
                     for runtime in status_state.monitors.all() {
-                        let settings = runtime.settings.lock().await.clone();
-                        let pref = settings.preference(runtime.provider);
-                        let fetched_at = runtime.last_usage.lock().await.as_ref().map(|usage| usage.fetched_at);
+                        let pref = runtime.settings.lock().await.preference(runtime.provider);
+                        let fetched_at = runtime.last_reading_at();
                         if let Some(fetched_at) = fetched_at.filter(|_| pref.monitor_enabled) {
                             let healthy = runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).healthy_interval_seconds(&pref);
                             if let Some(wait) = polling::seconds_until_stale(
@@ -365,10 +298,9 @@ pub fn run() {
                                 fallback = fallback.min(wait);
                             }
                         }
-                        let codex_pref = settings.preference(config::Provider::Codex);
                         if runtime.provider == config::Provider::Codex
-                            && codex_pref.monitor_enabled
-                            && codex_pref.protection_enabled
+                            && pref.monitor_enabled
+                            && pref.protection_enabled
                         {
                             pause_control::probe_bridge_status(&runtime);
                         }
@@ -397,88 +329,194 @@ pub fn run() {
                 portable_update::mark_startup_ready(&current);
             }
 
-            // With automatic checks on, check right at launch and then every 12
-            // hours. A failed check (no network yet after sign-in, say) retries
-            // after 30 s, 2 min and 10 min before falling back to that interval.
-            let update_handle = app.handle().clone();
-            let update_state = app_state_clone.clone();
-            tauri::async_runtime::spawn(async move {
-                // Run portable backup cleanup before the first auto-update check so
-                // neither contends on legacy_msi_owner's single-flight BUSY flag.
-                let _ = tokio::task::spawn_blocking(|| {
-                    if config::is_installed_environment() { return; }
-                    if let Ok(current) = std::env::current_exe() {
-                        if portable_update::has_previous_updates(&current)
-                            && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
-                        {
-                            portable_update::cleanup_previous_updates(&current);
-                        }
-                    }
-                }).await;
-                let mut failures = 0;
-                loop {
-                    let auto_check = update_state.settings.lock().await.auto_check_updates;
-                    let checked = !auto_check
-                        || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
-                    failures = if checked { 0 } else { failures + 1 };
-                    tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
-                }
-            });
+            start_update_task(app.handle().clone(), app_state_clone);
 
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if matches!(&event, tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. }
+                if label == tray::TRAY_MENU_WINDOW_LABEL)
+            {
+                tray::tray_menu_destroyed(app);
+            }
             if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 // WebView2 processes going away from here on are part of the
                 // shutdown, not a failure to recover from.
                 webview_recovery::note_exiting();
+                app.state::<exit::ExitCoordinator>().stop();
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                // The settings window is hidden (not destroyed) when the user closes
-                // it, so a user who resizes it and then quits straight from the tray
-                // never hits `CloseRequested`. Persist here as a fallback; the run
-                // loop invokes this before windows are torn down.
-                if let Some(window) = app.get_webview_window("settings") {
-                    // Only when it is actually on screen: a never-opened settings
-                    // window still reports the OS default placement, and persisting
-                    // that would override the centered-on-first-open default.
-                    //
-                    // A minimized window still reports `is_visible() == true` on
-                    // Windows while its client rect collapses to 0x0, so the live
-                    // reading is rejected inside `persist_settings_geometry` and the
-                    // last known-good geometry captured from `Moved`/`Resized` is
-                    // written instead — that is what makes "resize, minimize, quit
-                    // from the tray" restore correctly.
-                    if window.is_visible().unwrap_or(false) {
-                        let state = app.state::<Arc<AppState>>();
-                        let cached = cached_settings_geometry(state.inner());
-                        persist_settings_geometry(
-                            &state.config_manager,
-                            window.outer_position(),
-                            window.inner_size(),
-                            window.scale_factor().unwrap_or(1.0),
-                            window.is_minimized().unwrap_or(false),
-                            cached.as_ref(),
-                        );
-                    }
-                }
-                app.state::<Arc<AppState>>().monitors.shutdown();
-                commands::shutdown_audio(app);
-                // A WebView2 recovery restart relaunches this binary right after
-                // this event, and an update installed now would race that launch
-                // (the portable updater replaces the exe once this process is
-                // gone). With automatic checks on, the relaunched app prepares the
-                // update again at startup.
-                if !webview_recovery::restarting() {
-                    commands::install_prepared_update_on_exit(
-                        app,
-                        app.state::<Arc<AppState>>().inner(),
-                    );
-                }
+                finish_exit(app, webview_recovery::restarting(), commands::install_prepared_update_on_exit);
             }
         });
+}
+
+fn restore_interactive_startup(state: &Arc<AppState>) {
+    fn apply(state: &AppState, settings: &mut config::OverlaySettings) {
+        state.display.lock().unwrap_or_else(|p| p.into_inner())
+            .disable_startup_passthrough(settings);
+        state.display_wake.notify_one();
+        if let Err(error) = state.config_manager.save_settings_checked(settings) {
+            eprintln!("Could not persist the safe mouse passthrough fallback: {error}");
+        }
+    }
+    // Do not block the window thread behind an early snapshot asking it for
+    // native geometry. Serialize invalidation with the same gate as a tick.
+    if let Ok(_gate) = state.settings_patch.try_lock() {
+        if let Ok(mut settings) = state.settings.try_lock() {
+            apply(state, &mut settings);
+            return;
+        }
+    }
+    let state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let _gate = state.settings_patch.lock().await;
+        let mut settings = state.settings.lock().await;
+        if state.settings_revision.load(Ordering::Acquire) == 0 {
+            apply(&state, &mut settings);
+        }
+    });
+}
+
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let Some(window_state) = window.app_handle().try_state::<Arc<AppState>>() else {
+        return;
+    };
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. }
+            if window.label() == tray::HISTORY_WINDOW_LABEL
+                && window.state::<exit::ExitCoordinator>().holds_writers() =>
+        {
+            api.prevent_close();
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "settings" => {
+            api.prevent_close();
+            let cached = cached_settings_geometry(window_state.inner());
+            persist_settings_geometry(
+                &window_state.config_manager,
+                window.outer_position(),
+                window.inner_size(),
+                window.scale_factor().unwrap_or(1.0),
+                window.is_minimized().unwrap_or(false),
+                cached.as_ref(),
+            );
+            // The registered settings listener waits for weekly edits before hiding.
+            // Keep the startup fallback when the webview isn't ready yet.
+            if !window.state::<SettingsCloseDelegation>().0.load(Ordering::Acquire) {
+                let _ = window.hide();
+            }
+        }
+        tauri::WindowEvent::CloseRequested { api, .. }
+            if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
+        {
+            api.prevent_close();
+            tray::hide_tray_menu_window(window.app_handle());
+        }
+        // Nothing recreates the overlay once it is destroyed, so a close
+        // request must never reach it. It has no close button, but it takes
+        // focus whenever the tray shows it, so Alt+F4 lands here, as does a
+        // WM_CLOSE from `taskkill` without /F. Hiding and exiting go through
+        // the tray and the overlay menu instead.
+        tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+            api.prevent_close();
+        }
+        // The only point where the "pre-minimize" geometry can still be
+        // observed. A minimized window reports a 0x0 client rect (and
+        // fires a degenerate `Resized`), so the reading is filtered and
+        // only a healthy one refreshes the cache.
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            if window.label() == "settings" =>
+        {
+            remember_valid_settings_geometry(
+                window_state.inner(),
+                window.outer_position(),
+                window.inner_size(),
+                window.scale_factor().unwrap_or(1.0),
+                window.is_minimized().unwrap_or(false),
+            );
+        }
+        tauri::WindowEvent::Focused(false)
+            if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
+        {
+            tray::on_tray_menu_blur(window);
+        }
+        tauri::WindowEvent::ScaleFactorChanged { .. }
+            if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
+        {
+            let app = window.app_handle().clone();
+            let label = window.label().to_owned();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Some(window) = app.get_webview_window(&label) {
+                    tray::fit_panel(&window);
+                }
+            });
+        }
+        tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
+            let app = window.app_handle().clone();
+            let state = window_state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                dock::keep_in_work_area(&app, &state).await;
+            });
+        }
+        _ => {}
+    }
+}
+
+fn start_update_task(update_handle: AppHandle, update_state: Arc<AppState>) {
+    // With automatic checks on, check right at launch and then every 12
+    // hours. A failed check (no network yet after sign-in, say) retries
+    // after 30 s, 2 min and 10 min before falling back to that interval.
+    tauri::async_runtime::spawn(async move {
+        // Run portable backup cleanup before the first auto-update check so
+        // neither contends on legacy_msi_owner's single-flight BUSY flag.
+        let _ = tokio::task::spawn_blocking(|| {
+            if config::is_installed_environment() { return; }
+            if let Ok(current) = std::env::current_exe() {
+                if portable_update::has_previous_updates(&current)
+                    && legacy_msi_owner::reject_detected_msi_for_portable_update(&current).is_ok()
+                {
+                    portable_update::cleanup_previous_updates(&current);
+                }
+            }
+        }).await;
+        let mut failures = 0;
+        loop {
+            let auto_check = update_state.settings.lock().await.auto_check_updates;
+            let checked = !auto_check
+                || commands::check_and_notify_auto_update(&update_handle, &update_state).await;
+            failures = if checked { 0 } else { failures + 1 };
+            tokio::time::sleep(commands::next_update_check_delay(checked, failures)).await;
+        }
+    });
+}
+
+fn finish_exit(app: &AppHandle, restarting: bool, install: impl FnOnce(&AppHandle, &AppState)) {
+    let state = app.state::<Arc<AppState>>();
+    // A tray exit bypasses CloseRequested. Skip a never-opened window so it
+    // stays centered on first use. Minimized windows on Windows remain visible
+    // but report a collapsed client rect, so fall back to the last good size.
+    if let Some(window) = app.get_webview_window("settings").filter(|w| w.is_visible().unwrap_or(false)) {
+        let cached = cached_settings_geometry(state.inner());
+        persist_settings_geometry(
+            &state.config_manager,
+            window.outer_position(),
+            window.inner_size(),
+            window.scale_factor().unwrap_or(1.0),
+            window.is_minimized().unwrap_or(false),
+            cached.as_ref(),
+        );
+    }
+    state.monitors.shutdown();
+    commands::shutdown_audio(app);
+    // Recovery relaunches this executable immediately. An updater replacing
+    // it during that launch would race the new instance.
+    if !restarting {
+        install(app, state.inner());
+    }
 }
 
 fn abort_settings_startup(error: &str, directory: &std::path::Path) -> ! {
@@ -614,20 +652,6 @@ fn persist_settings_geometry(
         }
     }
 }
-
-/// Pure decision for tray menu focus events: hides only when the window has lost focus
-/// AND the blur evaluator (the focus grace period arbiter) determines it should hide.
-pub fn handle_tray_menu_focus_event(
-    is_focused: bool,
-    blur_evaluator: impl FnOnce() -> bool,
-) -> bool {
-    if !is_focused {
-        blur_evaluator()
-    } else {
-        false
-    }
-}
-
 
 pub(crate) async fn fetch_usage_background(handle: &AppHandle, state: &Arc<AppState>) {
     let provider = state.settings.lock().await.provider;

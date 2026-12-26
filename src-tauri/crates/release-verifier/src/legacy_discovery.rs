@@ -1,6 +1,9 @@
 //! Read-only check of the endpoints embedded in the published v1.11.1 and v1.11.3 clients.
 //! It checks discovery and manifest addresses, not package signatures or safety.
 
+use super::discovery::{selected_preview, Release, MANIFEST_NAME};
+#[cfg(test)]
+use super::discovery::{Asset, ORIGINAL_REPOSITORY};
 use super::{validate_manifest_urls, validate_repository, Manifest};
 use anyhow::{ensure, Context, Result};
 use semver::Version;
@@ -9,26 +12,7 @@ use std::io::Read;
 
 #[cfg(test)]
 const REPOSITORY: &str = "SeptYagu/quota-maestro";
-const ORIGINAL_REPOSITORY: &str = "SeptYagu/codex-usage-overlay";
-const MANIFEST_NAME: &str = "latest.json";
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<Asset>,
-}
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -36,30 +20,6 @@ struct Snapshot {
     stable_manifest: Manifest,
     preview_releases: Vec<Release>,
     preview_manifest: Manifest,
-}
-
-// v1.11.1 checked the URL prefix only. v1.11.3 also bound it to the tag.
-fn selected_preview<'a>(releases: &'a [Release], repository: &str) -> Option<&'a str> {
-    let prefix = format!("https://github.com/{repository}/releases/download/");
-    releases
-        .iter()
-        .filter(|release| !release.draft)
-        .filter_map(|release| {
-            let version = Version::parse(release.tag_name.trim_start_matches('v')).ok()?;
-            let asset = release
-                .assets
-                .iter()
-                .find(|asset| asset.name == MANIFEST_NAME)?;
-            let url = asset.browser_download_url.as_str();
-            let valid = if repository.eq_ignore_ascii_case(ORIGINAL_REPOSITORY) {
-                url.starts_with(&prefix)
-            } else {
-                url == format!("{prefix}{}/{MANIFEST_NAME}", release.tag_name)
-            };
-            valid.then_some((version, url))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, url)| url)
 }
 
 fn check(snapshot: &Snapshot, version: &Version, repository: &str) -> Result<()> {

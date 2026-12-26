@@ -17,6 +17,7 @@ New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 
 $version = $null
 $notes = $null
+$publishedAt = $null
 $platforms = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 $checksums = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 foreach ($directory in $InputDirectory) {
@@ -29,6 +30,17 @@ foreach ($directory in $InputDirectory) {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
     if ("v$($manifest.version)" -cne $Tag) { throw "Manifest version $($manifest.version) does not match $Tag" }
     if ($null -eq $version) { $version = $manifest.version; $notes = $manifest.notes }
+    if ($manifest.notes -isnot [string] -or $manifest.notes -cne $notes) {
+        throw "Missing or inconsistent release notes in $manifestPath"
+    }
+    # Build-TauriRelease writes UTC timestamps. Use the time both parts became
+    # available, so rerunning this step never changes an existing draft asset.
+    if ($manifest.pub_date -isnot [datetime] -or $manifest.pub_date.Kind -ne [DateTimeKind]::Utc) {
+        throw "Missing or invalid UTC publication date in $manifestPath"
+    }
+    if ($null -eq $publishedAt -or $manifest.pub_date -gt $publishedAt) {
+        $publishedAt = $manifest.pub_date
+    }
     foreach ($platform in $manifest.platforms.GetEnumerator()) {
         if ($platforms.Contains($platform.Key)) { throw "Duplicate updater platform: $($platform.Key)" }
         $platforms[$platform.Key] = [ordered]@{ url = $platform.Value.url; signature = $platform.Value.signature }
@@ -82,13 +94,18 @@ foreach ($name in $checksums.Keys) {
     }
 }
 
+$orderedPlatforms = [ordered]@{}
+foreach ($platform in $expectedPlatforms) { $orderedPlatforms[$platform] = $platforms[$platform] }
 $manifest = [ordered]@{
     version = $version
     notes = $notes
-    pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-    platforms = $platforms
+    pub_date = $publishedAt.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    platforms = $orderedPlatforms
 }
-[IO.File]::WriteAllText((Join-Path $outputPath 'latest.json'), ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
-$checksumLines = foreach ($name in $checksums.Keys) { "$($checksums[$name])  $name" }
+$json = ($manifest | ConvertTo-Json -Depth 8).Replace("`r`n", "`n")
+[IO.File]::WriteAllText((Join-Path $outputPath 'latest.json'), $json, [Text.UTF8Encoding]::new($false))
+$names = [string[]]$checksums.Keys
+[Array]::Sort($names, [StringComparer]::Ordinal)
+$checksumLines = foreach ($name in $names) { "$($checksums[$name])  $name" }
 [IO.File]::WriteAllText((Join-Path $outputPath 'SHA256SUMS.txt'), (($checksumLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
 Write-Output "Merged $($platforms.Count) updater platforms and $($checksums.Count) checksummed assets into $outputPath"

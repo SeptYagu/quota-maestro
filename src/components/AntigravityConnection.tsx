@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AgyDiscovery, AntigravityConnectionStatus, AntigravityPool, OverlaySettings } from '../types';
+import { AgyDiscovery, AntigravityPool, OverlaySettings, SettingsPatch } from '../types';
 import { BridgeConnectionCard } from './BridgeConnectionCard';
 import type { AntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 
 interface AntigravityConnectionViewProps {
   settings: OverlaySettings;
-  onPatchSettings: (patch: Partial<OverlaySettings>, debounce?: boolean) => void;
+  onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
   setup: AntigravityCliSetup;
 }
 
@@ -21,7 +21,7 @@ export const AGY_PROFILES_MIN_VERSION = '1.5.16';
 export function AgyCliPanel({ cli, setting, onPatchSettings }: {
   cli?: AgyDiscovery;
   setting: string;
-  onPatchSettings: (patch: Partial<OverlaySettings>) => void;
+  onPatchSettings: (patch: SettingsPatch) => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState(setting);
@@ -90,28 +90,13 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
   const live = settings.antigravityLivePolling ?? true;
 
   return (
-    <BridgeConnectionCard<AntigravityConnectionStatus>
+    <BridgeConnectionCard
       settings={settings}
       provider="antigravity"
-      statusCommand="antigravity_connection_status"
       refreshRevision={setup.refreshRevision}
       onStatus={setup.observeStatus}
-      connectCommand="antigravity_connect"
-      disconnectCommand="antigravity_disconnect"
       liveChecked={live}
       onToggleLive={(checked) => onPatchSettings({ antigravityLivePolling: checked })}
-      titleKey="antigravityConnection"
-      connectedKey="antigravityConnected"
-      partlyConnectedKey="antigravityPartlyConnected"
-      notConnectedKey="antigravityNotConnected"
-      bridgeMissingKey="antigravityBridgeMissing"
-      workingKey="antigravityWorking"
-      connectKey="antigravityConnect"
-      disconnectKey="antigravityDisconnect"
-      livePollingKey="antigravityLivePolling"
-      livePollingHintKey="antigravityLivePollingHint"
-      protectionSummariesPrefix="antigravityProtectionSummaries"
-      blockedKey="antigravityBlocked"
       renderConnectHint={(status) =>
         status.settingsPath && status.hooksPath ? (
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed break-all">
@@ -140,7 +125,6 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
             : t('antigravitySnapshot', { time: formatTime(status.snapshotCapturedAt) })
           : t('antigravityNoSnapshot')
       }
-      noSnapshotKey="antigravityNoSnapshot"
     >
       {(status) => {
         const modelDisplay = status?.activeModelName ?? status?.activeModelId;
@@ -183,7 +167,10 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
               {setup.auth === 'open' && <p role="status">{t('agySetup.signInOpened')}</p>}
             </div>}
             {setup.error && <p role="alert" className="text-xs">{t(`agySetup.error.${setup.error}`)}</p>}
-            <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
+            <details className="settings-disclosure" open={status?.cli?.settingMissing || undefined}>
+              <summary>{t('antigravityCliPathLabel')}</summary>
+              <AgyCliPanel cli={status?.cli} setting={settings.antigravityCliPath ?? ''} onPatchSettings={onPatchSettings} />
+            </details>
           </>
         );
       }}

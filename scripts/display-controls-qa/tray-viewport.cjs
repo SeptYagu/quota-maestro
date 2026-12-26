@@ -1,0 +1,55 @@
+const assert = require('node:assert/strict');
+const { run, variants } = require('./run.cjs');
+
+run('output/tray-viewport', async (browser, openPage) => {
+    let count = 0;
+    for (const colorScheme of ['dark', 'light']) {
+        for (const deviceScaleFactor of variants([1, 1.5, 1.75])) {
+            const context = await browser.newContext({ colorScheme, deviceScaleFactor, viewport: { width: 400, height: 650 } });
+            const page = await openPage(context);
+            await page.evaluate(() => window.qa.render({ language: 'en-US' }, null, false, 'tray'));
+            await page.waitForFunction(() => window.qaTrayLayout?.heightLogical > 0);
+            const layout = () => page.evaluate(() => window.qaTrayLayout);
+            const compact = await layout();
+            const language = page.getByRole('menuitem', { name: /Language/ });
+            await language.click();
+            await page.waitForFunction(height => window.qaTrayLayout.heightLogical > height, compact.heightLogical);
+            const expanded = await layout();
+            // Hold the larger native viewport after the menu contracts, adding
+            // a pixel to represent DPI rounding. The remaining surface must be
+            // painted the same color, not the WebView's default background.
+            await page.setViewportSize({ width: 400, height: expanded.heightLogical + 1 });
+            await language.click();
+            await page.waitForFunction(height => window.qaTrayLayout.heightLogical === height, compact.heightLogical);
+            const surface = await page.getByRole('menu').evaluate(menu => {
+                const viewport = menu.parentElement;
+                const sample = document.elementFromPoint(20, innerHeight - 1);
+                return {
+                    hasGapBelowContent: innerHeight - menu.getBoundingClientRect().bottom > 40,
+                    coversBottom: sample === viewport,
+                    backgroundColor: getComputedStyle(viewport).backgroundColor,
+                };
+            });
+            assert.deepEqual(surface, {
+                hasGapBelowContent: true,
+                coversBottom: true,
+                backgroundColor: colorScheme === 'dark' ? 'rgb(15, 23, 42)' : 'rgb(255, 255, 255)',
+            }, `${colorScheme} at ${deviceScaleFactor}×`);
+
+            // Native work-area clamp: the last row must still be reachable,
+            // and changing only the viewport must not change the requested height.
+            await page.setViewportSize({ width: 400, height: 260 });
+            const exit = page.getByRole('menuitem', { name: 'Exit QuotaMaestro' });
+            await exit.scrollIntoViewIfNeeded();
+            assert.equal(await exit.evaluate(item => {
+                const viewport = item.closest('[role="menu"]').parentElement;
+                return viewport.scrollTop > 0 && item.getBoundingClientRect().bottom <= innerHeight;
+            }), true, 'the menu viewport, not the document, scrolls to its last item');
+            assert.equal((await layout()).heightLogical, compact.heightLogical);
+            console.log(`PASS ${colorScheme} ${deviceScaleFactor}×: compact ${compact.heightLogical}, expanded ${expanded.heightLogical}, scroll viewport 260 CSS px`);
+            await context.close();
+            count++;
+        }
+    }
+    return count;
+}).catch(error => { console.error(error); process.exitCode = 1; });

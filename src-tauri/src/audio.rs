@@ -21,6 +21,7 @@ pub struct PlaybackContext { pub provider: Provider, pub playback_id: String }
 const MAX_PLAYBACK: Duration = Duration::from_secs(10);
 const PREVIEW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_POLL: Duration = Duration::from_millis(25);
+const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioError {
@@ -138,7 +139,8 @@ impl AudioHandle {
     }
 
     pub fn preview(&self, path: PathBuf, kind: QuotaKind, context: PlaybackContext) -> Result<(), AudioError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        // Rendezvous so success cannot be buffered after recv_timeout expires.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         self.0
             .sender
             .send(AudioCommand::Preview {
@@ -191,13 +193,31 @@ impl PlaybackQueue {
         });
     }
 
-    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind) {
+    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind, context: Option<PlaybackContext>) {
         self.previews.push_back(AudioJob {
             path,
             kind: Some(kind),
             preview: true,
-            context: None,
+            context,
         });
+    }
+
+    fn accept_preview(
+        &mut self,
+        path: PathBuf,
+        kind: QuotaKind,
+        context: PlaybackContext,
+        reply: mpsc::SyncSender<Result<(), AudioError>>,
+        on_stopped: impl FnMut(&Option<PlaybackContext>),
+    ) -> bool {
+        // Probing the file or opening the device may outlast the caller. Leave
+        // both queued and playing previews untouched if nobody accepts this one.
+        if reply.send(Ok(())).is_err() {
+            return false;
+        }
+        self.stop_previews(None, on_stopped);
+        self.push_preview(path, kind, Some(context));
+        true
     }
 
     fn pop_next(&mut self) -> Option<AudioJob> {
@@ -245,6 +265,30 @@ pub fn spawn_worker(app: AppHandle) -> Result<AudioHandle, String> {
     })))
 }
 
+fn open_device() -> Result<rodio::MixerDeviceSink, AudioError> {
+    let mut device = DeviceSinkBuilder::open_default_sink()
+        .map_err(|_| AudioError::DeviceUnavailable)?;
+    // Idle stream disposal is expected, not a playback failure.
+    device.log_on_drop(false);
+    Ok(device)
+}
+
+// Called only after draining the queue. Keep the device warm for nearby
+// alerts, then release the output stream and sleep until the next command.
+fn wait_idle<T>(
+    receiver: &mpsc::Receiver<AudioCommand>,
+    sink: &mut Option<T>,
+    keep_alive: Duration,
+) -> Result<AudioCommand, mpsc::RecvTimeoutError> {
+    if sink.is_some() {
+        match receiver.recv_timeout(keep_alive) {
+            Err(mpsc::RecvTimeoutError::Timeout) => *sink = None,
+            result => return result,
+        }
+    }
+    receiver.recv().map_err(Into::into)
+}
+
 fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
     let mut queue = PlaybackQueue::default();
     let mut sink = None;
@@ -272,10 +316,10 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                     }
                 };
                 if sink.is_none() {
-                    match DeviceSinkBuilder::open_default_sink() {
+                    match open_device() {
                         Ok(device) => sink = Some(device),
-                        Err(_) => {
-                            report_playback_error(&app, &job, AudioError::DeviceUnavailable);
+                        Err(error) => {
+                            report_playback_error(&app, &job, error);
                             continue;
                         }
                     }
@@ -288,7 +332,12 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             }
         }
 
-        match receiver.recv_timeout(WORKER_POLL) {
+        let command = if current.is_some() {
+            receiver.recv_timeout(WORKER_POLL)
+        } else {
+            wait_idle(&receiver, &mut sink, DEVICE_IDLE_TIMEOUT)
+        };
+        match command {
             Ok(AudioCommand::EnqueueNotification { path, kind, provider }) => {
                 queue.push_notification(path, kind);
                 if let Some(job) = queue.notifications.back_mut() { job.context = Some(PlaybackContext { provider, playback_id: String::new() }); }
@@ -296,23 +345,20 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             Ok(AudioCommand::Preview { path, kind, context, reply }) => {
                 let validation = probe_audio(&path).and_then(|_| {
                     if sink.is_none() {
-                        sink = DeviceSinkBuilder::open_default_sink().ok();
+                        sink = Some(open_device()?);
                     }
-                    if sink.is_some() {
-                        Ok(())
-                    } else {
-                        Err(AudioError::DeviceUnavailable)
-                    }
+                    Ok(())
                 });
                 match validation {
                     Ok(()) => {
-                        for job in queue.previews.drain(..) { let _ = app.emit("sound_preview_finished", &job.context); }
+                        if !queue.accept_preview(path, kind, context, reply, |context| {
+                            let _ = app.emit("sound_preview_finished", context);
+                        }) {
+                            continue;
+                        }
                         if current.as_ref().is_some_and(|p| p.job.preview) {
                             if let Some(old) = current.take() { old.player.stop(); let _ = app.emit("sound_preview_finished", &old.job.context); }
                         }
-                        queue.push_preview(path, kind);
-                        if let Some(job) = queue.previews.back_mut() { job.context = Some(context); }
-                        let _ = reply.send(Ok(()));
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -358,6 +404,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_worker_reuses_a_warm_device_and_wakes_for_shutdown_or_disconnect() {
+        let (tx, rx) = mpsc::channel();
+        let mut sink = Some(());
+        tx.send(AudioCommand::StopPreview(None)).unwrap();
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Ok(AudioCommand::StopPreview(None))
+        ));
+        assert!(sink.is_some());
+        sink = None;
+        tx.send(AudioCommand::Shutdown).unwrap();
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Ok(AudioCommand::Shutdown)
+        ));
+        drop(tx);
+        assert!(matches!(
+            wait_idle(&rx, &mut sink, DEVICE_IDLE_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_releases_device_before_waiting_for_more_work() {
+        let (tx, rx) = mpsc::channel();
+        let (device, released) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let mut sink = Some(device);
+            let command = wait_idle(&rx, &mut sink, Duration::ZERO);
+            assert!(sink.is_none());
+            assert!(matches!(command, Ok(AudioCommand::Preview { .. })));
+        });
+        assert_eq!(
+            released.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let (reply, _response) = mpsc::sync_channel(0);
+        tx.send(AudioCommand::Preview {
+            path: "sample.wav".into(),
+            kind: QuotaKind::Week,
+            context: PlaybackContext { provider: Provider::Codex, playback_id: "test".into() },
+            reply,
+        }).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn format_filter_is_case_insensitive_and_distinguishes_aac_containers() {
         assert_eq!(supported_container(Path::new("tone.MP3")).unwrap(), "mp3");
         assert_eq!(
@@ -375,7 +468,7 @@ mod tests {
     #[test]
     fn notification_jobs_run_before_previews() {
         let mut queue = PlaybackQueue::default();
-        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour);
+        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour, None);
         queue.push_notification("first.wav".into(), QuotaKind::FiveHour);
         queue.push_notification("second.wav".into(), QuotaKind::Week);
         assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("first.wav"));
@@ -389,11 +482,10 @@ mod tests {
             let mut queue = PlaybackQueue::default();
             queue.push_notification("alert.wav".into(), QuotaKind::Week);
             for (id, file) in [("first", "first.wav"), ("second", "second.wav")] {
-                queue.push_preview(file.into(), QuotaKind::FiveHour);
-                queue.previews.back_mut().unwrap().context = Some(PlaybackContext {
+                queue.push_preview(file.into(), QuotaKind::FiveHour, Some(PlaybackContext {
                     provider: Provider::Codex,
                     playback_id: id.into(),
-                });
+                }));
             }
 
             let mut stopped = Vec::new();
@@ -409,6 +501,46 @@ mod tests {
             }
             assert!(queue.pop_next().is_none());
         }
+    }
+
+    #[test]
+    fn expired_preview_cannot_replace_an_accepted_preview_or_interrupt_notifications() {
+        let mut queue = PlaybackQueue::default();
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week);
+        queue.push_preview("accepted.wav".into(), QuotaKind::Week, Some(context("accepted")));
+        let (tx, rx) = mpsc::sync_channel(0);
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Err(mpsc::RecvTimeoutError::Timeout));
+        drop(rx);
+        let mut stopped = false;
+        let accepted = queue.accept_preview(
+            "expired.wav".into(), QuotaKind::Week, context("expired"), tx, |_| stopped = true,
+        );
+        assert!(!accepted);
+        assert!(!stopped);
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("accepted.wav"));
+        assert!(queue.pop_next().is_none());
+    }
+
+    #[test]
+    fn acknowledged_preview_replaces_only_the_previous_preview() {
+        let mut queue = PlaybackQueue::default();
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week);
+        queue.push_preview("old.wav".into(), QuotaKind::Week, Some(context("old")));
+        let (tx, rx) = mpsc::sync_channel(0);
+        let caller = std::thread::spawn(move || rx.recv());
+        let mut stopped = Vec::new();
+        assert!(queue.accept_preview(
+            "new.wav".into(), QuotaKind::Week, context("new"), tx,
+            |old| stopped.push(old.as_ref().unwrap().playback_id.clone()),
+        ));
+        assert_eq!(caller.join().unwrap().unwrap(), Ok(()));
+        assert_eq!(stopped, ["old"]);
+        assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
+        assert_eq!(queue.pop_next().unwrap().context.unwrap().playback_id, "new");
+        assert!(queue.pop_next().is_none());
     }
 }
 

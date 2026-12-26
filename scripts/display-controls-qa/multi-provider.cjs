@@ -1,29 +1,19 @@
-const { spawn } = require('node:child_process');
-const { chromium } = require(process.argv[2] || 'playwright');
 const fs = require('node:fs');
-(async () => {
-    fs.mkdirSync('output/multi-provider-qa', { recursive: true });
-    const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--config', 'scripts/display-controls-qa/vite.config.mjs'], { windowsHide: true, stdio: 'pipe' });
-    let log = ''; server.stdout.on('data', b => log += b); server.stderr.on('data', b => log += b);
-    let browser; const results = []; const failures = [];
-    try {
-        for (let attempt = 0; ; attempt++) {
-            if (server.exitCode !== null || attempt > 40) throw new Error('QA server failed: ' + log);
-            try { if ((await fetch('http://127.0.0.1:1427/scripts/display-controls-qa/index.html')).ok) break; } catch {}
-            await new Promise(r => setTimeout(r, 250));
-        }
-        browser = await chromium.launch({ channel: 'msedge', headless: true });
-        for (const colorScheme of ['light', 'dark']) for (const dpr of [1, 1.75]) {
+const { run, variants, languages } = require('./run.cjs');
+
+run('output/multi-provider-qa', async (browser, openPage) => {
+    const results = []; const failures = [];
+        for (const colorScheme of variants(['light', 'dark'])) for (const dpr of variants([1, 1.75])) {
             const context = await browser.newContext({ colorScheme, deviceScaleFactor: dpr, viewport: { width: 1600, height: 1000 } });
-            const page = await context.newPage();
-            await page.goto('http://127.0.0.1:1427/scripts/display-controls-qa/index.html');
-            await page.waitForFunction(() => window.qa);
-            for (const language of ['en-US', 'zh-CN', 'zh-Hant']) {
-                for (const overlayLayout of ['grouped', 'stacks']) for (const scalePercent of [100, 250]) {
+            const page = await openPage(context);
+            for (const language of variants(languages)) {
+                for (const overlayLayout of variants(['grouped', 'stacks'])) for (const scalePercent of variants([100, 250])) {
                     await page.setViewportSize({ width: 1600, height: 1000 });
-                    await page.evaluate(settings => window.qa.render(settings, null, false, 'overlay', 'multi'), { provider: 'codex', language, overlayLayout, scalePercent });
+                    await page.evaluate(settings => window.qa.render(settings, null, false, 'overlay', 'multi'), { provider: 'codex', language, overlayLayout, scalePercent,
+                        providerPreferences: { codex: { quotaDisplayMode: 'weeklyOnly' }, claude: { quotaDisplayMode: 'both' },
+                            dsh: { quotaDisplayMode: 'fiveHourOnly' }, antigravity: { quotaDisplayMode: 'auto' } } });
                     await page.evaluate(() => window.qaInvocations = []);
-                    const order = ['claude', 'dsh', 'antigravity', 'codex']; const values = [41, 23, 55, 69];
+                    const order = ['claude', 'dsh', 'antigravity', 'codex']; const values = [41, 23, 55, 62];
                     for (let index = 0; index < 4; index++) {
                         const logo = page.locator('.overlay-provider');
                         if (index === 0) await logo.click();
@@ -33,7 +23,7 @@ const fs = require('node:fs');
                         const metrics = await page.evaluate(() => {
                             const capsule = document.querySelector('.overlay-capsule'); const rect = capsule.getBoundingClientRect();
                             const logo = capsule.querySelector('.overlay-provider'); const mark = logo.getBoundingClientRect();
-                            return { text: capsule.textContent, label: logo.getAttribute('aria-label'),
+                            return { groups: capsule.querySelectorAll(".overlay-quota").length, text: capsule.textContent, label: logo.getAttribute('aria-label'),
                                 pointer: getComputedStyle(logo).pointerEvents,
                                 clipped: [...capsule.querySelectorAll('span,button')].some(el => { const r = el.getBoundingClientRect(); return r.left < rect.left - .1 || r.right > rect.right + .1 || r.bottom > rect.bottom + .1; }),
                                 drag: window.qaInvocations.includes('start_dragging'),
@@ -41,12 +31,12 @@ const fs = require('node:fs');
                                 mark: { width: mark.width, height: mark.height } };
                         });
                         const item = { colorScheme, dpr, language, overlayLayout, scalePercent, provider: order[index], ...metrics }; results.push(item);
-                        if (!metrics.text.includes(`${values[index]}%`) || metrics.pointer !== 'auto' || metrics.drag || metrics.clipped || /switchProviderHint|singleProviderHint/.test(metrics.label)
+                        if (metrics.groups !== [2, 1, 2, 1][index] || !metrics.text.includes(`${values[index]}%`) || metrics.pointer !== 'auto' || metrics.drag || metrics.clipped || /switchProviderHint|singleProviderHint/.test(metrics.label)
                             || metrics.credits !== (order[index] !== 'claude' && order[index] !== 'antigravity')) failures.push(item);
                     }
                     if (dpr === 1 && scalePercent === 100 && overlayLayout === 'grouped') await page.locator('.overlay-capsule').screenshot({ path: `output/multi-provider-qa/overlay-${language}-${colorScheme}.png` });
                 }
-                for (const size of [{ width:1320,height:800 },{ width: 960, height: 620 }, { width: 760, height: 500 }]) {
+                for (const size of variants([{ width:1320,height:800 },{ width: 960, height: 620 }, { width: 760, height: 500 }])) {
                     await page.setViewportSize(size);
                     await page.evaluate(language => window.qa.render({ language, provider: 'codex' }, null, false, 'settings'), language);
                     for (const provider of ['codex', 'claude', 'dsh', 'antigravity']) {
@@ -85,5 +75,5 @@ const fs = require('node:fs');
         fs.writeFileSync('output/multi-provider-qa/results.json', JSON.stringify({ cases: results.length, failures, results }, null, 2));
         console.log(JSON.stringify({ cases: results.length, failures: failures.length, examples: failures.slice(0, 3) }, null, 2));
         process.exitCode = failures.length ? 1 : 0;
-    } finally { if (browser) await browser.close(); server.kill(); }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+    return results.length;
+}).catch(error => { console.error(error); process.exitCode = 1; });

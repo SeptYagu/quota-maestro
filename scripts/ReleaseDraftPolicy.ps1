@@ -25,6 +25,10 @@ function Assert-ReleaseDraft {
     if (-not $Release -or $Release.tagName -cne $Tag -or $Release.isDraft -cne $true) {
         throw 'The matching GitHub Release must already exist as a draft.'
     }
+    if ($Tag -cmatch '-preview\.[1-9][0-9]*$' -and
+        ($Release.isPrerelease -isnot [bool] -or -not $Release.isPrerelease)) {
+        throw 'A preview draft must be marked as a prerelease.'
+    }
     $target = [string]$Release.targetCommitish
     if ($target -and $target -cnotin @('main', 'refs/heads/main', $ExpectedCommit)) {
         throw 'The draft target is neither main nor the verified source commit.'
@@ -65,7 +69,7 @@ function Get-GitHubReleaseDraft {
     if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') {
         throw 'Invalid repository or tag.'
     }
-    $json = & gh release view $Tag --repo $Repository --json tagName,isDraft,assets,targetCommitish
+    $json = & gh release view $Tag --repo $Repository --json tagName,isDraft,isPrerelease,assets,targetCommitish
     if ($LASTEXITCODE -ne 0) { throw 'Unable to read the target GitHub Release.' }
     $release = $json | ConvertFrom-Json
     Assert-ReleaseDraft $release $Tag $ExpectedCommit

@@ -19,11 +19,7 @@ pub enum TrayReadStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayQuotaMode {
-    FiveHourAndWeekly,
-    WeeklyOnly,
-}
+pub use crate::presentation::QuotaLayout;
 
 pub struct TrayPresentation {
     pub icon: tauri::image::Image<'static>,
@@ -146,11 +142,16 @@ pub fn tray_presentation(
     usage: Option<&CodexUsage>,
     status: TrayReadStatus,
 ) -> TrayPresentation {
-    let mode = if settings.show_five_hour_quota {
-        TrayQuotaMode::FiveHourAndWeekly
-    } else {
-        TrayQuotaMode::WeeklyOnly
-    };
+    quota_frame(settings, usage, status, QuotaLayout::Both)
+}
+
+fn quota_frame(
+    settings: &OverlaySettings,
+    usage: Option<&CodexUsage>,
+    status: TrayReadStatus,
+    auto: QuotaLayout,
+) -> TrayPresentation {
+    let mode = auto.resolve(settings.preference(settings.provider).quota_display_mode);
     // Retain the selected provider's last reading during transient failures,
     // just as the overlay does. The tooltip separately reports read health.
     let visible_usage = usage;
@@ -173,36 +174,42 @@ pub fn tray_presentation(
             (_, _) => "Failed to read Codex usage",
         }.to_string(),
         TrayReadStatus::Success => {
-            let russian = crate::commands::resolve_locale(&settings.language) == "ru-RU";
-            let (five_label, week_label, argon_label, credits_label) = if russian {
-                ("5 ч", "Нед.", "Арг.", "Кр.")
+            let locale = crate::commands::resolve_locale(&settings.language);
+            let russian = locale == "ru-RU";
+            let (five_label, week_label, credits_label) = if russian {
+                ("5 ч", "Нед.", "Кр.")
             } else {
-                ("5H", "WK", "AR", "CR")
+                ("5H", "WK", "CR")
             };
-            let percent = |p: Option<u32>| p.map(|p| p.to_string()).unwrap_or_else(|| "--".into());
+            let unavailable = match locale {
+                "zh-CN" => "暂无数据",
+                "zh-Hant" => "暫無資料",
+                "ru-RU" => "нет данных",
+                _ => "unavailable",
+            };
+            let reading = |label: &str, value: Option<u32>| match value {
+                Some(percent) => format!("{label} {percent}%"),
+                None => format!("{label} --% ({unavailable})"),
+            };
             let mut parts = Vec::new();
             if claude {
                 parts.push("Claude".to_string());
             } else if antigravity {
                 parts.push("Antigravity".to_string());
             }
-            if settings.show_five_hour_quota {
-                parts.push(format!("{five_label} {}%", percent(visible_usage.and_then(|u| u.five_hour_remaining_percent))));
+            let five = usage.and_then(|u| u.five_hour_remaining_percent);
+            let week = usage.and_then(|u| u.week_remaining_percent);
+            if mode != QuotaLayout::WeeklyOnly {
+                parts.push(reading(five_label, five));
             }
-            // Antigravity always reads 5H | Gemini WK | Argon. When Argon is the
-            // projected pool, the usage's own weekly window is Argon's.
-            let extra = visible_usage.map(|u| &u.antigravity).filter(|_| antigravity);
-            let argon_pool = extra.is_some_and(|a| a.weekly_is_argon);
-            let week = if argon_pool {
-                extra.and_then(|a| a.gemini_week_remaining_percent)
-            } else {
-                visible_usage.and_then(|u| u.week_remaining_percent)
-            };
-            parts.push(format!("{week_label} {}%", percent(week)));
-            if argon_pool {
-                parts.push(format!("{argon_label} {}%", percent(visible_usage.and_then(|u| u.week_remaining_percent))));
-            } else if let Some(argon) = extra.and_then(|a| a.argon_week_remaining_percent) {
-                parts.push(format!("{argon_label} {argon}%"));
+            if mode != QuotaLayout::FiveHourOnly {
+                parts.push(reading(week_label, week));
+            }
+            // In a fixed, unavailable slot the tooltip can still report the other quota.
+            if mode == QuotaLayout::WeeklyOnly && week.is_none() && five.is_some() {
+                parts.push(reading(five_label, five));
+            } else if mode == QuotaLayout::FiveHourOnly && five.is_none() && week.is_some() {
+                parts.push(reading(week_label, week));
             }
             if settings.show_credits && ((!claude && !antigravity) || visible_usage.is_some_and(|u| u.has_credits)) {
                 let credits = visible_usage.map(|u| u.credits_display.as_str()).unwrap_or("—");
@@ -225,11 +232,19 @@ pub fn tray_presentation(
 
 /// Rotation must identify local Codex just as clearly as the other providers.
 /// This atomic flag avoids taking the display mutex under the tray gate.
-pub fn runtime_presentation(state:&crate::commands::ProviderRuntime,settings:&OverlaySettings,usage:Option<&CodexUsage>,status:TrayReadStatus)->TrayPresentation {
-    let mut frame=tray_presentation(settings,usage,status);
+pub fn runtime_presentation(
+    state: &crate::commands::ProviderRuntime,
+    settings: &OverlaySettings,
+    status: TrayReadStatus,
+) -> TrayPresentation {
+    // Read percentages and Auto layout from the same committed projection.
+    let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone();
+    let (usage, layout) = published.as_ref()
+        .map_or((None, QuotaLayout::Both), |p| (Some(&p.usage), p.metadata.auto_quota_layout));
+    let mut frame = quota_frame(settings, usage, status, layout);
     if state.carousel_enabled.load(Ordering::Acquire)&&settings.provider==crate::config::Provider::Codex&&!frame.tooltip.contains("Codex") {frame.tooltip=format!("Codex | {}",frame.tooltip);}
     // The icon keeps the stored reading; the text says why it stopped updating.
-    if state.claude_sign_in(settings).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
+    if state.claude_sign_in(settings.claude_live_polling).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
         frame.tooltip = sign_in_expired_tooltip(&settings.language).to_string();
     }
     frame
@@ -258,9 +273,8 @@ pub async fn repaint_runtime<S: TrayPresentationSink>(sink: &S, state: &crate::c
     let protection = crate::pause_control::status::snapshot(state).await;
     let settings = state.settings.lock().await;
     let status = state.tray_read_status.lock().await;
-    let usage = state.last_usage.lock().await;
-    let mut presentation = runtime_presentation(state,&settings, usage.as_ref(), *status);
-    if protection.enabled {
+    let mut presentation = runtime_presentation(state, &settings, *status);
+    if protection.enabled || protection.guard_sync_failed() {
         presentation.tooltip.push('\n');
         presentation.tooltip.push_str(protection.tooltip(&settings.language));
     }
@@ -275,6 +289,7 @@ const SETTINGS_DEFAULT_WIDTH: f64 = 960.0;
 const SETTINGS_DEFAULT_HEIGHT: f64 = 700.0;
 const SETTINGS_MIN_WIDTH: f64 = 760.0;
 const SETTINGS_MIN_HEIGHT: f64 = 500.0;
+const HISTORY_MIN_HEIGHT: f64 = 520.0;
 const SETTINGS_MAX_WIDTH: f64 = 1600.0;
 const SETTINGS_MAX_HEIGHT: f64 = 1600.0;
 /// Safety bounds for the tray menu popup width, in logical pixels. The floor is the
@@ -299,6 +314,10 @@ struct TrayMenuAnchor {
 
 /// Holds the click anchor for the current generation and serializes layout.
 static TRAY_MENU_ANCHOR: StdMutex<Option<TrayMenuAnchor>> = StdMutex::new(None);
+// Tauri posts Destroy to the event loop. Hold a click that lands before
+// Destroyed, then recreate only after the old label has been unregistered.
+static TRAY_RETIRING: AtomicBool = AtomicBool::new(false);
+static TRAY_REOPEN: StdMutex<Option<TrayMenuAnchor>> = StdMutex::new(None);
 /// Right-click debounce state, independent of left overlay gestures.
 static TRAY_MENU_CLICK_GATE: StdMutex<TrayMenuClickGate> = StdMutex::new(TrayMenuClickGate::new());
 
@@ -533,10 +552,67 @@ fn handle_tray_click(app: &AppHandle, anchor: TrayMenuAnchor) {
     }
 }
 
-fn hide_tray_menu_window(app: &AppHandle) {
-    TRAY_MENU_DISMISSED_GENERATION.store(tray_menu_generation(), Ordering::SeqCst);
+pub(crate) fn hide_tray_menu_window(app: &AppHandle) {
+    let generation = tray_menu_generation();
+    TRAY_MENU_DISMISSED_GENERATION.store(generation, Ordering::SeqCst);
+    if tray_retiring() {
+        *TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        return;
+    }
     if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
-        let _ = window.hide();
+        if window.hide().is_ok() {
+            let _ = window.emit("tray_menu_hidden", generation);
+        }
+    }
+}
+
+pub(crate) fn tray_retiring() -> bool {
+    TRAY_RETIRING.load(Ordering::SeqCst)
+}
+
+fn can_retire(generation: u64, current: u64, shown: u64, visible: Option<bool>) -> bool {
+    generation != 0 && generation == current && shown == current && visible == Some(false)
+}
+
+#[tauri::command]
+pub(crate) fn release_idle_tray(window: tauri::WebviewWindow, generation: u64) {
+    if window.label() != TRAY_MENU_WINDOW_LABEL { return; }
+    let app = window.app_handle().clone();
+    let _ = window.run_on_main_thread(move || {
+        let Some(tray) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else { return };
+        let state = app.state::<Arc<crate::commands::AppState>>();
+        if tray_retiring() || !crate::webview_recovery::can_release(TRAY_MENU_WINDOW_LABEL)
+            || crate::commands::update_busy(&state)
+            || !can_retire(generation, tray_menu_generation(),
+                TRAY_MENU_SHOWN_GENERATION.load(Ordering::SeqCst), tray.is_visible().ok())
+        {
+            return;
+        }
+        app.state::<crate::exit::ExitCoordinator>().while_idle(|| {
+            TRAY_RETIRING.store(true, Ordering::SeqCst);
+            if tray.destroy().is_err() {
+                TRAY_RETIRING.store(false, Ordering::SeqCst);
+            }
+        });
+    });
+}
+
+pub(crate) fn tray_menu_destroyed(app: &AppHandle) {
+    if !TRAY_RETIRING.swap(false, Ordering::SeqCst) { return; }
+    let reopen = TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(anchor) = reopen {
+        let generation = tray_menu_generation();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if generation == tray_menu_generation()
+                    && !handle.state::<crate::exit::ExitCoordinator>().is_pending()
+                {
+                    open_tray_menu_window(&handle, anchor);
+                }
+            });
+        });
     }
 }
 
@@ -552,30 +628,36 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
             });
         }
         "open_settings" => {
-            open_settings_window(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = open_settings_window(&app).await {
+                    eprintln!("Could not open settings: {error}");
+                }
+            });
         }
         "open_history" => {
             open_history_window(app);
         }
-        "exit_app" => {
-            crate::commands::shutdown_audio(app);
-            app.exit(0);
-        }
+        "exit_app" => crate::exit::request(app),
         _ => {}
     }
 }
 
 fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
+    if tray_retiring() {
+        *TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(anchor);
+        return;
+    }
     let Ok(mut layout_anchor) = TRAY_MENU_ANCHOR.lock() else { return };
     *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     TRAY_MENU_LAYOUT_REVISION.store(0, Ordering::SeqCst);
-    let window = if let Some(window) = app.get_webview_window("tray-menu") {
+    let window = if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         window
     } else {
         match WebviewWindowBuilder::new(
             app,
-            "tray-menu",
+            TRAY_MENU_WINDOW_LABEL,
             WebviewUrl::App("index.html#tray-menu".into()),
         )
         .title("Tray Menu")
@@ -586,6 +668,7 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
         .always_on_top(true)
         .skip_taskbar(true)
         .visible(false)
+        .focused(false)
         .shadow(true)
         .build()
         {
@@ -593,10 +676,12 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
                 crate::webview_recovery::watch(&window);
                 window
             }
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("Could not create the tray menu window: {error}");
+                return;
+            }
         }
     };
-    let _ = window.hide();
     drop(layout_anchor);
     let _ = window.emit("tray_menu_opened", generation);
 }
@@ -621,13 +706,29 @@ pub fn should_hide_on_tray_menu_blur(focus: &mut TrayMenuFocusState, now: Instan
     focus.on_blur(now) == TrayMenuFocusAction::Hide
 }
 
-/// Drives the grace period for a `Focused(false)` event on the tray popup.
-///
-/// Returns true when the caller must hide the popup right away — i.e. when the blur
-/// arrived *after* the grace window, or when no focus state is available at all.
-pub fn on_tray_menu_blur(app: &AppHandle) -> bool {
-    with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
+fn can_dismiss_tray_on_blur(generation: u64, shown: u64, dismissed: u64) -> bool {
+    generation != 0 && generation == shown && generation != dismissed
+}
+
+/// A WebView2 focus event can arrive while the popup is still hidden during cold
+/// creation, or after the previous popup was closed. Neither can cancel a new click.
+pub(crate) fn on_tray_menu_blur(window: &tauri::Window) {
+    let generation = tray_menu_generation();
+    if !can_dismiss_tray_on_blur(
+        generation,
+        TRAY_MENU_SHOWN_GENERATION.load(Ordering::SeqCst),
+        TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst),
+    ) || !window.is_visible().unwrap_or(false)
+        || window.is_focused().unwrap_or(false)
+    {
+        return;
+    }
+    let app = window.app_handle();
+    if with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
         .unwrap_or(true)
+    {
+        hide_tray_menu_window(app);
+    }
 }
 
 /// The grace timer: the only place where a blur *inside* the grace window can close
@@ -635,18 +736,18 @@ pub fn on_tray_menu_blur(app: &AppHandle) -> bool {
 /// flag and the focus state must *both* agree before anything is hidden.
 fn schedule_tray_menu_grace_check(app: &AppHandle) {
     let app = app.clone();
+    let generation = tray_menu_generation();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(TRAY_MENU_FOCUS_GRACE).await;
-        let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else {
-            return;
-        };
-        let is_focused = window.is_focused().unwrap_or(false);
-        let hide = with_tray_menu_focus(&app, |focus| focus.on_grace_expired(is_focused))
-            .map(|action| action == TrayMenuFocusAction::Hide)
-            .unwrap_or(false);
-        if hide {
-            let _ = window.hide();
-        }
+        let handle = app.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if generation != tray_menu_generation() || tray_retiring() { return; }
+            let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) else { return };
+            let is_focused = window.is_focused().unwrap_or(false);
+            let hide = with_tray_menu_focus(&app, |focus| focus.on_grace_expired(is_focused))
+                .is_some_and(|action| action == TrayMenuFocusAction::Hide);
+            if hide { hide_tray_menu_window(&app); }
+        });
     });
 }
 
@@ -670,15 +771,13 @@ fn resolve_tray_menu_anchor<M>(
     (monitor_at(anchor.click.x, anchor.click.y), (click.x, click.y, 0, 0))
 }
 
-/// The physical rectangle the tray popup is placed at, plus the logical height it
-/// reports back to the frontend.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The physical rectangle the tray popup is placed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrayMenuPlacement {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub height_logical: f64,
 }
 
 /// Places the popup next to the given icon or click anchor inside its work area.
@@ -715,7 +814,6 @@ fn plan_tray_menu_placement(
         y,
         width: width as u32,
         height: height as u32,
-        height_logical: height as f64 / scale,
     }
 }
 
@@ -761,7 +859,7 @@ pub fn layout_tray_menu(
     revision: u64,
     height_logical: f64,
     width_logical: f64,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     let layout_anchor = TRAY_MENU_ANCHOR.lock().map_err(|e| e.to_string())?;
     if generation != tray_menu_generation()
         || revision <= TRAY_MENU_LAYOUT_REVISION.load(Ordering::SeqCst)
@@ -773,7 +871,7 @@ pub fn layout_tray_menu(
     }
     TRAY_MENU_LAYOUT_REVISION.store(revision, Ordering::SeqCst);
     if TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst) == generation {
-        return Ok(height_logical);
+        return Ok(());
     }
     let window = app.get_webview_window(TRAY_MENU_WINDOW_LABEL).ok_or("Tray menu window unavailable")?;
     let mode = plan_tray_menu_layout_mode(
@@ -783,7 +881,7 @@ pub fn layout_tray_menu(
     );
     if mode == TrayMenuLayoutMode::Skip {
         // Nothing to place; the next tray click starts a new generation.
-        return Ok(height_logical);
+        return Ok(());
     }
     // Every resize belongs to the original click, even after the shell closes
     // the overflow flyout and the icon rectangle is no longer available.
@@ -815,7 +913,7 @@ pub fn layout_tray_menu(
             schedule_tray_menu_grace_check(app);
         }).map_err(|error| error.to_string())?;
     }
-    Ok(placement.height_logical)
+    Ok(())
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -827,7 +925,9 @@ pub fn toggle_main_window(app: &AppHandle) {
         });
     } else if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
+            if app.tray_by_id(TRAY_ID).is_some() {
+                let _ = window.hide();
+            }
         } else {
             let _ = window.show();
             let _ = window.set_focus();
@@ -835,42 +935,39 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-pub fn open_settings_window(app: &AppHandle) {
+// WebView2 creation must run outside the synchronous IPC/event callback.
+pub async fn open_settings_window(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Arc<crate::commands::AppState>>();
+    let _opening = state.settings_open.lock().await;
+    if app.state::<crate::exit::ExitCoordinator>().is_pending() {
+        return Err("Application is exiting".into());
+    }
     let (window, created) = if let Some(window) = app.get_webview_window("settings") {
         (window, false)
     } else {
-        match WebviewWindowBuilder::new(
-            app,
-            "settings",
-            WebviewUrl::App("index.html#settings".into()),
-        )
-        .title("QuotaMaestro Settings")
-        .inner_size(SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT)
-        .min_inner_size(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
-        .max_inner_size(SETTINGS_MAX_WIDTH, SETTINGS_MAX_HEIGHT)
-        .resizable(true)
-        .maximizable(false)
-        .decorations(true)
-        .always_on_top(false)
-        .skip_taskbar(false)
-        .build()
-        {
-            Ok(window) => {
-                crate::webview_recovery::watch(&window);
-                (window, true)
-            }
-            Err(_) => return,
-        }
+        let config = app.config().app.windows.iter().find(|w| w.label == "settings")
+            .ok_or("Settings window configuration unavailable")?;
+        let window = WebviewWindowBuilder::from_config(app, config)
+            .and_then(|builder| builder.build()).map_err(|e| e.to_string())?;
+        crate::webview_recovery::watch(&window);
+        (window, true)
     };
+    let title = crate::commands::settings_window_title(&state.settings.lock().await.language);
+    let _ = window.set_title(title);
     let was_visible = window.is_visible().unwrap_or(false);
     let _ = window.unminimize();
     // Only restore persisted geometry when the window is (re)appearing; if it is
     // already on screen, keep wherever the user has currently placed it.
     if created || !was_visible {
+        // The saved window may be moving to a smaller or higher-DPI screen.
+        let _ = window.set_min_size(None::<Size>);
         apply_settings_geometry(app, &window);
     }
-    let _ = window.show();
+    fit_panel(&window);
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.emit("auxiliary_window_shown", "settings");
     let _ = window.set_focus();
+    Ok(())
 }
 
 /// Places the settings window using its persisted geometry when it still lands on a
@@ -899,13 +996,13 @@ fn apply_settings_geometry(app: &AppHandle, window: &tauri::WebviewWindow) {
         return;
     };
 
-    let _ = window.set_size(Size::Physical(PhysicalSize::new(
-        placement.width.round().max(1.0) as u32,
-        placement.height.round().max(1.0) as u32,
-    )));
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(
         placement.x.round() as i32,
         placement.y.round() as i32,
+    )));
+    let _ = window.set_size(Size::Physical(PhysicalSize::new(
+        placement.width.round().max(1.0) as u32,
+        placement.height.round().max(1.0) as u32,
     )));
 }
 
@@ -916,7 +1013,10 @@ static HISTORY_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 
 fn show_history_window(window: &tauri::WebviewWindow) {
     let _ = window.unminimize();
-    let _ = window.show();
+    fit_panel(window);
+    if window.show().is_ok() {
+        let _ = window.emit("auxiliary_window_shown", HISTORY_WINDOW_LABEL);
+    }
     let _ = window.set_focus();
 }
 
@@ -949,7 +1049,7 @@ fn create_history_window(app: &AppHandle) {
         match WebviewWindowBuilder::new(app, HISTORY_WINDOW_LABEL, WebviewUrl::App("index.html#history".into()))
             .title("Usage history")
             .inner_size(1040.0, 760.0)
-            .min_inner_size(760.0, 520.0)
+            .visible(false)
             .resizable(true)
             .maximizable(true)
             .decorations(true)
@@ -979,6 +1079,38 @@ fn center_settings_window(window: &tauri::WebviewWindow) {
     let _ = window.center();
 }
 
+/// Query the target monitor and the actual non-client area after moving. The
+/// same logical minimum can fit at 125% and exceed the entire work area at 200%.
+pub(crate) fn fit_panel(window: &tauri::WebviewWindow) {
+    let min_height = match window.label() {
+        "settings" => SETTINGS_MIN_HEIGHT,
+        HISTORY_WINDOW_LABEL => HISTORY_MIN_HEIGHT,
+        _ => return,
+    };
+    if window.is_minimized().unwrap_or(false) { return; }
+    let Some(monitor) = window.current_monitor().ok().flatten()
+        .or_else(|| window.primary_monitor().ok().flatten()) else { return; };
+    let work = monitor_work_area(&monitor);
+    if !work.has_usable_scale() { return; }
+    let (Ok(pos), Ok(outer), Ok(inner)) = (window.outer_position(), window.outer_size(), window.inner_size()) else { return; };
+    if inner.height == 0 || inner.width == 0 { return; }
+    let horizontal = panel_axis(
+        work.left, work.width, outer.width.saturating_sub(inner.width) as f64,
+        SETTINGS_MIN_WIDTH * work.scale_factor, pos.x as f64, inner.width as f64,
+    );
+    let vertical = panel_axis(
+        work.top, work.height, outer.height.saturating_sub(inner.height) as f64,
+        min_height * work.scale_factor, pos.y as f64, inner.height as f64,
+    );
+    let minimum = PhysicalSize::new(horizontal.minimum.round() as u32, vertical.minimum.round() as u32);
+    let _ = window.set_min_size(Some(Size::Physical(minimum)));
+    if window.is_maximized().unwrap_or(false) { return; }
+    let size = PhysicalSize::new(horizontal.client.round() as u32, vertical.client.round() as u32);
+    let position = PhysicalPosition::new(horizontal.start.round() as i32, vertical.start.round() as i32);
+    if size != inner { let _ = window.set_size(Size::Physical(size)); }
+    if position != pos { let _ = window.set_position(Position::Physical(position)); }
+}
+
 /// The resolved physical geometry to apply to the settings window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SettingsPlacement {
@@ -986,6 +1118,20 @@ pub struct SettingsPlacement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+struct PanelAxis {
+    minimum: f64,
+    start: f64,
+    client: f64,
+}
+
+fn panel_axis(origin: f64, work: f64, frame: f64, minimum: f64, start: f64, client: f64) -> PanelAxis {
+    let available = (work - frame).max(1.0);
+    let minimum = minimum.min(available);
+    let client = client.clamp(minimum, available);
+    let start = start.clamp(origin, origin + (available - client).max(0.0));
+    PanelAxis { minimum, start, client }
 }
 
 /// Projects the persisted logical geometry into physical pixels. When the record
@@ -1027,21 +1173,11 @@ fn place_within_work_area(
     geometry: &crate::config::SettingsWindowGeometry,
 ) -> SettingsPlacement {
     let scale = if work.has_usable_scale() { work.scale_factor } else { 1.0 };
-    let left = work.left;
-    let top = work.top;
-    let right = work.left + work.width;
-    let bottom = work.top + work.height;
-
-    let min_width = SETTINGS_MIN_WIDTH * scale;
-    let min_height = SETTINGS_MIN_HEIGHT * scale;
-    let max_width = (right - left).min(SETTINGS_MAX_WIDTH * scale).max(min_width);
-    let max_height = (bottom - top).min(SETTINGS_MAX_HEIGHT * scale).max(min_height);
-    let width = (geometry.width * scale).clamp(min_width, max_width);
-    let height = (geometry.height * scale).clamp(min_height, max_height);
-    let x = (geometry.x * scale).clamp(left, (right - width).max(left));
-    let y = (geometry.y * scale).clamp(top, (bottom - height).max(top));
-
-    SettingsPlacement { x, y, width, height }
+    let x = panel_axis(work.left, work.width, 0.0, SETTINGS_MIN_WIDTH * scale,
+        geometry.x * scale, geometry.width.min(SETTINGS_MAX_WIDTH) * scale);
+    let y = panel_axis(work.top, work.height, 0.0, SETTINGS_MIN_HEIGHT * scale,
+        geometry.y * scale, geometry.height.min(SETTINGS_MAX_HEIGHT) * scale);
+    SettingsPlacement { x: x.start, y: y.start, width: x.client, height: y.client }
 }
 
 /// Resolves the saved geometry to a physical placement, or `None` when no connected
@@ -1056,7 +1192,7 @@ pub fn plan_settings_geometry(
 }
 
 pub fn generate_quota_icon(
-    mode: TrayQuotaMode,
+    mode: QuotaLayout,
     five_hour_pct: Option<f64>,
     week_pct: Option<f64>,
 ) -> tauri::image::Image<'static> {
@@ -1106,7 +1242,7 @@ fn inactive_track(percent: Option<f64>) -> [f64; 4] {
 fn sample_pixel(
     x: f64,
     y: f64,
-    mode: TrayQuotaMode,
+    mode: QuotaLayout,
     five_hour_pct: Option<f64>,
     week_pct: Option<f64>,
 ) -> [f64; 4] {
@@ -1145,15 +1281,16 @@ fn sample_pixel(
         color = [118.0, 128.0, 146.0, 255.0 * plate_alpha];
     }
 
-    // Weekly-only promotes Weekly to the large primary track.
-    let primary_pct = if mode == TrayQuotaMode::WeeklyOnly { week_pct } else { five_hour_pct };
+    // Keep a short red endpoint at twelve o’clock for an exhausted quota.
+    let primary_pct = if mode == QuotaLayout::WeeklyOnly { week_pct } else { five_hour_pct };
     // Outer ring: radius 12.0, width 2.4 (from 10.8 to 13.2)
     if (10.8..=13.2).contains(&r) {
         let max_angle = match primary_pct {
             Some(p) => 2.0 * std::f64::consts::PI * (p.clamp(0.0, 100.0) / 100.0),
             None => 0.0,
         };
-        let is_active = primary_pct.is_some() && cw_angle <= max_angle;
+        let is_active = primary_pct.is_some() && cw_angle <= max_angle
+            || (primary_pct == Some(0.0) && dx.abs() <= 1.5 && dy < 0.0);
         let c = if is_active {
             get_color_for_percent(primary_pct)
         } else {
@@ -1163,12 +1300,13 @@ fn sample_pixel(
     }
 
     // Inner ring: radius 7.5, width 2.2 (from 6.4 to 8.6)
-    if mode == TrayQuotaMode::FiveHourAndWeekly && (6.4..=8.6).contains(&r) {
+    if mode == QuotaLayout::Both && (6.4..=8.6).contains(&r) {
         let max_angle = match week_pct {
             Some(p) => 2.0 * std::f64::consts::PI * (p.clamp(0.0, 100.0) / 100.0),
             None => 0.0,
         };
-        let is_active = week_pct.is_some() && cw_angle <= max_angle;
+        let is_active = week_pct.is_some() && cw_angle <= max_angle
+            || (week_pct == Some(0.0) && dx.abs() <= 1.5 && dy < 0.0);
         let c = if is_active {
             get_color_for_percent(week_pct)
         } else {
@@ -1212,6 +1350,16 @@ mod tests {
     use super::*;
     use crate::config::{ConfigManager, SettingsWindowGeometry};
 
+    #[test]
+    fn only_hidden_previously_shown_tray_generation_can_retire() {
+        assert!(can_retire(7, 7, 7, Some(false)));
+        assert!(!can_retire(7, 8, 7, Some(false)));
+        assert!(!can_retire(8, 8, 7, Some(false)));
+        assert!(!can_retire(7, 7, 7, Some(true)));
+        assert!(!can_retire(7, 7, 7, None));
+        assert!(!can_retire(0, 0, 0, Some(false)));
+    }
+
     #[derive(Default)]
     struct OfflineTray {
         frames: StdMutex<Vec<TrayPresentation>>,
@@ -1239,7 +1387,7 @@ mod tests {
             assert_eq!(frames.len(), 1, "each production entry must repaint exactly once");
             let frame = frames.pop().unwrap();
             assert_eq!(frame.tooltip, tooltip);
-            let mode = if dual { TrayQuotaMode::FiveHourAndWeekly } else { TrayQuotaMode::WeeklyOnly };
+            let mode = if dual { QuotaLayout::Both } else { QuotaLayout::WeeklyOnly };
             assert_eq!(frame.icon.rgba(), generate_quota_icon(mode, five, week).rgba());
         }
     }
@@ -1254,13 +1402,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_tooltip_reads_five_hour_gemini_weekly_and_argon_for_every_pool() {
+    fn antigravity_tooltip_shows_only_the_projected_weekly_window() {
         use crate::codex::{AntigravityWeeklies, QuotaSnapshot, RawCodexUsage};
         let window = |used: f64| QuotaSnapshot { used_percent: Some(used), resets_at: None, window_duration_mins: Some(10080) };
         let mut settings = OverlaySettings::default();
         settings.provider = crate::config::Provider::Antigravity;
         settings.language = "en-US".into();
-        settings.show_five_hour_quota = true;
         let tooltip = |settings: &OverlaySettings, raw: &RawCodexUsage| {
             tray_presentation(settings, Some(&raw.to_ui(None, None)), TrayReadStatus::Success).tooltip
         };
@@ -1273,16 +1420,16 @@ mod tests {
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
             quota_pool: None, notification_five_hour: None,
         };
-        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79%");
 
-        // Argon pool: the usage's weekly window is Argon's, yet WK still shows Gemini.
+        // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
             quota_pool: None, notification_five_hour: None,
             ..gemini_pool.clone()
         };
-        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 79% | AR 42%");
+        assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 42%");
 
         // No Argon reading at all: nothing is added.
         let plain = RawCodexUsage { antigravity_weekly: None, ..gemini_pool.clone() };
@@ -1299,22 +1446,100 @@ mod tests {
 
 
     #[test]
-    fn weekly_only_pixels_have_large_weekly_track_and_no_inner_track() {
+    fn either_single_window_uses_the_outer_ring_with_a_red_exhaustion_endpoint() {
         // Coordinate probes avoid relying only on renderer-to-renderer equality.
         for percent in [None, Some(0.0), Some(19.0), Some(20.0), Some(50.0), Some(100.0)] {
-            let icon = generate_quota_icon(TrayQuotaMode::WeeklyOnly, Some(100.0), percent);
+            let icon = generate_quota_icon(QuotaLayout::WeeklyOnly, Some(100.0), percent);
+            let five = generate_quota_icon(QuotaLayout::FiveHourOnly, percent, Some(100.0));
+            assert_eq!(icon.rgba(), five.rgba());
             let pixel = |x: usize, y: usize| &icon.rgba()[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
             assert_eq!(pixel(23, 15), &[27, 30, 38, 255], "former inner ring must be plate");
             let outer = pixel(16, 3);
-            let expected = if percent.is_some_and(|p| p > 0.0) {
+            let expected = if percent.is_some() {
                 get_color_for_percent(percent).map(|v| v as u8)
             } else {
                 blend_over([27.0, 30.0, 38.0, 255.0], inactive_track(percent)).map(|v| v.round() as u8)
             };
             assert_eq!(outer, &expected);
         }
-        let dual = generate_quota_icon(TrayQuotaMode::FiveHourAndWeekly, None, None);
+        let dual = generate_quota_icon(QuotaLayout::Both, None, None);
         assert_ne!(&dual.rgba()[(15 * 32 + 23) * 4..(15 * 32 + 23) * 4 + 4], &[27, 30, 38, 255]);
+    }
+
+    #[test]
+    fn manual_and_auto_use_the_correct_ring_and_explain_missing_data() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        let usage: CodexUsage = serde_json::from_value(serde_json::json!({
+            "weekRemainingPercent":0, "fetchedAt":1, "hasCredits":false, "creditsDisplay":"—"
+        })).unwrap();
+        let frame = |settings: &OverlaySettings| quota_frame(settings, Some(&usage), TrayReadStatus::Success, QuotaLayout::WeeklyOnly);
+        assert_eq!(frame(&settings).tooltip, "WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(0.0)).rgba());
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::FiveHourOnly;
+        assert_eq!(frame(&settings).tooltip, "5H --% (unavailable) | WK 0%");
+        assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::FiveHourOnly, None, Some(0.0)).rgba());
+    }
+
+    #[tokio::test]
+    async fn auto_metadata_and_tray_follow_committed_samples_across_manual_edits_and_failures() {
+        use crate::config::{Provider, QuotaDisplayMode};
+        let dir = std::env::temp_dir().join(format!("quota-availability-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let mut settings = OverlaySettings { language: "en-US".into(), show_credits: false, ..Default::default() };
+        settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::Both;
+        config.save_settings_checked(&settings).unwrap();
+        let owner = Arc::new(crate::commands::AppState::for_test(config));
+        let runtime = owner.monitors.get(Provider::Codex);
+        let sink = OfflineTray::default();
+        let start = crate::codex::reader::unix_now() - 10;
+        for offset in [0, 1, 1, 2, 3] {
+            let raw = serde_json::from_value(serde_json::json!({
+                "accountId":"private-fixture", "fetchedAt":start + offset,
+                "fiveHour":{"usedPercent":if offset == 0 { Some(25) } else { None }},
+                "weekly":{"usedPercent":20}, "creditsDisplay":"—", "hasCredits":false
+            })).unwrap();
+            *sink.next_usage.lock().unwrap() = Some(Ok(raw));
+            crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+            let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap();
+            let payload = serde_json::to_value(snapshot.usage.unwrap()).unwrap();
+            assert!(!payload.to_string().contains("private-fixture"));
+            assert_eq!(payload["autoQuotaLayout"], if offset == 3 { "weeklyOnly" } else { "both" });
+            if offset == 1 {
+                *sink.next_usage.lock().unwrap() = Some(Err("offline".into()));
+                assert!(crate::commands::refresh_usage(&sink, &runtime).await.is_err());
+                crate::presentation::reproject_locked(&sink, &runtime).await;
+            }
+        }
+        assert!(sink.frames.lock().unwrap().last().unwrap().tooltip.contains("5H --%"));
+        let reads = sink.reads.load(Ordering::SeqCst);
+        crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({
+            "providerPreferences":{"codex":{"quotaDisplayMode":"auto"}}
+        }), false).await.unwrap();
+        assert_eq!(sink.reads.load(Ordering::SeqCst), reads);
+        {
+            let frames = sink.frames.lock().unwrap();
+            let frame = frames.last().unwrap();
+            assert_eq!(frame.tooltip, "WK 80%");
+            assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(80.0)).rgba());
+        }
+
+        // The overlay snapshot and tray must both restore 5H on a same-second correction.
+        let correction = serde_json::from_value(serde_json::json!({
+            "accountId":"private-fixture", "fetchedAt":start + 3,
+            "fiveHour":{"usedPercent":57}, "weekly":{"usedPercent":20},
+            "creditsDisplay":"—", "hasCredits":false
+        })).unwrap();
+        *sink.next_usage.lock().unwrap() = Some(Ok(correction));
+        crate::commands::refresh_usage(&sink, &runtime).await.unwrap();
+        let snapshot = owner.monitors.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+        assert_eq!(snapshot.presentation.auto_quota_layout, QuotaLayout::Both);
+        assert_eq!(snapshot.usage.five_hour_remaining_percent, Some(43));
+        let frames = sink.frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        assert_eq!(frame.tooltip, "5H 43% | WK 80%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::Both, Some(43.0), Some(80.0)).rgba());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1323,25 +1548,29 @@ mod tests {
             for initial_dual in [false, true] {
                 let dir = std::env::temp_dir().join(format!("codex-display-lifecycle-{}-{}", std::process::id(), initial_dual));
                 let config = ConfigManager::with_runtime_dir(dir.clone());
-                let initial = OverlaySettings { show_five_hour_quota: initial_dual, language: "en-US".into(), ..Default::default() };
+                use crate::config::{Provider, QuotaDisplayMode};
+                let mode = |dual| if dual { QuotaDisplayMode::Both } else { QuotaDisplayMode::WeeklyOnly };
+                let mut initial = OverlaySettings { language: "en-US".into(), ..Default::default() };
+                initial.preference_mut(Provider::Codex).quota_display_mode = mode(initial_dual);
                 config.save_settings_checked(&initial).unwrap();
-                let owner = Arc::new(crate::commands::AppState::for_test(config.clone()));
+                let owner = Arc::new(crate::commands::AppState::for_test(config));
                 let state = owner.monitors.get(crate::config::Provider::Codex);
+                let config = state.config_manager.clone();
                 let sink = OfflineTray::default();
-                // This is the actual startup entry, including persisted false.
+                // The startup frame uses the saved provider mode before the first reading.
                 sink.present(startup_tray_presentation(&config.load_settings()));
                 sink.assert_frame(initial_dual, None, None, "QuotaMaestro");
                 for dual in [!initial_dual, initial_dual] {
-                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual}), false).await.unwrap();
-                sink.assert_frame(dual, None, None, "QuotaMaestro");
+                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}}), false).await.unwrap();
+                    sink.assert_frame(dual, None, None, "QuotaMaestro");
                 }
                 // First failure and toggles without cached usage.
                 *sink.next_usage.lock().unwrap() = Some(Err("offline read failure".into()));
                 assert!(crate::commands::refresh_usage(&sink, &state).await.is_err());
                 sink.assert_frame(initial_dual, None, None, "Failed to read Codex usage");
-                crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": !initial_dual, "language": "zh-CN"}), false).await.unwrap();
+                crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(!initial_dual)}}, "language": "zh-CN"}), false).await.unwrap();
                 sink.assert_frame(!initial_dual, None, None, "Codex 用量读取失败");
-                assert!(state.last_usage.lock().await.is_none());
+                assert!(state.last_usage().is_none());
 
                 let raw = crate::codex::RawCodexUsage {
                     account_id: Some("offline-test-account".into()),
@@ -1373,15 +1602,15 @@ mod tests {
                     for credits in [true, false] {
                         for burn in [true, false] {
                             let before = std::fs::read(config.burn_rate_state_path()).unwrap();
-                            crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "showBurnRate": burn, "showCredits": credits}), false).await.unwrap();
+                            crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}, "showBurnRate": burn, "showCredits": credits}), false).await.unwrap();
                             let text = format!("{}WK 30%{}", if dual { "5H 80% | " } else { "" }, if credits { " | CR 12.50" } else { "" });
                             sink.assert_frame(dual, Some(80.0), Some(30.0), &text);
-                            assert_eq!(*state.last_usage.lock().await, Some(usage.clone()));
+                            assert_eq!(state.last_usage(), Some(usage.clone()));
                             state.burn_rate.lock().await.save(&config).unwrap();
                             assert_eq!(std::fs::read(config.burn_rate_state_path()).unwrap(), before);
                             assert_eq!(sink.reads.load(Ordering::SeqCst), reads_before);
                             let saved = config.load_settings();
-                            assert_eq!(saved.show_five_hour_quota, dual);
+                            assert_eq!(saved.preference(Provider::Codex).quota_display_mode, mode(dual));
                             assert_eq!(saved.show_burn_rate, burn);
                             let codex_pref = saved.preference(crate::config::Provider::Codex);
                             assert!(codex_pref.five_hour_reset_notification);
@@ -1394,13 +1623,14 @@ mod tests {
                 assert!(crate::commands::refresh_usage(&sink, &state).await.is_err());
                 sink.assert_frame(false, Some(80.0), Some(30.0), "Codex 用量读取失败");
                 for dual in [true, false] {
-                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"showFiveHourQuota": dual, "language": "zh-Hant"}), false).await.unwrap();
+                    crate::commands::apply_settings_patch(&sink, &owner, serde_json::json!({"providerPreferences": {"codex":{"quotaDisplayMode":mode(dual)}}, "language": "zh-Hant"}), false).await.unwrap();
                     sink.assert_frame(dual, Some(80.0), Some(30.0), "Codex 用量讀取失敗");
-                    assert_eq!(*state.last_usage.lock().await, Some(usage.clone()));
+                    assert_eq!(state.last_usage(), Some(usage.clone()));
                 }
                 let missing = CodexUsage { week_remaining_percent: None, ..usage };
+                state.seed_usage(missing.clone());
                 crate::notify::process_usage_success(&sink, &state, &missing, &raw).await;
-                sink.assert_frame(false, Some(80.0), None, "WK --%");
+                sink.assert_frame(false, Some(80.0), None, "WK --% (暫無資料) | 5H 80%");
                 state.burn_rate.lock().await.save(&config).unwrap();
                 assert_eq!(std::fs::read(config.burn_rate_state_path()).unwrap(), history_before);
                 std::fs::remove_dir_all(dir).unwrap();
@@ -1522,6 +1752,16 @@ mod tests {
         assert!(harness.opens <= 1);
     }
 
+    #[test]
+    fn only_the_current_shown_and_undismissed_menu_can_blur() {
+        // A hidden new WebView or a queued event from the last open must not
+        // dismiss the click before the first layout has a chance to show it.
+        assert!(!can_dismiss_tray_on_blur(1, 0, 0));
+        assert!(!can_dismiss_tray_on_blur(4, 3, 3));
+        assert!(can_dismiss_tray_on_blur(4, 4, 3));
+        assert!(!can_dismiss_tray_on_blur(4, 4, 4));
+    }
+
     /// P3-1: the guard is `pending_blur == true && !is_focused`.
     #[test]
     fn grace_period_hides_only_after_an_observed_blur_and_a_lost_focus() {
@@ -1617,9 +1857,8 @@ mod tests {
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 100.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 280.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 900.0).width, 500);
-        // The reported logical height divides the clamped physical height back out.
         let scaled = plan_tray_menu_placement(icon, work, 2.0, 300.0, 300.0);
-        assert!((scaled.height_logical - 300.0).abs() < 0.001, "was {}", scaled.height_logical);
+        assert_eq!((scaled.width, scaled.height), (600, 600));
     }
 
     /// Primary display 1920x1080 @100% at the origin, secondary 2560x1440 @150%
@@ -1648,6 +1887,33 @@ mod tests {
     fn mixed_dpi_selects_the_saved_display() {
         let areas = mixed_dpi_layout();
         assert_eq!(select_work_area(&areas, &geometry_on_secondary()), Some(1));
+    }
+
+    #[test]
+    fn settings_restore_never_forces_a_larger_client_than_the_target_monitor() {
+        let area = MonitorWorkArea { left: 0.0, top: 0.0, width: 1600.0, height: 840.0, scale_factor: 2.0 };
+        let geometry = SettingsWindowGeometry {
+            x: 80.0, y: 50.0, width: 980.0, height: 720.0, scale_factor: Some(1.25),
+        };
+        let placement = plan_settings_geometry(&[area], &geometry).unwrap();
+        assert!(placement.y >= area.top);
+        assert!(placement.y + placement.height <= area.rect().bottom());
+        assert!(placement.x >= area.left);
+        assert!(placement.x + placement.width <= area.rect().right());
+    }
+
+    #[test]
+    fn settings_and_history_reserve_the_frame_and_recover_their_minimum_after_dpi_changes() {
+        for height in [SETTINGS_MIN_HEIGHT, HISTORY_MIN_HEIGHT] {
+            let compact = panel_axis(-840.0, 840.0, 78.0, height * 2.0, 500.0, 1400.0);
+            assert_eq!((compact.start, compact.minimum, compact.client), (-840.0, 762.0, 762.0));
+            let larger = panel_axis(40.0, 1040.0, 48.0, height * 1.25, compact.start, 480.0);
+            assert_eq!(larger.minimum, height * 1.25);
+            assert_eq!(larger.start, 40.0);
+            assert_eq!(larger.client, larger.minimum);
+            let moved = panel_axis(40.0, 1040.0, 48.0, height * 1.25, 960.0, 800.0);
+            assert_eq!(moved.start + moved.client + 48.0, 1080.0);
+        }
     }
 
     #[test]

@@ -45,7 +45,18 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 const HTTP_BUDGET: Duration = Duration::from_secs(5);
+// The bridge allows 15 seconds for each weekly operation. Allow another
+// two seconds for its reply without changing the timeout on ordinary reads.
+const WEEKLY_RPC_BUDGET: Duration = Duration::from_secs(17);
+pub(crate) const WEEKLY_MODELS: &str = "quota-maestro/weekly/models";
+pub(crate) const WEEKLY_ACTIVATE: &str = "quota-maestro/weekly/activate";
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WeeklyFailure {
+    NotSent,
+    Unknown,
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -78,10 +89,21 @@ pub struct ConnectionStatus {
     pub auto_message: Option<String>,
     pub auto_revision: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PauseOutcome {
+    NotSent,
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPauseResult {
     pub id: String,
+    pub request_id: Option<String>,
+    pub outcome: PauseOutcome,
     pub accepted: bool,
     pub method: String,
     pub message: String,
@@ -93,6 +115,24 @@ pub struct PauseResult {
     pub accepted: bool,
     pub stopped: bool,
     pub sessions: Vec<SessionPauseResult>,
+}
+
+impl PauseResult {
+    fn not_sent(ids: &[String], reason: &str) -> Self {
+        Self {
+            accepted: false,
+            stopped: false,
+            sessions: ids.iter().map(|id| SessionPauseResult {
+                id: id.clone(),
+                request_id: None,
+                outcome: PauseOutcome::NotSent,
+                accepted: false,
+                method: "session/prompt:steer".into(),
+                message: "Pause request was not sent".into(),
+                error: Some(reason.into()),
+            }).collect(),
+        }
+    }
 }
 
 /// Clones share one serialized connection and never duplicate its secret cookie.
@@ -298,6 +338,7 @@ impl Manager {
     }
 
     /// Only the origin is exposed; never return the connect URL or cookie.
+    #[cfg(test)]
     pub async fn origin(&self) -> Option<String> {
         self.inner
             .lock()
@@ -315,9 +356,29 @@ impl Manager {
         status
     }
 
-    pub async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
+    #[cfg(test)]
+    async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
+        self.read_usage_inner(account_id, None).await
+    }
+
+    pub(crate) async fn read_bound_usage(
+        &self, account_id: &str, instance: &str, origin: &str,
+    ) -> Result<RawCodexUsage, String> {
+        self.read_usage_inner(account_id, Some((instance, origin))).await
+    }
+
+    async fn read_usage_inner(
+        &self, account_id: &str, expected: Option<(&str, &str)>,
+    ) -> Result<RawCodexUsage, String> {
         let mut state = self.inner.lock().await;
         let connection = live_connection(&state)?;
+        // Keep binding, before/after account checks and quota on one connection.
+        // A quota poll does not need the pause-target session catalog.
+        if let Some((instance, origin)) = expected {
+            if connection.instance_id != instance || connection.origin.origin().ascii_serialization() != origin {
+                return Err("DSH instance binding changed; reconnect the selected bridge".into());
+            }
+        }
         let started_ms = now_ms();
         let previous_ms = state.last_usage_ms.get(account_id).copied();
         let (raw, fetched_ms) = timeout(Duration::from_secs(20), async {
@@ -350,14 +411,29 @@ impl Manager {
     pub(crate) async fn weekly_rpc(
         &self, instance: &str, method: &str, payload: Value,
         may_submit: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<Value, bool> {
-        let state = timeout(Duration::from_secs(5), self.inner.lock()).await.map_err(|_| false)?;
-        let connection = live_connection(&state).map_err(|_| false)?;
-        if connection.instance_id != instance || !matches!(connection.auth, Auth::Bridge { .. }) || !may_submit() {
-            return Err(false);
+    ) -> Result<Value, WeeklyFailure> {
+        // Up to five seconds to acquire the connection, then a bounded RPC.
+        let state = timeout(HTTP_BUDGET, self.inner.lock()).await.map_err(|_| WeeklyFailure::NotSent)?;
+        let connection = live_connection(&state).map_err(|_| WeeklyFailure::NotSent)?;
+        if connection.instance_id != instance || !matches!(connection.auth, Auth::Bridge { .. })
+            || !matches!(method, WEEKLY_MODELS | WEEKLY_ACTIVATE)
+        {
+            return Err(WeeklyFailure::NotSent);
         }
-        timeout(Duration::from_secs(17), connection.rpc(method, payload)).await
-            .map_err(|_| true)?.map_err(|_| true)
+        let deadline = tokio::time::Instant::now() + WEEKLY_RPC_BUDGET;
+        let mut failure = WeeklyFailure::NotSent;
+        let request = connection.rpc_if(method, payload, || {
+            if tokio::time::Instant::now() >= deadline || !may_submit() {
+                return false;
+            }
+            // Discovery is complete. From here the bridge might have received it.
+            failure = WeeklyFailure::Unknown;
+            true
+        });
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(response)) => Ok(response),
+            _ => Err(failure),
+        }
     }
 
     /// Sends a normal public session collaboration request only. Acceptance is
@@ -367,13 +443,14 @@ impl Manager {
         account_id: &str,
         session_ids: &[String],
         prompt: &str,
-    ) -> Result<PauseResult, String> {
+        may_send: impl Fn(&str) -> bool,
+    ) -> PauseResult {
         if session_ids.is_empty()
             || session_ids.len() > 32
             || prompt.trim().is_empty()
             || prompt.len() > 4096
         {
-            return Err("Select existing DSH sessions and a bounded pause message".into());
+            return PauseResult::not_sent(session_ids, "Select existing DSH sessions and a bounded pause message");
         }
         let mut unique = std::collections::HashSet::new();
         if session_ids.iter().any(|id| {
@@ -382,16 +459,17 @@ impl Manager {
                 || id.chars().any(char::is_control)
                 || !unique.insert(id)
         }) {
-            return Err("Invalid or duplicate DSH session targets".into());
+            return PauseResult::not_sent(session_ids, "Invalid or duplicate DSH session targets");
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let state = tokio::time::timeout_at(deadline, self.inner.lock())
-            .await
-            .map_err(|_| {
-                "DSH pause timed out waiting for the connection; no request was sent".to_owned()
-            })?;
-        let connection = live_connection(&state)?;
-        pause_sessions(connection, account_id, session_ids, prompt, deadline).await
+        let Ok(state) = tokio::time::timeout_at(deadline, self.inner.lock()).await else {
+            return PauseResult::not_sent(session_ids, "DSH pause timed out waiting for the connection");
+        };
+        let connection = match live_connection(&state) {
+            Ok(connection) => connection,
+            Err(error) => return PauseResult::not_sent(session_ids, &error),
+        };
+        pause_sessions(connection, account_id, session_ids, prompt, deadline, may_send).await
     }
 }
 
@@ -593,6 +671,10 @@ fn pairing_cookie(headers: &reqwest::header::HeaderMap) -> Result<HeaderValue, S
 
 impl Connection {
     async fn rpc(&self, method: &str, payload: Value) -> Result<Value, String> {
+        self.rpc_if(method, payload, || true).await
+    }
+
+    async fn rpc_if(&self, method: &str, payload: Value, before_send: impl FnOnce() -> bool) -> Result<Value, String> {
         if !self.alive.load(Ordering::Acquire) {
             return Err("DSH gateway connection has closed; pair again".into());
         }
@@ -602,8 +684,8 @@ impl Connection {
                 | "codex-subscription/usage/accounts"
                 | "session/list"
                 | "session/prompt"
-                | "quota-maestro/weekly/models"
-                | "quota-maestro/weekly/activate"
+                | WEEKLY_MODELS
+                | WEEKLY_ACTIVATE
         ) {
             return Err("DSH RPC method is outside the integration allowlist".into());
         }
@@ -612,7 +694,10 @@ impl Connection {
             .origin
             .join(&format!("api/{method}"))
             .map_err(|_| "Invalid DSH RPC endpoint")?;
-        let request = self.client.post(endpoint);
+        let mut request = self.client.post(endpoint);
+        if matches!(method, WEEKLY_MODELS | WEEKLY_ACTIVATE) {
+            request = request.timeout(WEEKLY_RPC_BUDGET);
+        }
         let request = match &self.auth {
             Auth::Cookie(cookie) => request.header(COOKIE, cookie.clone()),
             Auth::Bridge {
@@ -637,10 +722,15 @@ impl Connection {
                 request.header(reqwest::header::AUTHORIZATION, bearer.clone())
             }
         };
+        let request = request.json(
+            &json!({"type":"client-request","rpcId":rpc_id,"method":method,"payload":payload}),
+        );
+        // Discovery can await. Only mark a submission after that last
+        // preflight, immediately before handing the request to the client.
+        if !self.alive.load(Ordering::Acquire) || !before_send() {
+            return Err("DSH request cancelled before submission".into());
+        }
         let response = request
-            .json(
-                &json!({"type":"client-request","rpcId":rpc_id,"method":method,"payload":payload}),
-            )
             .send()
             .await
             .map_err(|_| {
@@ -692,10 +782,13 @@ async fn pause_sessions(
     session_ids: &[String],
     prompt: &str,
     deadline: tokio::time::Instant,
-) -> Result<PauseResult, String> {
+    may_send: impl Fn(&str) -> bool,
+) -> PauseResult {
     let mut results = Vec::with_capacity(session_ids.len());
     let mut exhausted = false;
     for id in session_ids {
+        let request_id = Uuid::new_v4().to_string();
+        let mut outcome = PauseOutcome::NotSent;
         let attempt = async {
             let before = parser::accounts(
                 &connection
@@ -714,20 +807,35 @@ async fn pause_sessions(
             )?;
             parser::consistent_identity(&before, &after, account_id)?;
             let result = connection
-                .rpc(
+                .rpc_if(
                     "session/prompt",
                     json!({"args":{"request":{
-                        "requestId":Uuid::new_v4().to_string(),"sessionId":id,"mode":"steer",
+                        "requestId":request_id,"sessionId":id,"mode":"steer",
                         "content":[{"type":"text","text":prompt}]
                     }}}),
+                    || {
+                        if tokio::time::Instant::now() >= deadline || !may_send(id) {
+                            return false;
+                        }
+                        outcome = PauseOutcome::Unknown;
+                        true
+                    },
                 )
                 .await?;
-            if result["accepted"] != true {
-                return Err("DSH did not accept the session collaboration request".to_owned());
+            match result["accepted"].as_bool() {
+                Some(true) => {
+                    outcome = PauseOutcome::Accepted;
+                    Ok(())
+                }
+                Some(false) => {
+                    outcome = PauseOutcome::Rejected;
+                    Err("DSH did not accept the session collaboration request".to_owned())
+                }
+                None => Err("DSH did not confirm the session collaboration outcome".to_owned()),
             }
-            Ok(())
         };
-        let result = if exhausted {
+        let result = if exhausted || tokio::time::Instant::now() >= deadline {
+            drop(attempt);
             Err("DSH pause budget exhausted; this target was not requested".to_owned())
         } else {
             match tokio::time::timeout_at(deadline, attempt).await {
@@ -741,9 +849,11 @@ async fn pause_sessions(
                 }
             }
         };
-        let accepted = result.is_ok();
+        let accepted = outcome == PauseOutcome::Accepted;
         results.push(SessionPauseResult {
             id: id.clone(),
+            request_id: (outcome != PauseOutcome::NotSent).then_some(request_id),
+            outcome,
             accepted,
             method: "session/prompt:steer".into(),
             message: if accepted {
@@ -757,11 +867,11 @@ async fn pause_sessions(
     }
     // accepted means at least one target accepted; per-target receipts preserve
     // partial success and prevent claiming a global stop from an RPC receipt.
-    Ok(PauseResult {
+    PauseResult {
         accepted: results.iter().any(|result| result.accepted),
         stopped: false,
         sessions: results,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -789,10 +899,8 @@ mod tests {
         assert!(!manager.status().await.connected);
         assert!(manager.origin().await.is_none());
         assert!(manager.read_usage("a").await.is_err());
-        assert!(manager
-            .pause("a", &["existing".into()], "暂停")
-            .await
-            .is_err());
+        let result = manager.pause("a", &["existing".into()], "暂停", |_| true).await;
+        assert_eq!(result.sessions[0].outcome, PauseOutcome::NotSent);
         manager.disconnect().await;
     }
 }

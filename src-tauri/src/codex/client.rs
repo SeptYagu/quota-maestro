@@ -39,8 +39,9 @@ pub struct RawCodexUsage {
     /// Antigravity's extra weekly windows. Other providers leave it empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_weekly: Option<AntigravityWeeklies>,
-    /// Claude's captured window before display-time expiry projection. Other
-    /// providers use `five_hour` itself for notification decisions.
+    /// Claude and Antigravity's original 5h observation before display expiry.
+    /// For Antigravity, None also excludes both notifications (unverified
+    /// account/pool). Some(default) means verified, but no 5h reading.
     #[serde(skip)]
     pub notification_five_hour: Option<QuotaSnapshot>,
     /// The quota pool this reading was projected from (Antigravity only), so
@@ -49,9 +50,8 @@ pub struct RawCodexUsage {
     pub quota_pool: Option<&'static str>,
 }
 
-/// Antigravity shows 5H, the Gemini weekly limit and the Argon weekly (WTU)
-/// limit side by side, whichever pool is projected. `weekly` stays the projected
-/// pool's own window, because protection, notifications and burn rates act on it.
+/// Legacy Antigravity snapshots can contain two weekly pools. History keeps
+/// them separate. The projected weekly window drives the overlay and protection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityWeeklies {
@@ -61,8 +61,7 @@ pub struct AntigravityWeeklies {
     /// True when Argon is the projected pool, so `weekly` already is Argon's.
     #[serde(default)]
     pub weekly_is_argon: bool,
-    /// Gemini's weekly window, carried only while `weekly` is Argon's so the
-    /// WK reading can still show Gemini.
+    /// Store Gemini's weekly history separately when Argon is projected.
     #[serde(default)]
     pub gemini: Option<QuotaSnapshot>,
 }
@@ -75,8 +74,7 @@ pub struct AntigravityReadings {
     pub argon_week_remaining_percent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argon_week_resets_at: Option<i64>,
-    /// The projected pool is Argon: `week_*` is Argon's limit, and the WK
-    /// reading shows `gemini_week_*` instead.
+    /// True when the projected weekly limit belongs to the legacy Argon pool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weekly_is_argon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,11 +136,25 @@ fn remaining_percent(used_percent: Option<f64>) -> Option<u32> {
 
 pub struct CodexClient {
     exe_path: Option<PathBuf>,
+    version_attempt: Option<VersionAttempt>,
+}
+
+struct VersionAttempt {
+    exe: PathBuf,
+    modified: Option<u64>,
+    at: Instant,
+}
+
+impl VersionAttempt {
+    fn recent(&self, exe: &Path, modified: Option<u64>, now: Instant) -> bool {
+        self.exe == exe && self.modified == modified
+            && now.saturating_duration_since(self.at) < Duration::from_secs(300)
+    }
 }
 
 impl CodexClient {
     pub fn new() -> Self {
-        Self { exe_path: None }
+        Self { exe_path: None, version_attempt: None }
     }
 
     pub async fn fetch_usage(
@@ -195,10 +207,18 @@ impl AttemptSource for CodexClient {
                     Ok(child) => {
                         let modified = report.executable_modified_at;
                         report.cli_version = cached_cli_version(exe, modified);
-                        let mut version_probe = report
-                            .cli_version
-                            .is_none()
-                            .then(|| start_version_probe(exe, deadline));
+                        // A slow/unsupported --version must not double process
+                        // launches on every fast refresh or retry. A changed
+                        // executable is eligible immediately.
+                        let now = Instant::now();
+                        let mut version_probe = if report.cli_version.is_none()
+                            && !self.version_attempt.as_ref().is_some_and(|v| v.recent(exe, modified, now))
+                        {
+                            self.version_attempt = Some(VersionAttempt { exe: exe.clone(), modified, at: now });
+                            Some(start_version_probe(exe, deadline))
+                        } else {
+                            None
+                        };
                         let result = attempt_child(child, deadline, observer, &mut report).await;
                         // Version metadata never delays the quota result.
                         if let Some(probe) = &mut version_probe {
@@ -626,7 +646,7 @@ async fn weekly_thread_membership(
 
 /// Read models and resolve the saved thread under the local login supplying quota.
 pub(crate) async fn weekly_activation_catalog(
-    account: Option<&str>,
+    preflight: Option<&(dyn Fn(Option<RawCodexUsage>) -> bool + Sync)>,
     target_thread: Option<&str>,
 ) -> Result<(Vec<Value>, Option<WeeklyThreadMembership>)> {
     use serde_json::json;
@@ -643,14 +663,14 @@ pub(crate) async fn weekly_activation_catalog(
         })).await?;
         read_response(&mut reader, 1, "initialize").await?;
         send_message(&mut writer, json!({"method":"initialized","params":{}})).await?;
-        if let Some(account) = account {
+        if let Some(preflight) = preflight {
             send_message(&mut writer, json!({
                 "id":2, "method":"account/rateLimits/read",
                 "params":{"excludeResetCreditDetails":true,"supportsLunaReserveFallback":false}
             })).await?;
             let quota = read_response(&mut reader, 2, "account/rateLimits/read").await?;
-            if parse_usage_result(&quota)?.account_id.as_deref() != Some(account) {
-                return Err(anyhow!("the Codex login changed"));
+            if !preflight(parse_usage_result(&quota).ok()) {
+                return Err(anyhow!("the Codex quota no longer confirms the weekly window"));
             }
         }
         let mut data = Vec::new();
@@ -840,6 +860,29 @@ mod tests {
             .await
             .is_err());
     }
+    #[test]
+    fn codex_and_hook_thresholds_use_whole_remaining_percent() {
+        use crate::config::{OverlaySettings, Provider};
+        let mut settings = OverlaySettings { provider: Provider::Codex, ..Default::default() };
+        let pref = settings.preference_mut(Provider::Codex);
+        pref.protection_enabled = true;
+        pref.five_hour_threshold_percent = 5;
+        let now = 1_794_700_800;
+        for (used, remaining, triggers) in [(95.1, 5, true), (95.0, 5, true), (94.6, 5, true), (94.5, 6, false)] {
+            let raw = parse_usage_result(&json!({
+                "account": { "id": "synthetic" },
+                "rateLimitsByLimitId": { "codex": { "primary": {
+                    "usedPercent": used, "resetsAt": now + 300, "windowDurationMins": 300
+                } } }
+            })).unwrap();
+            let ui = raw.to_ui(None, None);
+            assert_eq!(ui.five_hour_remaining_percent, Some(remaining));
+            let hook = agent_bridge::WindowSnapshot { used_percent: used, resets_at: Some(now + 300) };
+            assert_eq!(hook.remaining_percent(), remaining);
+            assert_eq!(!crate::pause_control::triggered_quotas(&settings, &ui, now).is_empty(), triggers);
+        }
+    }
+
     #[test]
     fn parsing_preserves_raw_precision_metadata_and_account_identity() {
         let mock_result = json!({

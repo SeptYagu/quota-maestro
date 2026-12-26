@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod history_timing;
 use super::*;
 use crate::{
     codex::{QuotaSnapshot, RawCodexUsage},
@@ -24,6 +26,7 @@ fn owner() -> (Arc<AppState>, std::path::PathBuf) {
 
 #[derive(Default)]
 struct Source {
+    fail: std::sync::atomic::AtomicBool,
     display_events:StdMutex<Vec<crate::display::Snapshot>>,
     snapshot_events:StdMutex<Vec<crate::monitor::Snapshot>>,
     frames: StdMutex<Vec<Frame>>,
@@ -72,6 +75,7 @@ fn sample(provider: Provider) -> RawCodexUsage {
 impl UsageSource for Source {
     async fn read_usage(&self, state: &ProviderRuntime) -> Result<RawCodexUsage, String> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) { return Err("offline".into()); }
         Ok(sample(state.provider))
     }
 }
@@ -119,6 +123,13 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
             )
         })
         .collect();
+    crate::commands::apply_settings_patch(&source, &owner, serde_json::json!({
+        "providerPreferences": {
+            "claude": {"quotaDisplayMode":"weeklyOnly"},
+            "dsh": {"quotaDisplayMode":"fiveHourOnly"},
+            "antigravity": {"quotaDisplayMode":"both"}
+        }
+    }), false).await.unwrap();
     for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex] {
         crate::commands::apply_settings_patch(
             &source,
@@ -131,7 +142,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         let frame = source.frames.lock().unwrap().last().cloned().unwrap();
         assert!(frame.tooltip.contains(match provider {
             Provider::Codex => "90%",
-            Provider::Claude => "70%",
+            Provider::Claude => "65%",
             Provider::Dsh => "50%",
             Provider::Antigravity => "30%",
         }));
@@ -139,7 +150,11 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         assert_eq!(
             frame.pixels,
             crate::tray::generate_quota_icon(
-                crate::tray::TrayQuotaMode::FiveHourAndWeekly,
+                match provider {
+                    Provider::Claude => crate::tray::QuotaLayout::WeeklyOnly,
+                    Provider::Dsh => crate::tray::QuotaLayout::FiveHourOnly,
+                    _ => crate::tray::QuotaLayout::Both,
+                },
                 Some(remaining),
                 Some(remaining - 5.0)
             )
@@ -332,7 +347,7 @@ async fn reconnect_freezes_old_context_before_transport_changes_and_cancels_queu
     drop(frozen);
     assert!(queued_read.await.is_err());
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
-    assert!(dsh.last_usage.lock().await.is_none());
+    assert!(dsh.last_usage().is_none());
     assert!(!dsh.config_manager.burn_rate_state_path().exists());
     // Even reconnecting to the same instance restores the user's preference.
     let settings = owner.settings.lock().await.clone();
@@ -483,7 +498,7 @@ async fn disabling_during_a_read_discards_the_result_and_does_not_train_or_repai
     .unwrap();
     source.release.add_permits(1);
     assert!(pending.await.unwrap().is_err());
-    assert!(codex.last_usage.lock().await.is_none());
+    assert!(codex.last_usage().is_none());
     assert!(!codex.config_manager.burn_rate_state_path().exists());
     registry.shutdown();
     drop(codex);
@@ -538,24 +553,80 @@ async fn provider_preference_patch_is_persisted_and_only_reconfigures_its_runtim
 }
 
 #[tokio::test]
+async fn algorithm_changes_during_a_refresh_publish_the_matching_value_and_revision() {
+    use crate::config::FiveHourBurnRateAlgorithm as Algorithm;
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let codex = registry.get(Provider::Codex);
+    let source = Source::default();
+    refresh_usage(&source, &codex).await.unwrap();
+    let before = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    let memory = codex.burn_rate.lock().await.test_snapshot();
+    let slow = Arc::new(SlowSource {
+        started: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let pending = {
+        let slow = slow.clone();
+        let codex = codex.clone();
+        tokio::spawn(async move { refresh_usage(slow.as_ref(), &codex).await })
+    };
+    slow.started.acquire().await.unwrap().forget();
+    crate::commands::apply_settings_patch(
+        &source, &owner,
+        serde_json::json!({"providerPreferences":{"codex":{"fiveHourBurnRateAlgorithm":"weighted"}}}), false,
+    ).await.unwrap();
+    let interim = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    assert_eq!(codex.last_usage().unwrap(), interim.usage);
+    assert_eq!(interim.usage.fetched_at, before.usage.fetched_at);
+    assert_eq!(interim.presentation.presentation_revision, before.presentation.presentation_revision + 1);
+    assert_eq!(interim.presentation.requested_algorithm, Some(Algorithm::Weighted));
+    assert_eq!(interim.presentation.settings_revision, owner.settings_revision.load(Ordering::Acquire));
+    assert_eq!(codex.burn_rate.lock().await.test_snapshot(), memory);
+    assert!(codex.last_refresh_result.lock().unwrap().is_none());
+
+    slow.release.add_permits(1);
+    let refreshed = pending.await.unwrap().unwrap();
+    let after = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    assert_eq!(codex.last_usage().unwrap(), refreshed);
+    assert_eq!(after.usage, refreshed);
+    assert_eq!(after.presentation.presentation_revision, interim.presentation.presentation_revision + 1);
+    assert_eq!(after.presentation.requested_algorithm, Some(Algorithm::Weighted));
+    assert_eq!(after.presentation.settings_revision, interim.presentation.settings_revision);
+    registry.shutdown();
+    drop(codex);
+    drop(owner);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn algorithm_selection_reprojects_cache_without_reading_training_or_clearing_an_error() {
     use crate::config::FiveHourBurnRateAlgorithm as Algorithm;
     let (owner,dir)=owner();let registry=&owner.monitors;let codex=registry.get(Provider::Codex);let source=Source::default();
-    refresh_usage(&source,&codex).await.unwrap();
-    crate::commands::process_usage_error(&source,&codex).await;
+    let last = refresh_usage(&source,&codex).await.unwrap();
+    let before = registry.snapshot(Provider::Codex).await.unwrap().usage.unwrap();
+    source.fail.store(true, Ordering::SeqCst);
+    assert_eq!(refresh_usage(&source, &codex).await, Err("offline".into()));
+    let failed = registry.snapshot(Provider::Codex).await.unwrap();
+    assert_eq!(failed.error.as_deref(), Some("offline"));
+    let retained = failed.usage.unwrap();
+    assert_eq!(retained.usage, last);
+    assert_eq!(retained.presentation.presentation_revision, before.presentation.presentation_revision);
+    assert_eq!(codex.last_usage(), Some(last.clone()));
     let memory=codex.burn_rate.lock().await.test_snapshot();
     let file=std::fs::read(codex.config_manager.burn_rate_state_path()).unwrap();
-    let fetched=codex.last_usage.lock().await.as_ref().unwrap().fetched_at;
-    let revision=codex.presentation.lock().unwrap().metadata.presentation_revision;
+    let revision = before.presentation.presentation_revision;
     let count=source.snapshot_events.lock().unwrap().len();
     crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"providerPreferences":{"codex":{"fiveHourBurnRateAlgorithm":"weighted"}}}),false).await.unwrap();
-    assert_eq!(source.reads.load(Ordering::SeqCst),1);
+    assert_eq!(source.reads.load(Ordering::SeqCst),2);
+    assert_eq!(*codex.last_refresh_result.lock().unwrap(), Some(Err("offline".into())));
     assert_eq!(codex.burn_rate.lock().await.test_snapshot(),memory);
     assert_eq!(std::fs::read(codex.config_manager.burn_rate_state_path()).unwrap(),file);
-    assert_eq!(codex.last_usage.lock().await.as_ref().unwrap().fetched_at,fetched);
+    assert_eq!(codex.last_usage().unwrap().fetched_at,last.fetched_at);
     assert!(matches!(*codex.tray_read_status.lock().await,crate::tray::TrayReadStatus::Error));
     let events=source.snapshot_events.lock().unwrap();assert_eq!(events.len(),count+1);
     let event=events.last().unwrap().usage.as_ref().unwrap();assert_eq!(event.presentation.presentation_revision,revision+1);
+    assert_eq!(codex.last_usage().unwrap(), event.usage);
     assert_eq!(event.presentation.requested_algorithm,Some(Algorithm::Weighted));
     assert_eq!(event.presentation.settings_revision,owner.settings_revision.load(Ordering::Acquire));drop(events);
     registry.shutdown();drop(codex);drop(owner);std::fs::remove_dir_all(dir).unwrap();
@@ -578,18 +649,77 @@ async fn fast_protection_cadence_does_not_report_learning_paused_from_the_normal
     refresh_usage(&source,&codex).await.unwrap();
     {let _commit=codex.source_commit.lock().await;
         let settings={let mut s=codex.settings.lock().await;let p=s.preference_mut(Provider::Codex);p.refresh_interval_seconds=120;p.protection_enabled=true;p.five_hour_burn_rate_algorithm=crate::config::FiveHourBurnRateAlgorithm::Personalized;s.clone()};
-        let mut usage=codex.last_usage.lock().await.clone().unwrap();usage.five_hour_remaining_percent=Some(5);
+        let mut usage=codex.last_usage().unwrap();usage.five_hour_remaining_percent=Some(5);
         let pref = settings.preference(Provider::Codex);
         codex.polling.lock().unwrap().completed(&pref,Some(&usage),std::time::Instant::now());
         codex.presentation.lock().unwrap().source.as_mut().unwrap().candidates.learning="active";
         crate::presentation::reproject_locked(&source,&codex).await;
-        assert_eq!(codex.presentation.lock().unwrap().metadata.personal_learning_status,Some("active"));
+        assert_eq!(codex.presentation.lock().unwrap().published.as_ref().unwrap().metadata.personal_learning_status,Some("active"));
         codex.presentation.lock().unwrap().source.as_mut().unwrap().candidates.learning="observationGap";
         crate::presentation::reproject_locked(&source,&codex).await;
-        assert_eq!(codex.presentation.lock().unwrap().metadata.personal_learning_status,Some("observationGap"));
+        assert_eq!(codex.presentation.lock().unwrap().published.as_ref().unwrap().metadata.personal_learning_status,Some("observationGap"));
     }
     assert_eq!(source.reads.load(Ordering::SeqCst),1);
     registry.shutdown();drop(codex);drop(owner);std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn staleness_clock_includes_samples_with_nothing_to_display() {
+    let (owner, dir) = owner();
+    let runtime = owner.monitors.get(Provider::Codex);
+    assert_eq!(runtime.last_reading_at(), None);
+    let mut empty = sample(Provider::Codex).to_ui(None, None);
+    empty.five_hour_remaining_percent = None;
+    empty.week_remaining_percent = None;
+    empty.has_credits = false;
+    let at = empty.fetched_at;
+    runtime.seed_usage(empty);
+    assert_eq!(runtime.last_reading_at(), Some(at));
+    assert_eq!(runtime.displayable_reading_at(), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn display_reuses_settings_but_observes_rebinding_and_live_generations() {
+    let (owner, dir) = owner();
+    let source = Source::default();
+    let runtime = owner.monitors.get(Provider::Dsh);
+    refresh_usage(&source, &runtime).await.unwrap();
+    let now = std::time::Instant::now();
+    let first = crate::display::tick(&source, &owner, now, false).await;
+    let dsh = |s: &crate::display::Snapshot| {
+        s.candidates.iter().find(|c| c.provider == Provider::Dsh).unwrap().clone()
+    };
+    let initial = dsh(&first);
+
+    // A steady tick must not queue behind readers of the full settings.
+    let held = owner.settings.lock().await;
+    let unchanged = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::display::tick(&source, &owner, now, false),
+    ).await.unwrap();
+    drop(held);
+    assert_eq!(unchanged, first);
+
+    // DSH can advance the app revision outside the normal settings command.
+    let expected_key = {
+        let _gate = owner.settings_patch.lock().await;
+        let mut settings = owner.settings.lock().await;
+        settings.dsh_account_id = "another-account".into();
+        owner.settings_revision.fetch_add(1, Ordering::SeqCst);
+        crate::config::source_key_for(Provider::Dsh, &settings)
+    };
+    let rebound = crate::display::tick(&source, &owner, now, false).await;
+    assert_ne!(initial.source_key, expected_key);
+    assert_eq!(dsh(&rebound).source_key, expected_key);
+    assert_eq!(rebound.settings_revision, first.settings_revision + 1);
+
+    runtime.source_generation.fetch_add(1, Ordering::SeqCst);
+    let newer = crate::display::tick(&source, &owner, now, false).await;
+    assert_eq!(newer.settings_revision, rebound.settings_revision);
+    assert_eq!(dsh(&newer).source_generation, initial.source_generation + 1);
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -623,9 +753,9 @@ async fn carousel_filters_selected_fresh_identity_bound_sources_and_retains_tran
     let now=std::time::Instant::now();let snapshot=crate::display::tick(&source,&owner,now,false).await;assert_eq!(snapshot.candidates.len(),2);
     claude.reader.lock().unwrap().failure=Some(crate::codex::reader::ReadFailure::new(crate::codex::reader::ReadStage::Quota,crate::codex::reader::FailureKind::Authentication));
     assert_eq!(crate::display::tick(&source,&owner,now,false).await.candidates.len(),1);
-    claude.reader.lock().unwrap().failure=None;claude.last_usage.lock().await.as_mut().unwrap().fetched_at-=121;
+    claude.reader.lock().unwrap().failure=None;claude.presentation.lock().unwrap().published.as_mut().unwrap().usage.fetched_at-=121;
     assert_eq!(crate::display::tick(&source,&owner,now,false).await.candidates.len(),1);
-    let codex=registry.get(Provider::Codex);codex.last_usage.lock().await.as_mut().unwrap().fetched_at-=121;
+    let codex=registry.get(Provider::Codex);codex.presentation.lock().unwrap().published.as_mut().unwrap().usage.fetched_at-=121;
     let snapshot=crate::display::tick(&source,&owner,now,false).await;assert!(snapshot.candidates.is_empty());assert_eq!(snapshot.effective_provider,Provider::Codex);assert_eq!(snapshot.status,"waiting");
     assert_eq!(source.reads.load(Ordering::Acquire),4);let _=std::fs::remove_dir_all(dir);
 }
@@ -679,6 +809,109 @@ async fn source_specific_settings_only_reset_the_provider_that_owns_them() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test(start_paused = true)]
+async fn disabled_polling_waits_for_reenable_even_with_an_overdue_retry() {
+    use crate::polling::ReadRecovery;
+    use std::time::{Duration, Instant};
+
+    let (owner, dir) = owner();
+    let state = owner.monitors.get(Provider::Codex);
+    let mut settings = owner.settings.lock().await.clone();
+    for recovery in [
+        ReadRecovery::default(),
+        ReadRecovery { transient: true, ..Default::default() },
+        ReadRecovery { display_only: true, ..Default::default() },
+    ] {
+        let pref = settings.preference(Provider::Codex);
+        let reading = recovery.display_only.then(|| sample(Provider::Codex).to_ui(None, None));
+        {
+            let mut poll = state.polling.lock().unwrap();
+            let now = Instant::now();
+            poll.started(now);
+            poll.completed_with_recovery(&pref, reading.as_ref(), now, recovery);
+        }
+        settings.preference_mut(Provider::Codex).monitor_enabled = false;
+        owner.monitors.synchronize(&owner, &settings).await;
+        assert_eq!(crate::pause_control::status::snapshot(&state).await.next_poll_at, None);
+        let source = Source::default();
+        let waiter = owner.monitors.poll_once(&source, Provider::Codex);
+        tokio::pin!(waiter);
+        // Advance only the Tokio timer. Even a wake with a due deadline must
+        // keep the same waiter parked until the runtime can actually read.
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut waiter).await.is_err());
+        state.poll_wake.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut waiter).await.is_err());
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+        assert!(source.snapshot_events.lock().unwrap().is_empty());
+        settings.preference_mut(Provider::Codex).monitor_enabled = true;
+        owner.monitors.synchronize(&owner, &settings).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap());
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    }
+    owner.monitors.shutdown();
+    assert!(!owner.monitors.poll_once(&Source::default(), Provider::Codex).await);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reenable_does_not_shorten_a_server_retry_delay() {
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+
+    let (owner, dir) = owner();
+    let state = owner.monitors.get(Provider::Codex);
+    let mut settings = owner.settings.lock().await.clone();
+    state.polling.lock().unwrap().completed_with_recovery(
+        &settings.preference(Provider::Codex),
+        None,
+        Instant::now(),
+        crate::polling::ReadRecovery { transient: true, retry_after_seconds: Some(30), display_only: false },
+    );
+    let source = Source::default();
+    settings.preference_mut(Provider::Codex).monitor_enabled = false;
+    owner.monitors.synchronize(&owner, &settings).await;
+    let waiter = owner.monitors.poll_once(&source, Provider::Codex);
+    tokio::pin!(waiter);
+    assert!(timeout(Duration::from_secs(1), &mut waiter).await.is_err());
+    settings.preference_mut(Provider::Codex).monitor_enabled = true;
+    owner.monitors.synchronize(&owner, &settings).await;
+    assert!(timeout(Duration::from_secs(27), &mut waiter).await.is_err());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    assert!(timeout(Duration::from_secs(4), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_disabled_runtime_interrupts_its_wait_despite_server_backoff() {
+    use std::time::{Duration, Instant};
+
+    let (owner, dir) = owner();
+    let mut settings = owner.settings.lock().await.clone();
+    settings.preference_mut(Provider::Dsh).monitor_enabled = false;
+    owner.monitors.synchronize(&owner, &settings).await;
+    let old = owner.monitors.get(Provider::Dsh);
+    old.polling.lock().unwrap().completed_with_recovery(
+        &settings.preference(Provider::Dsh),
+        None,
+        Instant::now(),
+        crate::polling::ReadRecovery { retry_after_seconds: Some(300), ..Default::default() },
+    );
+    let source = Source::default();
+    let waiter = owner.monitors.poll_once(&source, Provider::Dsh);
+    tokio::pin!(waiter);
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err());
+    settings.dsh_instance_id = "replaced".into();
+    settings.dsh_account_id = "another".into();
+    owner.monitors.synchronize(&owner, &settings).await;
+    assert!(!old.is_current());
+    assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn changing_the_antigravity_cli_path_drops_cached_failure_and_wakes_polling() {
     let dir = std::env::temp_dir().join(format!("agy-path-refresh-{}", uuid::Uuid::new_v4()));
@@ -698,5 +931,169 @@ async fn changing_the_antigravity_cli_path_drops_cached_failure_and_wakes_pollin
 
     assert!(matches!(runtime.antigravity_live.lock().unwrap().step(now), crate::antigravity::live::LiveStep::Request));
     tokio::time::timeout(std::time::Duration::from_secs(1), runtime.poll_wake.notified()).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn failed_guard_writes_report_the_last_applied_revision_and_retry_only_the_latest() {
+    use crate::pause_control::status::snapshot;
+    use std::fs;
+    for (provider, other, file) in [
+        (Provider::Claude, Provider::Antigravity, crate::claude::shared::GUARD_FILE),
+        (Provider::Antigravity, Provider::Claude, crate::antigravity::shared::GUARD_FILE),
+    ] {
+        let (owner, dir) = owner();
+        let path = dir.join(file);
+        let runtime = owner.monitors.get(provider);
+        let mut settings = owner.settings.lock().await.clone();
+        fs::create_dir(&path).unwrap();
+        sync_guard(&runtime, &settings, 0);
+        let initial = snapshot(&runtime).await;
+        assert!(initial.guard_sync_failed());
+        assert_eq!(initial.guard_sync.unwrap().applied_revision, None);
+        fs::remove_dir(&path).unwrap();
+        retry_guard(&owner, provider).await.unwrap();
+        assert_eq!(snapshot(&runtime).await.guard_sync.unwrap().applied_revision, Some(0));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        for (revision, enabled) in [(1, true), (2, false), (3, true), (4, false)] {
+            let pref = settings.preference_mut(provider);
+            pref.monitor_enabled = true;
+            pref.protection_enabled = enabled;
+            pref.five_hour_threshold_percent = revision as u32;
+            *owner.settings.lock().await = settings.clone();
+            owner.settings_revision.store(revision, Ordering::Release);
+            owner.monitors.synchronize(&owner, &settings).await;
+
+            let status = snapshot(&runtime).await;
+            assert_eq!(status.enabled, enabled);
+            assert_eq!(status.summary, "needsAttention");
+            assert_eq!(status.reason.as_deref(), Some("guardConfigWriteFailed"));
+            assert!(status.tooltip("en-US").contains("Retry"));
+            let sync = status.guard_sync.unwrap();
+            assert_eq!(sync.desired_revision, revision);
+            assert_eq!(sync.applied_revision, Some(0));
+            assert!(sync.error.is_some());
+            let sibling = snapshot(&owner.monitors.get(other)).await.guard_sync.unwrap();
+            assert_eq!(sibling.applied_revision, Some(revision));
+            assert!(sibling.error.is_none());
+        }
+
+        fs::remove_dir(&path).unwrap();
+        retry_guard(&owner, provider).await.unwrap();
+        let status = snapshot(&runtime).await;
+        assert_eq!(status.summary, "off");
+        let sync = status.guard_sync.unwrap();
+        assert_eq!(sync.applied_revision, Some(4));
+        assert!(sync.error.is_none());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["fiveHourThresholdPercent"], 4);
+        assert!(retry_guard(&owner, Provider::Codex).await.is_err());
+        owner.monitors.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn guard_retry_waits_for_the_latest_pool_and_replacement_inherits_its_revision() {
+    let (owner, dir) = owner();
+    let provider = Provider::Antigravity;
+    let patch = owner.settings_patch.lock().await;
+    let mut retry = std::pin::pin!(retry_guard(&owner, provider));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    let mut next = owner.settings.lock().await.clone();
+    next.antigravity_pool = crate::config::AntigravityPool::Gemini;
+    *owner.settings.lock().await = next.clone();
+    owner.settings_revision.store(1, Ordering::Release);
+    owner.monitors.synchronize(&owner, &next).await;
+    drop(patch);
+    let status = retry.await.unwrap();
+    assert_eq!(status.guard_sync.unwrap().applied_revision, Some(1));
+    let saved: crate::antigravity::shared::GuardConfig = serde_json::from_slice(
+        &std::fs::read(dir.join(crate::antigravity::shared::GUARD_FILE)).unwrap()
+    ).unwrap();
+    assert_eq!(saved.pool, next.antigravity_pool);
+    next.antigravity_pool = crate::config::AntigravityPool::Argon;
+    owner.settings_revision.store(2, Ordering::Release);
+    owner.monitors.synchronize(&owner, &next).await;
+    let latest = crate::pause_control::status::snapshot(&owner.monitors.get(provider)).await;
+    assert!(latest.revision > status.revision);
+    assert_eq!(latest.guard_sync.unwrap().applied_revision, Some(2));
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn synchronization_distinguishes_global_scoped_display_and_frozen_changes() {
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let mut next = owner.settings.lock().await.clone();
+    let requests = || registry.all().into_iter().map(|s| s.polling.lock().unwrap().immediate_requests).sum::<usize>();
+    let initial = requests();
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    next.provider = Provider::Claude;
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    next.language = if next.language == "en-US" { "zh-CN" } else { "en-US" }.into();
+    assert_eq!(registry.synchronize(&owner, &next).await, Provider::ALL);
+    assert_eq!(requests(), initial);
+    next.preference_mut(Provider::Claude).refresh_interval_seconds = 83;
+    assert_eq!(registry.synchronize(&owner, &next).await, [Provider::Claude]);
+    assert_eq!(requests(), initial + 1);
+    assert!(registry.synchronize(&owner, &next).await.is_empty());
+    let dsh = registry.get(Provider::Dsh);
+    drop(crate::commands::freeze_dsh_connection(&dsh).await);
+    assert_eq!(registry.synchronize(&owner, &next).await, [Provider::Dsh]);
+    assert_eq!(requests(), initial + 2);
+    assert!(dsh.monitor_enabled.load(Ordering::Acquire));
+    owner.monitors.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dsh_replacement_and_target_changes_schedule_once_and_preserve_same_key_backoff() {
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+    let (owner, dir) = owner();
+    let registry = &owner.monitors;
+    let mut next = owner.settings.lock().await.clone();
+    let source = Source::default();
+    let old = registry.get(Provider::Dsh);
+    next.dsh_instance_id = "current-instance".into();
+    next.dsh_account_id = "current-account".into();
+    registry.synchronize(&owner, &next).await;
+    let current = registry.get(Provider::Dsh);
+    assert!(!old.is_current());
+    assert_eq!(old.polling.lock().unwrap().immediate_requests, 0);
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 1);
+    assert!(timeout(Duration::from_secs(1), registry.poll_once(&source, Provider::Dsh)).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+
+    current.polling.lock().unwrap().completed_with_recovery(
+        &next.preference(Provider::Dsh), None, Instant::now(),
+        crate::polling::ReadRecovery { retry_after_seconds: Some(30), ..Default::default() },
+    );
+    next.dsh_session_ids = vec!["target".into()];
+    registry.synchronize(&owner, &next).await;
+    assert!(Arc::ptr_eq(&current, &registry.get(Provider::Dsh)));
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 2);
+    let waiter = registry.poll_once(&source, Provider::Dsh);
+    tokio::pin!(waiter);
+    assert!(timeout(Duration::from_secs(25), &mut waiter).await.is_err());
+    assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    assert!(timeout(Duration::from_secs(7), waiter).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 2);
+
+    // Same-key reconnect thaws the existing pipeline without replacing its
+    // ledger. Simulate a completed read with no outstanding server floor.
+    current.polling.lock().unwrap().completed(&next.preference(Provider::Dsh), None, Instant::now());
+    drop(crate::commands::freeze_dsh_connection(&current).await);
+    registry.synchronize(&owner, &next).await;
+    assert!(Arc::ptr_eq(&current, &registry.get(Provider::Dsh)));
+    assert_eq!(current.polling.lock().unwrap().immediate_requests, 3);
+    assert!(timeout(Duration::from_secs(1), registry.poll_once(&source, Provider::Dsh)).await.unwrap());
+    assert_eq!(source.reads.load(Ordering::Acquire), 3);
+    owner.monitors.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -502,7 +502,7 @@ fn selection(
 
 pub(super) struct Prepared {
     pub selection: Selection,
-    exact_id: String,
+    pub(super) exact_id: String,
     cli: PathBuf,
     target: Target,
 }

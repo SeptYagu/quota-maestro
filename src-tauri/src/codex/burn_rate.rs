@@ -2,7 +2,7 @@ mod affine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-use crate::config::ConfigManager;
+use crate::config::ProviderConfig;
 
 use super::{QuotaSnapshot, RawCodexUsage};
 
@@ -304,7 +304,7 @@ pub struct BurnRateTracker {
 }
 
 impl BurnRateTracker {
-    pub fn load(config: &ConfigManager) -> Self {
+    pub fn load(config: &ProviderConfig) -> Self {
         let current = config.burn_rate_state_path();
         let legacy = config.legacy_burn_rate_state_path();
         let migrated = !current.is_file() && current != legacy && legacy.is_file();
@@ -372,7 +372,7 @@ impl BurnRateTracker {
         }
     }
 
-    pub fn save(&mut self, config: &ConfigManager) -> Result<(), String> {
+    pub fn save(&mut self, config: &ProviderConfig) -> Result<(), String> {
         agent_bridge::write_json_atomic(&config.burn_rate_state_path(), &self.state)
             .map_err(|error| error.to_string())?;
         self.state_dirty = false;
@@ -724,6 +724,7 @@ pub mod weighted;
 mod tests {
     use super::*;
     use crate::codex::RawCodexUsage;
+    use crate::config::ConfigManager;
 
     fn quota(used: f64, reset: i64) -> QuotaSnapshot {
         QuotaSnapshot {
@@ -1028,10 +1029,41 @@ mod tests {
     }
 
     #[test]
+    fn dsh_reads_legacy_connection_history_only_when_account_history_is_missing() {
+        use crate::config::{OverlaySettings, Provider};
+        let dir = std::env::temp_dir().join(format!("quota-legacy-rate-{}", uuid::Uuid::new_v4()));
+        let root = ConfigManager::with_runtime_dir(dir.clone());
+        let settings = OverlaySettings {
+            provider: Provider::Dsh,
+            dsh_base_url: "http://127.0.0.1:8000".into(),
+            dsh_instance_id: "instance-a".into(),
+            dsh_account_id: "account-a".into(),
+            ..Default::default()
+        };
+        let config = root.for_source(&settings);
+        let old_file = dir.join("dsh-5f8485875a9e667e-burn-rate-state.json");
+        let old = BurnRateStateFile {
+            account_id: Some("account-a".into()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&old_file, &bytes).unwrap();
+        let mut loaded = BurnRateTracker::load(&config);
+        assert_eq!(loaded.state, old);
+        assert!(loaded.state_dirty);
+        assert!(!config.burn_rate_state_path().exists());
+        loaded.state = BurnRateStateFile::default();
+        loaded.save(&config).unwrap();
+        assert_eq!(BurnRateTracker::load(&config).state, BurnRateStateFile::default());
+        assert_eq!(fs::read(old_file).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn persisted_state_round_trips_and_bad_schema_falls_back() {
         let dir = std::env::temp_dir().join(format!("codex-burn-rate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let config = ConfigManager::with_runtime_dir(dir.clone());
+        let config = ConfigManager::with_runtime_dir(dir.clone()).for_source(&Default::default());
         let mut tracker = BurnRateTracker::from_state(BurnRateStateFile::default());
         tracker.accept_usage(&usage(1000, 10.0, 10.0));
         tracker.accept_usage(&usage(1060, 13.0, 12.0));

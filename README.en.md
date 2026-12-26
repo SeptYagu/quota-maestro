@@ -43,9 +43,10 @@ You need Windows 10 or 11 with WebView2, plus at least one supported provider in
 - **Move** it by dragging with the left mouse button. **Right-click** for the menu: refresh, settings, usage history, hide, quit.
 - **Tray icon:** left-click shows or hides the overlay, and right-click opens the tray menu. The icon is a small quota ring for the provider on screen, and its tooltip shows the numbers.
 - **Switch providers** by clicking the logo at the start of the overlay. **Automatically rotate quotas** (Settings → Quota rotation) cycles through the providers you choose every 3–30 seconds, and pauses while you hover or interact.
-- **Auto hide at screen edge:** drag the overlay to the edge of a screen and it collapses into two quota bars, then expands when you hover. It works across multiple monitors. **Show 10% grid on edge bars** adds tick marks to the collapsed bars.
+- **Auto hide at screen edge** immediately collapses an overlay already at an outer edge, even with click-through on. You can also drag it to an outer edge. The seam between monitors stays clear. Turn off click-through to expand the bars on hover.
+- **Edge bars** keep rotating while collapsed. With rotation and **Show provider logo** enabled, the current provider appears below vertical bars or to the left of horizontal bars. The optional 10% grid works in both layouts. Hiding the overlay completely pauses rotation.
 - **Mouse click-through** lets clicks reach the windows behind the overlay. Turn it off again from the tray menu.
-- Under **Settings → Overlay**, choose the *Grouped capsule* or *Metric stacks* layout, a size from 100% to 250%, background transparency, and which readings to show.
+- Under **Settings → Overlay**, choose the *Grouped capsule* or *Metric stacks* layout, a size from 100% to 250%, background transparency, and whether to show credits and burn rates.
 
 ### Change the theme
 
@@ -68,12 +69,26 @@ Each provider has its own page with four sections:
 
 - **Monitoring:** turn it on or off, connect it, and set the refresh interval.
 - **Protection:** pause or block thresholds.
-- **Display:** the 5-hour burn-rate estimate: Classic, Weighted, or Personalized (experimental).
+- **Display** lets you choose quota windows and the 5-hour burn-rate estimate (Classic, Weighted, or experimental Personalized).
 - **Notifications:** reset alerts and sounds.
 
 Changes apply immediately.
 
 The burn-rate display uses recent 5-hour readings from the selected provider. Weekly quota shows the remaining amount, reset time and history.
+
+### Choose quota windows for each provider
+
+Open **Settings → [provider] → Display → Quota display**. The overlay, docked bars and tray follow the displayed provider, including during automatic rotation. Antigravity shows the active pool’s limits. Older Argon readings remain available in history.
+
+| Both | 5H only | Weekly only |
+| --- | --- | --- |
+| ![Both windows](docs/quota-display/both.png) | ![5H only](docs/quota-display/fiveHourOnly.png) | ![Weekly only](docs/quota-display/weeklyOnly.png) |
+
+**Auto** is the default for new installations. It shows both placeholders until the first usable reading, then shows the windows the provider reports. If a window disappears while the other is still available, it stays visible for two fresh readings and hides on the third. It returns immediately when reported again. If both percentages are missing, the layout stays in place. A failed refresh keeps the last reading.
+
+**Both**, **5H only** and **Weekly only** keep a fixed layout. If the selected window is unavailable, the tooltip includes the other percentage when known. A striped bar and `--%` mean unknown. A red endpoint and `0%` mean exhausted. A missing reset time shows `--h --m` independently.
+
+On upgrade, each provider inherits **Both** if the old 5-hour toggle was on or **Weekly only** if it was off. Changing the display leaves monitoring, protection, notifications and history unchanged.
 
 ## Providers
 
@@ -83,13 +98,17 @@ Reads quota from the local Codex app through its `app-server` (`account/rateLimi
 
 **Pause Codex when quota runs low** (off by default) sends a pause request to your active Codex session when the 5-hour or weekly quota reaches its threshold (defaults: 5% and 2%). Near a threshold the overlay checks every 15 seconds. You can edit the 5-hour and weekly pause messages. The pause is cooperative: Codex accepting it does not guarantee that running work stopped. Settings shows what was accepted and what was confirmed.
 
+The built-in messages only ask Codex to pause. After quota recovers, use **Resume chat** to send “Continue”. Check any paused Goal separately in Codex. The old five-hour scheduling preset is replaced with a plain pause on upgrade. Custom messages and weekly text are preserved. Review existing timers in Codex because the upgrade leaves them in place.
+
 ### Claude Code
 
 1. On the Claude page, click **Connect Claude Code**. This registers the bundled `claude-usage-bridge.exe` as Claude Code's statusline and adds two hooks to `~/.claude/settings.json` (honoring `CLAUDE_CONFIG_DIR`). The original file is backed up once as `settings.json.codex-overlay.bak`. Your existing statusline keeps working through the bridge, and **Disconnect** restores it.
-2. Limits then arrive whenever you use the **terminal `claude` CLI** (Claude Code 2.1.80 or later, on a Pro or Max plan). In this mode the overlay reads no credentials and makes no network requests.
+2. Limits then arrive whenever you use the **terminal `claude` CLI** (Claude Code 2.1.80 or later, on a Pro or Max plan). The overlay can receive these status line readings without reading Claude credentials or making a network request.
 3. To get readings while you use the desktop app or IDE extensions, turn on **Read limits live with your Claude login**. At most once a minute, the overlay asks the endpoint behind Claude Code's `/usage`, using the login the terminal CLI keeps in `~/.claude/.credentials.json`. The token is read for each request and never stored, logged or sent anywhere else. The endpoint is undocumented and may change. Sign in once in a terminal with `claude` → `/login`, because the desktop app keeps its own login to itself.
 
-Claude Code renews its login on its own. When the overlay finds it expired, it asks Claude Code to renew it, by running `claude plugin list` and then `claude doctor`, at most every ten minutes. This uses no quota, and the overlay never writes the credentials. Every sign-in also has a final end date, set when you sign in, after which only `/login` helps. The overlay warns about three days ahead. Once the date has passed, it marks the overlay with an amber badge, dims the last reading, and shows a notification telling you to run `/login`.
+Claude Code renews its login on its own. When the overlay finds it expired, it asks Claude Code to renew it, by running `claude plugin list` and then `claude doctor`, at most every ten minutes. This uses no quota, and the overlay never writes the credentials. Every sign-in also has a final end date, set when you sign in, after which only `/login` helps. The overlay warns about three days ahead. Once the date has passed, it marks the overlay with an amber badge, dims the last reading, and shows a notification telling you to run `/login`. When Claude Code ends a login itself, recording `loginEnded` in the credentials (for example at its time limit), the overlay reports the sign-in as expired at once and does not try to renew it.
+
+Whenever a new sign-in is needed, an **Open sign-in window** button appears under **Claude Code connection**. It runs `claude auth login` in a console window of its own, where you finish signing in together with your browser. When the window closes, the overlay reads your limits again right away. The overlay only starts the command and never handles the login itself.
 
 **Block Claude Code requests when quota runs low** makes the hooks refuse new prompts and tool calls while either quota is at or below its threshold, and Claude Code shows the reason.
 
@@ -126,7 +145,12 @@ Readings stay on this computer. In Settings → Usage history you can stop recor
 
 All settings and state live in `%LOCALAPPDATA%\CodexUsageOverlay\`. Usage history is in its `history\` subfolder, with one file per provider per month. Custom sound files stay where you picked them.
 
-Over the network, the overlay contacts only Anthropic's usage endpoint (for Claude live reading) and this project's GitHub releases (for update checks). Everything else goes through the providers' own local tools. It sends no telemetry.
+The overlay sends no telemetry. These features may use the network.
+
+- **Local tools.** The overlay uses local tools such as Codex, the Antigravity CLI and DSH to read quota for enabled providers. Those tools may contact their own services. If you enable weekly activation, the corresponding tool sends the configured message to the selected session when the rule matches.
+- **Claude live reading.** This is off by default. When enabled, the overlay requests usage data from Anthropic.
+- **App updates.** Automatic checks are on by default. Both automatic and manual checks contact this project's GitHub Releases. Choosing to install an update or enabling automatic installation also downloads the update package.
+- **Antigravity CLI installation.** Opening settings or switching pages does not download the CLI. Only clicking the download button or retrying a failed installation requests Google's official manifest and downloads the CLI from Google Cloud Storage. The overlay verifies the digest and signature before installing it.
 
 ## Development
 

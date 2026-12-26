@@ -66,7 +66,7 @@ pub async fn dsh_auto_retry(state: State<'_, Arc<AppState>>) -> Result<(), Strin
         .unwrap_or_else(|p| p.into_inner())
         .invalidate();
     drop(frozen);
-    synchronize_dsh_runtime(state.inner(), &settings).await;
+    state.monitors.synchronize(state.inner(), &settings).await;
     Ok(())
 }
 
@@ -147,20 +147,20 @@ pub(crate) async fn bind_dsh_targets<S: TrayPresentationSink>(
     *settings = next.clone();
     drop(settings);
     state.dsh_auto.source_changed();
-    if source_changed { synchronize_dsh_runtime(state, &next).await; }
-    let runtime = state.monitors.get(Provider::Dsh);
-    runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
     let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    if source_changed {
+        // Synchronization revokes the previous targets before scheduling.
+        state.monitors.synchronize(state, &next).await;
+    } else {
+        // An explicit confirmation also requests a read when nothing changed.
+        let runtime = state.monitors.get(Provider::Dsh);
+        runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+        runtime.poll_wake.notify_one();
+    }
     let envelope = SettingsEnvelope::new(state, revision, next);
     if let Some(app) = sink.app_handle() {
         let _ = app.emit("settings_updated", &envelope);
     }
-    runtime
-        .polling
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
     crate::tray::repaint_tray(sink, state).await;
     Ok(envelope)
 }
@@ -276,8 +276,8 @@ async fn publish_dsh_binding<S: TrayPresentationSink>(
     state: &Arc<AppState>,
     next: OverlaySettings,
 ) {
-    synchronize_dsh_runtime(state, &next).await;
     let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
+    state.monitors.synchronize(state, &next).await;
     if let Some(app) = sink.app_handle() {
         let _ = app.emit("settings_updated", SettingsEnvelope::new(state, revision, next));
     }
@@ -292,13 +292,6 @@ pub(crate) fn invalidate_dsh_runtime(runtime: &ProviderRuntime) {
     runtime.monitor_enabled.store(false, Ordering::Release);
     runtime.source_generation.fetch_add(1, Ordering::AcqRel);
     runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
-}
-
-pub(crate) async fn synchronize_dsh_runtime(state: &Arc<AppState>, settings: &OverlaySettings) {
-    state.monitors.synchronize(state, settings).await;
-    let runtime = state.monitors.get(Provider::Dsh);
-    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
 }
 
 // The shared transport must not change while an old provider action can dispatch.
@@ -324,6 +317,14 @@ pub async fn get_auto_pause_status(
     let provider = provider.unwrap_or_else(||crate::display::effective(&state));
     let runtime = state.monitors.get(provider);
     Ok(crate::pause_control::status::snapshot(&runtime).await)
+}
+
+#[tauri::command]
+pub async fn retry_guard_config(
+    provider: Provider,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::pause_control::AutoPauseStatus, String> {
+    crate::monitor::retry_guard(state.inner(), provider).await
 }
 
 #[tauri::command]
@@ -367,13 +368,13 @@ async fn resume_codex_chat(
     // before bridge I/O. The dispatch guard rejects subsequent observations.
     let (usage, settings, settings_revision, observation) = {
         let _refresh = state.refresh_guard.lock().await;
-        let usage = state.last_usage.lock().await.clone().ok_or_else(|| "quotaStale".to_string())?;
+        let usage = state.last_usage().ok_or_else(|| "quotaStale".to_string())?;
         let settings = state.settings.lock().await;
         let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
         (usage, settings.clone(), state.settings_revision.load(Ordering::Acquire),
             reader.observation.filter(|o| reader.failure.is_none() && o.action_eligible()))
     };
-    resume_quota_gate(&settings, &usage, observation.is_some())?;
+    resume_quota_gate(&settings, &usage, observation.is_some(), crate::codex::reader::unix_now())?;
     let prompt = crate::pause_control::resume_message_for_language(&settings.language);
     let outcome = crate::pause_control::send_resume_to_thread(
         transport.as_ref(),
@@ -392,6 +393,7 @@ async fn resume_codex_chat(
                 && state.monitor_enabled.load(Ordering::Acquire)
                 && state.source_generation.load(Ordering::Acquire) == source_generation
                 && state.settings_revision.load(Ordering::Acquire) == settings_revision
+                && resume_quota_gate(&settings, &usage, true, crate::codex::reader::unix_now()).is_ok()
                 && target_is_current()
         },
     )
@@ -409,11 +411,16 @@ async fn resume_codex_chat(
     outcome
 }
 
-fn resume_quota_gate(settings: &OverlaySettings, usage: &CodexUsage, fresh: bool) -> Result<(), String> {
+fn resume_quota_gate(settings: &OverlaySettings, usage: &CodexUsage, fresh: bool, now: i64) -> Result<(), String> {
     if settings.provider != Provider::Codex { return Err("Resume is only supported for the local Codex source".into()); }
     let (Some(five), Some(week)) = (usage.five_hour_remaining_percent, usage.week_remaining_percent) else { return Err("quotaStale".into()); };
-    if !fresh { return Err("quotaStale".into()); }
     let codex = settings.preference(Provider::Codex);
+    if !fresh || !codex.monitor_enabled
+        || usage.five_hour_resets_at.is_some_and(|end| end <= now)
+        || usage.week_resets_at.is_some_and(|end| end <= now)
+    {
+        return Err("quotaStale".into());
+    }
     if five <= codex.five_hour_threshold_percent || week <= codex.weekly_threshold_percent { return Err("quotaStillLow".into()); }
     Ok(())
 }
@@ -438,9 +445,11 @@ pub async fn cancel_resume_plans(provider: Option<Provider>, state: State<'_, Ar
 #[tauri::command]
 pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result<crate::claude::install::ClaudeConnectionStatus, String> {
     let runtime = state.monitors.get(Provider::Claude);
-    let settings = runtime.settings.lock().await.clone();
+    let (observe_cache, live_polling) = {
+        let settings = runtime.settings.lock().await;
+        (settings.claude_cache_observation, settings.claude_live_polling)
+    };
     let runtime_dir = state.config_manager.runtime_dir().to_owned();
-    let observe_cache = settings.claude_cache_observation;
     let mut status = tokio::task::spawn_blocking(move || {
         let settings_path = crate::claude::install::claude_settings_path();
         let bridge = crate::claude::install::bridge_path();
@@ -455,13 +464,13 @@ pub async fn claude_connection_status(state: State<'_, Arc<AppState>>) -> Result
     }).await.map_err(|error| error.to_string())?;
     // A failed live read falls back to the stored reading, which clears
     // the read failure; the live failure is what needs attention then.
-    let live_failure = settings.claude_live_polling
+    let live_failure = live_polling
         .then(|| runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner()).failure.clone())
         .flatten();
     let failure = live_failure.or_else(|| runtime.reader.lock().unwrap_or_else(|p| p.into_inner()).failure.clone());
     status.read_failure = failure.as_ref().map(|f| f.kind);
     status.read_http_status = failure.and_then(|f| f.http_status);
-    status.sign_in = runtime.claude_sign_in(&settings);
+    status.sign_in = runtime.claude_sign_in(live_polling);
     Ok(status)
 }
 
@@ -483,15 +492,82 @@ pub async fn claude_disconnect(state: State<'_, Arc<AppState>>) -> Result<crate:
     claude_connection_status(state).await
 }
 
+/// How long a closed sign-in window waits for the live read it asked for.
+#[cfg(windows)]
+const CLAUDE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads Claude again at once, without waiting out the live-read backoff,
+/// and waits a little for that live read so the caller sees its outcome.
+#[cfg(windows)]
+async fn refresh_claude_connection(state: &AppState) {
+    let runtime = state.monitors.get(Provider::Claude);
+    let live_polling = runtime.settings.lock().await.claude_live_polling;
+    runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner()).retry_now();
+    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+    runtime.poll_wake.notify_one();
+    // Without live reading or monitoring nothing records a live read.
+    if !live_polling || !runtime.monitor_enabled.load(Ordering::Acquire) { return; }
+    let deadline = std::time::Instant::now() + CLAUDE_READ_WAIT;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let live = runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner());
+        if live.answer.is_some() || live.failure.is_some() { return; }
+    }
+}
+
+/// One sign-in window at a time, also across Settings windows.
+#[cfg(windows)]
+static CLAUDE_LOGIN_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens `claude auth login` in its own console window. When the window
+/// closes, Claude is read again and `finished` says whether Claude Code now
+/// holds a usable login.
+#[tauri::command]
+pub async fn sign_in_claude_cli(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    finished: tauri::ipc::Channel<bool>,
+) -> Result<(), &'static str> {
+    if window.label() != "settings" { return Err("notAllowed"); }
+    #[cfg(windows)]
+    {
+        if CLAUDE_LOGIN_OPEN.swap(true, Ordering::AcqRel) { return Err("busy"); }
+        let opened = tokio::task::spawn_blocking(crate::claude::live::open_login_window)
+            .await
+            .map_err(|_| "launch")
+            .and_then(|opened| opened);
+        let mut child = match opened {
+            Ok(child) => child,
+            Err(error) => {
+                CLAUDE_LOGIN_OPEN.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            CLAUDE_LOGIN_OPEN.store(false, Ordering::Release);
+            let signed_in = crate::claude::live::signed_in(agent_bridge::unix_now());
+            refresh_claude_connection(&state).await;
+            let _ = finished.send(signed_in);
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, finished); Err("platform") }
+}
+
 #[tauri::command]
 pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> Result<crate::antigravity::install::AntigravityConnectionStatus, String> {
     let settings_path = crate::antigravity::install::cli_settings_path();
     let hooks_path = crate::antigravity::install::hooks_path();
     let bridge = crate::antigravity::install::bridge_path();
     let runtime = state.monitors.get(Provider::Antigravity);
-    let settings = runtime.settings.lock().await.clone();
+    let (cli_setting, pool, live_polling) = {
+        let settings = runtime.settings.lock().await;
+        (settings.antigravity_cli_path.clone(), settings.antigravity_pool, settings.antigravity_live_polling)
+    };
     // Finding a new copy's version starts it once, so keep that off the async runtime.
-    let cli_setting = settings.antigravity_cli_path.clone();
     let cli = tokio::task::spawn_blocking(move || crate::antigravity::discovery::discover(&cli_setting))
         .await
         .unwrap_or_default();
@@ -500,11 +576,10 @@ pub async fn antigravity_connection_status(state: State<'_, Arc<AppState>>) -> R
         hooks_path.as_deref(),
         state.config_manager.runtime_dir(),
         bridge.as_deref(),
-        settings.antigravity_pool,
+        pool,
         cli,
     );
-    let live_failure = settings
-        .antigravity_live_polling
+    let live_failure = live_polling
         .then(|| {
             runtime
                 .antigravity_live
@@ -621,7 +696,9 @@ mod auto_pause_tests {
     use std::sync::{atomic::AtomicU64, Arc, Mutex as StdMutex};
     use std::time::Duration;
 
-    const FETCHED_AT: i64 = 1_700_000_000;
+    // Keep synthetic cycles stable between calls without pinning them to
+    // a historical Unix timestamp that has already expired.
+    static FETCHED_AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(reader::unix_now);
     const CALLER_THREAD: &str = "123e4567-e89b-12d3-a456-426614174000";
     const PIPE: &str = "codex-app-tools-123e4567-e89b-12d3-a456-426614174000";
     const SECOND_PIPE: &str = "codex-app-tools-223e4567-e89b-12d3-a456-426614174000";
@@ -668,7 +745,7 @@ mod auto_pause_tests {
 
     /// A sample whose 5-hour window is below the threshold.
     fn low_quota_usage(account_id: Option<&str>) -> RawCodexUsage {
-        quota_usage_at(account_id, FETCHED_AT, FETCHED_AT + 3_600)
+        quota_usage_at(account_id, *FETCHED_AT, *FETCHED_AT + 3_600)
     }
 
     /// A sample whose 5-hour window is below the threshold, taken at an
@@ -820,7 +897,7 @@ mod auto_pause_tests {
     /// The weekly window stays far above its threshold as well, so the sample
     /// never schedules a delivery.
     fn comfortable_quota_usage(account_id: Option<&str>) -> RawCodexUsage {
-        let mut usage = quota_usage_at(account_id, FETCHED_AT, FETCHED_AT + 3_600);
+        let mut usage = quota_usage_at(account_id, *FETCHED_AT, *FETCHED_AT + 3_600);
         usage.five_hour.used_percent = Some(20.0);
         usage
     }
@@ -894,7 +971,7 @@ mod auto_pause_tests {
         assert!(dir.join("claude-burn-rate-state.json").is_file());
         assert!(!dir.join("burn-rate-state.json").exists());
 
-        assert!(codex.last_usage.lock().await.is_none());
+        assert!(codex.last_usage().is_none());
         assert_eq!(codex.config_manager.burn_rate_state_path(), dir.join("burn-rate-state.json"));
         refresh_usage(&sink, &codex).await.expect("the refresh must succeed");
         wait_for_prompts(&transport, 1).await;
@@ -1069,8 +1146,8 @@ mod auto_pause_tests {
         // hour.
         let first = OfflineSink::with_usage(quota_usage_at(
             Some("acct-1"),
-            FETCHED_AT,
-            FETCHED_AT + 3_600,
+            *FETCHED_AT,
+            *FETCHED_AT + 3_600,
         ));
         refresh_usage(&first, &state)
             .await
@@ -1088,8 +1165,8 @@ mod auto_pause_tests {
         // again.
         let second = OfflineSink::with_usage(quota_usage_at(
             Some("acct-1"),
-            FETCHED_AT + 3_601,
-            FETCHED_AT + 3_601 + 5_400,
+            *FETCHED_AT + 3_601,
+            *FETCHED_AT + 3_601 + 5_400,
         ));
         refresh_usage(&second, &state)
             .await
@@ -1874,7 +1951,7 @@ mod auto_pause_tests {
         assert!(!state.auto_pause.lock().unwrap().running_flag());
         assert_eq!(crate::pause_control::status::snapshot(&state).await.quota_health, "stale");
         assert_eq!(state.polling.lock().unwrap().effective_interval_seconds, 15);
-        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, false), Err("quotaStale".into()));
+        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, false, reader::unix_now()), Err("quotaStale".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1923,7 +2000,7 @@ mod auto_pause_tests {
         refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
             .await.unwrap();
         wait_for_prompts(&transport, 1).await;
-        let next = quota_usage_at(Some("acct-1"), FETCHED_AT + 1, FETCHED_AT + 3_600);
+        let next = quota_usage_at(Some("acct-1"), *FETCHED_AT + 1, *FETCHED_AT + 3_600);
         refresh_usage(&OfflineSink::with_usage(next), &state).await.unwrap();
         gate.notify_one();
         wait_for_pause_worker(&state).await;
@@ -1960,7 +2037,7 @@ mod auto_pause_tests {
         wait_for_prompts(&transport, 1).await;
 
         state.auto_pause.lock().unwrap().clear_paused_threads();
-        let repeated = quota_usage_at(Some("acct-1"), FETCHED_AT + 1, FETCHED_AT + 3_600);
+        let repeated = quota_usage_at(Some("acct-1"), *FETCHED_AT + 1, *FETCHED_AT + 3_600);
         refresh_usage(&OfflineSink::with_usage(repeated), &state).await.unwrap();
         gate.notify_one();
         wait_for_pause_worker(&state).await;
@@ -1970,7 +2047,7 @@ mod auto_pause_tests {
         assert!(status.paused_threads.is_empty());
         assert_eq!(transport.sent_prompts().len(), 1);
 
-        let new_window = quota_usage_at(Some("acct-1"), FETCHED_AT + 3_601, FETCHED_AT + 7_200);
+        let new_window = quota_usage_at(Some("acct-1"), *FETCHED_AT + 3_601, *FETCHED_AT + 7_200);
         refresh_usage(&OfflineSink::with_usage(new_window), &state).await.unwrap();
         wait_for_prompts(&transport, 2).await;
         gate.notify_one();
@@ -2034,7 +2111,89 @@ mod auto_pause_tests {
     }
 
     #[tokio::test]
+    async fn a_display_only_recovery_is_visible_but_cannot_resume_a_paused_thread() {
+        let (state, transport, dir) = armed_state("display-only-recovery").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let now = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: now - Duration::from_secs(35),
+            received: now,
+        });
+        let raw = comfortable_quota_usage(Some("acct-1"));
+        let expected = raw.to_ui(None, None);
+        let sink = OfflineSink::with_usage(raw);
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("quotaStale".into()));
+        let shown = state.last_usage().unwrap();
+        assert_eq!(shown.five_hour_remaining_percent, expected.five_hour_remaining_percent);
+        assert_eq!(shown.week_remaining_percent, expected.week_remaining_percent);
+        assert_eq!(transport.sent_prompts().len(), 1);
+        assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn expired_windows_cannot_request_pause_or_authorize_a_manual_resume() {
+        let (state, transport, dir) = armed_state("expired-usage").await;
+        let now = reader::unix_now();
+        for at in [now - 15, now] {
+            let expired = quota_usage_at(Some("acct-1"), at, now - 15);
+            refresh_usage(&OfflineSink::with_usage(expired), &state).await.unwrap();
+            wait_for_pause_worker(&state).await;
+        }
+        assert!(transport.sent_prompts().is_empty());
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let mut recovered = comfortable_quota_usage(Some("acct-1"));
+        recovered.weekly.resets_at = Some(now);
+        let at = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: at, received: at,
+        });
+        let sink = OfflineSink::with_usage(recovered);
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("quotaStale".into()));
+        assert_eq!(transport.sent_prompts().len(), 1);
+        assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_protection_keeps_manual_targets_without_sending_anything() {
+        let (state, transport, dir) = armed_state("disabled-resume-list").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        for enabled in [true, false, true] {
+            let mut settings = state.settings.lock().await;
+            let pref = settings.preference_mut(Provider::Codex);
+            pref.protection_enabled = false;
+            pref.monitor_enabled = enabled;
+            state.monitor_enabled.store(enabled, Ordering::Release);
+            drop(settings);
+            crate::pause_control::clear_active_periods(&state);
+            let status = crate::pause_control::status::snapshot(&state).await;
+            assert_eq!(status.summary, "off");
+            assert_eq!(status.paused_threads, vec!["session-1"]);
+            if !enabled {
+                let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+                assert!(resume_codex_chat(&sink, &state, Some("session-1")).await.is_err());
+            }
+        }
+        state.auto_pause.lock().unwrap().clear_paused_threads();
+        assert!(crate::pause_control::status::snapshot(&state).await.paused_threads.is_empty());
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn manual_resume_uses_the_accepted_pause_route_and_rejects_a_concurrent_click() {
+        for enabled in [false, true] {
+            check_manual_resume(enabled).await;
+        }
+    }
+
+    async fn check_manual_resume(protection_enabled: bool) {
         let (state, transport, dir) = armed_state("resume-original-route").await;
         refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state)
             .await.unwrap();
@@ -2044,6 +2203,10 @@ mod auto_pause_tests {
             quota_started: now, received: now,
         });
 
+        if !protection_enabled {
+            state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = false;
+            crate::pause_control::clear_active_periods(&state);
+        }
         let release = transport.hold_sends();
         let first = tokio::spawn({
             let state = state.clone();

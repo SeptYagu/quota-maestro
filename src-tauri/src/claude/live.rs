@@ -65,29 +65,39 @@ pub struct StoredLogin {
     /// `refreshTokenExpiresAt`: the login stops renewing then. The server sets
     /// it at sign-in and refreshing the access token does not move it.
     pub refresh_expires_at: Option<i64>,
+    /// Claude Code ended the login and cleared its tokens, recording why in
+    /// `loginEnded` (for example `"time_limit"`). Only a new sign-in helps.
+    pub ended: bool,
 }
 
-/// The stored subscription login, if Claude Code has one.
+/// The stored subscription login, if Claude Code has one or has ended one.
 pub fn stored_login(path: &Path) -> Option<StoredLogin> {
     let raw = std::fs::read_to_string(path).ok()?;
     let credentials: Value = serde_json::from_str(&raw).ok()?;
     let oauth = credentials.get("claudeAiOauth")?;
     let present = |key: &str| oauth.get(key).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
-    if !present("accessToken") && !present("refreshToken") {
-        return None;
-    }
     let refresh_expires_at = oauth
         .get("refreshTokenExpiresAt")
         .and_then(Value::as_i64)
         .filter(|&at| at > 0)
         .map(|at| if at > 100_000_000_000 { at / 1000 } else { at });
-    Some(StoredLogin { refresh_expires_at })
+    if present("accessToken") || present("refreshToken") {
+        return Some(StoredLogin { refresh_expires_at, ended: false });
+    }
+    // When the server ends a login, Claude Code clears both tokens but keeps
+    // the subscription record and says why. A login never made has no reason.
+    let ended = match oauth.get("loginEnded") {
+        Some(Value::String(reason)) => !reason.trim().is_empty(),
+        Some(Value::Bool(ended)) => *ended,
+        _ => false,
+    };
+    ended.then_some(StoredLogin { refresh_expires_at, ended: true })
 }
 
 /// Whether running Claude Code could renew the stored login. Past its
-/// `refreshTokenExpiresAt` only a new `/login` helps.
+/// `refreshTokenExpiresAt`, or once Claude Code ended it, only a new sign-in helps.
 pub fn renewable(login: Option<StoredLogin>, now: i64) -> bool {
-    login.is_some_and(|login| login.refresh_expires_at.is_none_or(|at| at > now))
+    login.is_some_and(|login| !login.ended && login.refresh_expires_at.is_none_or(|at| at > now))
 }
 
 /// The sign-in alert after a live read. `failure` is the read's failure, if
@@ -106,9 +116,10 @@ pub fn sign_in_alert(
             .map(|at| SignInAlert { kind: SignInKind::Expiring, expires_at: Some(at) }),
         // No stored login at all is setup, not an expired sign-in.
         Some(failure) if failure.kind == FailureKind::Authentication && login.is_some() => {
+            let ended = login.is_some_and(|login| login.ended);
             let past = expires_at.is_some_and(|at| at <= now);
             let was_expired = previous.is_some_and(|alert| alert.kind == SignInKind::Expired);
-            if past || renewal_failed || was_expired {
+            if ended || past || renewal_failed || was_expired {
                 Some(SignInAlert { kind: SignInKind::Expired, expires_at: expires_at.filter(|&at| at <= now) })
             } else {
                 previous
@@ -144,6 +155,14 @@ impl LiveState {
         }
         due
     }
+
+    /// Forgets the throttled answer or failure so the next poll asks the
+    /// endpoint at once, after a sign-in window closed. The sign-in alert
+    /// stays until that read decides it, so closing the window without
+    /// signing in announces nothing new.
+    pub fn retry_now(&mut self) {
+        self.poll = Default::default();
+    }
 }
 
 /// The `claude` CLI: the native installer's `claude.exe` on PATH or in
@@ -168,14 +187,15 @@ const RENEW_COMMANDS: [&[&str]; 2] = [&["plugin", "list"], &["doctor"]];
 
 /// Asks Claude Code to renew its login. Returns whether the stored login is
 /// valid afterwards.
-pub async fn renew_login() -> bool {
+pub async fn renew_login(current: impl Fn() -> bool) -> bool {
+    if !current() { return false; }
     let Some(cli) = claude_cli() else { return false };
     let Some(credentials) = credentials_path() else { return false };
     // The bridge owns a Windows job containing itself and the CLI. Closing the
     // bridge also closes the job and reaps any CLI descendants, including the
     // ones a .cmd shim can leave behind after its direct child has exited.
     let Some(bridge) = super::install::bridge_path().filter(|path| path.is_file()) else { return false };
-    renew_with(&credentials, |args| {
+    renew_with(&credentials, current, |args| {
         let mut command = tokio::process::Command::new(&bridge);
         command
             .arg("renew")
@@ -193,18 +213,47 @@ pub async fn renew_login() -> bool {
     .await
 }
 
-async fn renew_with<F, Fut>(credentials: &Path, mut run: F) -> bool
+async fn renew_with<F, Fut>(credentials: &Path, current: impl Fn() -> bool, mut run: F) -> bool
 where
     F: FnMut(&'static [&'static str]) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     for args in RENEW_COMMANDS {
+        // A mode switch during the first command must not launch the next.
+        if !current() { return false; }
         run(args).await;
+        if !current() { return false; }
         if access_token(credentials, crate::codex::reader::unix_now()).is_ok() {
             return true;
         }
     }
     false
+}
+
+/// `claude auth login` with the Claude subscription. `--claudeai` is the
+/// default; naming it keeps the subscription login live reading needs, rather
+/// than an Anthropic Console login, should the default ever change.
+pub const LOGIN_ARGS: [&str; 3] = ["auth", "login", "--claudeai"];
+
+/// Opens `claude auth login` in a console window of its own. The person signs
+/// in in the browser; Claude Code stores the new login itself and the window
+/// closes when it is done. The overlay never sees the tokens.
+#[cfg(windows)]
+pub fn open_login_window() -> Result<tokio::process::Child, &'static str> {
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    let cli = claude_cli().ok_or("missing")?;
+    let mut command = tokio::process::Command::new(&cli);
+    command.args(LOGIN_ARGS);
+    if let Some(home) = dirs::home_dir() {
+        command.current_dir(home);
+    }
+    command.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|_| "launch")
+}
+
+/// Whether the stored login can read limits now: Claude Code has a current
+/// subscription access token.
+pub fn signed_in(now: i64) -> bool {
+    credentials_path().is_some_and(|path| access_token(&path, now).is_ok())
 }
 
 /// Claude Code's credentials file, honoring `CLAUDE_CONFIG_DIR`.
@@ -377,9 +426,9 @@ mod tests {
     #[test]
     fn the_stored_login_reports_when_it_stops_renewing() {
         let ms = credentials("login-ms", &format!(r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"r","refreshTokenExpiresAt":{}}}}}"#, (NOW + 60) * 1000));
-        assert_eq!(stored_login(&ms), Some(StoredLogin { refresh_expires_at: Some(NOW + 60) }));
+        assert_eq!(stored_login(&ms), Some(StoredLogin { refresh_expires_at: Some(NOW + 60), ended: false }));
         let unrecorded = credentials("login-none", r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"}}"#);
-        assert_eq!(stored_login(&unrecorded), Some(StoredLogin { refresh_expires_at: None }));
+        assert_eq!(stored_login(&unrecorded), Some(StoredLogin { refresh_expires_at: None, ended: false }));
         let signed_out = credentials("login-out", r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#);
         assert_eq!(stored_login(&signed_out), None);
         let api_key = credentials("login-key", r#"{"primaryApiKey":"k"}"#);
@@ -395,10 +444,53 @@ mod tests {
     }
 
     #[test]
+    fn a_login_claude_code_ended_needs_a_new_sign_in() {
+        // What Claude Code 2.1 leaves when the server ends a login at its time limit.
+        let ended = credentials("login-ended", r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"scopes":["user:inference"],"subscriptionType":"pro","rateLimitTier":"default_claude_ai","loginEnded":"time_limit"}}"#);
+        assert_eq!(stored_login(&ended), Some(StoredLogin { refresh_expires_at: None, ended: true }));
+        assert_eq!(access_token(&ended, NOW).unwrap_err().kind, FailureKind::Authentication);
+        // Claude Code is not started to renew it, and the read says so at once.
+        assert!(!renewable(stored_login(&ended), NOW));
+        let auth = sign_in_required(ReadStage::Discovery);
+        assert_eq!(
+            sign_in_alert(None, Some(&auth), stored_login(&ended), false, NOW),
+            Some(SignInAlert { kind: SignInKind::Expired, expires_at: None }),
+        );
+        // A blank reason is a login never made, and a new login's tokens win.
+        let blank = credentials("login-ended-blank", r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","loginEnded":" "}}"#);
+        assert_eq!(stored_login(&blank), None);
+        let renewed = credentials("login-ended-renewed", r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","loginEnded":"time_limit"}}"#);
+        assert_eq!(stored_login(&renewed), Some(StoredLogin { refresh_expires_at: None, ended: false }));
+        for path in [ended, blank, renewed] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn retrying_after_a_sign_in_window_asks_at_once_and_keeps_the_alert() {
+        let start = Instant::now();
+        let mut state = LiveState::default();
+        let refused = status_failure(401, None);
+        let alert = Some(SignInAlert { kind: SignInKind::Expired, expires_at: None });
+        state.record(start, &Err(refused.clone()));
+        state.sign_in = alert;
+        assert_eq!(state.step(start + Duration::from_secs(1)), LiveStep::Failure(refused));
+        state.retry_now();
+        assert_eq!(state.step(start + Duration::from_secs(1)), LiveStep::Request);
+        assert!(state.failure.is_none());
+        assert_eq!(state.sign_in, alert);
+    }
+
+    #[test]
+    fn the_login_window_signs_in_to_the_claude_subscription() {
+        assert_eq!(LOGIN_ARGS, ["auth", "login", "--claudeai"]);
+    }
+
+    #[test]
     fn a_login_that_cannot_be_renewed_is_reported_until_a_read_succeeds() {
         let auth = sign_in_required(ReadStage::Quota);
         let network = ReadFailure::new(ReadStage::Quota, FailureKind::Transport);
-        let login = |at: Option<i64>| Some(StoredLogin { refresh_expires_at: at });
+        let login = |at: Option<i64>| Some(StoredLogin { refresh_expires_at: at, ended: false });
         let expired = |at| Some(SignInAlert { kind: SignInKind::Expired, expires_at: at });
         let expiring = |at| Some(SignInAlert { kind: SignInKind::Expiring, expires_at: Some(at) });
 
@@ -434,6 +526,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_change_cancels_the_remaining_renewal_commands() {
+        let current = std::cell::Cell::new(true);
+        let mut ran = Vec::new();
+        let path = std::env::temp_dir().join(format!("quota-renew-{}", uuid::Uuid::new_v4()));
+        let renewed = renew_with(&path, || current.get(), |args| {
+            ran.push(args.join(" "));
+            current.set(false);
+            async {}
+        }).await;
+        assert!(!renewed);
+        assert_eq!(ran, ["plugin list"]);
+    }
+
+    #[tokio::test]
     async fn renewal_tries_each_command_until_the_login_is_valid() {
         let now = crate::codex::reader::unix_now();
         let expired = format!(r#"{{"claudeAiOauth":{{"accessToken":"old","expiresAt":{}}}}}"#, (now - 60) * 1000);
@@ -442,7 +548,7 @@ mod tests {
         // The first command leaves the login expired; the doctor renews it.
         let path = credentials("renew", &expired);
         let mut ran = Vec::new();
-        let valid = renew_with(&path, |args| {
+        let valid = renew_with(&path, || true, |args| {
             ran.push(args.join(" "));
             if args == ["doctor"] {
                 std::fs::write(&path, &renewed).unwrap();
@@ -456,7 +562,7 @@ mod tests {
         // A login renewed by the first command needs no second one.
         std::fs::write(&path, &expired).unwrap();
         ran.clear();
-        assert!(renew_with(&path, |args| {
+        assert!(renew_with(&path, || true, |args| {
             ran.push(args.join(" "));
             std::fs::write(&path, &renewed).unwrap();
             async {}
@@ -466,7 +572,7 @@ mod tests {
 
         // A login nothing renews is reported as still expired.
         std::fs::write(&path, &expired).unwrap();
-        assert!(!renew_with(&path, |_| async {}).await);
+        assert!(!renew_with(&path, || true, |_| async {}).await);
         let _ = std::fs::remove_file(path);
     }
 
