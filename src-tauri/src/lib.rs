@@ -135,7 +135,6 @@ pub fn run() {
             weekly_activation::retry_antigravity_weekly_activation,
             commands::fetch_usage,
             commands::get_settings,
-            pause_message::get_pause_templates,
             monitor::get_monitor_snapshots,
             display::get_display_state,
             display::set_display_interaction,

@@ -98,6 +98,8 @@ Reads quota from the local Codex app through its `app-server` (`account/rateLimi
 
 **Pause Codex when quota runs low** (off by default) sends a pause request to your active Codex session when the 5-hour or weekly quota reaches its threshold (defaults: 5% and 2%). Near a threshold the overlay checks every 15 seconds. You can edit the 5-hour and weekly pause messages. The pause is cooperative: Codex accepting it does not guarantee that running work stopped. Settings shows what was accepted and what was confirmed.
 
+The built-in messages only ask Codex to pause. After quota recovers, use **Resume chat** to send “Continue”. Check any paused Goal separately in Codex. The old five-hour scheduling preset is replaced with a plain pause on upgrade. Custom messages and weekly text are preserved. Review existing timers in Codex because the upgrade leaves them in place.
+
 ### Claude Code
 
 1. On the Claude page, click **Connect Claude Code**. This registers the bundled `claude-usage-bridge.exe` as Claude Code's statusline and adds two hooks to `~/.claude/settings.json` (honoring `CLAUDE_CONFIG_DIR`). The original file is backed up once as `settings.json.codex-overlay.bak`. Your existing statusline keeps working through the bridge, and **Disconnect** restores it.
