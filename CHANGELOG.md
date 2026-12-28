@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.7] - 2026-12-28
+
 ### Changed
 
 - Settings now group related controls with their explanations and use a compact page picker in narrow windows. Usage history aligns the two charts on wider screens and keeps wide tables independently scrollable.
