@@ -304,7 +304,8 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     const pillLogo = settings.quotaCarouselEnabled && showLogo;
     const quotaLabel = quotas.map(quota => quota.name).join(' / ');
     return (
-      <div className="overlay-shell overlay-shell-pill">
+      <main className="overlay-shell overlay-shell-pill">
+        <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
         <div
           ref={rootRef}
           className="overlay-surface overlay-pill-host"
@@ -363,12 +364,13 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
           )}
           {attentionBadge}
         </div>
-      </div>
+      </main>
     );
   }
 
   return (
-    <div className="overlay-shell">
+    <main className="overlay-shell">
+      <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
       <div
         ref={rootRef}
         data-layout={layout}
@@ -408,7 +410,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
         <CapsuleReadings hidden={!!dockState?.hidden} onTimezoneChange={timezoneChanged} settings={settings} quotas={quotas} showCredits={showCredits} usage={usage} isLoading={isLoading} />
         {attentionBadge}
       </div>
-    </div>
+    </main>
   );
 });
 
@@ -422,7 +424,8 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
   settings: OverlaySettings; quotas: ReturnType<typeof quotaReadings>; showCredits: boolean;
   usage: CodexUsage | null; isLoading: boolean;
 }) {
-  const {t}=useTranslation();const layout=settings.overlayLayout;
+  const { t } = useTranslation();
+  const layout = settings.overlayLayout;
   // Render new props immediately. Only invalidate this subtree when the visible
   // text changes, even for offset reset times, clock corrections and resume.
   const [, refresh] = useState(0);
@@ -445,21 +448,42 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hidden, onTimezoneChange]);
-  const raw=usage?.creditsDisplay??'—';const numeric=Number(raw);
+  const raw = usage?.creditsDisplay ?? '—';
+  const numeric = Number(raw);
   const formattedCredit = raw.trim() !== '' && Number.isFinite(numeric) ? numeric.toFixed(2) : raw;
   const credit = i18n.resolvedLanguage === 'ru-RU' ? formattedCredit.replace('.', ',') : formattedCredit;
   return <>
-    {quotas.map((quota,index)=><React.Fragment key={quota.key}>
-      {index>0&&layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-quota" role="group" aria-label={quota.name}>
-        <div className="overlay-reading"><span className="overlay-label" title={quota.name}>{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
-        <div className="overlay-meta-row"><span className="overlay-countdown">{labels[index]}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
+    {quotas.map((quota, index) => {
+      const percent = quota.percent;
+      const tone = usageTone(percent);
+      return <React.Fragment key={quota.key}>
+        {index > 0 && layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
+        <div className="overlay-quota" role="group" aria-label={quota.name}>
+          <div className="overlay-reading">
+            <span className="overlay-label" title={quota.name}>{quota.label}</span>
+            <span className={`overlay-value overlay-${tone}`}>{percent == null ? '--%' : `${percent}%`}</span>
+            <span aria-hidden="true" className={`overlay-meter overlay-${tone}`}>
+              {percent != null && <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />}
+            </span>
+          </div>
+          <div className="overlay-meta-row">
+            <span className="overlay-countdown">{labels[index]}</span>
+            {settings.showBurnRate && quota.burn && <span className="overlay-burn-rate"
+              title={quota.key === 'five' ? burnRatePresentation(usage, t) : undefined}>{quota.burn}</span>}
+          </div>
+        </div>
+      </React.Fragment>;
+    })}
+    {showCredits && <>
+      {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
+      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}>
+        <div className="overlay-reading">
+          <span className="overlay-label" title={t('creditsLabel')}>{layout === 'stacks' ? t('creditsLabel') : t('creditsShort')}</span>
+          <span className="overlay-value">{credit}</span>
+        </div>
+        {layout === 'stacks' && <span className="overlay-countdown">{t('balanceLabel')}</span>}
       </div>
-    </React.Fragment>)}
-    {showCredits&&<>
-      {layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}><div className="overlay-reading"><span className="overlay-label" title={t('creditsLabel')}>{layout==='stacks'?t('creditsLabel'):t('creditsShort')}</span><span className="overlay-value">{credit}</span></div>{layout==='stacks'&&<span className="overlay-countdown">{t('balanceLabel')}</span>}</div>
     </>}
-    {isLoading&&<span role="status" aria-label={t('refreshing')} className="overlay-loading"/>}
+    {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}
   </>;
 }

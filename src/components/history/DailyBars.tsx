@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { HistoryDay, KIND_COLOR, KIND_LABEL_KEY, WindowKind, historyDateFormatter, formatPercent, niceScale } from '../../history';
+import { HistoryTable } from './HistoryTable';
 import { Legend } from './Legend';
 import { useChartWidth } from './useChartWidth';
 
-const HEIGHT = 220;
+const HEIGHT = 260;
 const M = { top: 12, right: 16, bottom: 28, left: 44 };
 const MAX_BAR = 24;
 const BAR_GAP = 2;
@@ -37,17 +38,20 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
   }, [days, kinds, locale, t]);
   const y = (value: number) => M.top + (1 - value / max) * plotH;
   const band = plotW / Math.max(1, days.length);
-  const barW = Math.max(1, Math.min(MAX_BAR, (band * 0.7 - BAR_GAP * (kinds.length - 1)) / Math.max(1, kinds.length)));
-  const groupW = barW * kinds.length + BAR_GAP * (kinds.length - 1);
+  // At 90 days on a small window one day can be narrower than the usual gap.
+  const count = Math.max(1, kinds.length);
+  const gap = Math.min(BAR_GAP, band * 0.1 / count);
+  const barW = Math.min(MAX_BAR, (band * 0.8 - gap * (count - 1)) / count);
+  const groupW = barW * count + gap * (count - 1);
   const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(2, Math.floor(plotW / 70))));
   const day = active !== null ? rows[active] : null;
   const tooltipLeft = active !== null ? Math.min(Math.max(M.left + band * (active + 1), 0), Math.max(0, width - 190)) : 0;
 
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="viz-plot">
+      <div className="viz-toolbar">
         <Legend kinds={kinds} shape="bar" />
-        <button type="button" className="ml-auto text-xs rounded border border-slate-300 dark:border-slate-600 px-2 py-0.5" aria-pressed={showTable} onClick={() => setShowTable(value => !value)}>
+        <button type="button" className="window-button" aria-pressed={showTable} onClick={() => setShowTable(value => !value)}>
           {t(showTable ? 'historyHideTable' : 'historyShowTable')}
         </button>
       </div>
@@ -56,7 +60,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
           {yTicks.map(tick => (
             <g key={tick}>
               <line x1={M.left} x2={M.left + plotW} y1={y(tick)} y2={y(tick)} stroke={tick === 0 ? 'var(--viz-axis)' : 'var(--viz-grid)'} strokeWidth={1} />
-              <text x={M.left - 8} y={y(tick)} dy="0.32em" textAnchor="end" fontSize={11} fill="var(--viz-muted)">{Math.round(tick)}%</text>
+              <text x={M.left - 8} y={y(tick)} dy="0.32em" textAnchor="end" fontSize={12} fill="var(--viz-muted)">{Math.round(tick)}%</text>
             </g>
           ))}
           {rows.map(({ entry, label, description }, index) => {
@@ -96,14 +100,14 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
                     <path
                       key={kind}
                       data-bar={kind}
-                      d={barPath(left + k * (barW + BAR_GAP), top, barW, Math.max(1, M.top + plotH - top))}
+                      d={barPath(left + k * (barW + gap), top, barW, Math.max(1, M.top + plotH - top))}
                       fill={KIND_COLOR[kind]}
                       fillOpacity={entry.approximate ? 0.55 : 1}
                     />
                   );
                 })}
                 {index % labelEvery === 0 && (
-                  <text x={M.left + band * (index + 0.5)} y={HEIGHT - 8} textAnchor="middle" fontSize={11} fill="var(--viz-muted)">{label}</text>
+                  <text x={Math.min(M.left + band * (index + 0.5), width - 32)} y={HEIGHT - 8} textAnchor="middle" fontSize={12} fill="var(--viz-muted)">{label}</text>
                 )}
               </g>
             );
@@ -126,12 +130,12 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
         )}
       </div>
       {showTable && (
-        <table className="w-full text-xs tabular-nums">
+        <HistoryTable label={t('historyDailyTitle')}>
           <thead>
             <tr className="text-left" style={{ color: 'var(--viz-ink-2)' }}>
               <th className="py-1 font-medium">{t('historyDate')}</th>
               {kinds.map(kind => <th key={kind} className="py-1 font-medium text-right">{t(KIND_LABEL_KEY[kind])}</th>)}
-              <th className="py-1" />
+              <th><span className="sr-only">{t('historyDailyTitle')}</span></th>
             </tr>
           </thead>
           <tbody>
@@ -143,7 +147,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
               </tr>
             ))}
           </tbody>
-        </table>
+        </HistoryTable>
       )}
     </div>
   );

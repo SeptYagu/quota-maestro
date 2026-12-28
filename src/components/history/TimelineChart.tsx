@@ -29,7 +29,7 @@ export const TimelineChart: React.FC<{
   const y = (value: number) => M.top + (1 - Math.min(100, Math.max(0, value)) / 100) * plotH;
   const shown = (used: number) => (showUsed ? used : 100 - used);
   const yShown = (used: number) => y(shown(used));
-  const ticks = useMemo(() => timeTicks(view.from, view.to, locale, Math.max(3, Math.floor(plotW / 110))), [view, locale, plotW]);
+  const ticks = useMemo(() => timeTicks(view.from, view.to, locale, Math.max(4, Math.floor(plotW / 76))), [view, locale, plotW]);
   const formatDateTime = useMemo(() => historyDateFormatter(locale, 'dateTime'), [view, locale]);
   const paths = useMemo(() => kinds.map(kind => ({
     kind,
@@ -38,6 +38,7 @@ export const TimelineChart: React.FC<{
   })), [kinds, view.points, view.from, span, plotW, showUsed]);
   // Keep the recorded precision near a threshold, including 99.6% used.
   const percent = useMemo(() => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }), [locale]);
+  const latest = view.points[view.points.length - 1];
   const point = active !== null ? view.points[active] : null;
   const thresholdKinds = kinds.filter(kind => thresholds[kind] !== undefined);
   const thresholdLabelY = stackLabels(thresholdKinds.map(kind => yShown(thresholds[kind]!)));
@@ -65,8 +66,12 @@ export const TimelineChart: React.FC<{
   const tooltipLeft = point ? Math.min(Math.max(x(point.t) + 12, 0), Math.max(0, width - 190)) : 0;
 
   return (
-    <div className="space-y-2">
-      <Legend kinds={kinds} />
+    <div className="viz-plot">
+      <div className="viz-toolbar">
+        <Legend kinds={kinds} reading={latest && (kind =>
+          latest[kind] == null ? '—' : percent.format(shown(latest[kind]) / 100))} />
+        {latest && <span className="viz-hint">{t('historyLastSample', { time: formatDateTime(latest.t) })}</span>}
+      </div>
       <div ref={ref} className="relative">
         <svg
           className="viz-chart block"
@@ -86,11 +91,11 @@ export const TimelineChart: React.FC<{
           {Y_TICKS.map(tick => (
             <g key={tick}>
               <line x1={M.left} x2={M.left + plotW} y1={y(tick)} y2={y(tick)} stroke={tick === 0 ? 'var(--viz-axis)' : 'var(--viz-grid)'} strokeWidth={1} />
-              <text x={M.left - 8} y={y(tick)} dy="0.32em" textAnchor="end" fontSize={11} fill="var(--viz-muted)">{tick}%</text>
+              <text x={M.left - 8} y={y(tick)} dy="0.32em" textAnchor="end" fontSize={12} fill="var(--viz-muted)">{tick}%</text>
             </g>
           ))}
           {ticks.map(tick => (
-            <text key={tick.t} x={x(tick.t)} y={HEIGHT - 8} textAnchor="middle" fontSize={11} fill="var(--viz-muted)">{tick.label}</text>
+            <text key={tick.t} x={Math.min(x(tick.t), width - 32)} y={HEIGHT - 8} textAnchor="middle" fontSize={12} fill="var(--viz-muted)">{tick.label}</text>
           ))}
           {view.resets.filter(marker => kinds.includes(marker.kind)).map(marker => (
             <line key={`reset-${marker.kind}-${marker.t}`} data-reset={marker.kind} x1={x(marker.t)} x2={x(marker.t)} y1={M.top} y2={M.top + plotH} stroke={KIND_COLOR[marker.kind]} strokeOpacity={0.45} strokeWidth={1} />
@@ -122,7 +127,7 @@ export const TimelineChart: React.FC<{
           )}
         </svg>
         {point && (
-          <div role="tooltip" className="viz-tooltip" style={{ left: tooltipLeft, top: M.top }}>
+          <div role="tooltip" aria-live="polite" className="viz-tooltip" style={{ left: tooltipLeft, top: M.top }}>
             <div className="mb-1 text-[11px]" style={{ color: 'var(--viz-ink-2)' }}>
               {formatDateTime(point.t)}{point.pool ? ` · ${t('historyPool')} ${point.pool}` : ''}
             </div>

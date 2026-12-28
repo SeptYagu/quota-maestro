@@ -91,14 +91,14 @@ export const App: React.FC = () => {
   if (windowLabel === 'settings' || window.location.hash === '#settings') {
     if (settingsLoadState !== 'ready') {
       return (
-        <div className="h-screen bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-5 flex flex-col items-center justify-center gap-4">
+        <div className="window-ui h-screen p-5 flex flex-col items-center justify-center gap-4">
           <p role={settingsLoadState === 'error' ? 'alert' : 'status'}>
             {t(settingsLoadState === 'error' ? 'settingsLoadFailed' : 'settingsLoading')}
           </p>
           {settingsLoadState === 'error' && (
             <button
               onClick={loadSettings}
-              className="rounded-md bg-cyan-600 px-4 py-2 text-white hover:bg-cyan-700"
+              className="window-button primary"
             >
               {t('retry')}
             </button>

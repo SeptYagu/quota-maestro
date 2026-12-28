@@ -99,7 +99,7 @@ it('jumps to notifications without unmounting the monitoring controls', async ()
 
 it('opens the project repository from both the GitHub icon and version number', async () => {
   const view = await mount();
-  const button = view.getByRole('button', { name: `Open the project repository on GitHub (v${APP_VERSION})` });
+  const button = view.getByRole('button', { name: `v${APP_VERSION} · Open the project repository on GitHub` });
   expect(tauri.invoke).not.toHaveBeenCalledWith('open_project_repository');
 
   fireEvent.click(button.querySelector('svg')!);
