@@ -62,6 +62,19 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
   return { ...view, panel, page, onPatchSettings };
 }
 
+it('shares a single page between compact selection and keyboard tabs', async () => {
+  const view = await mount();
+  const picker = view.getByRole('combobox', { name: i18n.t('windowSettings') }) as HTMLSelectElement;
+  expect(picker.options).toHaveLength(8);
+  fireEvent.change(picker, { target: { value: 'overlay' } });
+  expect(view.getByRole('tab', { name: 'Overlay' }).getAttribute('aria-selected')).toBe('true');
+  expect(view.container.querySelectorAll('#app-theme')).toHaveLength(1);
+  fireEvent.keyDown(view.getByRole('tab', { name: 'Overlay' }), { key: 'Home' });
+  expect(picker.value).toBe('general');
+  expect(view.container.querySelector('#app-theme')).toBeNull();
+  expect(view.onPatchSettings).not.toHaveBeenCalled();
+});
+
 it('confirms disabling active protection and does not write on cancellation', async () => {
   const { panel, onPatchSettings } = await mount({ providerPreferences: {
     ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true },

@@ -20,12 +20,12 @@ html, body, #root {
 .overlay-surface {
   --overlay-surface: 241, 243, 247;
   --overlay-text: #242a35;
-  --overlay-secondary: #596475;
+  --overlay-secondary: #3f4e62;
   --overlay-border: #d7dde6;
   /* RGB channels shared by opaque dividers and translucent pill tracks. */
   --overlay-rule: 203, 210, 221;
   --overlay-healthy: #16703a;
-  --overlay-warning: #946000;
+  --overlay-warning: #875400;
   --overlay-low: #bf3030;
 }
 
@@ -48,7 +48,7 @@ html, body, #root {
   .overlay-surface {
     --overlay-surface: 27, 29, 36;
     --overlay-text: #f4f7fc;
-    --overlay-secondary: #b6c0d0;
+    --overlay-secondary: #c6d1e1;
     --overlay-border: #454b58;
     --overlay-rule: 76, 83, 98;
     --overlay-healthy: #75d98e;
@@ -82,7 +82,7 @@ html, body, #root {
 .overlay-unknown { color: var(--overlay-secondary); }
 .overlay-meta-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 5px; font-size: 11px; line-height: 1.5; white-space: nowrap; }
 .overlay-countdown { color: var(--overlay-secondary); font-weight: 400; }
-.overlay-burn-rate { color: var(--overlay-secondary); font-weight: 500; opacity: .92; }
+.overlay-burn-rate { color: var(--overlay-secondary); font-weight: 500; }
 .overlay-provider { display: flex; align-self: center; flex: 0 0 auto; color: var(--overlay-text); }
 .overlay-capsule > .overlay-provider { pointer-events: auto; border: 0; padding: 0; background: transparent; cursor: pointer; border-radius: 3px; }
 .overlay-provider:enabled:hover { box-shadow: 0 0 0 4px rgba(var(--overlay-rule), .5); background: rgba(var(--overlay-rule), .5); }
@@ -239,6 +239,30 @@ html, body, #root {
 
 @media (prefers-reduced-motion: reduce) {
   .overlay-pill-fill { transition: none; }
+}
+
+@media (forced-colors: active) {
+  /* Let Windows recolor text and surfaces. Preserve the data marks using its palette. */
+  .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider {
+    forced-color-adjust: none;
+    color: CanvasText;
+    --overlay-healthy: CanvasText;
+    --overlay-warning: CanvasText;
+    --overlay-low: CanvasText;
+  }
+  .overlay-pill-track {
+    background: Canvas;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .overlay-pill-track[data-quota-state="unknown"] {
+    background-image: repeating-linear-gradient(135deg, Canvas 0 3px, CanvasText 3px 5px);
+  }
+  /* The ends contrast with an empty track and the middle with the fill. */
+  .overlay-pill-tick { background: linear-gradient(90deg, CanvasText 25%, Canvas 25% 75%, CanvasText 75%); }
+  .overlay-meter { background: linear-gradient(Canvas 50%, GrayText 50%); }
+  .overlay-attention { background: CanvasText; color: Canvas; }
+  .overlay-loading, .overlay-divider { background: CanvasText; }
 }
 
 .tray-menu.window-ui { background: transparent; font: inherit; }

@@ -22,7 +22,7 @@
   --subtle: #f7f9fc;
   --hover: #edf2f6;
   --line: #dce2e9;
-  --control-line: #a1acb8;
+  --control-line: #7b899b;
   --ink: #182533;
   --secondary: #536578;
   --accent: #006b7c;
@@ -109,6 +109,29 @@
 .window-ui :is(.text-slate-500, .text-slate-600) { color: var(--secondary); }
 .window-ui :is(.text-red-600, .text-rose-600) { color: var(--danger); }
 .window-ui .text-cyan-600 { color: var(--accent); }
+
+:is(.settings-shell, .viz-root) > .settings-notices {
+  max-height: 35%;
+  overflow: auto;
+  background: var(--surface);
+  border-inline-start: 3px solid var(--danger);
+  padding: var(--space-sm) var(--gutter);
+  color: var(--danger);
+  font: var(--caption);
+}
+.settings-notices > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-sm);
+  align-items: center;
+}
+.settings-notices button {
+  color: var(--accent);
+  min-height: var(--control-height);
+  padding-inline: var(--space-sm);
+  font-weight: 600;
+}
+.settings-notices button:hover { background: var(--accent-subtle); }
 
 .section-jumps {
   display: flex;

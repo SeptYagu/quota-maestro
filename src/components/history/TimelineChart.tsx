@@ -103,7 +103,7 @@ export const TimelineChart: React.FC<{
           {thresholdKinds.map((kind, index) => (
             <g key={`threshold-${kind}`} data-threshold={kind}>
               <line x1={M.left} x2={M.left + plotW} y1={yShown(thresholds[kind]!)} y2={yShown(thresholds[kind]!)} stroke={KIND_COLOR[kind]} strokeOpacity={0.55} strokeWidth={1} strokeDasharray="4 3" />
-              <text x={M.left + plotW - 4} y={thresholdLabelY[index] + shift} textAnchor="end" fontSize={10} fill="var(--viz-ink-2)">
+              <text x={M.left + plotW - 4} y={thresholdLabelY[index] + shift} textAnchor="end" fontSize={11} fill="var(--viz-ink-2)">
                 {t(KIND_LABEL_KEY[kind])} · {t('historyThreshold')}
               </text>
             </g>

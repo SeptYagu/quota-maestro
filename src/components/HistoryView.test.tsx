@@ -403,6 +403,29 @@ describe('usage history window', () => {
     expect(used.getByRole('tooltip').textContent).toContain('10%');
   });
 
+  it('selects a series from the compact picker and keeps both navigation modes in sync', async () => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const picker = view.getByRole('combobox', { name: 'Providers' }) as HTMLSelectElement;
+    await act(async () => { fireEvent.change(picker, { target: { value: 'claude' } }); });
+    expect(tauri.invoke).toHaveBeenLastCalledWith('get_usage_history', { series: 'claude', rangeSeconds: 7 * 24 * H });
+    expect(view.getByRole('tab', { name: 'Claude' }).getAttribute('aria-selected')).toBe('true');
+    await act(async () => { fireEvent.click(view.getByRole('tab', { name: 'Local Codex' })); });
+    expect(picker.value).toBe('codex');
+  });
+
+  it('labels the latest historical sample without substituting older or rounded values', () => {
+    const data = viewFor('codex');
+    data.points[3] = { ...data.points[3], fiveHour: 99.6, weekly: null };
+    const chart = (showUsed: boolean) => <TimelineChart view={data} kinds={['fiveHour', 'weekly']} thresholds={{}} showUsed={showUsed} />;
+    const view = render(chart(false));
+    const readings = () => [...view.container.querySelectorAll('.viz-legend strong')].map(el => el.textContent);
+    expect(view.getByText(/Latest reading/)).toBeTruthy();
+    expect(readings()).toEqual(['0.4%', '—']);
+    view.rerender(chart(true));
+    expect(readings()).toEqual(['99.6%', '—']);
+  });
+
   it('has no mode switch without a way to save it', async () => {
     mockHistory();
     const view = await mount();

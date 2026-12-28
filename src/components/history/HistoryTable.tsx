@@ -6,11 +6,16 @@ export function HistoryTable({ label, children }: { label: string; children: Rea
   const { t } = useTranslation();
   const container = useRef<HTMLDivElement>(null);
   const hint = useId();
-  const [scrollable, setScrollable] = useState(false);
+  const [horizontal, setHorizontal] = useState(false);
+  const [vertical, setVertical] = useState(false);
+  const scrollable = horizontal || vertical;
   useLayoutEffect(() => {
     const el = container.current;
     if (!el) return;
-    const measure = () => setScrollable(el.scrollWidth > el.clientWidth);
+    const measure = () => {
+      setHorizontal(el.scrollWidth > el.clientWidth);
+      setVertical(el.scrollHeight > el.clientHeight);
+    };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
@@ -20,10 +25,10 @@ export function HistoryTable({ label, children }: { label: string; children: Rea
   }, []);
   return (
     <div className="viz-table">
-      {scrollable && <p className="viz-hint" id={hint}>{t('historyScrollHint')}</p>}
+      {horizontal && <p className="viz-hint" id={hint}>{t('historyScrollHint')}</p>}
       <div ref={container} className="viz-table-scroll"
-        tabIndex={scrollable ? 0 : undefined} role={scrollable ? 'region' : undefined}
-        aria-label={scrollable ? label : undefined} aria-describedby={scrollable ? hint : undefined}>
+        tabIndex={scrollable ? 0 : undefined} role={scrollable ? 'group' : undefined}
+        aria-label={scrollable ? label : undefined} aria-describedby={horizontal ? hint : undefined}>
         <table aria-label={label}>{children}</table>
       </div>
     </div>

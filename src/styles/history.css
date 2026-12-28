@@ -166,16 +166,23 @@
 .viz-filter button[aria-pressed=true] { color: var(--accent); background: var(--accent-subtle); font-weight: 600; }
 .viz-table { min-width: 0; margin-top: var(--space-sm); }
 .viz-table p { margin-bottom: var(--space-sm); }
-.viz-table-scroll { overflow-x: auto; border-radius: 6px; }
+.viz-table-scroll { overflow: auto; max-height: max(240px, 50vh); border-radius: 6px; }
 .viz-table-scroll::-webkit-scrollbar { height: 10px; }
 .viz-table-scroll::-webkit-scrollbar-thumb { background: var(--secondary); }
 .viz-table table { width: 100%; font: var(--caption); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .viz-table th, .viz-table td { padding: var(--space-md); }
-.viz-table th { font-weight: 600; background: var(--subtle); }
+.viz-table th { font-weight: 600; background: var(--subtle); position: sticky; top: 0; z-index: 1; }
 .viz-table td { background: var(--surface); }
 .viz-table tr:hover td { background: var(--subtle); }
 .viz-table-scroll[tabindex] :is(th, td):first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
-.viz-windows td:first-child > span { white-space: normal; max-width: 160px; }
+.viz-table-scroll[tabindex] th:first-child { z-index: 2; }
+.viz-windows td:first-child > span { white-space: normal; width: max-content; max-width: 160px; }
+.viz-chart [data-threshold] text {
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
 .viz-windows td:first-child > span > span { flex-shrink: 0; }
 
 @media (min-width: 1024px) {
@@ -200,6 +207,9 @@
 }
 @media (forced-colors: active) {
   .viz-root {
+    --surface: Canvas;
+    --ink: CanvasText;
+    --secondary: CanvasText;
     --viz-series-1: LinkText;
     --viz-series-2: CanvasText;
     --viz-series-3: Highlight;
@@ -209,4 +219,6 @@
     --viz-muted: CanvasText;
   }
   .viz-chart, .viz-legend { forced-color-adjust: none; }
+  .viz-chart [data-gap] { fill-opacity: .3; }
+  .viz-chart [stroke="var(--viz-grid)"] { stroke-opacity: .5; }
 }

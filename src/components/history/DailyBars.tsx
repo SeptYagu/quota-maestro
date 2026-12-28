@@ -135,7 +135,7 @@ export const DailyBars: React.FC<{ days: HistoryDay[]; kinds: WindowKind[] }> = 
             <tr className="text-left" style={{ color: 'var(--viz-ink-2)' }}>
               <th className="py-1 font-medium">{t('historyDate')}</th>
               {kinds.map(kind => <th key={kind} className="py-1 font-medium text-right">{t(KIND_LABEL_KEY[kind])}</th>)}
-              <th><span className="sr-only">{t('historyDailyTitle')}</span></th>
+              <th>{t('historyNotes')}</th>
             </tr>
           </thead>
           <tbody>

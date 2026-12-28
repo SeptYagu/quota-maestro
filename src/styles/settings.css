@@ -4,7 +4,6 @@
   height: 100%;
   user-select: none;
 }
-.settings-shell > [role=alert] { max-height: 35%; overflow: auto; }
 .settings-body {
   flex: 1;
   min-height: 0;

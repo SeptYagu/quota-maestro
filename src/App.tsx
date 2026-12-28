@@ -77,13 +77,15 @@ export const App: React.FC = () => {
   }, [pageReady]);
 
   const notices = (subscriptionFailed || failures.length > 0) && (
-    <div role="alert" className="shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
-      {subscriptionFailed && <div>{t('settingsSubscriptionFailed')} <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
+    <div role="alert" className="settings-notices shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
+      {subscriptionFailed && <div><span>{t('settingsSubscriptionFailed')}</span> <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
       {failures.map(({ path, target, reason }) => <div key={path}>
-        {t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
-          { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code>{' '}
-        <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
-        <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
+        <span>{t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
+          { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code></span>{' '}
+        <span>
+          <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
+          <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
+        </span>
       </div>)}
     </div>
   );
