@@ -96,7 +96,7 @@ describe('protection status', () => {
     expect(screen.getByText(/Guard settings are out of sync/)).toBeTruthy();
     tauri.invoke.mockResolvedValueOnce({ ...current, revision: 3, enabled: false, summary: 'off',
       guardSync: { desiredRevision: 6, appliedRevision: 6, error: null } });
-    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
     expect(tauri.invoke).toHaveBeenCalledWith('retry_guard_config', { provider });
     expect(screen.getByText('Protection off')).toBeTruthy();
   });

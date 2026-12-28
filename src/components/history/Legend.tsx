@@ -3,11 +3,15 @@ import { useTranslation } from 'react-i18next';
 import { KIND_COLOR, KIND_LABEL_KEY, WindowKind } from '../../history';
 
 /** Series identity never rests on colour alone: each key is a swatch plus its name. */
-export const Legend: React.FC<{ kinds: WindowKind[]; shape?: 'line' | 'bar' }> = ({ kinds, shape = 'line' }) => {
+export const Legend: React.FC<{
+  kinds: WindowKind[];
+  shape?: 'line' | 'bar';
+  reading?: (kind: WindowKind) => string;
+}> = ({ kinds, shape = 'line', reading }) => {
   const { t } = useTranslation();
-  if (kinds.length < 2) return null;
+  if (!kinds.length) return null;
   return (
-    <ul className="flex flex-wrap gap-4 text-xs" style={{ color: 'var(--viz-ink-2)' }}>
+    <ul className="viz-legend">
       {kinds.map(kind => (
         <li key={kind} className="flex items-center gap-1.5">
           <span
@@ -16,6 +20,7 @@ export const Legend: React.FC<{ kinds: WindowKind[]; shape?: 'line' | 'bar' }> =
             style={{ background: KIND_COLOR[kind] }}
           />
           {t(KIND_LABEL_KEY[kind])}
+          {reading && <strong>{reading(kind)}</strong>}
         </li>
       ))}
     </ul>

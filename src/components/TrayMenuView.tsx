@@ -468,127 +468,133 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   return (
     // Paint the whole native viewport, even while a shorter menu is waiting
     // for a resize. Only the inner menu's intrinsic height is measured above.
-    <div className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
-      <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
+    <main className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
+      <h1 className="sr-only">QuotaMaestro</h1>
+      <div ref={menuRef} className="tray-menu window-ui space-y-0.5">
+        {/* Live status and recovery notices are not menu items. Measure them
+            with the actions, but keep them outside the ARIA menu. */}
         {notices}
-        {recovery ? <>
+        {recovery ? (
           <p role={recovery.failed ? 'alert' : 'status'} className="px-2.5 py-1 text-xs">
             {t(recovery.failed ? 'settingsLoadFailed' : 'settingsLoading')}
           </p>
-          <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
-          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
-            {t('menuSettings')}
-          </button>
-        </> : <>
-        {display?.carouselEnabled && <div className="tray-menu-item text-xs text-slate-500" role="status">
-          {`${t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · ${t(carouselStatusKey(display))}`}
-        </div>}
-        <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
-          {t('menuToggleOverlay')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('fetch_usage'))}>
-          {t('menuRefreshUsage')}
-        </button>
-        <div className="tray-menu-separator" />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_history_window'))}>
-          {t('menuUsageHistory')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
-          {t('menuSettings')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={checkForUpdates} disabled={updateState.kind === 'checking' || updateState.kind === 'installing'}>
-          {updateState.kind === 'checking' ? t('checkingUpdates') : t('menuCheckUpdates', { version: APP_VERSION })}
-        </button>
-
-        {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}
-        {updateState.kind === 'available' && (
-          <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
-            {t('clickToInstallUpdate', { version: updateState.update.version })}
-          </button>
-        )}
-        {updateState.kind === 'ready' && (
-          <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
-            {t('updateReadyInstallNow', { version: updateState.update.version })}
-          </button>
-        )}
-        {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
-        {updateState.kind === 'ownership' && (
-          <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
-            {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
-          </p>
-        )}
-        {updateState.kind === 'error' && (
-          <div>
+        ) : <>
+          {display?.carouselEnabled && <div className="tray-menu-item text-xs" role="status">
+            {`${t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · ${t(carouselStatusKey(display))}`}
+          </div>}
+          <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
+          {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}
+          {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
+          {updateState.kind === 'ownership' && (
+            <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
+              {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
+            </p>
+          )}
+          {updateState.kind === 'error' && (
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
-            {updateState.update && <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>{t('retryInstallUpdate')}</button>}
-          </div>
-        )}
-
-        <div className="tray-menu-separator" />
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitem"
-          aria-expanded={languageOpen}
-          onClick={() => setLanguageOpen((open) => !open)}
-        >
-          <span>{t('menuLanguage')}</span><span className="text-slate-400">{languageOpen ? '⌄' : '›'}</span>
-        </button>
-        {languageOpen && (
-          <div role="group" aria-label={t('menuLanguage')} className="ml-3 border-l border-slate-200 dark:border-slate-700 pl-2">
-            {languageOptions.map(([language, label]) => (
-              <button
-                key={language}
-                role="menuitemradio"
-                autoFocus={settings.language === language}
-                aria-checked={settings.language === language}
-                className="tray-menu-item justify-between"
-                onClick={() => chooseLanguage(language)}
-              >
-                <span>{t(label)}</span><span>{settings.language === language ? '✓' : ''}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitemcheckbox"
-          aria-checked={settings.autoEdgeHide}
-          onClick={() => onPatchSettings({ autoEdgeHide: !settings.autoEdgeHide })}
-        >
-          <span>{t('menuAutoEdgeHide')}</span>
-          <span aria-hidden="true">{settings.autoEdgeHide ? '✓' : ''}</span>
-        </button>
-
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitemcheckbox"
-          aria-checked={settings.mousePassthrough}
-          onClick={() => onPatchSettings({ mousePassthrough: !settings.mousePassthrough })}
-        >
-          <span>{t('menuMousePassthrough')}</span>
-          <span aria-hidden="true">{settings.mousePassthrough ? '✓' : ''}</span>
-        </button>
-
-        {isInstalled && (
-          <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
-            aria-checked={settings.autoStart} onClick={() => {
-              const enable = !settings.autoStart;
-              if (setAutostart) return setAutostart(enable);
-              invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
-            }}>
-            <span>{t('menuAutoStart')}</span>
-            <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
-          </button>
-        )}
-
+          )}
         </>}
-        <div className="tray-menu-separator" />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
-          {t('menuExit')}
-        </button>
+        <div role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
+          {recovery ? <>
+            <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+              {t('menuSettings')}
+            </button>
+          </> : <>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
+              {t('menuToggleOverlay')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('fetch_usage'))}>
+              {t('menuRefreshUsage')}
+            </button>
+            <div className="tray-menu-separator" role="separator" />
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_history_window'))}>
+              {t('menuUsageHistory')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+              {t('menuSettings')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={checkForUpdates} disabled={updateState.kind === 'checking' || updateState.kind === 'installing'}>
+              {updateState.kind === 'checking' ? t('checkingUpdates') : t('menuCheckUpdates', { version: APP_VERSION })}
+            </button>
+            {updateState.kind === 'available' && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
+                {t('clickToInstallUpdate', { version: updateState.update.version })}
+              </button>
+            )}
+            {updateState.kind === 'ready' && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
+                {t('updateReadyInstallNow', { version: updateState.update.version })}
+              </button>
+            )}
+            {updateState.kind === 'error' && updateState.update && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>{t('retryInstallUpdate')}</button>
+            )}
+            <div className="tray-menu-separator" role="separator" />
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitem"
+              aria-expanded={languageOpen}
+              onClick={() => setLanguageOpen((open) => !open)}
+            >
+              <span>{t('menuLanguage')}</span><span aria-hidden="true">{languageOpen ? '⌄' : '›'}</span>
+            </button>
+            {languageOpen && (
+              <div role="group" aria-label={t('menuLanguage')} className="ml-3 border-l border-slate-200 dark:border-slate-700 pl-2">
+                {languageOptions.map(([language, label]) => (
+                  <button
+                    key={language}
+                    role="menuitemradio"
+                    autoFocus={settings.language === language}
+                    aria-checked={settings.language === language}
+                    className="tray-menu-item justify-between"
+                    onClick={() => chooseLanguage(language)}
+                  >
+                    <span>{t(label)}</span><span aria-hidden="true">{settings.language === language ? '✓' : ''}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitemcheckbox"
+              aria-checked={settings.autoEdgeHide}
+              onClick={() => onPatchSettings({ autoEdgeHide: !settings.autoEdgeHide })}
+            >
+              <span>{t('menuAutoEdgeHide')}</span>
+              <span aria-hidden="true">{settings.autoEdgeHide ? '✓' : ''}</span>
+            </button>
+
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitemcheckbox"
+              aria-checked={settings.mousePassthrough}
+              onClick={() => onPatchSettings({ mousePassthrough: !settings.mousePassthrough })}
+            >
+              <span>{t('menuMousePassthrough')}</span>
+              <span aria-hidden="true">{settings.mousePassthrough ? '✓' : ''}</span>
+            </button>
+
+            {isInstalled && (
+              <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
+                aria-checked={settings.autoStart} onClick={() => {
+                  const enable = !settings.autoStart;
+                  if (setAutostart) return setAutostart(enable);
+                  invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
+                }}>
+                <span>{t('menuAutoStart')}</span>
+                <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
+              </button>
+            )}
+
+          </>}
+          <div className="tray-menu-separator" role="separator" />
+          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
+            {t('menuExit')}
+          </button>
+        </div>
       </div>
-    </div>
+    </main>
   );
 };

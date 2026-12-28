@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Settings now group related controls with their explanations and use a compact page picker in narrow windows. Usage history aligns the two charts on wider screens and keeps wide tables independently scrollable.
+- Expanded overlays show a small remaining-quota bar beneath each percentage. The tray menu separates live status from actions.
+
 ### Fixed
 
 - Quota rotation settings and the tray menu now explain why rotation paused, including when the overlay is hidden.

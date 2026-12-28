@@ -93,6 +93,19 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     expect(screen.queryByText('Balance') !== null).toBe(overlayLayout === 'stacks');
   });
 
+  it('keeps meters passive and distinguishes missing and exhausted quotas', () => {
+    const view = render(<OverlayView settings={settings} usage={usage} isLoading={false} />);
+    const meters = () => Array.from(view.container.querySelectorAll<HTMLElement>('.overlay-meter'));
+    expect(meters().map(node => node.querySelector('span')?.style.width)).toEqual(['69%', '62%']);
+    expect(meters().every(node => node.getAttribute('aria-hidden') === 'true')).toBe(true);
+    view.rerender(<OverlayView settings={settings}
+      usage={{ ...usage, fiveHourRemainingPercent: null, weekRemainingPercent: 0 }} isLoading={false} />);
+    expect(meters()[0].classList.contains('overlay-unknown')).toBe(true);
+    expect(meters()[0].childElementCount).toBe(0);
+    expect(meters()[1].querySelector('span')?.style.width).toBe('0%');
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  });
+
   it('shows only the projected Antigravity weekly quota, including legacy Argon snapshots', () => {
     const sample = { ...usage, hasCredits: false, argonWeekRemainingPercent: 42 };
     const props = { settings, provider: 'antigravity' as const, isLoading: false };

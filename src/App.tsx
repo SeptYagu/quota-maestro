@@ -77,13 +77,15 @@ export const App: React.FC = () => {
   }, [pageReady]);
 
   const notices = (subscriptionFailed || failures.length > 0) && (
-    <div role="alert" className="shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
-      {subscriptionFailed && <div>{t('settingsSubscriptionFailed')} <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
+    <div role="alert" className="settings-notices shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
+      {subscriptionFailed && <div><span>{t('settingsSubscriptionFailed')}</span> <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
       {failures.map(({ path, target, reason }) => <div key={path}>
-        {t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
-          { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code>{' '}
-        <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
-        <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
+        <span>{t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
+          { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code></span>{' '}
+        <span>
+          <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
+          <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
+        </span>
       </div>)}
     </div>
   );
@@ -91,14 +93,14 @@ export const App: React.FC = () => {
   if (windowLabel === 'settings' || window.location.hash === '#settings') {
     if (settingsLoadState !== 'ready') {
       return (
-        <div className="h-screen bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-5 flex flex-col items-center justify-center gap-4">
+        <div className="window-ui h-screen p-5 flex flex-col items-center justify-center gap-4">
           <p role={settingsLoadState === 'error' ? 'alert' : 'status'}>
             {t(settingsLoadState === 'error' ? 'settingsLoadFailed' : 'settingsLoading')}
           </p>
           {settingsLoadState === 'error' && (
             <button
               onClick={loadSettings}
-              className="rounded-md bg-cyan-600 px-4 py-2 text-white hover:bg-cyan-700"
+              className="window-button primary"
             >
               {t('retry')}
             </button>
