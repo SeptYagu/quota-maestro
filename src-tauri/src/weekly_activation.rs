@@ -489,7 +489,7 @@ impl Service {
             let key = provider.key();
             let scope = scope_key(provider, window);
             let previous = saved.attempts.get(&scope);
-            if saved.rules.get(key) != Some(rule) || !can_claim(previous, window.ends_at, repeat) {
+            if saved.rules.get(key) != Some(rule) || !can_claim(previous, window.cycle_id, repeat) {
                 return Ok(None);
             }
             let retry_proof = if provider == Provider::Antigravity {
@@ -513,16 +513,22 @@ impl Service {
             let request_id = Uuid::new_v4();
             let attempt = Attempt {
                 request_id,
-                ends_at: window.ends_at,
+                // Legacy receipts use endsAt as the cycle key, not the moving
+                // deadline from the latest zero-usage poll.
+                ends_at: window.cycle_id,
                 recorded_at: unix_now(),
                 status: ResultState::Submitted,
                 model: selection.model.clone(),
                 effort: selection.effort.clone(),
                 retry_proof,
             };
+            // An idle window's key can be older than its current deadline. A
+            // claim on a different source must not evict that live receipt.
+            let cutoff = unix_now().saturating_sub(KEEP_SECONDS);
+            let prefix = format!("{key}:");
             saved
                 .attempts
-                .retain(|_, attempt| attempt.ends_at >= unix_now().saturating_sub(KEEP_SECONDS));
+                .retain(|scope, attempt| !scope.starts_with(&prefix) || attempt.ends_at >= cutoff);
             saved.attempts.insert(scope, attempt.clone());
             saved.last.insert(key.into(), attempt);
             Ok(Some(request_id))
@@ -579,7 +585,7 @@ impl Service {
             let key = provider.key();
             if saved.rules.get(key) != Some(rule)
                 || saved.last.get(key).is_some_and(|attempt| {
-                    attempt.status == status && attempt.ends_at == window.ends_at
+                    attempt.status == status && attempt.ends_at == window.cycle_id
                 })
             {
                 return Ok(None);
@@ -588,7 +594,7 @@ impl Service {
                 key.into(),
                 Attempt {
                     request_id: Uuid::nil(),
-                    ends_at: window.ends_at,
+                    ends_at: window.cycle_id,
                     recorded_at: unix_now(),
                     status,
                     model: rule.preferences.model.clone(),
@@ -923,7 +929,7 @@ async fn run(
             .cloned();
         (binding, saved.attempts.get(&scope).cloned())
     })?;
-    if !can_claim(previous.as_ref(), window.ends_at, repeat) {
+    if !can_claim(previous.as_ref(), window.cycle_id, repeat) {
         return Err("unavailable".into());
     }
     if repeat.is_some() && !previous.is_some_and(|attempt| attempt.matches_rule(&rule)) {
@@ -988,13 +994,86 @@ enum Prepared {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("quota-maestro-activation-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Called only by the in-process DSH loopback fixture. Exercise the actual
+    /// preparation, claim, RPC and receipt paths without a desktop or account.
+    pub(crate) async fn exercise_dsh_rollover(source: &ProviderRuntime) {
+        use crate::weekly_window::Reading;
+        let provider = Provider::Dsh;
+        let service = &source.services.weekly_activation;
+        let generation = source.source_generation.load(Ordering::Acquire);
+        let settings = source.settings.lock().await.clone();
+        let raw = source
+            .dsh
+            .read_bound_usage(
+                &settings.dsh_account_id,
+                &settings.dsh_instance_id,
+                &settings.dsh_base_url,
+            )
+            .await
+            .unwrap();
+        let now = unix_now();
+        let poll = |at, end, used| {
+            let mut sample = raw.clone();
+            sample.fetched_at = at;
+            sample.weekly.used_percent = Some(used);
+            sample.weekly.resets_at = Some(end);
+            source
+                .weekly_window
+                .lock()
+                .unwrap()
+                .record(
+                    &source.config_manager,
+                    provider,
+                    Reading::codex(&sample),
+                    at,
+                    at,
+                )
+                .unwrap()
+        };
+        service
+            .set_rule(
+                provider,
+                Preferences {
+                    enabled: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        service
+            .update(|saved| {
+                saved.rules.get_mut(provider.key()).unwrap().enabled_at = now - 900;
+                Ok(Some(()))
+            })
+            .unwrap();
+        assert!(poll(now - 600, now + 3600, 90.0).is_none());
+        assert!(poll(now - 180, now - 180 + 604800, 0.0).is_none());
+        let confirmed = poll(now - 5, now - 5 + 604800, 0.0).unwrap();
+        source.settings.lock().await.dsh_profile_id = "b".repeat(64);
+        assert!(run(source, generation, confirmed.clone(), None)
+            .await
+            .is_err());
+        assert_eq!(
+            service.view(provider).unwrap().last.unwrap().status,
+            ResultState::Unavailable
+        );
+        source.settings.lock().await.dsh_profile_id = settings.dsh_profile_id;
+        run(source, generation, confirmed, None).await.unwrap();
+        assert_eq!(
+            service.view(provider).unwrap().last.unwrap().status,
+            ResultState::Sent
+        );
+        let drifted = poll(now, now + 604800, 0.0).unwrap();
+        assert!(run(source, generation, drifted, None).await.is_err());
     }
 
     #[tokio::test]
@@ -1059,13 +1138,14 @@ mod tests {
         let window = ActivationWindow {
             account: "fixture-account".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86_400,
             ends_at: unix_now() + 86_400,
             prior_observed_at: unix_now() - 1,
         };
         let scope = scope_key(Provider::Codex, &window);
         let request_id = "e914d91b-aa31-45bc-ae9d-a9ba1c199a1e";
         let legacy_receipt = json!({
-            "requestId": request_id, "endsAt": window.ends_at, "status": "submitted",
+            "requestId": request_id, "endsAt": window.cycle_id, "status": "submitted",
             "recordedAt": window.prior_observed_at, "model": "before", "effort": "low"
         });
         // v1.12.4 on-disk field names, seeded independently of the current serializer.
@@ -1206,9 +1286,10 @@ mod tests {
         let service = Service::new(&dir);
         service.set_rule(Provider::Codex, enabled, None).unwrap();
         let rule = service.rule(Provider::Codex).unwrap();
-        let window = ActivationWindow {
+        let mut window = ActivationWindow {
             account: "acct".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now(),
         };
@@ -1220,6 +1301,7 @@ mod tests {
         drop(service);
 
         let service = Service::new(&dir);
+        window.ends_at += 3600;
         assert_eq!(
             service.view(Provider::Codex).unwrap().last.unwrap().status,
             ResultState::Unknown
@@ -1279,12 +1361,68 @@ mod tests {
     }
 
     #[test]
+    fn weekly_other_provider_cannot_expire_a_still_floating_receipt() {
+        let dir = temp();
+        let service = Service::new(&dir);
+        let now = unix_now();
+        let mut window = ActivationWindow {
+            account: "acct".into(),
+            pool: "codex".into(),
+            cycle_id: now - KEEP_SECONDS - 1,
+            ends_at: now + 604800,
+            prior_observed_at: now - KEEP_SECONDS - 604801,
+        };
+        let selection = Selection {
+            model: "fixture".into(),
+            effort: "low".into(),
+        };
+        let enabled = Preferences {
+            enabled: true,
+            ..Default::default()
+        };
+        service
+            .set_rule(Provider::Codex, enabled.clone(), None)
+            .unwrap();
+        let rule = service.rule(Provider::Codex).unwrap();
+        assert!(service
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
+            .unwrap()
+            .is_some());
+        let original = window.clone();
+        window.pool = "gemini".into();
+        window.cycle_id = window.ends_at;
+        service
+            .set_rule(Provider::Antigravity, enabled, None)
+            .unwrap();
+        let other = service.rule(Provider::Antigravity).unwrap();
+        assert!(service
+            .claim(
+                Provider::Antigravity,
+                &window,
+                &other,
+                &selection,
+                Some("fixture"),
+                None
+            )
+            .unwrap()
+            .is_some());
+        let restored = Service::new(&dir);
+        assert!(restored
+            .claim(Provider::Codex, &original, &rule, &selection, None, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_dsh_timeout_after_submission_blocks_automatic_retry_across_restart() {
         let dir = temp();
         let provider = Provider::Dsh;
         let window = ActivationWindow {
             account: "account-a".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now(),
         };
@@ -1326,9 +1464,10 @@ mod tests {
     fn manual_retry_requires_the_original_target_message_and_resolved_variant_after_restart() {
         let dir = temp();
         let provider = Provider::Antigravity;
-        let window = ActivationWindow {
+        let mut window = ActivationWindow {
             account: "account-a".into(),
             pool: "gemini".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now() + 1,
         };
@@ -1369,6 +1508,7 @@ mod tests {
             .unwrap();
         drop(service);
         let service = Service::new(&dir);
+        window.ends_at += 3600;
         let view = service.view(provider).unwrap();
         assert!(view.retry_matches);
         let receipt = serde_json::to_string(&view.last).unwrap();

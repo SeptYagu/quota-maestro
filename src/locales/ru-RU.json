@@ -116,6 +116,7 @@
   "refreshIntervalHint": "Возле порога проверки учащаются. Запросы лимита Claude выполняются не чаще раза в минуту.",
   "weeklyWindowEvidenceTitle": "Обнаружен новый недельный период",
   "weeklyWindowEvidenceTimes": "Предыдущий период закончился {{oldEnd}}. Новый закончится {{newEnd}}. Время наблюдения {{observed}}.",
+  "weeklyWindowEarlyTimes": "Досрочный сброс впервые замечен {{oldEnd}} и подтверждён {{observed}}. Новый период закончится {{newEnd}}.",
   "workspaceSessions": {
     "label": "Сеансы {{provider}} в рабочей папке",
     "check": "Проверить сеансы в рабочей папке",

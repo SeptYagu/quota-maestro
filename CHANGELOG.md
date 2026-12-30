@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.8] - 2026-12-29
+
+### Fixed
+
+- Local Codex, DSH and Antigravity CLI now distinguish confirmed early weekly resets from a single temporary zero reading. Idle deadline changes keep the original submission record, and conflicting reads withdraw pending activation.
+- Automatic DSH reconnection preserves the weekly baseline and uses one usage history series per verified profile and account, rather than starting a new series on every Host restart. Legacy series remain separate.
+
 ## [1.12.7] - 2026-12-28
 
 ### Changed

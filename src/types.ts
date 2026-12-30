@@ -113,6 +113,7 @@ export interface MonitorSnapshot {
   signIn?: SignInAlert | null;
   weeklyWindowEvidence?: {
     pool: Exclude<AntigravityPool, 'auto'> | 'codex';
+    early?: boolean;
     priorEndedAt: number;
     newEndsAt: number;
     observedAt: number;

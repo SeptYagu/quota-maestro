@@ -168,7 +168,7 @@ impl Registry {
                 continue;
             }
             changed_providers.push(provider);
-            let binding_changed =
+            let binding_changed = (provider == Provider::Dsh && old.dsh_profile_id != next.dsh_profile_id) ||
                 crate::config::source_key_for(provider, &old)
                     != crate::config::source_key_for(provider, &next);
             let message_changed = provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message);
@@ -179,7 +179,13 @@ impl Registry {
             let antigravity_live_changed = provider == Provider::Antigravity
                 && (old.antigravity_live_polling != next.antigravity_live_polling
                     || old.antigravity_cli_path != next.antigravity_cli_path);
-            if matches!(provider, Provider::Codex | Provider::Antigravity)
+            // DSH assigns a fresh address and instance UUID on every Host start.
+            // Only a verified profile + account can carry a baseline across that
+            // transition. Never transfer a live authorization to the new worker.
+            let dsh_reconnect = provider == Provider::Dsh && binding_changed && enabled
+                && old_pref.monitor_enabled && crate::config::dsh_history_identity(&old)
+                    .is_some_and(|prior| Some(prior) == crate::config::dsh_history_identity(&next));
+            if provider != Provider::Claude && !dsh_reconnect
                 && (binding_changed || antigravity_live_changed || old_pref.monitor_enabled != enabled)
             {
                 if let Err(error) = previous.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
@@ -212,6 +218,10 @@ impl Registry {
                     generation,
                     owner.settings_revision.load(Ordering::Acquire),
                 );
+                if dsh_reconnect {
+                    *replacement.weekly_window.lock().unwrap_or_else(|p| p.into_inner()) =
+                        previous.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).reconnected();
+                }
                 *replacement
                     .protection_status
                     .lock()

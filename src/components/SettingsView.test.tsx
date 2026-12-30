@@ -1291,12 +1291,12 @@ describe('weekly activation receipts', () => {
 });
 
 describe('weekly window evidence', () => {
-  it('displays the verified rollover for its observed source', async () => {
+  it.each([false, true])('displays the verified rollover for its observed source (early: %s)', async (early) => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'get_monitor_snapshots') return [{
         provider: 'codex', sourceKey: 'codex', sourceGeneration: 0, revision: 1,
         monitorEnabled: true, available: true, health: 'current', error: null, usage: null,
-        weeklyWindowEvidence: { pool: 'codex', priorEndedAt: 1_800_000_000, newEndsAt: 1_800_604_800, observedAt: 1_800_000_020 },
+        weeklyWindowEvidence: { pool: 'codex', early, priorEndedAt: 1_800_000_000, newEndsAt: 1_800_604_800, observedAt: 1_800_000_020 },
       }];
       return null;
     });
@@ -1304,6 +1304,7 @@ describe('weekly window evidence', () => {
     const panel = view.panel('codex');
     const evidence = panel.getByRole('group', { name: 'Weekly window rollover observed' });
     expect(evidence.textContent).toContain('New window ends');
+    expect(evidence.textContent).toContain(early ? 'Early reset first observed' : 'Previous window ended');
     expect(view.panel('claude').queryByText('Weekly window rollover observed')).toBeNull();
   });
 

@@ -478,7 +478,7 @@ async fn commit<S: TrayPresentationSink>(
     let runtime = state.monitors.get(Provider::Dsh);
     let source_commit = runtime.source_commit.lock().await;
     let replacing_connection = prepared.is_some();
-    let (next, source_changed, settings_changed) = {
+    let (next, source_changed) = {
         let mut settings = state.settings.lock().await;
         let mut installation = state.dsh.installation().await;
         // Nothing below this mutex guard awaits: cancel either precedes the
@@ -518,25 +518,25 @@ async fn commit<S: TrayPresentationSink>(
         next.dsh_account_id = status.active_account_id.clone().unwrap_or_default();
         // A new automatic attachment/account is data-only. Never inherit target
         // authorization from a previous connection, profile or active account.
-        if prepared.is_some() || next.dsh_account_id != settings.dsh_account_id {
+        if prepared.is_some() || next.dsh_account_id != settings.dsh_account_id
+            || next.dsh_profile_id != settings.dsh_profile_id {
             next.dsh_session_ids.clear();
         }
         let source_changed = !crate::config::same_source_for(Provider::Dsh, &settings, &next);
-        let settings_changed = source_changed || next.dsh_profile_id != settings.dsh_profile_id;
-        if settings_changed {
+        if source_changed {
             state.config_manager.save_settings_checked(&next)?;
         }
         if prepared.is_some() || source_changed { crate::commands::invalidate_dsh_runtime(&runtime); }
         if let Some(prepared) = prepared {
             installation.install(prepared);
         }
-        if settings_changed {
+        if source_changed {
             *settings = next.clone();
         }
-        (next, source_changed, settings_changed)
+        (next, source_changed)
     };
     drop(source_commit);
-    let revision = settings_changed.then(|| state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1);
+    let revision = source_changed.then(|| state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1);
     if source_changed || replacing_connection {
         state.monitors.synchronize(state, &next).await;
     }

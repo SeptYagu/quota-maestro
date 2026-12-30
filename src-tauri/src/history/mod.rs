@@ -151,16 +151,18 @@ impl WindowKind {
     }
 }
 
-/// The history series a provider runtime writes to. DSH follows the verified
-/// instance and account (like the burn-rate history), so a reconnect with a
-/// new address keeps one series. Antigravity keeps one series for every pool
-/// and tags each line with the pool instead.
+/// History is not a transport binding. DSH Host UUIDs rotate on restart, so
+/// group verified subscriptions by profile and account. Legacy files lack a
+/// profile: leave them readable but never guess which profile they belong to.
 pub fn series_key(provider: Provider, settings: &OverlaySettings) -> String {
     match provider {
         Provider::Codex => "codex".into(),
         Provider::Claude => "claude".into(),
         Provider::Antigravity => "antigravity".into(),
-        Provider::Dsh => crate::config::estimator_source_key_for(Provider::Dsh, settings),
+        Provider::Dsh => match crate::config::dsh_history_identity(settings) {
+            Some((profile, account)) => format!("dsh-profile-{}", account_key(&format!("{profile}:{account}"))),
+            None => crate::config::estimator_source_key_for(provider, settings),
+        },
     }
 }
 
@@ -378,6 +380,32 @@ mod tests {
         let used = record_for(Provider::Codex, &raw(NOW, 10.0, 40.0), NOW).unwrap();
         let jitter = Record { t: NOW + 60, fh: Some(WindowReading { u: 10.0, r: Some(NOW + 3_599) }), ..used.clone() };
         assert!(!should_record(Some(&used), &jitter));
+    }
+
+    #[test]
+    fn dsh_history_follows_the_verified_profile_and_account_not_the_host_process() {
+        let provider = Provider::Dsh;
+        let mut settings = OverlaySettings {
+            dsh_profile_id: "a".repeat(64), dsh_account_id: "subscription-1".into(),
+            dsh_instance_id: "host-1".into(), ..Default::default()
+        };
+        let original = series_key(provider, &settings);
+        assert!(valid_series(&original) && !original.contains("subscription"));
+        let old_transport = crate::config::source_key_for(provider, &settings);
+        settings.dsh_instance_id = "host-2".into();
+        settings.dsh_base_url = "http://127.0.0.1:4321".into();
+        assert_ne!(old_transport, crate::config::source_key_for(provider, &settings));
+        assert_eq!(original, series_key(provider, &settings));
+        settings.dsh_account_id = "subscription-2".into();
+        assert_ne!(original, series_key(provider, &settings));
+        settings.dsh_account_id = "subscription-1".into();
+        settings.dsh_profile_id = "b".repeat(64);
+        assert_ne!(original, series_key(provider, &settings));
+        settings.dsh_profile_id.clear();
+        let manual = series_key(provider, &settings);
+        assert_ne!(original, manual);
+        settings.dsh_instance_id = "host-3".into();
+        assert_ne!(manual, series_key(provider, &settings));
     }
 
     #[test]

@@ -230,6 +230,16 @@ pub fn source_key(settings: &OverlaySettings) -> String {
     source_key_for(settings.provider, settings)
 }
 
+/// Stable across authenticated Host restarts. Manual connections have no
+/// verified profile and must not inherit another instance's history.
+pub(crate) fn dsh_history_identity(settings: &OverlaySettings) -> Option<(&str, &str)> {
+    let profile = settings.dsh_profile_id.as_str();
+    let account = settings.dsh_account_id.as_str();
+    (profile.len() == 64 && profile.bytes().all(|b| b.is_ascii_hexdigit())
+        && !settings.dsh_instance_id.is_empty() && !account.trim().is_empty())
+        .then_some((profile, account))
+}
+
 /// A DSH transport address can change on reconnect without changing the
 /// subscription account. Estimator history follows the verified instance and
 /// account, while UI delivery keeps using the connection-specific source key.
@@ -261,6 +271,7 @@ pub fn same_source_for(
         Provider::Dsh => {
             left.dsh_base_url == right.dsh_base_url
                 && left.dsh_instance_id == right.dsh_instance_id
+                && left.dsh_profile_id == right.dsh_profile_id
                 && left.dsh_account_id == right.dsh_account_id
                 && left.dsh_session_ids == right.dsh_session_ids
         }

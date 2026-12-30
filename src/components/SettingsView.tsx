@@ -721,7 +721,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
               {t('weeklyWindowEvidenceTitle')}
               {weeklyEvidence.pool !== 'codex' && <> · {t(`antigravityPool_${weeklyEvidence.pool}`)}</>}
             </p>
-            <p className={hint}>{t('weeklyWindowEvidenceTimes', {
+            <p className={hint}>{t(weeklyEvidence.early ? 'weeklyWindowEarlyTimes' : 'weeklyWindowEvidenceTimes', {
               oldEnd: weeklyTime(weeklyEvidence.priorEndedAt),
               newEnd: weeklyTime(weeklyEvidence.newEndsAt),
               observed: weeklyTime(weeklyEvidence.observedAt),

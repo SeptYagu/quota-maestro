@@ -16,6 +16,7 @@ async fn catalog(
     let settings = source.settings.lock().await;
     let bound_account = settings.dsh_account_id.clone();
     let instance = settings.dsh_instance_id.clone();
+    let bound_profile = settings.dsh_profile_id.clone();
     drop(settings);
     if bound_account.is_empty() || account.is_some_and(|account| account != bound_account) {
         return Err(ResultState::Unavailable);
@@ -34,6 +35,7 @@ async fn catalog(
         .as_str()
         .filter(|profile| {
             profile.len() == 64 && profile.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && (bound_profile.is_empty() || *profile == bound_profile)
         })
         .ok_or(ResultState::Unavailable)?
         .to_owned();

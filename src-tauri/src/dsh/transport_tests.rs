@@ -286,11 +286,13 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
         }
         WEEKLY_MODELS | WEEKLY_ACTIVATE => {
             state.weekly_started.notify_one();
-            state.weekly_release.notified().await;
+            if state.behavior != Behavior::AutoBridge {
+                state.weekly_release.notified().await;
+            }
             if method == WEEKLY_ACTIVATE {
                 json!({"status":"sent","sessionId":AUTO_SESSION,"profileId":"a".repeat(64)})
             } else {
-                json!({"models":[],"profileId":"a".repeat(64)})
+                json!({"models":[{"id":"fixture","efforts":["high","low"]}],"profileId":"a".repeat(64)})
             }
         }
         _ => panic!("Unexpected fixture method"),
@@ -1180,6 +1182,22 @@ async fn multiple_companions_are_ambiguous_and_discovery_never_changes_other_pro
         server.fixture.requests.lock().await.len(),
         read_only_requests
     );
+}
+
+#[tokio::test]
+async fn weekly_dsh_confirmed_reset_uses_the_matching_profile_and_submits_once() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let source = runtime.state.monitors.get(crate::config::Provider::Dsh);
+    crate::weekly_activation::tests::exercise_dsh_rollover(&source).await;
+    let requests = server.fixture.requests.lock().await;
+    let activations: Vec<_> = requests.iter().filter(|r| r["method"] == WEEKLY_ACTIVATE).collect();
+    assert_eq!(activations.len(), 1);
+    let payload = &activations[0]["payload"];
+    assert_eq!(payload["accountId"], AUTO_ACCOUNT);
+    assert_eq!(payload["model"], "fixture");
+    assert_eq!(payload["effort"], "low");
 }
 
 #[tokio::test]
