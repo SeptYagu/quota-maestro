@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { liveSnapshots } from './liveSnapshots';
 import { CodexUsage, MonitorSnapshot, Provider } from '../types';
 import { isProvider } from '../providers';
 
@@ -43,18 +42,8 @@ export function useProviderMonitors(enabled = true) {
   const [monitors, setMonitors] = useState<Partial<Record<Provider, MonitorSnapshot>>>({});
   useEffect(() => {
     if (!enabled) return;
-    let active = true;
-    let unlisten: (() => void) | undefined;
-    const apply = (next: MonitorSnapshot) => { if (active) setMonitors(current => mergeMonitorSnapshot(current, next)); };
-    void listen<MonitorSnapshot>('monitor_updated', event => apply(event.payload)).then(async fn => {
-      if (!active) { fn(); return; }
-      unlisten = fn;
-      try {
-        const snapshots = await invoke<MonitorSnapshot[]>('get_monitor_snapshots');
-        if (Array.isArray(snapshots)) snapshots.forEach(apply);
-      } catch { /* Existing usage delivery remains available during startup. */ }
-    }).catch(() => {});
-    return () => { active = false; unlisten?.(); };
+    return liveSnapshots<MonitorSnapshot>('monitor_updated', 'get_monitor_snapshots', next =>
+      setMonitors(current => mergeMonitorSnapshot(current, next)));
   }, [enabled]);
   return monitors;
 }

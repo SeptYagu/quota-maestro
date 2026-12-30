@@ -44,7 +44,7 @@ export const invoke = async (cmd, args) => {
     if (cmd === 'get_notification_status') return 'enabled';
     if (cmd === 'get_auto_pause_status') return args.provider === protection.provider ? protection :
         { ...protection, provider: args.provider, enabled: false, summary: 'off', targets: [], pausedThreads: [] };
-    if (cmd === 'get_tray_menu_generation') return 1;
+    if (cmd === 'get_tray_menu_generation') return { generation: 1, page: 1 };
     // Record the requested layout; the browser QA controls the actual viewport.
     if (cmd === 'layout_tray_menu') { window.qaTrayLayout = args; return; }
     return null;

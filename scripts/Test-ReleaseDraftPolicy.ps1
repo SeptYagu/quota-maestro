@@ -14,6 +14,12 @@ try {
         try { & $Block | Out-Null } catch { $failed = $true }
         if (-not $failed) { throw "Policy accepted $Case" }
     }
+    Must-Fail { Assert-ReleaseDraft $release 'v1.2.3' } 'a stable draft without a prerelease flag'
+    $release | Add-Member -NotePropertyName isPrerelease -NotePropertyValue $true
+    Must-Fail { Assert-ReleaseDraft $release 'v1.2.3' } 'a stable draft marked as a prerelease'
+    $release.isPrerelease = 'false'
+    Must-Fail { Assert-ReleaseDraft $release 'v1.2.3' } 'a stable draft with a string flag'
+    $release.isPrerelease = $false
     $channel = [pscustomobject]@{ version = '1.2.3'; kind = 'legacy'; updaterRepository = 'SeptYagu/quota-maestro' }
     Assert-LegacyReleaseChannel $channel 'v1.2.3'
     Must-Fail { Assert-LegacyReleaseChannel $channel 'v1.2.4' } 'a channel version mismatch'
@@ -75,7 +81,27 @@ try {
     Must-Fail { Assert-ReleaseProvenance 'v1.2.3' '1.2.3' $commit @($run) } 'another branch'
 
     # Exercise the upload script with a fake GitHub CLI, without network access.
-    $global:releaseFixture = [pscustomobject]@{ tagName = 'v1.2.3'; isDraft = $true; assets = @() }
+    $global:releaseFixture = [pscustomobject]@{ tagName = 'v1.2.3'; isDraft = $true; isPrerelease = $false; assets = @() }
+    $assetRoot = Join-Path $testRoot 'assets'
+    New-Item -ItemType Directory -Path $assetRoot | Out-Null
+    $payloads = foreach ($arch in 'x64', 'arm64') {
+        "QuotaMaestro_1.2.3_$arch-setup.exe"
+        "QuotaMaestro_1.2.3_${arch}_en-US.msi"
+        "QuotaMaestro-v1.2.3-Windows-$arch.zip"
+    }
+    foreach ($name in $payloads) {
+        [IO.File]::WriteAllText((Join-Path $assetRoot "$name.sig"), 'fixture signature')
+    }
+    $companion = Get-Content -LiteralPath 'integrations/dsh-bridge/package.json' -Raw | ConvertFrom-Json
+    $payloads += "$($companion.name)-$($companion.version).tgz"
+    $sums = foreach ($name in $payloads) {
+        $path = Join-Path $assetRoot $name
+        [IO.File]::WriteAllText($path, "fixture $name")
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $name"
+    }
+    [IO.File]::WriteAllLines((Join-Path $assetRoot 'SHA256SUMS.txt'), [string[]]$sums)
+    [IO.File]::WriteAllText((Join-Path $assetRoot 'latest.json'), 'fixture manifest')
     $global:releaseUploadCalls = 0
     $global:fixtureCommit = 'a' * 40
     $global:fixtureHead = $global:fixtureCommit
@@ -148,8 +174,14 @@ try {
     Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit
     $global:remoteObject = @{ type = 'commit'; sha = ('b' * 40) }
     Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a moved remote tag'
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a moved tag before upload'
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a moved tag before upload'
     if ($global:releaseUploadCalls -ne 0) { throw 'An asset was uploaded for a moved tag.' }
+    $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
+    $global:releaseFixture.isPrerelease = $true
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a changed stable draft flag'
+    $global:releaseFixture.isPrerelease = $false
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'an incomplete local asset set'
+    if ($global:releaseUploadCalls -ne 0) { throw 'A mislabelled or incomplete release attempted an upload.' }
     $annotated = 'c' * 40
     $global:remoteObject = @{ type = 'tag'; sha = $annotated }
     $global:tagObjects[$annotated] = @{ object = @{ type = 'commit'; sha = $global:fixtureCommit } }
@@ -157,33 +189,33 @@ try {
     $global:tagObjects[$annotated] = @{ object = @{ type = 'tag'; sha = $annotated } }
     Must-Fail { Assert-RemoteReleaseTag 'test/repo' 'v1.2.3' $global:fixtureCommit } 'a cyclic annotated tag'
     $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
-    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit | Out-Null
-    if ($global:releaseUploadCalls -ne 2) { throw 'Expected two asset uploads.' }
-    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit | Out-Null
-    if ($global:releaseUploadCalls -ne 2) { throw 'Identical rerun re-uploaded assets.' }
+    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit | Out-Null
+    if ($global:releaseUploadCalls -ne 15) { throw 'Expected fifteen asset uploads.' }
+    & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit | Out-Null
+    if ($global:releaseUploadCalls -ne 15) { throw 'Identical rerun re-uploaded assets.' }
     $global:releaseFixture.assets[0].digest = 'sha256:' + ('0' * 64)
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a conflicting upload'
-    if ($global:releaseUploadCalls -ne 2) { throw 'Conflicting upload was attempted.' }
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a conflicting upload'
+    if ($global:releaseUploadCalls -ne 15) { throw 'Conflicting upload was attempted.' }
     $global:releaseFixture.isDraft = $false
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a published upload'
-    if ($global:releaseUploadCalls -ne 2) { throw 'Published release upload was attempted.' }
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a published upload'
+    if ($global:releaseUploadCalls -ne 15) { throw 'Published release upload was attempted.' }
     $global:releaseFixture.isDraft = $true
     $global:releaseFixture.assets = @()
     $global:releaseUploadCalls = 0
     $global:switchAfterUpload = 1
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved during upload'
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved during upload'
     if ($global:releaseUploadCalls -ne 1 -or -not $global:releaseFixture.isDraft) { throw 'Moved tag did not stop the partial draft upload.' }
     $global:releaseFixture.assets = @()
     $global:releaseUploadCalls = 0
     $global:remoteObject = @{ type = 'commit'; sha = $global:fixtureCommit }
-    $global:switchAfterUpload = 2
-    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $testRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved after the last upload'
-    if ($global:releaseUploadCalls -ne 2 -or -not $global:releaseFixture.isDraft) { throw 'Final tag change was not detected.' }
+    $global:switchAfterUpload = 15
+    Must-Fail { & (Join-Path $PSScriptRoot 'Upload-ReleaseDraft.ps1') -Repository 'test/repo' -Tag 'v1.2.3' -AssetDirectory $assetRoot -ExpectedCommit $global:fixtureCommit } 'a tag moved after the last upload'
+    if ($global:releaseUploadCalls -ne 15 -or -not $global:releaseFixture.isDraft) { throw 'Final tag change was not detected.' }
     Write-Output 'PASS: draft, remote tag, CI provenance, digest and upload policy'
 } finally {
     $absolute = [IO.Path]::GetFullPath($testRoot)
-    $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-    if (-not $absolute.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+    $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+    if ([IO.Path]::GetDirectoryName($absolute) -cne $tempRoot -or
         [IO.Path]::GetFileName($absolute) -notmatch '^quota-release-policy-[a-f0-9]{32}$') { throw 'Unexpected test fixture path.' }
     if (Test-Path -LiteralPath $absolute) { Remove-Item -LiteralPath $absolute -Recurse -Force }
 }

@@ -23,6 +23,19 @@ test('weekly activation accepts an account and one fixed prompt operation', () =
     { accountId: ACCOUNT, model: 'm', effort: 'low', requestId: REQUEST });
 });
 
+test('weekly catalog forwards only an explicit nonnegative 32-bit cost rank', async () => {
+  const models = [0, 1, -1, 2.5, '1', 2 ** 32, undefined].map((costRank, id) => ({
+    id: String(id), name: 'm', costRank, reasoning: { efforts: [{ id: 'low' }] },
+  }));
+  const bridge = createWeeklyActivation({
+    profileId: PROFILE,
+    call: async () => ({ authenticated: true, provider: PROVIDER, accounts: [{ id: ACCOUNT, active: true }] }),
+    getController: () => ({ resolveAgent() {}, modelCatalog: async () => ({ groups: [{ id: PROVIDER, models }] }) }),
+  });
+  const result = await bridge.catalog(ACCOUNT, new AbortController().signal);
+  assert.deepEqual(result.models.map(entry => entry.costRank), [0, 1, undefined, undefined, undefined, undefined, undefined]);
+});
+
 test('DSH keeps the dedicated session across restarts and replaces it when the Host archives it', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'qm-dsh-activation-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -104,3 +117,72 @@ test('DSH keeps the dedicated session across restarts and replaces it when the H
   assert.equal(created, 2);
   assert.equal(prompts, 3);
 });
+
+for (const fault of ['modelCatalog', 'resolveAgent', 'rename', 'persistName']) {
+  test('activation can recover across ' + fault + ' failure without a late or unnamed prompt', async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'qm-dsh-prepare-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const abort = new AbortController();
+    let release, start;
+    const waiting = new Promise(resolve => { release = resolve; });
+    const entered = new Promise(resolve => { start = resolve; });
+    const request = { accountId: ACCOUNT, model: 'm', effort: 'low', requestId: REQUEST };
+    let failed = false, creates = 0, renames = 0, prompts = 0, current;
+    async function hang(step) {
+      if (!failed && fault === step) {
+        failed = true;
+        start();
+        await waiting;
+      }
+    }
+    const options = {
+      root, profileId: PROFILE, getArchivedSessionIds: () => [],
+      getController: () => ({
+        async modelCatalog() {
+          await hang('modelCatalog');
+          return { groups: [{ id: PROVIDER, models: [{ id: 'm', name: 'M', reasoning: { efforts: [{ id: 'low' }] } }] }] };
+        },
+        async resolveAgent(id) {
+          await hang('resolveAgent');
+          return { agent: { id, model: { select: value => { current = value; }, current: () => current } } };
+        },
+      }),
+      async secure() {
+        if (!failed && fault === 'persistName' && renames) { failed = true; throw Error('disk busy'); }
+      },
+      async call(method) {
+        switch (method) {
+          case 'codex-subscription/status': return { authenticated: true, provider: PROVIDER, accounts: [{ id: ACCOUNT, active: true }] };
+          case 'session/create': creates++; return { sessionId: SESSION };
+          case 'session/list': return { items: [{ sessionId: SESSION, running: false }] };
+          case 'session/rename':
+            renames++;
+            if (!failed && fault === 'rename') { failed = true; throw Error('rename failed'); }
+            return {};
+          case 'session/prompt': prompts++; return { accepted: true };
+          default: assert.fail('unexpected call ' + method);
+        }
+      },
+    };
+    let bridge = createWeeklyActivation(options);
+    const first = bridge.activate(request, abort.signal);
+    if (fault === 'modelCatalog' || fault === 'resolveAgent') {
+      await entered;
+      abort.abort();
+      let timer;
+      const deadline = new Promise(resolve => { timer = setTimeout(resolve, 1000); });
+      try { assert.deepEqual(await Promise.race([first, deadline]), { status: 'unavailable' }); }
+      finally { clearTimeout(timer); }
+    } else {
+      assert.deepEqual(await first, { status: 'unavailable' });
+      bridge = createWeeklyActivation(options);
+    }
+    assert.equal(prompts, 0);
+    assert.equal((await bridge.activate(request, new AbortController().signal)).status, 'sent');
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(creates, 1);
+    assert.equal(renames, fault === 'rename' || fault === 'persistName' ? 2 : 1);
+    assert.equal(prompts, 1);
+  });
+}

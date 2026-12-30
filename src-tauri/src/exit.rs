@@ -1,5 +1,5 @@
-//! Ordinary Quit only. System shutdown, installation and recovery never wait
-//! on a webview or ask for an interactive decision.
+//! Ordinary Quit and manual updates drain the same writers. System shutdown
+//! and recovery never wait on a webview or an interactive decision.
 use crate::commands::{resolve_locale, AppState};
 use crate::tray::{HISTORY_WINDOW_LABEL, TRAY_MENU_WINDOW_LABEL};
 use std::collections::BTreeMap;
@@ -100,8 +100,12 @@ impl ExitState {
         Some(failed)
     }
 
+    fn authorized(&self, id: u64) -> bool {
+        self.id == id && matches!(self.phase, Phase::Deciding)
+    }
+
     fn finish(&mut self, id: u64, exit: bool) -> bool {
-        if self.id != id || !matches!(self.phase, Phase::Deciding) {
+        if !self.authorized(id) {
             return false;
         }
         self.phase = if exit { Phase::Exiting } else { Phase::Idle };
@@ -232,6 +236,20 @@ impl ExitCoordinator {
 }
 
 #[tauri::command]
+pub(crate) fn close_saved_history(
+    window: tauri::Window,
+    coordinator: tauri::State<'_, ExitCoordinator>,
+) -> Result<(), String> {
+    if window.label() != HISTORY_WINDOW_LABEL {
+        return Err("Only the history window can finish its close request".into());
+    }
+    // Quit may have taken its writer census while the last save was in flight.
+    let mut result = Ok(());
+    coordinator.while_idle(|| result = window.destroy().map_err(|error| error.to_string()));
+    result
+}
+
+#[tauri::command]
 pub(crate) fn settings_exit_ack(
     window: tauri::Window,
     coordinator: tauri::State<'_, ExitCoordinator>,
@@ -277,61 +295,91 @@ async fn ask(app: &AppHandle, failed: &[&str]) -> Choice {
     }
 }
 
-pub(crate) fn request(app: &AppHandle) {
+// Keep writers frozen while the installer starts. A failed dispatch, a changed
+// channel or a failed installer must release them just like a cancelled Quit.
+pub(crate) struct ExitPermit<'a> {
+    app: &'a AppHandle,
+    id: u64,
+}
+
+impl ExitPermit<'_> {
+    pub(crate) fn finish(self) -> bool {
+        !crate::webview_recovery::restarting()
+            && self.app.state::<ExitCoordinator>().lock().finish(self.id, true)
+    }
+
+    // Serialize only the synchronous scheduling step with shutdown. Never
+    // execute an installer or wait for an async operation under this lock.
+    pub(crate) fn schedule<T>(&self, dispatch: impl FnOnce() -> T) -> Option<T> {
+        let coordinator = self.app.state::<ExitCoordinator>();
+        let state = coordinator.lock();
+        (state.authorized(self.id) && !crate::webview_recovery::restarting()).then(dispatch)
+    }
+}
+
+impl Drop for ExitPermit<'_> {
+    fn drop(&mut self) {
+        cancel(self.app, self.id);
+    }
+}
+
+fn cancel(app: &AppHandle, id: u64) {
+    if app.state::<ExitCoordinator>().lock().finish(id, false) {
+        let _ = app.emit("settings_exit_cancelled", id);
+    }
+}
+
+fn begin(app: &AppHandle) -> Option<Request> {
     // Serialize the initial writer census with an idle tray destruction.
-    let Some(mut round) = app.state::<ExitCoordinator>().lock().begin(None, writers(app)) else {
-        return;
-    };
+    app.state::<ExitCoordinator>().lock().begin(None, writers(app))
+}
+
+async fn drain(app: &AppHandle, mut round: Request) -> Option<ExitPermit<'_>> {
+    let coordinator = app.state::<ExitCoordinator>();
+    loop {
+        if crate::webview_recovery::restarting()
+            || !matches!(coordinator.lock().phase, Phase::Waiting(_))
+        {
+            return None;
+        }
+        // Broadcast once and validate each reply against its originating window.
+        if app.emit("settings_exit_requested", round).is_ok() {
+            coordinator.wait().await;
+        }
+        let id = round.request_id;
+        let windows = writers(app);
+        let failed = coordinator.lock().review(id, windows)?;
+        if crate::webview_recovery::restarting() {
+            return None;
+        }
+        if failed.is_empty() {
+            return Some(ExitPermit { app, id });
+        }
+        match ask(app, &failed).await {
+            Choice::Retry => {
+                let windows = writers(app);
+                round = coordinator.lock().begin(Some(id), windows)?;
+            }
+            Choice::Cancel => {
+                cancel(app, id);
+                return None;
+            }
+            Choice::Discard => return Some(ExitPermit { app, id }),
+        }
+    }
+}
+
+pub(crate) async fn before_manual_install(app: &AppHandle) -> Option<ExitPermit<'_>> {
+    drain(app, begin(app)?).await
+}
+
+pub(crate) fn request(app: &AppHandle) {
+    let Some(round) = begin(app) else { return; };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let coordinator = app.state::<ExitCoordinator>();
-        loop {
-            if crate::webview_recovery::restarting()
-                || !matches!(coordinator.lock().phase, Phase::Waiting(_))
-            {
-                return;
-            }
-            // Global JS listeners receive even targeted events. Broadcast just
-            // once and validate each reply against the originating window.
-            if app.emit("settings_exit_requested", round).is_ok() {
-                coordinator.wait().await;
-            }
-            let windows = writers(&app);
-            let id = round.request_id;
-            let Some(failed) = coordinator.lock().review(id, windows) else {
-                return;
-            };
-            if crate::webview_recovery::restarting() {
-                return;
-            }
-            let decision = if failed.is_empty() {
-                None
-            } else {
-                Some(ask(&app, &failed).await)
-            };
-            match decision {
-                Some(Choice::Retry) => {
-                    let windows = writers(&app);
-                    let Some(next) = coordinator.lock().begin(Some(id), windows) else {
-                        return;
-                    };
-                    round = next;
-                }
-                Some(Choice::Cancel) => {
-                    if coordinator.lock().finish(id, false) {
-                        let _ = app.emit("settings_exit_cancelled", id);
-                    }
-                    return;
-                }
-                None | Some(Choice::Discard) => {
-                    if coordinator.lock().finish(id, true) && !crate::webview_recovery::restarting()
-                    {
-                        crate::commands::shutdown_audio(&app);
-                        app.exit(0);
-                    }
-                    return;
-                }
-            }
+        if drain(&app, round).await.is_some_and(ExitPermit::finish) {
+            crate::commands::shutdown_audio(&app);
+            app.exit(0);
         }
     });
 }

@@ -1,9 +1,9 @@
 //! History files: `<series>-YYYY-MM.jsonl` in the runtime directory's
 //! `history` folder, one JSON [`Record`] per line, months in UTC.
 //!
-//! Normal recording appends lines. Retention cleanup rewrites a boundary month
-//! atomically via a temporary rewrite file (recovering legacy `.backup` files
-//! if present); the in-memory query cache stays at 90 days.
+//! Normal recording appends lines. Retention cleanup atomically rewrites months
+//! with remaining records or damaged lines, recovering legacy backups first.
+//! The in-memory query cache stays at 90 days.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -56,6 +56,8 @@ struct CachedSeries {
     rows: Vec<Record>,
     loaded_from: Option<i64>,
     retry_months: BTreeSet<NaiveDate>,
+    // Complete malformed lines need user repair, not a full rescan every poll.
+    damaged_months: BTreeSet<NaiveDate>,
 }
 
 #[derive(Default)]
@@ -68,15 +70,58 @@ fn view_cutoff(retention: HistoryRetention, now: i64) -> i64 {
     now.saturating_sub(RETENTION_SECS).max(retention.cutoff(now).unwrap_or(i64::MIN))
 }
 
-fn read_month(path: &Path, cutoff: i64, rows: &mut Vec<Record>) -> std::io::Result<()> {
-    let file = fs::File::open(path)?;
-    for line in BufReader::new(file).split(b'\n') {
-        // A torn final JSON line is permanent. Only I/O failures need a retry.
-        if let Ok(record) = serde_json::from_slice::<Record>(&line?) {
-            if record.t >= cutoff { rows.push(record); }
+/// A complete malformed line is retained byte-for-byte. Ignore a torn final
+/// write, but accept a complete JSON record even without its final newline.
+fn scan_lines(
+    input: &mut impl BufRead,
+    mut visit: impl FnMut(&[u8], Option<Record>),
+) -> std::io::Result<u64> {
+    const MAX_LINE_BYTES: u64 = 1024 * 1024;
+    let mut damaged = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let len = input.by_ref().take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut line)?;
+        if len == 0 { return Ok(damaged); }
+        if len as u64 > MAX_LINE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "History line too large"));
+        }
+        match serde_json::from_slice::<Record>(&line) {
+            Ok(record) if valid_record(&record) => visit(&line, Some(record)),
+            Err(_) if !line.ends_with(b"\n") => return Ok(damaged),
+            _ => {
+                damaged += 1;
+                visit(&line, None);
+            }
         }
     }
-    Ok(())
+}
+
+// Reject impossible times before calendar conversion, reset subtraction or
+// rendering. Unusable but syntactically valid lines receive the same protection.
+fn valid_record(record: &Record) -> bool {
+    let valid_time = |t| DateTime::from_timestamp(t, 0).is_some();
+    record.t > 0 && valid_time(record.t)
+        && [record.fh, record.wk, record.ar].into_iter().flatten().all(|w| {
+            (0.0..=100.0).contains(&w.u) && w.r.is_none_or(valid_time)
+        })
+}
+
+fn read_month(path: &Path, cutoff: i64, rows: &mut Vec<Record>) -> std::io::Result<u64> {
+    scan_lines(&mut BufReader::new(fs::File::open(path)?), |_, record| {
+        if let Some(record) = record.filter(|record| record.t >= cutoff) { rows.push(record); }
+    })
+}
+
+fn cleanup_reason(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidData => "invalidData",
+        ErrorKind::StorageFull => "storageFull",
+        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => "locked",
+        _ if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => "locked",
+        _ => "io",
+    }.into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,6 +133,7 @@ pub struct StorageInfo {
     pub last_at: Option<i64>,
     pub delete_bytes_estimate: u64,
     pub delete_records: u64,
+    pub damaged_lines: u64,
     pub delete_before: Option<i64>,
     pub cleanup_error: Option<String>,
 }
@@ -262,7 +308,10 @@ impl Store {
                 return cache;
             }
         };
-        if scan_all { cache.loaded_from = Some(cutoff); }
+        if scan_all {
+            cache.loaded_from = Some(cutoff);
+            cache.damaged_months.clear();
+        }
         // Only a successful directory scan can retire a missing month. Carry
         // forward failures for files that are still present and unreadable.
         let retry_months = std::mem::take(&mut cache.retry_months);
@@ -270,9 +319,13 @@ impl Store {
         for (name, month, path) in files {
             if name != series || month_end(month) <= cutoff { continue; }
             if !scan_all && !retry_months.contains(&month) { continue; }
-            if let Err(error) = read_month(&path, cutoff, &mut cache.rows) {
-                eprintln!("Could not read history file {}: {error}", path.display());
-                cache.retry_months.insert(month);
+            match read_month(&path, cutoff, &mut cache.rows) {
+                Ok(0) => {}
+                Ok(_) => { cache.damaged_months.insert(month); }
+                Err(error) => {
+                    eprintln!("Could not read history file {}: {error}", path.display());
+                    cache.retry_months.insert(month);
+                }
             }
         }
         if cache.rows.len() != previous_len {
@@ -283,11 +336,27 @@ impl Store {
         cache
     }
 
-    fn prune_if_due(&self, inner: &mut Inner, now: i64) {
+    fn prune_due(inner: &Inner, now: i64) -> bool {
         let interval = if inner.cleanup_error.is_some() { PRUNE_RETRY_SECS } else { PRUNE_INTERVAL_SECS };
-        if inner.last_prune.is_some_and(|last| now >= last && now.saturating_sub(last) < interval) {
-            return;
-        }
+        inner.last_prune.is_none_or(|last| now < last || now.saturating_sub(last) >= interval)
+    }
+
+    /// The existing status loop checks this even when all monitors are off.
+    /// A busy store can wait until the next tick. Never block the status task.
+    pub fn maintenance_due(&self, now: i64) -> bool {
+        self.inner.try_lock().is_ok_and(|inner| {
+            (inner.retention != HistoryRetention::All || inner.cleanup_error.is_some())
+                && Self::prune_due(&inner, now)
+        })
+    }
+
+    pub fn maintain(&self, now: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.prune_if_due(&mut inner, now);
+    }
+
+    fn prune_if_due(&self, inner: &mut Inner, now: i64) {
+        if !Self::prune_due(inner, now) { return; }
         inner.last_prune = Some(now);
         let mut changed = false;
         let result = self.prune(inner.retention, now, &mut changed);
@@ -299,12 +368,13 @@ impl Store {
                 let cutoff = view_cutoff(inner.retention, now);
                 for cache in inner.series.values_mut() {
                     cache.rows.retain(|record| record.t >= cutoff);
+                    cache.damaged_months.retain(|month| month_end(*month) > cutoff);
                     cache.loaded_from = cache.loaded_from.map(|start| start.max(cutoff));
                 }
             }
             Err(error) => {
                 eprintln!("Could not clean usage history: {error}");
-                inner.cleanup_error = Some(error.to_string());
+                inner.cleanup_error = Some(cleanup_reason(&error));
             }
         }
     }
@@ -313,32 +383,28 @@ impl Store {
         self.recover_interrupted_rewrites()?;
         let Some(cutoff) = retention.cutoff(now) else { return Ok(()) };
         for (_, month, path) in self.files()? {
-            if month_end(month) <= cutoff {
-                fs::remove_file(&path)?;
-                *changed = true;
-                continue;
-            }
             if month.and_hms_opt(0, 0, 0).is_some_and(|start| start.and_utc().timestamp() < cutoff) {
-                *changed |= self.rewrite_boundary(&path, cutoff)?;
+                *changed |= self.prune_month(&path, cutoff, month_end(month) <= cutoff)?;
             }
         }
         Ok(())
     }
 
-    fn rewrite_boundary(&self, path: &Path, cutoff: i64) -> std::io::Result<bool> {
+    fn prune_month(&self, path: &Path, cutoff: i64, expired_month: bool) -> std::io::Result<bool> {
         let source = fs::File::open(path)?;
+        let len = source.metadata()?.len();
         let mut retained = Vec::new();
-        let mut changed = false;
-        for line in BufReader::new(source).split(b'\n') {
-            let line = line?;
-            if serde_json::from_slice::<Record>(&line).is_ok_and(|record| record.t >= cutoff) {
-                retained.extend_from_slice(&line);
-                retained.push(b'\n');
-            } else {
-                changed = true;
+        // The month name alone cannot establish the age of a malformed line.
+        scan_lines(&mut BufReader::new(source), |line, record| {
+            if record.is_none_or(|record| record.t >= cutoff) {
+                retained.extend_from_slice(line);
             }
+        })?;
+        if expired_month && retained.is_empty() {
+            fs::remove_file(path)?;
+            return Ok(true);
         }
-        if !changed { return Ok(false); }
+        if retained.len() as u64 == len { return Ok(false); }
         let temporary = path.with_extension("jsonl.rewrite");
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let written = file.write_all(&retained).and_then(|()| file.sync_all());
@@ -378,7 +444,7 @@ impl Store {
             files, revision: self.revision(),
             info: StorageInfo {
                 as_of: now, total_bytes: 0, first_at: None, last_at: None,
-                delete_bytes_estimate: 0, delete_records: 0, delete_before: target.cutoff(now),
+                delete_bytes_estimate: 0, delete_records: 0, damaged_lines: 0, delete_before: target.cutoff(now),
                 cleanup_error: inner.cleanup_error.clone(),
             },
         })
@@ -392,16 +458,15 @@ impl Store {
             let file = fs::File::open(&path)?;
             info.total_bytes += len;
             let mut input = BufReader::new(file.take(len));
-            for line in input.by_ref().split(b'\n') {
-                let line = line?;
-                let Ok(record) = serde_json::from_slice::<Record>(&line) else { continue };
+            info.damaged_lines += scan_lines(&mut input, |line, record| {
+                let Some(record) = record else { return };
                 info.first_at = Some(info.first_at.map_or(record.t, |first| first.min(record.t)));
                 info.last_at = Some(info.last_at.map_or(record.t, |last| last.max(record.t)));
                 if info.delete_before.is_some_and(|cutoff| record.t < cutoff) {
                     info.delete_records += 1;
-                    info.delete_bytes_estimate += line.len() as u64 + 1;
+                    info.delete_bytes_estimate += line.len() as u64;
                 }
-            }
+            })?;
             if input.get_ref().limit() > 0 {
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "History file was truncated"));
             }
@@ -452,7 +517,7 @@ impl Store {
         self.prune_if_due(&mut inner, now);
         let path = self.dir.join(format!("{series}-{}.jsonl", month_label(record.t)));
         if let Err(error) = recover_month(&path) {
-            inner.cleanup_error = Some(error.to_string());
+            inner.cleanup_error = Some(cleanup_reason(&error));
             return Err(error);
         }
         let records = &mut self.series_mut(&mut inner, series, now).rows;
@@ -493,7 +558,7 @@ impl Store {
         let cache = self.series_mut(&mut inner, series, now);
         let start = cache.rows.partition_point(|row| row.t < cutoff);
         let end = cache.rows.partition_point(|row| row.t <= now);
-        let partial = cache.loaded_from.is_none() || !cache.retry_months.is_empty();
+        let partial = cache.loaded_from.is_none() || !cache.retry_months.is_empty() || !cache.damaged_months.is_empty();
         project(&cache.rows[start..end], partial)
     }
 
@@ -530,6 +595,15 @@ impl Store {
         inner.series.iter().filter(|(_, cache)| !cache.rows.is_empty()).map(|(s, _)| s.clone()).collect()
     }
 
+    /// A manual retry re-reads damaged files after repair. Emit one revision
+    /// so a concurrent detail request cannot keep showing the old snapshot.
+    pub fn retry_damaged(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let count = inner.series.len();
+        inner.series.retain(|_, cache| cache.damaged_months.is_empty());
+        if inner.series.len() != count { self.revision.fetch_add(1, Ordering::Release); }
+    }
+
     /// Deletes every history file and forgets the cached records.
     pub fn clear(&self) -> std::io::Result<usize> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -553,7 +627,9 @@ impl Store {
             inner.series.clear();
             if changed { self.revision.fetch_add(1, Ordering::Release); }
         }
-        inner.cleanup_error = first_error.as_ref().map(ToString::to_string);
+        // A failed manual clear requires another confirmation. Retention
+        // retries must never repeat it or present it as a policy failure.
+        if first_error.is_none() { inner.cleanup_error = None; }
         first_error.map_or(Ok(removed), Err)
     }
 }
@@ -942,6 +1018,7 @@ mod tests {
         let blocked = dir.join("claude-2026-11.jsonl");
         fs::create_dir(&blocked).unwrap();
         assert!(store.clear().is_err());
+        assert!(store.inner.lock().unwrap().cleanup_error.is_none());
         assert_eq!(store.revision(), 1);
         assert!(store.records("codex", NOW).is_empty());
         fs::remove_dir(&blocked).unwrap();
@@ -993,6 +1070,81 @@ mod tests {
         let store = Store::new(dir.clone());
         assert!(store.append("../codex", record(NOW, 1.0), NOW).is_err());
         assert!(store.records("../codex", NOW).is_empty());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn damaged_lines_are_reported_and_survive_retention() {
+        let dir = temp_dir("damage");
+        let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
+        let path = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
+        let old = serde_json::to_string(&record(cutoff - 60, 1.0)).unwrap();
+        let keep = serde_json::to_string(&record(cutoff + 60, 2.0)).unwrap();
+        fs::write(&path, format!("{old}\ninvalid\n{keep}\n")).unwrap();
+        let broken = dir.join(format!("claude-{}.jsonl", month_label(NOW)));
+        let invalid = record(NOW, 101.0);
+        let mut overflow = record(NOW, 60.0);
+        overflow.fh.as_mut().unwrap().r = Some(i64::MAX);
+        fs::write(&broken, format!("damaged\n{}\n{}", serde_json::to_string(&invalid).unwrap(),
+            serde_json::to_string(&overflow).unwrap())).unwrap();
+        let store = Store::new(dir.clone());
+        // Read the boundary month while it is still in the 90 day range.
+        let read = store.read("codex", NOW - 5 * 86400);
+        assert!(read.partial && read.rows.len() == 2);
+        let info = store.series_info("claude", NOW).unwrap();
+        assert!(info.partial && info.records == 0);
+        let preview = store.storage_info(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert_eq!(preview.delete_records, 1);
+        assert_eq!(preview.damaged_lines, 4);
+        fs::write(&broken, serde_json::to_vec(&record(NOW, 5.0)).unwrap()).unwrap();
+        store.retry_damaged();
+        assert!(!store.read("claude", NOW).partial);
+        assert_eq!(store.records("claude", NOW), [record(NOW, 5.0)]);
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("invalid\n{keep}\n"));
+        store.set_retention(HistoryRetention::ThreeMonths, NOW + 40 * 86400).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"invalid\n");
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn maintenance_prunes_while_recording_is_off_and_retries_after_failure() {
+        let dir = temp_dir("maintenance");
+        let store = Store::new(dir.clone());
+        let cutoff = HistoryRetention::ThreeMonths.cutoff(NOW).unwrap();
+        let file = dir.join(format!("codex-{}.jsonl", month_label(cutoff)));
+        store.append("codex", record(cutoff + 60, 1.0), cutoff + 60).unwrap();
+        assert!(!store.maintenance_due(NOW));
+        store.set_retention(HistoryRetention::ThreeMonths, NOW).unwrap();
+        let due = NOW + PRUNE_INTERVAL_SECS;
+        assert!(!store.maintenance_due(due - 1));
+        assert!(store.maintenance_due(due));
+        let blocked = file.with_extension("jsonl.rewrite");
+        fs::create_dir(&blocked).unwrap();
+        store.maintain(due);
+        assert!(!store.maintenance_due(due + PRUNE_RETRY_SECS - 1));
+        fs::remove_dir(blocked).unwrap();
+        assert!(store.maintenance_due(due + PRUNE_RETRY_SECS));
+        store.maintain(due + PRUNE_RETRY_SECS);
+        assert!(fs::read(&file).unwrap().is_empty());
+        assert_eq!(store.revision(), 2);
+        store.maintain(due + 40 * 86400);
+        assert!(!file.exists());
+        cleanup_fixture(dir);
+    }
+
+    #[test]
+    fn oversized_line_stops_cleanup_before_replacing_the_source() {
+        let dir = temp_dir("oversize");
+        let store = Store::new(dir.clone());
+        let path = dir.join("codex-2026-11.jsonl");
+        let large = vec![b'x'; 1024 * 1024 + 1];
+        fs::write(&path, &large).unwrap();
+        assert!(store.read("codex", NOW).partial);
+        assert!(store.storage_info(HistoryRetention::All, NOW).is_err());
+        assert!(store.set_retention(HistoryRetention::ThreeMonths, NOW + 150 * 86400).is_err());
+        assert_eq!(store.inner.lock().unwrap().cleanup_error.as_deref(), Some("invalidData"));
+        assert_eq!(fs::read(path).unwrap(), large);
         cleanup_fixture(dir);
     }
 }

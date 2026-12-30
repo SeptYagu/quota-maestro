@@ -46,6 +46,7 @@ async function startPreview(start: () => Promise<void>) {
 export const SoundPicker: React.FC<SoundPickerProps> = ({ provider = 'codex', kind, path, savedPath = path, disabled = false, onChangePath }) => {
   const { t } = useTranslation();
   const [error, setError] = useState<string | null>(null);
+  const [notificationError, setNotificationError] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const playbackId = useRef<string | null>(null);
   const selection = useRef(0);
@@ -90,6 +91,30 @@ export const SoundPicker: React.FC<SoundPickerProps> = ({ provider = 'codex', ki
     };
   }, [provider, kind, path]);
 
+  useEffect(() => {
+    setNotificationError(null);
+    if (!path || path !== savedPath) return;
+    let active = true;
+    let revision = 0;
+    const read = async () => {
+      if (!active) return;
+      const requested = ++revision;
+      const failure = await invoke<string | null>('notification_sound_error', {
+        provider, kind, expectedPath: path,
+      }).catch(() => null);
+      if (active && revision === requested) setNotificationError(failure);
+    };
+    const subscription = listen<{provider: Provider; kind: QuotaKind}>('notification_sound_changed', ({payload}) => {
+      if (payload.provider === provider && payload.kind === kind) void read();
+    }).catch(() => undefined);
+    void subscription.then(read);
+    return () => {
+      active = false;
+      void subscription.then(unlisten => unlisten?.());
+    };
+  }, [provider, kind, path, savedPath]);
+
+  const visibleError = error ?? notificationError;
   const chooseFile = async () => {
     const request = ++selection.current;
     setError(null);
@@ -139,7 +164,7 @@ export const SoundPicker: React.FC<SoundPickerProps> = ({ provider = 'codex', ki
           {t('clearSoundFile')}
         </button>
       </div>
-      {error && <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">{t(ERROR_TRANSLATIONS[error] ?? 'soundErrGeneric')}</p>}
+      {visibleError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">{t(ERROR_TRANSLATIONS[visibleError] ?? 'soundErrGeneric')}</p>}
     </div>
   );
 };

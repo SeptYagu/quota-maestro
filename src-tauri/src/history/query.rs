@@ -12,7 +12,7 @@ pub const GAP_SECS: i64 = 2 * HEARTBEAT_SECS + 5 * 60;
 /// Timelines longer than this are thinned, keeping extremes and transitions.
 pub const MAX_POINTS: usize = 1_200;
 /// A window at or above this used percent has reached its limit.
-const LIMIT_PERCENT: f64 = 99.95;
+const LIMIT_PERCENT: f64 = 100.0;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +31,9 @@ pub struct Point {
     pub t: i64,
     /// Lines are broken where this changes: a gap, an account or pool switch.
     pub seg: u32,
+    /// Per-window discontinuities between this point and its sampled predecessor.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub break_before: Vec<WindowKind>,
     pub five_hour: Option<f64>,
     pub weekly: Option<f64>,
     pub argon: Option<f64>,
@@ -396,6 +399,7 @@ pub fn view<Tz: TimeZone>(series: &str, mut records: Vec<Record>, from: i64, to:
     let mut points = Vec::with_capacity((end - start).min(MAX_POINTS));
     let mut gaps = Vec::new();
     let mut seg = 0u32;
+    let mut previous_kept: Option<usize> = None;
     let mut prev: Option<&Record> = None;
     for (i, record) in records.iter().enumerate() {
         if let Some(prev) = prev {
@@ -407,9 +411,26 @@ pub fn view<Tz: TimeZone>(series: &str, mut records: Vec<Record>, from: i64, to:
             }
         }
         if (start..end).contains(&i) && mask.as_ref().is_none_or(|keep| keep[i - start]) {
+            // Reset edges are always sampled. Missing readings, however, can
+            // fall entirely between two kept values. Mark only that curve,
+            // without expanding a noisy 90-day series to every raw reading.
+            let mut break_before = Vec::new();
+            if let Some(last) = previous_kept {
+                for kind in WindowKind::ALL {
+                    let (Some(_), Some(cur)) = (records[last].window(kind), record.window(kind)) else { continue };
+                    let previous = &records[i - 1];
+                    if records[last + 1..i].iter().any(|row| row.window(kind).is_none())
+                        || previous.window(kind).is_some_and(|w| continuity(kind, previous, w, record, cur) == Continuity::New)
+                    {
+                        break_before.push(kind);
+                    }
+                }
+            }
+            previous_kept = Some(i);
             points.push(Point {
                 t: record.t,
                 seg,
+                break_before,
                 five_hour: record.fh.map(|w| w.u),
                 weekly: record.wk.map(|w| w.u),
                 argon: record.ar.map(|w| w.u),
@@ -781,5 +802,58 @@ mod tests {
         assert_eq!(view.windows.len(), 1);
         assert_eq!(view.windows[0].resets_at, DAY0 + 5 * H);
         assert!(super::view("not-a-series", records, DAY0, DAY0 + H, DAY0 + H, &utc()).is_none());
+    }
+
+    #[test]
+    fn hit_limit_matches_the_recorded_peak() {
+        let mut records = Vec::new();
+        for (i, u) in [99.50, 99.60, 99.94, 99.95, 99.99, 100.0].into_iter().enumerate() {
+            let t = DAY0 + i as i64 * 60;
+            records.push(five(t, u, Some(DAY0 + 5 * H)));
+            let data = view("codex", records.clone(), DAY0, t, DAY0 + 5 * H, &utc()).unwrap();
+            let window = &data.windows[0];
+            assert_eq!(window.peak, u);
+            assert_eq!(window.hit_limit, u == 100.0);
+            assert_eq!(window.limit_at, (u == 100.0).then_some(t));
+            assert_eq!(window.unused_at_reset, Some(round2(100.0 - u)));
+        }
+    }
+
+    #[test]
+    fn reset_only_disconnects_the_affected_series_even_at_the_sample_time() {
+        for reset in [DAY0, DAY0 + 30, DAY0 + 60] {
+            let week = DAY0 + 7 * 86400;
+            let rows = vec![
+                rec(DAY0, Some((90.0, reset)), Some((20.0, week))),
+                rec(DAY0 + 60, Some((1.0, reset + 5 * H)), Some((20.0, week))),
+            ];
+            let result = view("codex", rows, DAY0, DAY0 + 60, DAY0 + 60, &utc()).unwrap();
+            assert_eq!(result.resets, [ResetMarker { t: reset, kind: WindowKind::FiveHour }]);
+            assert_eq!(result.points[1].break_before, [WindowKind::FiveHour]);
+            assert_eq!(result.points[0].seg, result.points[1].seg);
+        }
+    }
+
+    #[test]
+    fn sampling_never_bridges_missing_readings_or_expands_alternating_gaps() {
+        for count in [1200, 1201, 2400, 129600] {
+            let alternating = count == 129600;
+            let rows = (0..count).map(|i| {
+                let t = DAY0 + i * 60;
+                let used = 1.0 + i as f64 / count as f64;
+                let present = if alternating { i % 2 == 0 } else { i != 6 };
+                rec(t, present.then_some((used, DAY0 + 5 * H)), Some((used, DAY0 + 7 * 86400)))
+            }).collect();
+            let end = DAY0 + (count - 1) * 60;
+            let result = view("codex", rows, DAY0, end, end, &utc()).unwrap();
+            assert!(result.points.len() <= MAX_POINTS);
+            assert!(result.points.iter().all(|p| !p.break_before.contains(&WindowKind::Weekly)));
+            for pair in result.points.windows(2) {
+                let [a, b] = [&pair[0], &pair[1]];
+                if alternating || (a.t < DAY0 + 360 && b.t > DAY0 + 360) {
+                    assert!(a.five_hour.is_none() || b.five_hour.is_none() || b.break_before.contains(&WindowKind::FiveHour));
+                }
+            }
+        }
     }
 }

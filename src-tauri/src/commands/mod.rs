@@ -188,6 +188,12 @@ impl ProviderRuntime {
     pub(crate) fn record_weekly_read(
         &self, app: &tauri::AppHandle, reading: Option<crate::weekly_window::Reading>, at: i64,
     ) {
+        let mut reading = reading;
+        if self.provider == Provider::Antigravity {
+            if let Some(sample) = reading.as_mut() {
+                sample.message_key = self.weekly_activation.antigravity_message_key();
+            }
+        }
         let observed = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
             .record(&self.config_manager, self.provider, reading, at, crate::codex::reader::unix_now());
         self.queue_weekly_read(app, observed);
@@ -198,6 +204,12 @@ impl ProviderRuntime {
         app: &tauri::AppHandle,
         observed: std::io::Result<Option<crate::weekly_window::ActivationWindow>>,
     ) {
+        if self.provider == Provider::Antigravity && observed.is_ok() {
+            let mut tracker = self.weekly_window.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((account, pool)) = tracker.take_identity_update() {
+                self.weekly_activation.reconcile_antigravity(account, pool);
+            }
+        }
         match observed {
             Ok(Some(window)) => crate::weekly_activation::queue(app, self, window),
             Ok(None) => {}
@@ -275,6 +287,7 @@ impl AppState {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsEffects {
+    pub display_recovered: bool,
     pub rolled_back: Vec<&'static str>,
     pub rollback_persistence_failed: bool,
     pub history_cleanup_incomplete: bool,
@@ -294,7 +307,10 @@ pub struct SettingsEnvelope {
 impl SettingsEnvelope {
     pub(crate) fn new(state: &AppState, revision: u64, settings: OverlaySettings) -> Self {
         Self {
-            effects: SettingsEffects::default(),
+            effects: SettingsEffects {
+                display_recovered: state.config_manager.display_recovered(),
+                ..Default::default()
+            },
             source_key: crate::config::source_key(&settings),
             source_generation: state.monitors.get(settings.provider).source_generation.load(Ordering::Acquire),
             revision,
@@ -370,19 +386,32 @@ pub fn is_installed_version() -> bool {
 }
 
 #[tauri::command]
-pub fn get_tray_menu_generation() -> u64 {
-    crate::tray::tray_menu_generation()
+pub fn get_tray_menu_generation() -> serde_json::Value {
+    serde_json::json!({
+        "generation": crate::tray::tray_menu_generation(),
+        "page": crate::tray::tray_page(),
+    })
+}
+
+#[tauri::command]
+pub fn dismiss_tray_menu(window: tauri::WebviewWindow, generation: u64, page: u64) {
+    if window.label() == crate::tray::TRAY_MENU_WINDOW_LABEL
+        && generation == crate::tray::tray_menu_generation() && page == crate::tray::tray_page()
+    {
+        crate::tray::hide_tray_menu_window(window.app_handle());
+    }
 }
 
 #[tauri::command]
 pub fn layout_tray_menu(
     app: AppHandle,
     generation: u64,
+    page: u64,
     revision: u64,
     height_logical: f64,
     width_logical: f64,
 ) -> Result<(), String> {
-    crate::tray::layout_tray_menu(&app, generation, revision, height_logical, width_logical)
+    crate::tray::layout_tray_menu(&app, generation, page, revision, height_logical, width_logical)
 }
 
 #[tauri::command]
@@ -441,7 +470,7 @@ pub async fn preview_sound(
             crate::notify::QuotaKind::Week => pref.weekly_sound_path.clone(),
         }, expected_path.as_deref())?;
         let audio = state.audio.get().ok_or_else(|| "sound_audio_busy".to_string())?.clone();
-        tauri::async_runtime::spawn_blocking(move || audio.preview(path.into(), kind, crate::audio::PlaybackContext { provider, playback_id: playback_id.unwrap_or_default() }))
+        tauri::async_runtime::spawn_blocking(move || audio.preview(path.into(), kind, crate::audio::PlaybackContext { provider, playback_id: Some(playback_id.unwrap_or_default()) }))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())
@@ -450,6 +479,23 @@ pub async fn preview_sound(
     {
         let _ = (kind, state, provider, playback_id, expected_path);
         Err("sound_audio_busy".into())
+    }
+}
+
+#[tauri::command]
+pub fn notification_sound_error(
+    provider: Provider, kind: crate::notify::QuotaKind, expected_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        let Some(audio) = state.audio.get() else { return Some("sound_audio_busy") };
+        audio.notification_error(provider, kind, std::path::Path::new(&expected_path))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (provider, kind, expected_path, state);
+        None
     }
 }
 
@@ -477,6 +523,7 @@ pub fn shutdown_audio(app: &AppHandle) {
 #[tauri::command]
 pub async fn set_autostart(
     enable: bool,
+    retry_base: Option<bool>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
@@ -484,18 +531,37 @@ pub async fn set_autostart(
         return Err("Autostart is only supported in installer versions".to_string());
     }
     let _autostart_guard = state.autostart_update.lock().await;
+    if let Some(expected) = retry_base {
+        if state.settings.lock().await.auto_start != expected {
+            return Err("Autostart changed before retry".into());
+        }
+    }
     use tauri_plugin_autostart::ManagerExt;
     let autostart_mgr = app.autolaunch();
-    let previous = state.settings.lock().await.auto_start;
-    if enable {
-        autostart_mgr.enable().map_err(|e| e.to_string())?;
-    } else {
-        autostart_mgr.disable().map_err(|e| e.to_string())?;
-    }
+    let previous = autostart_mgr.is_enabled().map_err(|e| e.to_string())?;
+    update_autostart(previous, enable, |active| {
+        let result = if active { autostart_mgr.enable() } else { autostart_mgr.disable() };
+        result.map_err(|e| e.to_string())
+    }, async {
+        apply_settings_patch(&app, state.inner(), serde_json::json!({ "autoStart": enable }), true)
+            .await.map(|_| ())
+    }).await
+}
 
-    if let Err(error) = apply_settings_patch(&app, state.inner(), serde_json::json!({ "autoStart": enable }), true).await {
-        let rollback = if previous { autostart_mgr.enable() } else { autostart_mgr.disable() };
-        if let Err(rollback_error) = rollback {
+async fn update_autostart(
+    previous: bool,
+    enable: bool,
+    mut set_system: impl FnMut(bool) -> Result<(), String>,
+    save: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    // Windows may have been changed outside the app. Compensate only changes
+    // this request actually made, never a stale preference in settings.json.
+    if previous == enable {
+        return save.await;
+    }
+    set_system(enable)?;
+    if let Err(error) = save.await {
+        if let Err(rollback_error) = set_system(previous) {
             return Err(format!("{error}; autostart rollback failed: {rollback_error}"));
         }
         return Err(error);
@@ -508,12 +574,11 @@ pub fn start_dragging(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.dock.begin_drag();
-    if let Err(error) = window.start_dragging() {
-        state.dock.cancel_drag();
-        return Err(error.to_string());
-    }
-    Ok(())
+    if window.label() != "main" { return Err("Only the overlay can be dragged".into()); }
+    state.dock.start_observed_drag(
+        || crate::dock::install_native_window_hook(&window, window.app_handle()),
+        || window.start_dragging().map_err(|error| error.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -602,6 +667,29 @@ pub async fn show_overlay_window(app: AppHandle, state: State<'_, Arc<AppState>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn autostart_restores_only_the_system_change_made_by_this_request() {
+        for previous in [false, true] {
+            for requested in [false, true] {
+                let mut writes = vec![];
+                let error = update_autostart(previous, requested, |value| {
+                    writes.push(value);
+                    Ok(())
+                }, async { Err("disk busy".into()) }).await.unwrap_err();
+                assert_eq!(error, "disk busy");
+                if previous == requested {
+                    assert!(writes.is_empty());
+                } else {
+                    assert_eq!(writes, [requested, previous]);
+                }
+            }
+        }
+        let error = update_autostart(false, true, |value| {
+            if value { Ok(()) } else { Err("system busy".into()) }
+        }, async { Err("disk busy".into()) }).await.unwrap_err();
+        assert!(error.contains("disk busy") && error.contains("system busy"));
+    }
 
     #[test]
     fn test_match_supported_locale() {

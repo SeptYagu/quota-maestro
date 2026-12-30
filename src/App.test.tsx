@@ -15,6 +15,7 @@ const tauri = vi.hoisted(() => ({
   failSubscription: false,
   setTitle: vi.fn(async () => {}),
   setSize: vi.fn(async () => {}),
+  onCloseRequested: vi.fn(async (_listener: (event: { preventDefault(): void }) => Promise<void>) => () => {}),
   windowLabel: 'settings',
   visible: true,
   minimized: false,
@@ -32,7 +33,7 @@ vi.mock('@tauri-apps/api/window', () => ({
     setSize: tauri.setSize,
     scaleFactor: async () => 1,
     onScaleChanged: async () => () => {},
-    onCloseRequested: async () => () => {},
+    onCloseRequested: tauri.onCloseRequested,
   }),
   LogicalSize: class { constructor(public width: number, public height: number) {} },
 }));
@@ -83,6 +84,7 @@ beforeEach(async () => {
   tauri.monitorRegistration = null;
   tauri.dockRegistration = null;
   tauri.invoke.mockReset();
+  tauri.onCloseRequested.mockClear();
   events.clear();
   tauri.settingsRegistration = null;
   tauri.failSubscription = false;
@@ -251,6 +253,45 @@ describe('settings synchronization', () => {
     expect(events.count('auxiliary_window_shown')).toBe(0);
   });
 
+  it.each(['saved', 'failed', 'quit'])('holds the history window for the last queued edit (%s)', async outcome => {
+    tauri.windowLabel = 'history';
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const first = deferred<void>();
+    const original = tauri.invoke.getMockImplementation()!;
+    const writes: boolean[] = [];
+    tauri.invoke.mockImplementation(async (name, args) => {
+      if (name === 'get_usage_history_series') return [{ series: 'codex', provider: 'codex', records: 1 }];
+      if (name === 'get_usage_history') return { series: 'codex', provider: 'codex', from: 1, to: 2,
+        recordingSince: 1, points: [{ t: 1, seg: 0, fiveHour: 30 }], days: [], gaps: [], resets: [], windows: [] };
+      if (name === 'patch_settings') {
+        writes.push(args.patch.historyShowUsed);
+        if (writes.length === 1) await first.promise;
+        else if (outcome === 'failed') throw new Error('disk busy');
+      }
+      return original(name, args);
+    });
+    render(<App />);
+    const mode = await screen.findByRole('combobox', { name: 'Display mode' });
+    fireEvent.change(mode, { target: { value: 'used' } });
+    fireEvent.change(mode, { target: { value: 'remaining' } });
+    await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+    expect(writes).toEqual([true]);
+    const close = tauri.onCloseRequested.mock.calls.at(-1)?.[0];
+    const preventDefault = vi.fn();
+    const closing = close?.({ preventDefault });
+    void close?.({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(document.body.inert).toBe(true);
+    expect(tauri.invoke).not.toHaveBeenCalledWith('close_saved_history');
+    if (outcome === 'quit') await act(async () => events.emit('settings_exit_requested', { requestId: 1, retry: false }));
+    await act(async () => { first.resolve(); await closing; });
+    expect(writes).toEqual([true, false]);
+    expect(tauri.invoke.mock.calls.filter(([name]) => name === 'close_saved_history')).toHaveLength(outcome === 'saved' ? 1 : 0);
+    expect(document.body.inert).toBe(outcome === 'quit');
+    if (outcome === 'failed') expect(screen.getByText('historyShowUsed')).toBeTruthy();
+    if (outcome === 'quit') expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 1, saved: true });
+  });
+
   it('recomputes visible settings after a superseded acknowledgement leaves the queue', async () => {
     const saving = deferred<SettingsEnvelope>();
     tauri.invoke.mockImplementation(async (command: string) => {
@@ -303,6 +344,34 @@ describe('settings synchronization', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(serverSettings.showCredits).toBe(true));
     expect(serverSettings.overlayLayout).toBe('grouped');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows conflicting values and retries against the displayed snapshot only on explicit choice', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const original = tauri.invoke.getMockImplementation()!;
+    let fail = true;
+    tauri.invoke.mockImplementation(async (name, args) => {
+      if (name === 'patch_settings' && fail) { fail = false; throw new Error('disk busy'); }
+      return original(name, args);
+    });
+    render(<App />);
+    await openOverlayPage();
+    fireEvent.change(screen.getByRole('slider', { name: 'Overlay Size' }), { target: { value: '205' } });
+    const request = (requestId: number, retry: boolean) => events.emit('settings_exit_requested', { requestId, retry });
+    await act(async () => request(1, false));
+    await act(async () => events.emit('settings_updated', {
+      revision: ++serverRevision, settings: serverSettings = { ...savedSettings, scalePercent: 180 },
+    }));
+    await act(async () => request(2, true));
+    expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 2, saved: false });
+    expect(serverSettings.scalePercent).toBe(180);
+    await act(async () => events.emit('settings_exit_cancelled', 2));
+    expect(screen.getByRole('alert').textContent).toContain('Another window saved 180. Retry to replace it with 205.');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('patch_settings', {
+      patch: { scalePercent: 205 }, retryBase: { scalePercent: 180 },
+    });
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
@@ -850,4 +919,22 @@ it('rolls back failed optimistic edits even when reloading settings also fails',
   expect(checkbox.checked).toBe(false);fireEvent.click(checkbox);
   await waitFor(()=>expect(checkbox.checked).toBe(false));
   expect(await screen.findByRole('alert')).toBeTruthy();
+});
+
+it('offers to save recovered display values only after a user action', async () => {
+  const getSettings = tauri.invoke.getMockImplementation()!;
+  tauri.invoke.mockImplementation(async (command: string, args?: { patch?: SettingsPatch }) => {
+    if (command === 'get_settings' && serverRevision === 0) return {
+      settings: { ...savedSettings, scalePercent: 175, backgroundTransparencyPercent: 23 },
+      revision: 0, effects: { displayRecovered: true },
+    };
+    return getSettings(command, args);
+  });
+  render(<App />);
+  const accept = await screen.findByRole('button', { name: 'Save these values' });
+  expect(screen.getByRole('alert').textContent).toContain('175% scale and 23% transparency');
+  expect(serverRevision).toBe(0);
+  fireEvent.click(accept);
+  await waitFor(() => expect(screen.queryByText('Save these values')).toBeNull());
+  expect(serverSettings).toEqual({ ...savedSettings, scalePercent: 175, backgroundTransparencyPercent: 23 });
 });

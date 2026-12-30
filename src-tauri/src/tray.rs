@@ -151,7 +151,11 @@ fn quota_frame(
     status: TrayReadStatus,
     auto: QuotaLayout,
 ) -> TrayPresentation {
-    let mode = auto.resolve(settings.preference(settings.provider).quota_display_mode);
+    let mode = if usage.is_some_and(CodexUsage::weekly_only) {
+        QuotaLayout::WeeklyOnly
+    } else {
+        auto.resolve(settings.preference(settings.provider).quota_display_mode)
+    };
     // Retain the selected provider's last reading during transient failures,
     // just as the overlay does. The tooltip separately reports read health.
     let visible_usage = usage;
@@ -302,7 +306,39 @@ pub const TRAY_MENU_CLICK_DEBOUNCE: Duration = Duration::from_millis(280);
 /// Length of the focus grace period that follows a successful `window.show()`.
 pub const TRAY_MENU_FOCUS_GRACE: Duration = Duration::from_millis(180);
 static TRAY_MENU_GENERATION: AtomicU64 = AtomicU64::new(0);
-static TRAY_MENU_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(0);
+// The page can reload inside the same visible click generation. Never reset
+// its "shown" flag on recovery, or a late layout could reopen a closed popup.
+#[derive(Default)]
+struct TrayLayout {
+    page: u64,
+    revision: u64,
+}
+
+impl TrayLayout {
+    fn page_started(&mut self) {
+        self.page += 1;
+        self.revision = 0;
+    }
+
+    fn accept(&mut self, page: u64, revision: u64) -> bool {
+        if page != self.page || revision <= self.revision {
+            return false;
+        }
+        self.revision = revision;
+        true
+    }
+}
+
+static TRAY_LAYOUT: StdMutex<TrayLayout> = StdMutex::new(TrayLayout { page: 0, revision: 0 });
+
+pub(crate) fn tray_page_started() {
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).page_started();
+}
+
+pub(crate) fn tray_page() -> u64 {
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).page
+}
+
 /// The click-opened generation whose first layout already showed the popup.
 /// Later layouts of that generation may resize it but never show it again.
 static TRAY_MENU_SHOWN_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -561,6 +597,7 @@ pub(crate) fn hide_tray_menu_window(app: &AppHandle) {
     }
     if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         if window.hide().is_ok() {
+            crate::display::tray_menu_changed(app, false);
             let _ = window.emit("tray_menu_hidden", generation);
         }
     }
@@ -598,6 +635,7 @@ pub(crate) fn release_idle_tray(window: tauri::WebviewWindow, generation: u64) {
 }
 
 pub(crate) fn tray_menu_destroyed(app: &AppHandle) {
+    crate::display::tray_menu_changed(app, false);
     if !TRAY_RETIRING.swap(false, Ordering::SeqCst) { return; }
     let reopen = TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(anchor) = reopen {
@@ -651,7 +689,7 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
     let Ok(mut layout_anchor) = TRAY_MENU_ANCHOR.lock() else { return };
     *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    TRAY_MENU_LAYOUT_REVISION.store(0, Ordering::SeqCst);
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).revision = 0;
     let window = if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         window
     } else {
@@ -856,20 +894,20 @@ fn show_tray_menu_generation<E>(
 pub fn layout_tray_menu(
     app: &AppHandle,
     generation: u64,
+    page: u64,
     revision: u64,
     height_logical: f64,
     width_logical: f64,
 ) -> Result<(), String> {
     let layout_anchor = TRAY_MENU_ANCHOR.lock().map_err(|e| e.to_string())?;
     if generation != tray_menu_generation()
-        || revision <= TRAY_MENU_LAYOUT_REVISION.load(Ordering::SeqCst)
         || !height_logical.is_finite()
         || height_logical <= 0.0
         || !width_logical.is_finite()
-        || width_logical <= 0.0 {
+        || width_logical <= 0.0
+        || !TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).accept(page, revision) {
         return Err("Stale or invalid tray menu layout request".into());
     }
-    TRAY_MENU_LAYOUT_REVISION.store(revision, Ordering::SeqCst);
     if TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst) == generation {
         return Ok(());
     }
@@ -908,6 +946,7 @@ pub fn layout_tray_menu(
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(placement.x, placement.y)));
     if mode == TrayMenuLayoutMode::Open {
         show_tray_menu_generation(generation, &TRAY_MENU_SHOWN_GENERATION, || window.show(), || {
+            crate::display::tray_menu_changed(app, true);
             note_tray_menu_shown(app);
             let _ = window.set_focus();
             schedule_tray_menu_grace_check(app);
@@ -1347,6 +1386,22 @@ fn blend_over(dst: [f64; 4], src: [f64; 4]) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reloading_page_resets_only_its_layout_revision_and_rejects_old_callbacks() {
+        let mut layout = TrayLayout::default();
+        layout.page_started();
+        let old = layout.page;
+        assert!(layout.accept(old, 10));
+        assert!(!layout.accept(old, 9));
+        layout.page_started();
+        let current = layout.page;
+        assert!(!layout.accept(old, 100));
+        assert!(layout.accept(current, 1));
+        assert!(!layout.accept(current, 1));
+        assert_eq!(plan_tray_menu_layout_mode(7, 7, true), TrayMenuLayoutMode::Resize);
+        assert_eq!(plan_tray_menu_layout_mode(7, 7, false), TrayMenuLayoutMode::Skip);
+    }
+
     use super::*;
     use crate::config::{ConfigManager, SettingsWindowGeometry};
 
@@ -1417,16 +1472,18 @@ mod tests {
             five_hour: QuotaSnapshot { used_percent: Some(10.0), resets_at: None, window_duration_mins: Some(300) },
             weekly: window(21.0),
             credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: 1,
+            weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
         };
         assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79%");
 
         // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
+            weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
             ..gemini_pool.clone()
         };
         assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 42%");
@@ -1479,6 +1536,12 @@ mod tests {
         settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::FiveHourOnly;
         assert_eq!(frame(&settings).tooltip, "5H --% (unavailable) | WK 0%");
         assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::FiveHourOnly, None, Some(0.0)).rgba());
+
+        let mut weekly = usage.clone();
+        weekly.weekly_only = true;
+        let frame = quota_frame(&settings, Some(&weekly), TrayReadStatus::Success, QuotaLayout::Both);
+        assert_eq!(frame.tooltip, "WK 0%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(0.0)).rgba());
     }
 
     #[tokio::test]
@@ -1576,8 +1639,8 @@ mod tests {
                     account_id: Some("offline-test-account".into()),
                     five_hour: crate::codex::QuotaSnapshot { used_percent: Some(20.0), resets_at: Some(50000), window_duration_mins: Some(300) },
                     weekly: crate::codex::QuotaSnapshot { used_percent: Some(70.0), resets_at: Some(90000), window_duration_mins: Some(10080) },
-                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, antigravity_weekly: None,
-                    quota_pool: None, notification_five_hour: None,
+                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, weekly_only: false, antigravity_weekly: None,
+                    quota_pool: None, notification_five_hour: None, captured_windows: None,
                 };
                 // Warm real crossing history while 5H presentation is hidden
                 // in one branch. Acceptance/persistence must remain independent.

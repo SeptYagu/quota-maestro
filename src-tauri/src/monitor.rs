@@ -168,7 +168,7 @@ impl Registry {
                 continue;
             }
             changed_providers.push(provider);
-            let binding_changed =
+            let binding_changed = (provider == Provider::Dsh && old.dsh_profile_id != next.dsh_profile_id) ||
                 crate::config::source_key_for(provider, &old)
                     != crate::config::source_key_for(provider, &next);
             let message_changed = provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message);
@@ -179,7 +179,18 @@ impl Registry {
             let antigravity_live_changed = provider == Provider::Antigravity
                 && (old.antigravity_live_polling != next.antigravity_live_polling
                     || old.antigravity_cli_path != next.antigravity_cli_path);
-            if matches!(provider, Provider::Codex | Provider::Antigravity)
+            if provider == Provider::Antigravity && (binding_changed || old.antigravity_cli_path != next.antigravity_cli_path) {
+                previous.weekly_activation.antigravity_source_changed(
+                    next.antigravity_pool, old.antigravity_cli_path != next.antigravity_cli_path,
+                );
+            }
+            // DSH assigns a fresh address and instance UUID on every Host start.
+            // Only a verified profile + account can carry a baseline across that
+            // transition. Never transfer a live authorization to the new worker.
+            let dsh_reconnect = provider == Provider::Dsh && binding_changed && enabled
+                && old_pref.monitor_enabled && crate::config::dsh_history_identity(&old)
+                    .is_some_and(|prior| Some(prior) == crate::config::dsh_history_identity(&next));
+            if provider != Provider::Claude && !dsh_reconnect
                 && (binding_changed || antigravity_live_changed || old_pref.monitor_enabled != enabled)
             {
                 if let Err(error) = previous.weekly_window.lock().unwrap_or_else(|p| p.into_inner())
@@ -212,6 +223,10 @@ impl Registry {
                     generation,
                     owner.settings_revision.load(Ordering::Acquire),
                 );
+                if dsh_reconnect {
+                    *replacement.weekly_window.lock().unwrap_or_else(|p| p.into_inner()) =
+                        previous.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).reconnected();
+                }
                 *replacement
                     .protection_status
                     .lock()
@@ -222,7 +237,7 @@ impl Registry {
                     .clone();
                 sync_guard(&replacement, &next, revision);
                 // Retain the process-wide per-account/cycle attempt ledger across
-                // A -> B -> A. Only explicit re-pairing is allowed to reset it.
+                // A -> B -> A. A reconnect must not replay an unknown delivery.
                 if provider == Provider::Dsh {
                     // Set the new deadline before publishing the replacement.
                     // Only the previous worker can be waiting at this point.
@@ -271,11 +286,8 @@ impl Registry {
                 {
                     revoke(&previous).await;
                 }
-                if claude_live_changed {
-                    *previous
-                        .claude_live
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Default::default();
+                if provider == Provider::Claude && read_changed {
+                    previous.claude_live.lock().unwrap_or_else(|p| p.into_inner()).clear_results();
                 }
                 if antigravity_live_changed
                     || (provider == Provider::Antigravity && old.show_credits != next.show_credits && next.show_credits)
@@ -478,17 +490,12 @@ async fn snapshot_runtime(state: &ProviderRuntime) -> Option<Snapshot> {
 
 async fn revoke(state: &Arc<ProviderRuntime>) {
     state.pending_reset_fetches.lock().await.cancel_all();
-    state
-        .auto_pause
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .invalidate_pending();
+    crate::pause_control::clear_active_periods(state);
     state
         .dsh_control
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .invalidate();
-    crate::pause_control::clear_active_periods(state);
 }
 
 pub async fn publish_runtime<S: crate::tray::TrayPresentationSink>(sink: &S, state: &ProviderRuntime) {

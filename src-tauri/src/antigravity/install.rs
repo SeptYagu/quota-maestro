@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::shared::{self, BridgeConfig, GuardConfig, GuardState, PoolKind};
 use crate::config::OverlaySettings;
 
-pub const BRIDGE_EXE: &str = "antigravity-usage-bridge.exe";
+pub use shared::BRIDGE_EXE;
 const BACKUP_SUFFIX: &str = "codex-overlay.bak";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -168,6 +168,7 @@ pub fn connect(
     }
     let mut settings = read_json_doc(settings_path, "Antigravity CLI settings")?;
     let mut hooks_doc = read_json_doc(hooks_file_path, "Antigravity hooks configuration")?;
+    shared::validate_hooks(&hooks_doc)?;
     backup_once(settings_path, BACKUP_SUFFIX)?;
     backup_once(hooks_file_path, BACKUP_SUFFIX)?;
 
@@ -175,12 +176,12 @@ pub fn connect(
     let existing_bridge = read_bridge_config(runtime_dir, shared::BRIDGE_FILE);
     let preserve_chained = existing_bridge.chained_status_line.is_some();
     let previous = shared::connect_settings(&mut settings, &target, preserve_chained)?;
+    shared::connect_hooks(&mut hooks_doc, &target)?;
     if previous.is_some() {
         let config = BridgeConfig { chained_status_line: previous };
         shared::write_json_atomic(&runtime_dir.join(shared::BRIDGE_FILE), &config)
             .map_err(|e| e.to_string())?;
     }
-    shared::connect_hooks(&mut hooks_doc, &target)?;
     shared::write_json_atomic(settings_path, &settings)
         .map_err(|error| format!("Could not write {}: {error}", settings_path.display()))?;
     shared::write_json_atomic(hooks_file_path, &hooks_doc)
@@ -226,7 +227,8 @@ pub fn write_guard_config(runtime_dir: &Path, settings: &OverlaySettings) -> Res
         weekly_threshold_percent: antigravity.weekly_threshold_percent,
         locale: crate::commands::resolve_locale(&settings.language).to_string(),
     };
-    shared::write_json_atomic(&runtime_dir.join(shared::GUARD_FILE), &config)
+    agent_bridge::write_json_if_changed(&runtime_dir.join(shared::GUARD_FILE), &config)
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -281,6 +283,22 @@ mod tests {
         assert_eq!(restored_settings, orig_settings);
         assert_eq!(restored_hooks, orig_hooks);
         let _ = fs::remove_dir_all(runtime.parent().unwrap());
+    }
+
+    #[test]
+    fn colliding_external_hooks_abort_before_publishing_any_connection() {
+        let (settings, hooks, runtime, bridge) = dirs("collision");
+        let original = json!({"statusLine":{"command":"node my-antigravity-usage-bridge-stats.js"}});
+        let other = json!({(shared::HOOK_NAME):{"PreInvocation":[{"command":"my-check.exe"}]}});
+        shared::write_json_atomic(&settings, &original).unwrap();
+        shared::write_json_atomic(&hooks, &other).unwrap();
+        assert!(connect(&settings, &hooks, &runtime, &bridge).is_err());
+        assert_eq!(read_json_doc(&settings, "settings").unwrap(), original);
+        assert_eq!(read_json_doc(&hooks, "hooks").unwrap(), other);
+        assert!(!runtime.join(shared::BRIDGE_FILE).exists());
+        assert!(!settings.with_extension("json.codex-overlay.bak").exists());
+        assert!(!hooks.with_extension("json.codex-overlay.bak").exists());
+        fs::remove_dir_all(runtime.parent().unwrap()).unwrap();
     }
 
     #[test]

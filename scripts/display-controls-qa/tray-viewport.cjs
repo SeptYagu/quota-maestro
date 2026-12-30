@@ -22,15 +22,17 @@ run('output/tray-viewport', async (browser, openPage) => {
             await language.click();
             await page.waitForFunction(height => window.qaTrayLayout.heightLogical === height, compact.heightLogical);
             const surface = await page.getByRole('menu').evaluate(menu => {
-                const viewport = menu.parentElement;
+                const viewport = menu.closest('main');
                 const sample = document.elementFromPoint(20, innerHeight - 1);
                 return {
+                    statusInMenu: Boolean(menu.querySelector('[role="status"], [role="alert"]')),
                     hasGapBelowContent: innerHeight - menu.getBoundingClientRect().bottom > 40,
                     coversBottom: sample === viewport,
                     backgroundColor: getComputedStyle(viewport).backgroundColor,
                 };
             });
             assert.deepEqual(surface, {
+                statusInMenu: false,
                 hasGapBelowContent: true,
                 coversBottom: true,
                 backgroundColor: colorScheme === 'dark' ? 'rgb(15, 23, 42)' : 'rgb(255, 255, 255)',
@@ -42,7 +44,7 @@ run('output/tray-viewport', async (browser, openPage) => {
             const exit = page.getByRole('menuitem', { name: 'Exit QuotaMaestro' });
             await exit.scrollIntoViewIfNeeded();
             assert.equal(await exit.evaluate(item => {
-                const viewport = item.closest('[role="menu"]').parentElement;
+                const viewport = item.closest('[role="menu"]').closest('main');
                 return viewport.scrollTop > 0 && item.getBoundingClientRect().bottom <= innerHeight;
             }), true, 'the menu viewport, not the document, scrolls to its last item');
             assert.equal((await layout()).heightLogical, compact.heightLogical);

@@ -13,7 +13,7 @@ A small always-on-top Windows overlay that shows how much of your AI coding quot
 
 - **Remaining quota at a glance.** The 5-hour and weekly percentages are color-coded, with reset countdowns, an optional burn rate (%/h) and, where the provider reports one, the credit balance.
 - **Several providers at once.** Every enabled provider is monitored in the background. Click the provider logo to switch, or let the overlay rotate through them.
-- **Protection when quota runs low.** Codex gets a cooperative pause request. Claude Code and Antigravity get hooks that refuse new requests. Each provider has its own thresholds.
+- **Protection when quota runs low.** Codex and DSH can automatically request a pause in eligible active sessions for the current account. Claude Code and Antigravity can block new requests through hooks. Each provider has its own thresholds.
 - **Reset notifications** for each quota, with the Windows sound or your own audio file.
 - **Usage history.** A timeline, daily consumption and past quota windows, kept on your computer.
 - **Edge docking and click-through.** Collapse the overlay into two slim bars at a screen edge or let clicks reach the window underneath.
@@ -88,6 +88,8 @@ Open **Settings → [provider] → Display → Quota display**. The overlay, doc
 
 **Both**, **5H only** and **Weekly only** keep a fixed layout. If the selected window is unavailable, the tooltip includes the other percentage when known. A striped bar and `--%` mean unknown. A red endpoint and `0%` mean exhausted. A missing reset time shows `--h --m` independently.
 
+**Weekly-only subscriptions.** Local Codex and DSH show the valid weekly window even if you previously selected 5H only. The app checks the reported windows and plan name. An empty 5H placeholder on GPT Pro no longer triggers a warning. Genuine 5H readings still count toward protection. Stale data, unknown accounts and delivery failures still trigger warnings.
+
 On upgrade, each provider inherits **Both** if the old 5-hour toggle was on or **Weekly only** if it was off. Changing the display leaves monitoring, protection, notifications and history unchanged.
 
 ## Providers
@@ -96,23 +98,23 @@ On upgrade, each provider inherits **Both** if the old 5-hour toggle was on or *
 
 Reads quota from the local Codex app through its `app-server` (`account/rateLimits/read`). The overlay does not read or save `auth.json` and never modifies the Codex installation. It finds Codex on `PATH`, through the CLI, or in the Microsoft Store app; set `CODEX_CLI_PATH` to use another location.
 
-**Pause Codex when quota runs low** (off by default) sends a pause request to your active Codex session when the 5-hour or weekly quota reaches its threshold (defaults: 5% and 2%). Near a threshold the overlay checks every 15 seconds. You can edit the 5-hour and weekly pause messages. The pause is cooperative: Codex accepting it does not guarantee that running work stopped. Settings shows what was accepted and what was confirmed.
+**Pause Codex when quota runs low** is off by default. When 5-hour or weekly quota reaches its threshold (5% and 2% by default), the app finds active sessions for the current account and rechecks each one before requesting a pause. Near a threshold it checks every 15 seconds. You can edit both pause messages. Check the session to confirm that work stopped after a request was accepted.
 
 ### Claude Code
 
 1. On the Claude page, click **Connect Claude Code**. This registers the bundled `claude-usage-bridge.exe` as Claude Code's statusline and adds two hooks to `~/.claude/settings.json` (honoring `CLAUDE_CONFIG_DIR`). The original file is backed up once as `settings.json.codex-overlay.bak`. Your existing statusline keeps working through the bridge, and **Disconnect** restores it.
 2. Limits then arrive whenever you use the **terminal `claude` CLI** (Claude Code 2.1.80 or later, on a Pro or Max plan). The overlay can receive these status line readings without reading Claude credentials or making a network request.
-3. To get readings while you use the desktop app or IDE extensions, turn on **Read limits live with your Claude login**. At most once a minute, the overlay asks the endpoint behind Claude Code's `/usage`, using the login the terminal CLI keeps in `~/.claude/.credentials.json`. The token is read for each request and never stored, logged or sent anywhere else. The endpoint is undocumented and may change. Sign in once in a terminal with `claude` → `/login`, because the desktop app keeps its own login to itself.
+3. To get readings while you use the desktop app or IDE extensions, turn on **Read limits live with your Claude login**. Regular polling queries the endpoint behind Claude Code's `/usage`, using the login the terminal CLI keeps in `~/.claude/.credentials.json`. Regular polls run at most once a minute. Closing the sign-in window or successfully renewing the login allows one immediate extra read. Toggling live reading preserves polling and renewal cooldowns. The token is read for each request and never stored, logged or sent anywhere else. The endpoint is undocumented and may change. Sign in once in a terminal with `claude` → `/login`, because the desktop app keeps its own login to itself.
 
 Claude Code renews its login on its own. When the overlay finds it expired, it asks Claude Code to renew it, by running `claude plugin list` and then `claude doctor`, at most every ten minutes. This uses no quota, and the overlay never writes the credentials. Every sign-in also has a final end date, set when you sign in, after which only `/login` helps. The overlay warns about three days ahead. Once the date has passed, it marks the overlay with an amber badge, dims the last reading, and shows a notification telling you to run `/login`. When Claude Code ends a login itself, recording `loginEnded` in the credentials (for example at its time limit), the overlay reports the sign-in as expired at once and does not try to renew it.
 
 Whenever a new sign-in is needed, an **Open sign-in window** button appears under **Claude Code connection**. It runs `claude auth login` in a console window of its own, where you finish signing in together with your browser. When the window closes, the overlay reads your limits again right away. The overlay only starts the command and never handles the login itself.
 
-**Block Claude Code requests when quota runs low** makes the hooks refuse new prompts and tool calls while either quota is at or below its threshold, and Claude Code shows the reason.
+**Block Claude Code requests when quota runs low** makes the hooks refuse new prompts and tool calls while either quota is at or below its threshold, and Claude Code shows the reason. Hooks match the current account and organization. They allow requests if the identity is uncertain to avoid blocking a new account with an old reading.
 
 Disconnect before uninstalling, or Claude Code keeps calling the removed bridge.
 
-Development builds offer **Observe prompt cache** in Claude settings. With the Claude Code 2.1.251 or later statusline connected, it shows each recent main conversation's cache state, estimated expiry, and cache tokens read or written in the last response. Observation uses local statusline data.
+Turn on **Observe prompt cache** in Claude settings. With the Claude Code 2.1.251 or later statusline connected, it shows each recent main conversation's cache state, estimated expiry, and cache tokens read or written in the last response. Observation uses local statusline data and sends no keep-alive messages.
 
 ### Antigravity
 
@@ -127,7 +129,11 @@ By default the overlay reads limits live from the Antigravity CLI (`agy /usage`)
 
 ### DSH Codex subscription
 
-With DSH monitoring on, the overlay finds a running DSH Desktop and sets up its bundled companion through Desktop's own CLI. It then reads the active subscription account. No manual plugin install or pairing is needed on the default Windows profile. Pause protection only goes to sessions you select explicitly. See the [DSH setup and limits](docs/dsh-subscription.md) and the [companion protocol](integrations/dsh-bridge/README.md).
+With DSH monitoring on, the overlay finds a running DSH Desktop and sets up its bundled companion through Desktop's own CLI. It then reads the active subscription account. No manual plugin install or pairing is needed on the default Windows profile. From v1.12.9, enabling low-quota pause covers eligible active sessions on the current subscription. The app checks them again after a restart. Upgrades keep the switch and retire the previous selection list. Turn pause off for read-only monitoring. See the [DSH setup and limits](docs/dsh-subscription.md) and the [companion protocol](integrations/dsh-bridge/README.md).
+
+### Weekly activation
+
+This feature is off by default and separate from low-quota pause. Local Codex and DSH each use a dedicated session. Only one of those two rules can be active at a time. Antigravity requires an existing workspace and session. Select the target again after an account, effective pool or CLI path change. Editing a message after rollover does not send it retroactively. Delivery consumes quota. Check the original conversation before retrying an uncertain delivery.
 
 ## Usage history
 

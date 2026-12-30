@@ -68,8 +68,9 @@ fn sample(provider: Provider) -> RawCodexUsage {
         credits_balance: Some("1.00".into()),
         has_credits: provider != Provider::Claude,
         fetched_at: crate::codex::reader::unix_now(),
+        weekly_only: false,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
     }
 }
 impl UsageSource for Source {
@@ -131,6 +132,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         }
     }), false).await.unwrap();
     for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex] {
+        let previous_frames = source.frames.lock().unwrap().len();
         crate::commands::apply_settings_patch(
             &source,
             &owner,
@@ -139,6 +141,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         )
         .await
         .unwrap();
+        assert_eq!(source.frames.lock().unwrap().len(), previous_frames + 1);
         let frame = source.frames.lock().unwrap().last().cloned().unwrap();
         assert!(frame.tooltip.contains(match provider {
             Provider::Codex => "90%",
@@ -1049,6 +1052,51 @@ async fn synchronization_distinguishes_global_scoped_display_and_frozen_changes(
     assert!(dsh.monitor_enabled.load(Ordering::Acquire));
     owner.monitors.shutdown();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn weekly_dsh_reconnect_compares_fresh_reads_only_with_the_same_profile_and_account() {
+    use crate::weekly_window::Reading;
+    for change in ["address", "profile", "account", "pause"] {
+        let (owner, dir) = owner();
+        let registry = &owner.monitors;
+        let mut settings = owner.settings.lock().await.clone();
+        let provider = Provider::Dsh;
+        settings.dsh_profile_id = "a".repeat(64);
+        settings.dsh_instance_id = "old-instance".into();
+        settings.dsh_account_id = "account".into();
+        settings.dsh_base_url = "http://127.0.0.1:1234".into();
+        settings.preference_mut(provider).monitor_enabled = true;
+        registry.synchronize(&owner, &settings).await;
+        let observe = |account: &str, at, end| {
+            let current = registry.get(provider);
+            let mut raw = sample(provider);
+            raw.account_id = Some(account.into());
+            raw.fetched_at = at;
+            raw.weekly.resets_at = Some(end);
+            let mut tracker = current.weekly_window.lock().unwrap();
+            tracker.record(&current.config_manager, provider, Reading::codex(&raw), at, at).unwrap()
+        };
+        let end = 1_800_000_000;
+        assert!(observe("account", end - 60, end).is_none());
+        match change {
+            "address" => {
+                settings.dsh_base_url = "http://127.0.0.1:5678".into();
+                settings.dsh_instance_id = "new-instance".into();
+            }
+            "profile" => settings.dsh_profile_id = "b".repeat(64),
+            "account" => settings.dsh_account_id = "other".into(),
+            _ => {
+                settings.preference_mut(provider).monitor_enabled = false;
+                registry.synchronize(&owner, &settings).await;
+                settings.preference_mut(provider).monitor_enabled = true;
+            }
+        }
+        registry.synchronize(&owner, &settings).await;
+        assert_eq!(observe(&settings.dsh_account_id, end, end + 604800).is_some(), change == "address", "{change}");
+        owner.monitors.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[tokio::test(start_paused = true)]
