@@ -68,8 +68,9 @@ fn sample(provider: Provider) -> RawCodexUsage {
         credits_balance: Some("1.00".into()),
         has_credits: provider != Provider::Claude,
         fetched_at: crate::codex::reader::unix_now(),
+        weekly_only: false,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
     }
 }
 impl UsageSource for Source {
@@ -131,6 +132,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         }
     }), false).await.unwrap();
     for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex] {
+        let previous_frames = source.frames.lock().unwrap().len();
         crate::commands::apply_settings_patch(
             &source,
             &owner,
@@ -139,6 +141,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         )
         .await
         .unwrap();
+        assert_eq!(source.frames.lock().unwrap().len(), previous_frames + 1);
         let frame = source.frames.lock().unwrap().last().cloned().unwrap();
         assert!(frame.tooltip.contains(match provider {
             Provider::Codex => "90%",

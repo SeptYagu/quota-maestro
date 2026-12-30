@@ -72,10 +72,11 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsEnv
 #[tauri::command]
 pub async fn patch_settings(
     patch: Value,
+    retry_base: Option<serde_json::Map<String, Value>>,
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
 ) -> Result<SettingsEnvelope, String> {
-    apply_settings_patch(&app, state.inner(), patch, false).await
+    apply_checked_patch(&app, state.inner(), patch, false, retry_base).await
 }
 
 fn deserialize_strict_layout<'de, D: serde::Deserializer<'de>>(
@@ -470,7 +471,7 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     if parsed
         .scale_percent
-        .is_some_and(|n| !(100..=250).contains(&n) || n % 5 != 0)
+        .is_some_and(|n| !crate::config::valid_scale(n))
     {
         return Err("Invalid settings field: scalePercent".into());
     }
@@ -479,7 +480,7 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     if parsed
         .background_transparency_percent
-        .is_some_and(|n| n > 80)
+        .is_some_and(|n| !crate::config::valid_transparency(n))
     {
         return Err("Invalid settings field: backgroundTransparencyPercent".into());
     }
@@ -590,6 +591,31 @@ mod settings_patch_tests {
         let mut settings = OverlaySettings::default();
         settings.migrate();
         (Arc::new(AppState::new(config, settings)), dir)
+    }
+
+    #[tokio::test]
+    async fn retry_compares_global_and_nested_fields_under_the_write_lock() {
+        use serde_json::json;
+        let (owner, dir) = settings_fixture();
+        let saved = apply_settings_patch(&Silent, &owner, json!({
+            "language": "ru-RU", "providerPreferences": {"dsh": {"weeklyThresholdPercent": 3}}
+        }), false).await.unwrap();
+        let patch = json!({"language":"zh-CN", "providerPreferences": {"dsh": {"weeklyThresholdPercent": 4}}});
+        for expected in [
+            json!({"language":"en-US", "dsh.weeklyThresholdPercent": 3}),
+            json!({"language":"ru-RU", "dsh.weeklyThresholdPercent": 2}),
+        ] {
+            assert!(apply_checked_patch(&Silent, &owner, patch.clone(), false, expected.as_object().cloned()).await.is_err());
+            assert_eq!(owner.settings_revision.load(Ordering::SeqCst), saved.revision);
+            assert_eq!(owner.config_manager.load_settings(), saved.settings);
+        }
+        let expected = json!({"language":"ru-RU", "dsh.weeklyThresholdPercent": 3});
+        apply_settings_patch(&Silent, &owner, json!({"scalePercent": 180}), false).await.unwrap();
+        let retried = apply_checked_patch(&Silent, &owner, patch, false, expected.as_object().cloned()).await.unwrap();
+        assert_eq!(retried.settings.scale_percent, 180);
+        assert_eq!(retried.settings.language, "zh-CN");
+        assert_eq!(retried.settings.preference(Provider::Dsh).weekly_threshold_percent, 4);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1019,6 +1045,16 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
     patch: Value,
     allow_auto_start: bool,
 ) -> Result<SettingsEnvelope, String> {
+    apply_checked_patch(sink, state, patch, allow_auto_start, None).await
+}
+
+async fn apply_checked_patch<S: TrayPresentationSink>(
+    sink: &S,
+    state: &Arc<AppState>,
+    patch: Value,
+    allow_auto_start: bool,
+    retry_base: Option<serde_json::Map<String, Value>>,
+) -> Result<SettingsEnvelope, String> {
     // Serialize native side effects with the matching persisted preference, even
     // when Settings and the tray submit changes at the same time.
     let _patch_guard = state.settings_patch.lock().await;
@@ -1051,6 +1087,20 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         update_channel_changed,
     ) = {
         let mut settings = state.settings.lock().await;
+        // Compare only fields being retried under the same lock as persistence.
+        // An unrelated broadcast does not invalidate a provider's saved draft.
+        if let Some(expected) = retry_base {
+            let current = serde_json::to_value(&*settings).map_err(|e| e.to_string())?;
+            for (path, value) in expected {
+                let actual = match path.split_once('.') {
+                    Some((provider, name)) => current["providerPreferences"][provider].get(name),
+                    None => current.get(&path),
+                };
+                if actual != Some(&value) {
+                    return Err("Settings changed before retry".into());
+                }
+            }
+        }
         let was_auto_edge_hide = settings.auto_edge_hide;
         let was_mouse_passthrough = settings.mouse_passthrough;
         let previous_settings = settings.clone();
@@ -1067,6 +1117,10 @@ pub(crate) async fn apply_settings_patch<S: TrayPresentationSink>(
         let auto_check_just_enabled = !settings.auto_check_updates && next.auto_check_updates;
         let auto_install_just_enabled = !settings.auto_install_updates && next.auto_install_updates;
         *settings = next.clone();
+        #[cfg(windows)]
+        if let Some(audio) = state.audio.get() {
+            audio.clear_changed_paths(&next);
+        }
         if let (Some(snapshot), Some(app)) = (update_snapshot, sink.app_handle()) {
             snapshot.publish_preferences(app, channel_changed);
         }

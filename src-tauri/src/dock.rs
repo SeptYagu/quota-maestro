@@ -11,7 +11,7 @@ use tauri::{
 use crate::commands::AppState;
 use crate::config::{ConfigManager, DockPersistence, OverlaySettings, WindowPosition};
 pub use crate::geometry::{select_monitor_by_overlap, PhysicalRect};
-use crate::geometry::{monitor_bounds, select_work_area};
+use crate::geometry::{monitor_bounds, select_work_area, Screen};
 
 pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
 pub const PILL_WIDTH_LOGICAL: f64 = 46.0;
@@ -163,6 +163,18 @@ impl DockManager {
         self.config.save_dock_state(&next);
     }
 
+    // The command and WM_ENTERSIZEMOVE both record the start. Never leave
+    // the command's lock armed if WM_EXITSIZEMOVE cannot be observed.
+    pub(crate) fn start_observed_drag(
+        &self,
+        observe: impl FnOnce() -> Result<(), String>,
+        start: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        observe()?;
+        self.begin_drag();
+        start().inspect_err(|_| self.cancel_drag())
+    }
+
     pub fn begin_drag(&self) {
         let mut runtime = lock(&self.runtime);
         runtime.dragging = true;
@@ -270,10 +282,6 @@ impl DockManager {
         runtime.hover = None;
     }
 
-    fn revert_collapse(&self) {
-        lock(&self.runtime).expanded = true;
-    }
-
     pub fn begin_menu(&self) {
         let mut runtime = lock(&self.runtime);
         runtime.menu_open = true;
@@ -302,12 +310,27 @@ impl DockManager {
         self.save_docked(outcome.edge);
     }
 
+    fn settle_drag(
+        &self,
+        original: PhysicalRect,
+        outcome: DragOutcome,
+        apply: impl FnMut(PhysicalRect) -> Result<(), String>,
+    ) -> Result<(), String> {
+        apply_or_restore(original, outcome.rect, apply).inspect_err(|_| self.cancel_drag())?;
+        self.config.save_position(&WindowPosition {
+            left: outcome.anchor.0 as f64,
+            top: outcome.anchor.1 as f64,
+        });
+        self.settle(outcome);
+        Ok(())
+    }
+
     /// Enabling auto-hide uses the visible capsule, even if cursor events are
     /// ignored. Unlike a drag, it must never replace the saved expanded position.
     fn dock_on_enable(
         &self,
         win: PhysicalRect,
-        monitors: &[(PhysicalRect, f64)],
+        monitors: &[Screen],
         fallback: usize,
         scale_percent: u32,
         apply: impl Fn(PhysicalRect) -> Result<(), String>,
@@ -316,23 +339,17 @@ impl DockManager {
         if info.hidden || info.docked || self.is_interacting() {
             return Ok(false);
         }
-        let Some((work, scale)) = select_monitor_by_overlap(win, monitors, fallback) else {
+        let Some(host) = select_monitor_by_overlap(win, monitors, fallback) else {
             return Ok(false);
         };
-        if win.intersection_area(&work) == 0 {
+        if win.intersection_area(&host.work) == 0 {
             return Ok(false);
         }
-        let outcome = resolve_drag_outcome(win, work, scale, monitors, true, scale_percent);
+        let outcome = resolve_drag_outcome(win, host, monitors, true, scale_percent);
         if outcome.edge.is_none() {
             return Ok(false);
         }
-        if let Err(error) = apply(outcome.rect) {
-            // set_size may have succeeded before set_position failed.
-            if let Err(restore) = apply(win) {
-                return Err(format!("{error}, restoring overlay failed: {restore}"));
-            }
-            return Err(error);
-        }
+        apply_or_restore(win, outcome.rect, apply)?;
         self.settle(outcome);
         Ok(true)
     }
@@ -396,6 +413,28 @@ impl DockManager {
         runtime.expanded = false;
         runtime.hover = None;
         Some(edge)
+    }
+
+    async fn collapse_after_delay(
+        &self,
+        generation: u64,
+        settings: &tokio::sync::Mutex<OverlaySettings>,
+        apply: impl FnOnce(Edge, &OverlaySettings) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let _visibility = self.visibility.lock().await;
+        let settings = settings.lock().await.clone();
+        // Check the generation after all waits. A hide, disable, re-entry or
+        // drag while this timer was queued invalidates the pending resize.
+        if !settings.auto_edge_hide { return Ok(false); }
+        let Some(edge) = self.collapse_if_current(generation) else { return Ok(false) };
+        if let Err(error) = apply(edge, &settings) {
+            let mut runtime = lock(&self.runtime);
+            if runtime.timer_generation == generation {
+                runtime.expanded = true;
+            }
+            return Err(error);
+        }
+        Ok(true)
     }
 
     fn hide_overlay(&self, has_tray: bool, hide: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -475,40 +514,41 @@ fn spans(a_start: i32, a_len: u32, b_start: i32, b_len: u32) -> bool {
         && (b_start as i64) < (a_start as i64) + (a_len as i64)
 }
 
-/// True when `edge` of `work` faces empty desktop instead of another monitor.
+/// True when `edge` of `bounds` faces empty desktop instead of another monitor.
 ///
 /// Whole-edge topology: as soon as *any* part of that edge touches (within a small
-/// alignment tolerance) another monitor's work area that also overlaps on the other
+/// alignment tolerance) another monitor's physical bounds that also overlaps on the other
 /// axis, the whole edge is an inter-monitor seam. That is a deliberate
 /// simplification (spec §3.2 T-2): keeping the cursor free to cross between screens
 /// matters more than snapping inside the gap of a staggered layout, because folding
 /// there would strand a capsule in the seam.
 pub fn is_external_boundary(
-    work: PhysicalRect,
+    bounds: PhysicalRect,
     edge: Edge,
-    all_monitors: &[(PhysicalRect, f64)],
+    all_monitors: &[Screen],
 ) -> bool {
     const TOLERANCE: i64 = 4;
-    for (other, _) in all_monitors {
-        if *other == work {
+    for monitor in all_monitors {
+        let other = monitor.bounds;
+        if other == bounds {
             continue;
         }
         let touches = match edge {
             Edge::Left => {
-                (work.x as i64 - other.right()).abs() <= TOLERANCE
-                    && spans(work.y, work.height, other.y, other.height)
+                (bounds.x as i64 - other.right()).abs() <= TOLERANCE
+                    && spans(bounds.y, bounds.height, other.y, other.height)
             }
             Edge::Right => {
-                (work.right() - other.x as i64).abs() <= TOLERANCE
-                    && spans(work.y, work.height, other.y, other.height)
+                (bounds.right() - other.x as i64).abs() <= TOLERANCE
+                    && spans(bounds.y, bounds.height, other.y, other.height)
             }
             Edge::Top => {
-                (work.y as i64 - other.bottom()).abs() <= TOLERANCE
-                    && spans(work.x, work.width, other.x, other.width)
+                (bounds.y as i64 - other.bottom()).abs() <= TOLERANCE
+                    && spans(bounds.x, bounds.width, other.x, other.width)
             }
             Edge::Bottom => {
-                (work.bottom() - other.y as i64).abs() <= TOLERANCE
-                    && spans(work.x, work.width, other.x, other.width)
+                (bounds.bottom() - other.y as i64).abs() <= TOLERANCE
+                    && spans(bounds.x, bounds.width, other.x, other.width)
             }
         };
         if touches {
@@ -529,11 +569,11 @@ pub fn is_external_boundary(
 ///   what the old `distance.abs() <= threshold` test did.
 pub fn detect_edge_multi_monitor(
     win: PhysicalRect,
-    work: PhysicalRect,
-    scale_factor: f64,
-    all_monitors: &[(PhysicalRect, f64)],
+    host: Screen,
+    all_monitors: &[Screen],
 ) -> Option<Edge> {
-    let threshold = (SNAP_MARGIN_LOGICAL * scale_factor.max(0.1)).round() as i64;
+    let work = host.work;
+    let threshold = (SNAP_MARGIN_LOGICAL * host.scale.max(0.1)).round() as i64;
     let x = win.x as i64;
     let y = win.y as i64;
     [
@@ -544,7 +584,7 @@ pub fn detect_edge_multi_monitor(
     ]
     .into_iter()
     // Only a physical outer boundary may fold; an inter-monitor seam never does.
-    .filter(|(_, edge)| is_external_boundary(work, *edge, all_monitors))
+    .filter(|(_, edge)| is_external_boundary(host.bounds, *edge, all_monitors))
     // Inside the snap threshold, or already dragged out of bounds (`distance <= 0`).
     .filter(|(distance, _)| *distance <= threshold)
     .min_by_key(|(distance, _)| distance.abs())
@@ -645,17 +685,17 @@ pub struct DragOutcome {
 /// be asserted offline.
 pub fn resolve_drag_outcome(
     win: PhysicalRect,
-    work: PhysicalRect,
-    scale: f64,
-    all_monitors: &[(PhysicalRect, f64)],
+    host: Screen,
+    all_monitors: &[Screen],
     auto_edge_hide: bool,
     scale_percent: u32,
 ) -> DragOutcome {
     // The release is first settled inside the host work area: a window dragged off
     // the desktop (or across a seam) is pulled back in whole, so neither the pill
     // anchor nor the outcome can be derived from an off-screen point.
+    let Screen { work, scale, .. } = host;
     let settled = clamped_rect(win, work);
-    match detect_edge_multi_monitor(win, work, scale, all_monitors) {
+    match detect_edge_multi_monitor(win, host, all_monitors) {
         Some(edge) if auto_edge_hide => {
             let pill = pill_geometry(edge, work, scale, scale_percent, center_of(settled));
             DragOutcome {
@@ -702,11 +742,10 @@ pub fn restore_startup(window: &WebviewWindow, manager: &DockManager, settings: 
     else { let _ = window.show(); }
 }
 
-/// Every attached monitor's work area, in physical pixels.
-fn available_work_areas(window: &WebviewWindow) -> Vec<(PhysicalRect, f64)> {
+fn available_screens(window: &WebviewWindow) -> Vec<Screen> {
     window
         .available_monitors()
-        .map(|monitors| monitors.iter().map(monitor_bounds).collect())
+        .map(|monitors| monitors.iter().map(Screen::from).collect())
         .unwrap_or_default()
 }
 
@@ -715,14 +754,14 @@ fn available_work_areas(window: &WebviewWindow) -> Vec<(PhysicalRect, f64)> {
 /// into `monitors`.
 fn monitor_index_for(
     window: &WebviewWindow,
-    monitors: &[(PhysicalRect, f64)],
+    monitors: &[Screen],
     win: PhysicalRect,
 ) -> usize {
     if let Some(index) = window
         .current_monitor()
         .ok()
         .flatten()
-        .map(|current| monitor_bounds(&current))
+        .map(|current| Screen::from(&current))
         .and_then(|current| monitors.iter().position(|candidate| *candidate == current))
     {
         return index;
@@ -730,7 +769,7 @@ fn monitor_index_for(
     let center = center_of(win);
     monitors
         .iter()
-        .position(|(rect, _)| rect.contains_point(center.0 as f64, center.1 as f64))
+        .position(|monitor| monitor.bounds.contains_point(center.0 as f64, center.1 as f64))
         .unwrap_or(0)
 }
 
@@ -745,16 +784,34 @@ fn window_rect(window: &WebviewWindow) -> Result<PhysicalRect, String> {
     })
 }
 
+fn apply_or_restore(
+    original: PhysicalRect,
+    target: PhysicalRect,
+    mut apply: impl FnMut(PhysicalRect) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(error) = apply(target) {
+        // set_size can succeed before set_position fails.
+        if let Err(restore) = apply(original) {
+            return Err(format!("{error}, restoring overlay failed: {restore}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
+    let _visibility = state.dock.visibility.lock().await;
+    let settings = state.settings.lock().await.clone();
+    if !lock(&state.dock.runtime).dragging { return; }
     let Some(window) = app.get_webview_window("main") else {
+        state.dock.cancel_drag();
         return;
     };
     let Ok(win) = window_rect(&window) else {
         state.dock.cancel_drag();
         return;
     };
-    let settings = state.settings.lock().await.clone();
-    let monitors = available_work_areas(&window);
+    let monitors = available_screens(&window);
     if monitors.is_empty() {
         // A session with no monitor information at all: keep the release position,
         // reposition nothing and never panic (module 3 R-1's caller-side contract).
@@ -772,37 +829,28 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
     // from the intersection areas, with the screen the window came from breaking an
     // exact 50/50 tie (spec §3.2).
     let fallback_index = monitor_index_for(&window, &monitors, win);
-    let (work, scale) = select_monitor_by_overlap(win, &monitors, fallback_index)
+    let host = select_monitor_by_overlap(win, &monitors, fallback_index)
         .unwrap_or_else(|| monitors[fallback_index]);
     let outcome = resolve_drag_outcome(
         win,
-        work,
-        scale,
+        host,
         &monitors,
         settings.auto_edge_hide,
         settings.scale_percent,
     );
 
-    if outcome.rect.width != win.width || outcome.rect.height != win.height {
-        if let Err(error) = window
-            .set_size(Size::Physical(PhysicalSize::new(outcome.rect.width, outcome.rect.height)))
-        {
-            eprintln!("Could not resize overlay after drag: {error}");
+    if let Err(error) = state.dock.settle_drag(win, outcome, |rect| {
+        if outcome.rect.width == win.width && outcome.rect.height == win.height {
+            window.set_position(Position::Physical(PhysicalPosition::new(rect.x, rect.y)))
+                .map_err(|error| error.to_string())
+        } else {
+            apply_pill_rect(&window, rect)
         }
+    }) {
+        eprintln!("Could not settle overlay after drag: {error}");
+        emit_size_invalidated(&window);
+        return;
     }
-    if let Err(error) = window
-        .set_position(Position::Physical(PhysicalPosition::new(outcome.rect.x, outcome.rect.y)))
-    {
-        eprintln!("Could not reposition overlay after drag: {error}");
-    }
-    // The anchor is written only here, after the host-screen arbitration, the seam/
-    // boundary decision and the reposition above — so what lands on disk is the
-    // authoritative final coordinate, and a restart cannot drift.
-    state.config_manager.save_position(&WindowPosition {
-        left: outcome.anchor.0 as f64,
-        top: outcome.anchor.1 as f64,
-    });
-    state.dock.settle(outcome);
     emit_state(app, &state.dock);
 }
 
@@ -833,7 +881,12 @@ pub fn mouse_enter(app: &AppHandle, state: &Arc<AppState>) {
         let state_clone = state.clone();
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
+            let _visibility = state_clone.dock.visibility.lock().await;
             let settings = state_clone.settings.lock().await.clone();
+            let info = state_clone.dock.info();
+            if info.hidden || !info.docked || !info.expanded || !settings.auto_edge_hide {
+                return;
+            }
             if let Err(error) = set_full_size(&window, &settings)
                 .and_then(|_| place_full_for_transition(&window, &state_clone.dock, anchor_center))
             {
@@ -865,23 +918,16 @@ fn schedule_collapse(app: &AppHandle, state: &Arc<AppState>, generation: u64) {
     let state = state.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(COLLAPSE_DELAY).await;
-        let Some(edge) = state.dock.collapse_if_current(generation) else {
-            return;
-        };
-        let Some(window) = app.get_webview_window("main") else {
-            return;
-        };
-        let settings = state.settings.lock().await.clone();
-        let center = state
-            .dock
-            .anchor_center()
-            .unwrap_or_else(|| window_center(&window));
-        if let Err(error) = apply_pill(&window, edge, &settings, center) {
-            eprintln!("Could not collapse docked overlay: {error}");
-            state.dock.revert_collapse();
-            return;
+        let Some(window) = app.get_webview_window("main") else { return };
+        let result = state.dock.collapse_after_delay(generation, &state.settings, |edge, settings| {
+            let center = state.dock.anchor_center().unwrap_or_else(|| window_center(&window));
+            apply_pill(&window, edge, settings, center)
+        }).await;
+        match result {
+            Ok(true) => emit_state(&app, &state.dock),
+            Ok(false) => {}
+            Err(error) => eprintln!("Could not collapse docked overlay: {error}"),
         }
-        emit_state(&app, &state.dock);
     });
 }
 
@@ -900,7 +946,7 @@ pub async fn auto_hide_changed(
         }
         let scale_percent = state.settings.lock().await.scale_percent;
         let win = window_rect(&window)?;
-        let monitors = available_work_areas(&window);
+        let monitors = available_screens(&window);
         let fallback = monitor_index_for(&window, &monitors, win);
         if state.dock.dock_on_enable(win, &monitors, fallback, scale_percent, |rect| {
             apply_pill_rect(&window, rect)
@@ -940,7 +986,7 @@ pub async fn toggle_overlay_window(app: &AppHandle, state: &Arc<AppState>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if window.is_visible().unwrap_or(false) {
+    if crate::display::native_visibility(window.is_visible().ok(), window.is_minimized().ok()) == Some(true) {
         let has_tray = app.tray_by_id(crate::tray::TRAY_ID).is_some();
         match state.dock.hide_overlay(has_tray, || window.hide().map_err(|error| error.to_string())) {
             Ok(()) => emit_state(app, &state.dock),
@@ -959,7 +1005,12 @@ pub async fn show_overlay_window(app: &AppHandle, state: &Arc<AppState>) -> Resu
 async fn show_overlay_locked(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("overlay window unavailable")?;
     let settings = state.settings.lock().await.clone();
+    let minimized = window.is_minimized().map_err(|error| error.to_string())?;
+    if minimized {
+        window.unminimize().map_err(|error| error.to_string())?;
+    }
     if window.is_visible().unwrap_or(false) && !state.dock.info().hidden {
+        if minimized { let _ = window.set_focus(); }
         return Ok(());
     }
     let edge = state.dock.set_manual_hidden(false);
@@ -999,6 +1050,7 @@ async fn show_overlay_locked(app: &AppHandle, state: &Arc<AppState>) -> Result<(
 /// after display, DPI and work-area changes, after geometry settings change, and
 /// after every usage refresh as the fallback (spec §3.1 T10).
 pub async fn keep_in_work_area(app: &AppHandle, state: &Arc<AppState>) {
+    let _visibility = state.dock.visibility.lock().await;
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -1633,6 +1685,11 @@ pub fn install_native_window_hook(window: &WebviewWindow, app: &AppHandle) -> Re
 
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     let registry = HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
+    // The synchronous drag command retries a failed startup installation
+    // on the window thread. WM_NCDESTROY removes the entry on teardown.
+    if lock(registry).contains_key(&(hwnd.0 as isize)) {
+        return Ok(());
+    }
     lock(registry).insert(hwnd.0 as isize, app.clone());
     let ok: BOOL = unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) };
     if !ok.as_bool() {
@@ -1671,6 +1728,16 @@ mod tests {
         ).visible(false).decorations(false).skip_taskbar(true)
             .data_directory(dir.join("webview")).build().unwrap();
         let tray = crate::tray::setup_tray(app.handle(), &settings).unwrap();
+        window.show().unwrap();
+        window.minimize().unwrap();
+        assert!(window.is_minimized().unwrap());
+        toggle_overlay_window(app.handle(), &state).await;
+        assert!(window.is_visible().unwrap() && !window.is_minimized().unwrap());
+        assert!(!state.dock.info().hidden);
+        window.minimize().unwrap();
+        show_overlay_window(app.handle(), &state).await.unwrap();
+        assert!(!window.is_minimized().unwrap());
+        window.hide().unwrap();
         let monitors = window.available_monitors().unwrap();
         assert!(!monitors.is_empty());
         for monitor in monitors {
@@ -1754,8 +1821,12 @@ mod tests {
     }
 
     /// A single-monitor desktop: every edge of `work` is a physical outer boundary.
-    fn solo(work: PhysicalRect, scale: f64) -> Vec<(PhysicalRect, f64)> {
-        vec![(work, scale)]
+    fn screen(work: PhysicalRect, scale: f64) -> Screen {
+        Screen { work, bounds: work, scale }
+    }
+
+    fn solo(work: PhysicalRect, scale: f64) -> Vec<Screen> {
+        vec![screen(work, scale)]
     }
 
     #[test]
@@ -1794,7 +1865,7 @@ mod tests {
     fn enabling_respects_seams_dpi_interactions_and_manual_hide() {
         let dir = std::env::temp_dir().join(format!("overlay-enable-{}", uuid::Uuid::new_v4()));
         let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
-        let monitors = [(work(), 1.5), (PhysicalRect { x: 0, ..work() }, 1.0)];
+        let monitors = [screen(work(), 1.5), screen(PhysicalRect { x: 0, ..work() }, 1.0)];
         let win = PhysicalRect { x: -900, y: 24, width: 300, height: 80 };
         let skip = |rect| {
             assert!(!manager.dock_on_enable(rect, &monitors, 1, 110, |_| panic!("unexpected resize")).unwrap());
@@ -1816,6 +1887,106 @@ mod tests {
         assert!(manager.dock_on_enable(win, &monitors, 1, 110, |_| Ok(())).unwrap());
         assert_eq!(manager.info().edge, Some(Edge::Top));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reserved_taskbar_space_does_not_create_a_physical_outer_edge() {
+        let top = Screen {
+            bounds: PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 },
+            work: PhysicalRect { x: 0, ..work() },
+            scale: 1.0,
+        };
+        let bottom = screen(PhysicalRect { y: 1080, ..top.bounds }, 1.5);
+        let manager = manager_with(DockState::Free, true);
+        for y in [970, 1010] {
+            let win = PhysicalRect { x: 700, y, width: 300, height: 70 };
+            let monitors = [bottom, top];
+            let host = select_monitor_by_overlap(win, &monitors, 0).unwrap();
+            assert_eq!(host, top);
+            let outcome = resolve_drag_outcome(win, host, &monitors, true, 100);
+            assert_eq!(outcome.edge, None);
+            assert_eq!(outcome.rect.bottom(), 1040);
+            assert!(!manager.dock_on_enable(win, &monitors, 0, 100, |_| panic!("folded at seam")).unwrap());
+            assert_eq!(detect_edge_multi_monitor(win, top, &[top]), Some(Edge::Bottom));
+        }
+        let left = Screen { work: PhysicalRect { width: 1880, ..work() }, ..screen(work(), 1.5) };
+        let win = PhysicalRect { x: -340, y: 400, width: 300, height: 70 };
+        assert_eq!(detect_edge_multi_monitor(win, left, &[left, top]), None);
+        assert_eq!(detect_edge_multi_monitor(win, left, &[left]), Some(Edge::Right));
+    }
+
+    #[test]
+    fn rejected_native_drag_never_leaves_a_drag_lock() {
+        let manager = manager_with(DockState::Free, true);
+        assert!(manager.start_observed_drag(|| Err("hook failed".into()), || panic!("unobserved drag")).is_err());
+        assert!(!manager.is_interacting());
+        assert!(manager.start_observed_drag(|| Ok(()), || Err("start failed".into())).is_err());
+        assert!(!manager.is_interacting());
+        manager.start_observed_drag(|| Ok(()), || Ok(())).unwrap();
+        assert!(manager.is_interacting());
+        manager.finish_drag(None);
+        assert!(!manager.is_interacting());
+    }
+
+    #[test]
+    fn drag_write_failure_neither_persists_target_nor_latches_interaction() {
+        let dir = std::env::temp_dir().join(format!("overlay-rollback-{}", uuid::Uuid::new_v4()));
+        let config = ConfigManager::with_runtime_dir(dir.clone());
+        config.save_position(&WindowPosition { left: -920.0, top: 410.0 });
+        let manager = DockManager::new(config.clone());
+        let win = PhysicalRect { x: -900, y: 0, width: 300, height: 80 };
+        let monitor = screen(work(), 1.0);
+        let outcome = resolve_drag_outcome(win, monitor, &[monitor], true, 100);
+        for rollback_fails in [false, true] {
+            manager.begin_drag();
+            let mut writes = vec![];
+            let result = manager.settle_drag(win, outcome, |rect| {
+                writes.push(rect);
+                if rect == win && !rollback_fails { Ok(()) } else { Err("native failure".into()) }
+            });
+            assert!(result.is_err());
+            assert_eq!(writes, [outcome.rect, win]);
+            assert!(!manager.is_interacting() && !manager.info().docked);
+            let saved = config.load_position().unwrap();
+            assert_eq!((saved.left, saved.top), (-920.0, 410.0));
+            assert!(config.load_dock_state().is_none());
+        }
+        manager.begin_drag();
+        manager.settle_drag(win, outcome, |_| Ok(())).unwrap();
+        assert_eq!(config.load_position().unwrap().top, 0.0);
+        assert_eq!(manager.info().edge, Some(Edge::Top));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_collapse_cannot_override_disable_hide_or_new_interactions() {
+        for action in ["disable", "hide", "enter", "drag"] {
+            let dir = std::env::temp_dir().join(format!("overlay-delay-{}", uuid::Uuid::new_v4()));
+            let manager = DockManager::new(ConfigManager::with_runtime_dir(dir.clone()));
+            manager.save_docked(Some(Edge::Right));
+            manager.finish_drag(Some(Edge::Right));
+            assert!(manager.enter_pill());
+            let generation = manager.leave_window().unwrap();
+            let settings = tokio::sync::Mutex::new(OverlaySettings { auto_edge_hide: true, ..Default::default() });
+            let guard = manager.visibility.lock().await;
+            let collapse = manager.collapse_after_delay(generation, &settings, |_, _| panic!("stale write"));
+            tokio::pin!(collapse);
+            tokio::select! {
+                biased;
+                _ = &mut collapse => panic!("bypassed visibility lock"),
+                _ = std::future::ready(()) => {}
+            }
+            match action {
+                "disable" => manager.disable_auto_hide(),
+                "hide" => { manager.set_manual_hidden(true); }
+                "enter" => { manager.enter_pill(); }
+                _ => manager.begin_drag(),
+            }
+            drop(guard);
+            assert!(!collapse.await.unwrap());
+            assert!(manager.info().expanded);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -1965,8 +2136,8 @@ mod tests {
             width: 300,
             height: 100,
         };
-        assert_eq!(detect_edge_multi_monitor(near_left, wa, 1.75, &solo(wa, 1.75)), Some(Edge::Left));
-        assert_eq!(detect_edge_multi_monitor(beyond_left, wa, 1.75, &solo(wa, 1.75)), Some(Edge::Left));
+        assert_eq!(detect_edge_multi_monitor(near_left, screen(wa, 1.75), &solo(wa, 1.75)), Some(Edge::Left));
+        assert_eq!(detect_edge_multi_monitor(beyond_left, screen(wa, 1.75), &solo(wa, 1.75)), Some(Edge::Left));
 
         // A window resting well inside the work area matches nothing.
         let middle = PhysicalRect {
@@ -1975,7 +2146,7 @@ mod tests {
             width: 300,
             height: 100,
         };
-        assert_eq!(detect_edge_multi_monitor(middle, wa, 1.75, &solo(wa, 1.75)), None);
+        assert_eq!(detect_edge_multi_monitor(middle, screen(wa, 1.75), &solo(wa, 1.75)), None);
     }
 
     #[test]
@@ -1986,14 +2157,14 @@ mod tests {
             width: 300,
             height: 100,
         };
-        assert_eq!(detect_edge_multi_monitor(rect, work(), 1.0, &solo(work(), 1.0)), Some(Edge::Left));
+        assert_eq!(detect_edge_multi_monitor(rect, screen(work(), 1.0), &solo(work(), 1.0)), Some(Edge::Left));
     }
 
     /// Two 1920x1040 screens side by side at 100%, i.e. A: 0..1920, B: 1920..3840.
-    fn side_by_side() -> [(PhysicalRect, f64); 2] {
+    fn side_by_side() -> [Screen; 2] {
         [
-            (PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0),
-            (PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0),
+            screen(PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0),
+            screen(PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0),
         ]
     }
 
@@ -2014,7 +2185,7 @@ mod tests {
         let monitors = side_by_side();
         // Exactly 50/50 across the seam.
         let straddling = PhysicalRect { x: 1420, y: 200, width: 1000, height: 400 };
-        assert_eq!(monitors[0].0.intersection_area(&straddling), monitors[1].0.intersection_area(&straddling));
+        assert_eq!(monitors[0].work.intersection_area(&straddling), monitors[1].work.intersection_area(&straddling));
         // The host keeps the window: from A it stays on A, from B it stays on B.
         assert_eq!(select_monitor_by_overlap(straddling, &monitors, 0), Some(monitors[0]));
         assert_eq!(select_monitor_by_overlap(straddling, &monitors, 1), Some(monitors[1]));
@@ -2029,12 +2200,12 @@ mod tests {
     fn a_tie_between_two_non_host_screens_is_geometrically_stable() {
         // Three screens in a row; the window straddles B|C 50/50 and never touches
         // the host A, so the host cannot break the tie.
-        let a = (PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
-        let b = (PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0);
-        let c = (PhysicalRect { x: 3840, y: 0, width: 1920, height: 1040 }, 1.0);
+        let a = screen(PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
+        let b = screen(PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0);
+        let c = screen(PhysicalRect { x: 3840, y: 0, width: 1920, height: 1040 }, 1.0);
         let straddling = PhysicalRect { x: 3740, y: 200, width: 200, height: 400 };
-        assert_eq!(b.0.intersection_area(&straddling), c.0.intersection_area(&straddling));
-        assert_eq!(a.0.intersection_area(&straddling), 0);
+        assert_eq!(b.work.intersection_area(&straddling), c.work.intersection_area(&straddling));
+        assert_eq!(a.work.intersection_area(&straddling), 0);
 
         assert_eq!(select_monitor_by_overlap(straddling, &[a, b, c], 0), Some(b));
         // A different `available_monitors()` order must yield the same physical
@@ -2048,12 +2219,12 @@ mod tests {
         // Staggered layout: D sits below B. The window is on the A|B|D corner and no
         // single screen holds >50%, but A holds the strictly largest share — so A
         // wins and the "no majority keeps the original screen" reading is excluded.
-        let a = (PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
-        let b = (PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0);
-        let d = (PhysicalRect { x: 1920, y: 1040, width: 1920, height: 1040 }, 1.0);
+        let a = screen(PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
+        let b = screen(PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.0);
+        let d = screen(PhysicalRect { x: 1920, y: 1040, width: 1920, height: 1040 }, 1.0);
         let win = PhysicalRect { x: 1700, y: 900, width: 400, height: 200 };
         let union = win.width as i64 * win.height as i64;
-        let shares = [a.0.intersection_area(&win), b.0.intersection_area(&win), d.0.intersection_area(&win)];
+        let shares = [a.work.intersection_area(&win), b.work.intersection_area(&win), d.work.intersection_area(&win)];
         assert!(shares.iter().all(|share| *share * 2 < union), "no screen may hold a majority: {shares:?}");
         assert!(shares[0] > shares[1] && shares[1] > shares[2], "A must be the strict maximum: {shares:?}");
 
@@ -2064,8 +2235,8 @@ mod tests {
     #[test]
     fn zero_overlap_falls_back_to_the_host_then_the_first_screen() {
         // Different scale factors so the assertion covers the scale that comes back.
-        let a = (PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
-        let b = (PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.5);
+        let a = screen(PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 }, 1.0);
+        let b = screen(PhysicalRect { x: 1920, y: 0, width: 1920, height: 1040 }, 1.5);
         let monitors = [a, b];
         // Off the desktop entirely: the host's real work area and scale come back.
         let offscreen = PhysicalRect { x: 10_000, y: 10_000, width: 300, height: 100 };
@@ -2085,8 +2256,8 @@ mod tests {
     #[test]
     fn an_internal_seam_is_never_treated_as_an_outer_boundary() {
         let monitors = side_by_side();
-        let a = monitors[0].0;
-        let b = monitors[1].0;
+        let a = monitors[0].work;
+        let b = monitors[1].work;
         // B's left edge and A's right edge touch, so neither is external.
         assert!(!is_external_boundary(a, Edge::Right, &monitors));
         assert!(!is_external_boundary(b, Edge::Left, &monitors));
@@ -2100,16 +2271,16 @@ mod tests {
     #[test]
     fn a_release_in_the_seam_channel_never_folds() {
         let monitors = side_by_side();
-        let a = monitors[0].0;
-        let b = monitors[1].0;
+        let a = monitors[0].work;
+        let b = monitors[1].work;
         // Released in the channel, overlapping both screens' seam edges.
         let in_channel = PhysicalRect { x: 1900, y: 400, width: 40, height: 200 };
-        assert_eq!(detect_edge_multi_monitor(in_channel, a, 1.0, &monitors), None);
-        assert_eq!(detect_edge_multi_monitor(in_channel, b, 1.0, &monitors), None);
+        assert_eq!(detect_edge_multi_monitor(in_channel, screen(a, 1.0), &monitors), None);
+        assert_eq!(detect_edge_multi_monitor(in_channel, screen(b, 1.0), &monitors), None);
 
         // Even with auto edge hiding on, an unbroken channel release slides into the
         // host screen without collapsing into a pill.
-        let outcome = resolve_drag_outcome(in_channel, b, 1.0, &monitors, true, 175);
+        let outcome = resolve_drag_outcome(in_channel, screen(b, 1.0), &monitors, true, 175);
         assert_eq!(outcome.edge, None);
         assert_eq!(outcome.rect, PhysicalRect { x: 1920, y: 400, width: 40, height: 200 });
         assert!(contains(b, outcome.rect));
@@ -2118,13 +2289,13 @@ mod tests {
     #[test]
     fn an_outer_boundary_release_folds_or_clamps_with_auto_hide() {
         let monitors = side_by_side();
-        let a = monitors[0].0;
+        let a = monitors[0].work;
         // Dragged 50px off the left bezel of the leftmost screen.
         let overshot = PhysicalRect { x: -50, y: 400, width: 300, height: 100 };
-        assert_eq!(detect_edge_multi_monitor(overshot, a, 1.0, &monitors), Some(Edge::Left));
+        assert_eq!(detect_edge_multi_monitor(overshot, screen(a, 1.0), &monitors), Some(Edge::Left));
 
         // Auto edge hiding on: fold into a pill pinned to that edge.
-        let folded = resolve_drag_outcome(overshot, a, 1.0, &monitors, true, 175);
+        let folded = resolve_drag_outcome(overshot, screen(a, 1.0), &monitors, true, 175);
         assert_eq!(folded.edge, Some(Edge::Left));
         let settled_center = center_of(PhysicalRect { x: 0, y: 400, width: 300, height: 100 });
         assert_eq!(folded.rect, pill_geometry(Edge::Left, a, 1.0, 175, settled_center));
@@ -2132,7 +2303,7 @@ mod tests {
 
         // Auto edge hiding off: clamp back inside instead of folding, and never leave
         // the window off-screen.
-        let clamped = resolve_drag_outcome(overshot, a, 1.0, &monitors, false, 175);
+        let clamped = resolve_drag_outcome(overshot, screen(a, 1.0), &monitors, false, 175);
         assert_eq!(clamped.edge, None);
         assert_eq!(clamped.rect, PhysicalRect { x: 0, y: 400, width: 300, height: 100 });
         assert!(contains(a, clamped.rect));
@@ -2141,13 +2312,13 @@ mod tests {
     #[test]
     fn a_seam_release_slides_the_window_fully_into_the_target_screen() {
         let monitors = side_by_side();
-        let b = monitors[1].0;
+        let b = monitors[1].work;
         // 70% over B: the host is arbitrated to B and the window is then pulled whole
         // into B's work area, so it no longer straddles the physical seam.
         let mostly_b = PhysicalRect { x: 1620, y: 200, width: 1000, height: 400 };
-        let work = select_monitor_by_overlap(mostly_b, &monitors, 0).expect("a host").0;
+        let work = select_monitor_by_overlap(mostly_b, &monitors, 0).expect("a host").work;
         assert_eq!(work, b);
-        let outcome = resolve_drag_outcome(mostly_b, work, 1.0, &monitors, true, 175);
+        let outcome = resolve_drag_outcome(mostly_b, screen(work, 1.0), &monitors, true, 175);
         assert_eq!(outcome.edge, None);
         assert_eq!(outcome.rect, PhysicalRect { x: 1920, y: 200, width: 1000, height: 400 });
         assert!(contains(b, outcome.rect));
@@ -2158,12 +2329,12 @@ mod tests {
     #[test]
     fn the_persisted_anchor_is_the_final_corrected_coordinate() {
         let monitors = side_by_side();
-        let a = monitors[0].0;
+        let a = monitors[0].work;
         let overshot = PhysicalRect { x: -50, y: 400, width: 300, height: 100 };
 
         // Clamped release: the off-screen x is corrected to 0 before anything is
         // written, and the recorded centre follows the corrected rectangle.
-        let clamped = resolve_drag_outcome(overshot, a, 1.0, &monitors, false, 175);
+        let clamped = resolve_drag_outcome(overshot, screen(a, 1.0), &monitors, false, 175);
         assert_eq!(clamped.anchor, (0, 400));
         assert_ne!(clamped.anchor, (overshot.x, overshot.y));
         assert!(a.contains_point(clamped.anchor.0 as f64, clamped.anchor.1 as f64));
@@ -2171,17 +2342,17 @@ mod tests {
 
         // Folded release: the persisted anchor is the corrected expanded
         // coordinate for startup; live refreshes retain the pill's final centre.
-        let folded = resolve_drag_outcome(overshot, a, 1.0, &monitors, true, 175);
+        let folded = resolve_drag_outcome(overshot, screen(a, 1.0), &monitors, true, 175);
         assert_eq!(folded.anchor, (0, 400));
         assert_ne!(folded.anchor, (overshot.x, overshot.y));
         assert_eq!(folded.anchor_center, center_of(folded.rect));
 
         // Cross-screen drag: the anchor is the corrected target-screen coordinate.
         let mostly_b = PhysicalRect { x: 1620, y: 200, width: 1000, height: 400 };
-        let crossed = resolve_drag_outcome(mostly_b, monitors[1].0, 1.0, &monitors, true, 175);
+        let crossed = resolve_drag_outcome(mostly_b, screen(monitors[1].work, 1.0), &monitors, true, 175);
         assert_eq!(crossed.anchor, (1920, 200));
         assert_ne!(crossed.anchor, (mostly_b.x, mostly_b.y));
-        assert!(monitors[1].0.contains_point(crossed.anchor.0 as f64, crossed.anchor.1 as f64));
+        assert!(monitors[1].work.contains_point(crossed.anchor.0 as f64, crossed.anchor.1 as f64));
     }
 
     #[test]

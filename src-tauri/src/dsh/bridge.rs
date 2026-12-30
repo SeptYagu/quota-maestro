@@ -11,6 +11,8 @@ const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub(super) struct Record {
     pub instance_id: String,
     pub profile_id: Option<String>,
+    pub profile_label: Option<String>,
+    pub checked_steer: bool,
     pub origin: Url,
     pub bearer: HeaderValue,
     pub path: PathBuf,
@@ -21,6 +23,9 @@ pub(super) async fn read_record_in_directory(
     path: &Path,
     directory: &Path,
 ) -> Result<Record, String> {
+    if !tokio::fs::symlink_metadata(path).await.is_ok_and(|m| m.is_file() && !m.is_symlink()) {
+        return Err("DSH companion discovery record is unavailable".into());
+    }
     let directory = tokio::fs::canonicalize(directory)
         .await
         .map_err(|_| "DSH companion discovery directory is unavailable")?;
@@ -91,9 +96,8 @@ pub(super) fn parse_record(bytes: &[u8]) -> Result<Record, String> {
     {
         return Err("Invalid DSH companion pairing token".into());
     }
-    if let Some(label) = value.get("profileLabel") {
-        super::parser::text(label, 256)?;
-    }
+    let profile_label = value.get("profileLabel").map(|label| super::parser::text(label, 256)).transpose()?;
+    let checked_steer = value.get("checkedSteer").map(|flag| flag.as_bool().ok_or("Invalid DSH capability")).transpose()?.unwrap_or(false);
     let profile_id = match value.get("profileId") {
         None => None,
         Some(value) => {
@@ -115,6 +119,8 @@ pub(super) fn parse_record(bytes: &[u8]) -> Result<Record, String> {
     Ok(Record {
         instance_id: id.into(),
         profile_id,
+        profile_label,
+        checked_steer,
         origin,
         bearer,
         path: PathBuf::new(),

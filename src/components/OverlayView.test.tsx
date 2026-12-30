@@ -659,6 +659,17 @@ describe('Claude Code sign-in', () => {
     expect(view.getByText('69%')).toBeTruthy();
   });
 
+  it('keeps the alternate quota and uses the chosen language for cached times after expiry', async () => {
+    await i18n.changeLanguage('ru-RU');
+    const sample = { ...usage, fiveHourRemainingPercent: null };
+    const view = render(<OverlayView settings={modeSettings('fiveHourOnly', 'claude')} provider="claude"
+      usage={sample} isLoading={false} monitors={claudeMonitor({ kind: 'expired', expiresAt: null })} />);
+    const title = view.container.querySelector('.overlay-capsule')!.getAttribute('title');
+    expect(title).toContain(new Date(now * 1000).toLocaleTimeString('ru-RU'));
+    expect(title).toContain('Нед. 62%');
+    expect(title).toContain('/login');
+  });
+
   it('badges the docked pill too', async () => {
     const view = render(<OverlayView settings={settings} usage={usage} isLoading={false} dockState={{ docked: true, expanded: false, edge: 'left', hidden: false }}
       monitors={claudeMonitor({ kind: 'expired', expiresAt: now - 60 })} />);
@@ -757,4 +768,23 @@ it.each(['weeklyOnly', 'fiveHourOnly'] as const)('preserves manual %s when the o
     dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
   expect(screen.getByRole('progressbar').getAttribute('data-quota-state')).toBe('unknown');
   expect(screen.getByRole('group').getAttribute('title')).toContain(weekly ? '5H 69%' : 'WK 62%');
+});
+
+it.each(['codex', 'dsh'] as const)('keeps %s weekly-only subscriptions readable without five-hour warnings', provider => {
+  const reading = { ...usage, weeklyOnly: true, fiveHourRemainingPercent: null, fiveHourResetsAt: null, weekRemainingPercent: 0 };
+  for (const mode of ['auto', 'both', 'fiveHourOnly', 'weeklyOnly'] as const) {
+    const settings = modeSettings(mode, provider);
+    const view = render(<OverlayView settings={settings} provider={provider} usage={reading} isLoading={false} />);
+    expect(screen.queryByText('--%')).toBeNull();
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(view.container.querySelector('.overlay-capsule')?.getAttribute('title')).not.toContain('unavailable');
+    view.rerender(<OverlayView settings={settings} provider={provider} usage={reading} isLoading={false}
+      dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
+    expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+    expect(screen.getByRole('progressbar').getAttribute('aria-label')).toContain('WEEKLY');
+    view.rerender(<OverlayView settings={settings} provider={provider} usage={usage} isLoading={false} />);
+    expect(!!screen.queryByText('69%')).toBe(mode !== 'weeklyOnly');
+    expect(!!screen.queryByText('62%')).toBe(mode !== 'fiveHourOnly');
+    view.unmount();
+  }
 });

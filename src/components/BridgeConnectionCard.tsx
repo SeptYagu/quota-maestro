@@ -149,6 +149,19 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
         t(`quotaReadFailures.${reason}`, { defaultValue: t('quotaReadFailures.rpc') }))
     : null;
 
+  const connectButton = (
+    <button
+      type="button"
+      disabled={busy || !status?.bridgeAvailable}
+      aria-describedby={`${provider}-connection-effect`}
+      onClick={() => { void run(connectCommand); }}
+      className="rounded-md bg-cyan-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {busy ? t(`${prefix}Working`) : connected ? t('reapplyConnection') : t(`${prefix}Connect`)}
+    </button>
+  );
+  const guardLabel = t(`${prefix}ProtectionSummaries.${guardSummary}`);
+
   return (
     <div className="space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5" aria-label={t(`${prefix}Connection`)} role="group">
       <div className="flex items-center justify-between gap-2">
@@ -160,15 +173,9 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
       {status && !status.bridgeAvailable && (
         <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t(`${prefix}BridgeMissing`)}</p>
       )}
-      <div className="flex gap-2">
-        <button
-          type="button"
-          disabled={busy || !status?.bridgeAvailable}
-          onClick={() => { void run(connectCommand); }}
-          className="rounded-md bg-cyan-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {busy ? t(`${prefix}Working`) : t(`${prefix}Connect`)}
-        </button>
+      <p id={`${provider}-connection-effect`} className="setting-hint">{t('connectionEffect')}</p>
+      <div className="flex flex-wrap gap-2">
+        {!connected && connectButton}
         {(connected || partly) && (
           <button
             type="button"
@@ -180,7 +187,6 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
           </button>
         )}
       </div>
-      {status && renderConnectHint(status)}
       <label className="flex items-center justify-between gap-3 text-sm pt-0.5">
         <span className="font-medium">{t(`${prefix}LivePolling`)}</span>
         <input
@@ -191,15 +197,20 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
           className="w-4 h-4 rounded text-cyan-600 accent-cyan-500 cursor-pointer"
         />
       </label>
-      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">{t(`${prefix}LivePollingHint`)}</p>
+      <details className="settings-disclosure text-xs">
+        <summary>{t('connectionDetails')}</summary>
+        {status && renderConnectHint(status)}
+        {connected && connectButton}
+        {!pendingGuard && guardSummary === 'off' && <p className="setting-hint">{guardLabel}</p>}
+        <p className="setting-hint">{t(`${prefix}LivePollingHint`)}</p>
+        {!!status?.snapshotCapturedAt && <p className="setting-hint">{renderSnapshotText(status, formatTime)}</p>}
+      </details>
       {liveFailure && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{liveFailure}</p>}
       {children?.(status)}
-      <p className="text-xs text-slate-600 dark:text-slate-300">
-        {status ? renderSnapshotText(status, formatTime) : t(`${prefix}NoSnapshot`)}
-      </p>
-      {pendingGuard ? <GuardSyncNotice key={provider} sync={pendingGuard} retry={retryGuard} /> : (
+      {status && !status.snapshotCapturedAt && !liveFailure && <p className="setting-hint">{t(`${prefix}NoSnapshot`)}</p>}
+      {pendingGuard ? <GuardSyncNotice key={provider} sync={pendingGuard} retry={retryGuard} /> : guardSummary !== 'off' && (
         <p className={`text-xs ${guardSummary === 'needsAttention' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}`}>
-          {t(`${prefix}ProtectionSummaries.${guardSummary}`)}
+          {guardLabel}
         </p>
       )}
       {status && status.blockedCount > 0 && status.lastBlockedAt !== null && (

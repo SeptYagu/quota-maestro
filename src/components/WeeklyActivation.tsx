@@ -65,9 +65,13 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, cat
   const uncertain = antigravity && !pending && execution !== 'monitorOff' && execution !== 'liveOff'
     && status?.preferences.enabled && status.last?.status === 'unknown'
     ? status.last.requestId : null;
+  const unsubmitted = antigravity && !pending && execution !== 'monitorOff' && execution !== 'liveOff'
+    && status?.preferences.enabled && status.retryMatches && status.last
+    && ['unavailable', 'modelUnavailable'].includes(status.last.status) ? status.last.requestId : null;
+  const retryId = uncertain ?? unsubmitted;
   const error = uncertain && !status?.retryMatches ? 'retryChanged'
-    : retryError?.requestId === uncertain ? retryError.code : null;
-  const retryable = error === 'retryChanged' ? null : uncertain;
+    : retryError?.requestId === retryId ? retryError.code : null;
+  const retryable = error === 'retryChanged' ? null : retryId;
   useEffect(() => { setRetryFor(null); }, [retryable]);
 
   async function retry(requestId: string) {
@@ -189,16 +193,25 @@ export function WeeklyActivation({ provider, editor, workspaces, modelScope, cat
     </div>}
     {error && <p role="alert">{t('weeklyActivation.' + error)}</p>}
     {status?.session && <p>{t('weeklyActivation.bound', { id: status.session.slice(-8) })}</p>}
-    {status?.verifiedTarget && <p>
+    {status?.verifiedTarget && !pending && <p className="break-words">
+      {status.accountTag && <span>{t('weeklyActivation.accountTag', {id: status.accountTag})} · </span>}
       {t('antigravityPoolLabel')} · {t('antigravityPool_' + status.verifiedTarget.pool)} · {status.verifiedTarget.model} / {status.verifiedTarget.effort}
     </p>}
     {status?.last && <p role="status">
       {t('weeklyActivation.' + status.last.status)}
-      {status.last.recordedAt > 0 && ' · ' + new Date(status.last.recordedAt * 1000).toLocaleString(i18n.resolvedLanguage)}
-      {status.last.model && <span> · {status.last.model}{status.last.effort && ' / ' + status.last.effort}</span>}
+      {antigravity && <span> · {status.last.targetHint ?? t('weeklyActivation.unknownTarget')}</span>}
+      {status.last.detectedAt && <span className="block">{t('weeklyActivation.detectedAt', {
+        time: new Date(status.last.detectedAt * 1000).toLocaleString(i18n.resolvedLanguage)
+      })}</span>}
+      {status.last.recordedAt > 0 && <span className="block">{t('weeklyActivation.recordedAt', {
+        time: new Date(status.last.recordedAt * 1000).toLocaleString(i18n.resolvedLanguage)
+      })}</span>}
+      {status.last.model && <span className="block">{status.last.model}{status.last.effort && ' / ' + status.last.effort}</span>}
     </p>}
     {retryable && (
-      retryFor === retryable ? <div className="space-y-1">
+      unsubmitted ? <button type="button" className={button} disabled={busy}
+        onClick={() => { void retry(unsubmitted); }}>{t('weeklyActivation.retryUnsent')}</button>
+      : retryFor === retryable ? <div className="space-y-1">
         <p>{t('weeklyActivation.retryWarning')}</p>
         <button type="button" className={button} disabled={busy} onClick={() => {
           const requestId = retryFor;

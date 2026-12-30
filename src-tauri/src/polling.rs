@@ -8,7 +8,8 @@ pub struct PollState {
     #[cfg(test)]
     pub(crate) immediate_requests: usize,
     fast: bool,
-    recovery_samples: u8,
+    /// A replay of a cached reading cannot provide the second recovery sample.
+    first_recovery_at: Option<i64>,
     failures: u32,
     last_started: Option<Instant>,
     last_completed: Option<Instant>,
@@ -49,7 +50,7 @@ impl PollState {
             self.failures = 0;
             if !active_protection {
                 self.fast = false;
-                self.recovery_samples = 0;
+                self.first_recovery_at = None;
             } else {
                 let five_threshold = pref.five_hour_threshold_percent;
                 let week_threshold = pref.weekly_threshold_percent;
@@ -60,28 +61,29 @@ impl PollState {
                     v <= week_threshold
                         .saturating_add(5)
                 });
-                let recovered = usage.five_hour_remaining_percent.is_some_and(|v| {
+                let recovered = (usage.weekly_only() || usage.five_hour_remaining_percent.is_some_and(|v| {
                     v > five_threshold
                         .saturating_add(7)
-                }) && usage.week_remaining_percent.is_some_and(|v| {
+                })) && usage.week_remaining_percent.is_some_and(|v| {
                     v > week_threshold
                         .saturating_add(7)
                 });
                 if near {
                     self.fast = true;
-                    self.recovery_samples = 0;
-                } else if self.fast && recovered {
-                    self.recovery_samples += 1;
-                    if self.recovery_samples >= 2 {
+                    self.first_recovery_at = None;
+                } else if self.fast && recovered && !recovery.display_only && usage.fetched_at > 0 {
+                    let first = self.first_recovery_at.get_or_insert(usage.fetched_at);
+                    if usage.fetched_at > *first {
                         self.fast = false;
+                        self.first_recovery_at = None;
                     }
                 } else {
-                    self.recovery_samples = 0;
+                    self.first_recovery_at = None;
                 }
             }
         } else {
             self.failures = self.failures.saturating_add(1);
-            self.recovery_samples = 0;
+            self.first_recovery_at = None;
         }
         self.recalculate(pref, now);
     }
@@ -91,6 +93,7 @@ impl PollState {
         let active_protection = pref.monitor_enabled && pref.protection_enabled;
         if !active_protection {
             self.fast = false;
+            self.first_recovery_at = None;
         }
         let base = if active_protection && self.fast {
             15
@@ -201,6 +204,7 @@ mod tests {
             five_hour_resets_at: None,
             week_resets_at: None,
             fetched_at: 1,
+            weekly_only: false,
             antigravity: Default::default(),
         }
     }
@@ -233,10 +237,29 @@ mod tests {
         poll.completed(&p, Some(&usage(Some(13), None)), now);
         poll.completed(&p, Some(&usage(Some(13), Some(10))), now);
         assert_eq!(poll.effective_interval_seconds, 15);
-        poll.completed(&p, Some(&usage(Some(13), Some(10))), now);
+        let mut next = usage(Some(13), Some(10));
+        next.fetched_at += 1;
+        poll.completed(&p, Some(&next), now);
         assert_eq!(poll.effective_interval_seconds, 60);
         poll.completed(&p, Some(&usage(Some(90), Some(7))), now);
         assert_eq!(poll.effective_interval_seconds, 15);
+    }
+    #[test]
+    fn healthy_weekly_only_samples_can_leave_fast_polling_but_damaged_rows_cannot() {
+        let now = Instant::now();
+        let p = pref(crate::config::Provider::Codex);
+        let mut poll = PollState::default();
+        for (at, week, weekly_only, expected) in [
+            (1, 7, true, 15), (2, 10, true, 15), (3, 10, false, 15),
+            (4, 10, true, 15), (4, 10, true, 15), (3, 10, true, 15),
+            (5, 10, true, 60), (6, 2, true, 15),
+        ] {
+            let mut sample = usage(None, Some(week));
+            sample.fetched_at = at;
+            sample.weekly_only = weekly_only;
+            poll.completed(&p, Some(&sample), now);
+            assert_eq!(poll.effective_interval_seconds, expected);
+        }
     }
     #[test]
     fn dsh_cadence_uses_its_own_thresholds_not_local_codex_defaults() {

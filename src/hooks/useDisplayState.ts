@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { liveSnapshots } from './liveSnapshots';
 import { DisplayState } from '../types';
 import { isProvider } from '../providers';
 
@@ -14,15 +13,10 @@ export function mergeDisplayState(current:DisplayState|null,next:DisplayState):D
 }
 export function useDisplayState(enabled = true) {
   const [display,setDisplay]=useState<DisplayState|null>(null);
-  useEffect(()=>{
+  useEffect(() => {
     if (!enabled) return;
-    let active=true;let unlisten:(()=>void)|undefined;
-    const apply=(next:DisplayState)=>{if(active)setDisplay(current=>mergeDisplayState(current,next));};
-    void listen<DisplayState>('display_updated',event=>apply(event.payload)).then(async fn=>{
-      if(!active){fn();return;}unlisten=fn;
-      try{apply(await invoke<DisplayState>('get_display_state'));}catch{/* Startup may still be restoring the app. */}
-    }).catch(()=>{});
-    return()=>{active=false;unlisten?.();};
-  },[enabled]);
+    return liveSnapshots<DisplayState>('display_updated', 'get_display_state', next =>
+      setDisplay(current => mergeDisplayState(current, next)));
+  }, [enabled]);
   return display;
 }

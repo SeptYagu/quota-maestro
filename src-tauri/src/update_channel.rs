@@ -117,20 +117,16 @@ mod tests {
     #[test]
     fn the_highest_published_version_with_a_manifest_wins() {
         let url = |tag: &str| format!("{DOWNLOAD_PREFIX}{tag}/latest.json");
-        let releases = vec![
-            // Newer by creation date, but a lower version than the preview.
-            release("v1.4.2", false, Some(&url("v1.4.2"))),
-            release("v1.5.0-preview", false, Some(&url("v1.5.0-preview"))),
-            release("v1.4.1", false, Some(&url("v1.4.1"))),
-            release("v1.6.0-preview", true, Some(&url("v1.6.0-preview"))),
-            release("v1.7.0-preview", false, None),
-            release("nightly", false, Some(&url("nightly"))),
-        ];
-        assert_eq!(newest_manifest_url_for(&releases, release_channel::LEGACY_REPOSITORY), Some(url("v1.5.0-preview")));
-        // A stable release supersedes its own preview.
-        let mut with_stable = releases;
-        with_stable.push(release("v1.5.0", false, Some(&url("v1.5.0"))));
-        assert_eq!(newest_manifest_url_for(&with_stable, release_channel::LEGACY_REPOSITORY), Some(url("v1.5.0")));
+        let repo = release_channel::LEGACY_REPOSITORY;
+        let mut releases: Vec<Release> = serde_json::from_str(include_str!(
+            "../tests/fixtures/release-discovery.json"
+        )).unwrap();
+        // Skip a newer version that is still uploading and an asset bound to a different tag.
+        releases.push(release("v1.13.0", false, None));
+        releases.push(release("v1.14.0", false, Some(&url("v1.13.0"))));
+        assert_eq!(newest_manifest_url_for(&releases, repo), Some(url("v1.12.6-preview.10")));
+        releases.push(release("v1.12.6", false, Some(&url("v1.12.6"))));
+        assert_eq!(newest_manifest_url_for(&releases, repo), Some(url("v1.12.6")));
     }
 
     #[test]

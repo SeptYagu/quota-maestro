@@ -1,5 +1,10 @@
 export default {
   "en-US": {
+    "accountTag": "Account #{{id}}",
+    "unknownTarget": "Previous target unknown",
+    "detectedAt": "Detected {{time}}",
+    "recordedAt": "Recorded {{time}}",
+    "retryUnsent": "Recheck and send",
     "retry": "Review manual retry",
     "retryWarning": "The original conversation may already contain the message. Retrying may send it twice.",
     "retryConfirm": "Send again",
@@ -51,6 +56,11 @@ export default {
     "invalidTarget": "Choose a CLI conversation and enter a message."
   },
   "zh-CN": {
+    "accountTag": "账号 #{{id}}",
+    "unknownTarget": "原目标未知",
+    "detectedAt": "检测于 {{time}}",
+    "recordedAt": "记录于 {{time}}",
+    "retryUnsent": "重新核验并发送",
     "retry": "查看手动重试",
     "retryWarning": "原会话可能已收到此消息。重试可能会重复发送。",
     "retryConfirm": "确认再发一次",
@@ -102,6 +112,11 @@ export default {
     "invalidTarget": "请选择 CLI 会话并输入消息。"
   },
   "zh-Hant": {
+    "accountTag": "帳戶 #{{id}}",
+    "unknownTarget": "原目標未知",
+    "detectedAt": "偵測於 {{time}}",
+    "recordedAt": "記錄於 {{time}}",
+    "retryUnsent": "重新核對並傳送",
     "retry": "查看手動重試",
     "retryWarning": "原工作階段可能已收到訊息。重試可能會重複傳送。",
     "retryConfirm": "確認再傳一次",
@@ -153,6 +168,11 @@ export default {
     "invalidTarget": "請選擇 CLI 工作階段並輸入訊息。"
   },
   "ru-RU": {
+    "accountTag": "Аккаунт #{{id}}",
+    "unknownTarget": "Предыдущий чат неизвестен",
+    "detectedAt": "Обнаружено {{time}}",
+    "recordedAt": "Запись {{time}}",
+    "retryUnsent": "Проверить и отправить",
     "retry": "Повторить вручную",
     "retryWarning": "Исходный сеанс мог уже получить сообщение. Повтор может создать дубликат.",
     "retryConfirm": "Отправить ещё раз",

@@ -117,7 +117,7 @@ mockIPC((cmd, args) => {
     case 'plugin:window|scale_factor': return scenario.scaleFactor || devicePixelRatio;
     case 'is_installed_version': return !scenario.portable;
     case 'get_notification_status': return 'enabled';
-    case 'get_tray_menu_generation': return 1;
+    case 'get_tray_menu_generation': return { generation: 1, page: 1 };
     case 'get_update_snapshot': return { revision: 1, checked: false };
     case 'get_auto_pause_status': return { provider, revision: 1, summary: 'armed', enabled: provider === 'codex',
       lastSuccessfulSampleAt: now - 12, effectiveIntervalSeconds: 60, targets: [], pausedThreads: [],
@@ -129,7 +129,7 @@ mockIPC((cmd, args) => {
     case 'claude_connection_status':
     case 'antigravity_connection_status': return { hooks: true, statusLine: true, bridgeAvailable: true, cliAvailable: true,
       snapshotCapturedAt: now - 12, cacheObservations: [], blockedCount: 0, settingsPath: null };
-    case 'dsh_connection_status': return scenario.dsh ?? { connected: true, autoRevision: 1, connectionRevision: 1,
+    case 'dsh_connection_status': return scenario.dsh ?? { connected: true, autoPhase: 'ready', autoRevision: 1, connectionRevision: 1,
       instanceId: 'lab', activeAccountId: 'lab-user', accounts: [{ id: 'lab-user', label: 'Studio', active: true }],
       sessions: [{ id: 'lab-01', title: 'Interface review', busy: false }] };
     case 'preview_usage_history_retention': return { asOf: now, firstAt: start, lastAt: now, totalBytes: 138561,

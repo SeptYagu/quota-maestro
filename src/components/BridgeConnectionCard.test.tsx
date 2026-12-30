@@ -124,6 +124,9 @@ describe.each(['claude', 'antigravity'] as const)('%s connection', provider => {
     await act(async () => { stale(); });
     expect(tauri.invoke).toHaveBeenCalledWith(`${provider}_connect`);
     expect(screen.getByText(i18n.t(`${provider}Connected`))).toBeTruthy();
+    expect(screen.queryByText(i18n.t(`${provider}Connect`))).toBeNull();
+    const repair = screen.getByText(i18n.t('reapplyConnection'));
+    expect(repair.closest('details')?.open).toBe(false);
     expect(screen.getByText(provider === 'claude' ? /2\.1\.316/ : /1\.5\.16/)).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: i18n.t(`${provider}Disconnect`) })); });
     expect(tauri.invoke).toHaveBeenCalledWith(`${provider}_disconnect`);

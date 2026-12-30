@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,6 +411,12 @@ fn default_scale() -> u32 {
 fn default_transparency() -> u32 {
     23
 }
+pub(crate) fn valid_scale(percent: u32) -> bool {
+    (100..=250).contains(&percent) && percent % 5 == 0
+}
+pub(crate) fn valid_transparency(percent: u32) -> bool {
+    percent <= 80
+}
 fn default_true() -> bool {
     true
 }
@@ -471,23 +478,10 @@ impl Default for OverlaySettings {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct LegacyTopLevelFields {
-    #[serde(deserialize_with = "recover_algorithm")]
-    five_hour_burn_rate_algorithm: FiveHourBurnRateAlgorithm,
-    refresh_interval_seconds: Option<u64>,
-    five_hour_reset_notification: Option<bool>,
-    weekly_reset_notification: Option<bool>,
-    five_hour_sound_mode: SoundMode,
-    weekly_sound_mode: SoundMode,
-    five_hour_sound_path: serde_json::Value,
-    weekly_sound_path: serde_json::Value,
-    auto_pause_on_low_quota: bool,
-    auto_pause_five_hour_threshold_percent: Option<u32>,
-    auto_pause_weekly_threshold_percent: Option<u32>,
-    dsh_five_hour_threshold_percent: Option<u32>,
-    dsh_weekly_threshold_percent: Option<u32>,
+// Decode only the field being inherited. A damaged refresh interval must
+// never discard an unrelated legacy guard switch or notification preference.
+fn legacy<T: serde::de::DeserializeOwned>(raw: &serde_json::Value, key: &str) -> Option<T> {
+    serde_json::from_value(raw.get(key)?.clone()).ok()
 }
 
 fn opt_string_field(value: &serde_json::Value) -> Option<String> {
@@ -552,8 +546,6 @@ impl OverlaySettings {
             return Ok(settings);
         }
 
-        let legacy: LegacyTopLevelFields =
-            serde_json::from_value(raw.clone()).unwrap_or_default();
         let raw_prefs = raw.get("providerPreferences").and_then(|v| v.as_object());
         let empty_prefs = raw_prefs.is_none_or(|map| map.is_empty());
         let inherit = raw_version < 3 || empty_prefs;
@@ -590,65 +582,55 @@ impl OverlaySettings {
             }
 
             // An explicit nested switch always wins over the legacy top-level one.
-            if !has_key("protectionEnabled") && (raw_version < 4 || empty_prefs) {
-                pref.protection_enabled =
-                    provider == settings.provider && legacy.auto_pause_on_low_quota;
+            let inherit_guard = raw_version < 4 || empty_prefs;
+            if !has_key("protectionEnabled") && inherit_guard && provider == settings.provider {
+                if let Some(value) = raw.get("autoPauseOnLowQuota") {
+                    pref.protection_enabled = value.as_bool().ok_or("Invalid legacy protection switch")?;
+                }
             }
-            if !has_key("fiveHourThresholdPercent")
-                && (raw_version < 4 || empty_prefs || raw_entry.is_none())
-            {
-                pref.five_hour_threshold_percent = if provider == Provider::Dsh {
-                    legacy.dsh_five_hour_threshold_percent.unwrap_or(0)
-                } else {
-                    legacy
-                        .auto_pause_five_hour_threshold_percent
-                        .unwrap_or_else(default_auto_pause_five_hour_threshold)
-                };
+            // Serde cannot infer a provider from a partially populated object.
+            let defaults = ProviderPreference::default_for(provider);
+            let threshold = |local, dsh| {
+                let key = if provider == Provider::Dsh { dsh } else { local };
+                if inherit_guard || raw_entry.is_none() { legacy(raw, key) } else { None }
+            };
+            if !has_key("fiveHourThresholdPercent") {
+                pref.five_hour_threshold_percent = threshold("autoPauseFiveHourThresholdPercent", "dshFiveHourThresholdPercent")
+                    .unwrap_or(defaults.five_hour_threshold_percent);
             }
-            if !has_key("weeklyThresholdPercent")
-                && (raw_version < 4 || empty_prefs || raw_entry.is_none())
-            {
-                pref.weekly_threshold_percent = if provider == Provider::Dsh {
-                    legacy.dsh_weekly_threshold_percent.unwrap_or(0)
-                } else {
-                    legacy
-                        .auto_pause_weekly_threshold_percent
-                        .unwrap_or_else(default_auto_pause_weekly_threshold)
-                };
+            if !has_key("weeklyThresholdPercent") {
+                pref.weekly_threshold_percent = threshold("autoPauseWeeklyThresholdPercent", "dshWeeklyThresholdPercent")
+                    .unwrap_or(defaults.weekly_threshold_percent);
             }
             if raw_version < 4
                 && provider == Provider::Codex
-                && !raw_entry.is_some_and(|m| m.contains_key("fiveHourBurnRateAlgorithm"))
+                && !has_key("fiveHourBurnRateAlgorithm")
             {
-                pref.five_hour_burn_rate_algorithm = legacy.five_hour_burn_rate_algorithm;
+                pref.five_hour_burn_rate_algorithm = legacy(raw, "fiveHourBurnRateAlgorithm").unwrap_or_default();
             }
             if inherit {
                 if !has_valid_refresh {
-                    pref.refresh_interval_seconds = legacy
-                        .refresh_interval_seconds
+                    pref.refresh_interval_seconds = legacy::<u32>(raw, "refreshIntervalSeconds")
                         .filter(|n| (15..=3600).contains(n))
-                        .map(|n| n as u32)
                         .unwrap_or_else(default_refresh_interval);
                 }
-                if !raw_entry.is_some_and(|m| m.contains_key("fiveHourResetNotification")) {
-                    pref.five_hour_reset_notification =
-                        legacy.five_hour_reset_notification.unwrap_or(true);
+                if !has_key("fiveHourResetNotification") {
+                    pref.five_hour_reset_notification = legacy(raw, "fiveHourResetNotification").unwrap_or(true);
                 }
-                if !raw_entry.is_some_and(|m| m.contains_key("weeklyResetNotification")) {
-                    pref.weekly_reset_notification =
-                        legacy.weekly_reset_notification.unwrap_or(true);
+                if !has_key("weeklyResetNotification") {
+                    pref.weekly_reset_notification = legacy(raw, "weeklyResetNotification").unwrap_or(true);
                 }
                 if !has_valid_sound_mode("fiveHourSoundMode") {
-                    pref.five_hour_sound_mode = legacy.five_hour_sound_mode;
+                    pref.five_hour_sound_mode = legacy(raw, "fiveHourSoundMode").unwrap_or_default();
                 }
                 if !has_valid_sound_mode("weeklySoundMode") {
-                    pref.weekly_sound_mode = legacy.weekly_sound_mode;
+                    pref.weekly_sound_mode = legacy(raw, "weeklySoundMode").unwrap_or_default();
                 }
-                if !raw_entry.is_some_and(|m| m.contains_key("fiveHourSoundPath")) {
-                    pref.five_hour_sound_path = opt_string_field(&legacy.five_hour_sound_path);
+                if !has_key("fiveHourSoundPath") {
+                    pref.five_hour_sound_path = opt_string_field(&raw["fiveHourSoundPath"]);
                 }
-                if !raw_entry.is_some_and(|m| m.contains_key("weeklySoundPath")) {
-                    pref.weekly_sound_path = opt_string_field(&legacy.weekly_sound_path);
+                if !has_key("weeklySoundPath") {
+                    pref.weekly_sound_path = opt_string_field(&raw["weeklySoundPath"]);
                 }
             }
         }
@@ -662,6 +644,12 @@ impl OverlaySettings {
         }
         if !(3..=30).contains(&self.quota_carousel_interval_seconds) {
             self.quota_carousel_interval_seconds = 8;
+        }
+        if !valid_scale(self.scale_percent) {
+            self.scale_percent = default_scale();
+        }
+        if !valid_transparency(self.background_transparency_percent) {
+            self.background_transparency_percent = default_transparency();
         }
         if !crate::pause_message::valid_message(&self.auto_pause_five_hour_message) {
             self.auto_pause_five_hour_message = crate::pause_message::default_pause(&self.language);
@@ -743,6 +731,18 @@ pub struct DockPersistence {
 #[derive(Clone)]
 pub struct ConfigManager {
     runtime_dir: PathBuf,
+    display_recovered: Arc<AtomicBool>,
+}
+
+type SettingsDocument = serde_json::Map<String, serde_json::Value>;
+
+fn merged_settings(settings: &OverlaySettings, mut document: SettingsDocument) -> Result<SettingsDocument, String> {
+    let serde_json::Value::Object(mut current) = serde_json::to_value(settings).map_err(|e| e.to_string())? else {
+        return Err("Settings did not serialize as an object".into());
+    };
+    preserve_provider_extensions(&document, &mut current);
+    document.extend(current);
+    Ok(document)
 }
 
 /// Only a bound runtime can access source files. Clones keep their original
@@ -765,7 +765,11 @@ impl std::ops::Deref for ProviderConfig {
 impl ConfigManager {
     pub fn new(runtime_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&runtime_dir);
-        Self { runtime_dir }
+        Self { runtime_dir, display_recovered: Default::default() }
+    }
+
+    pub fn display_recovered(&self) -> bool {
+        self.display_recovered.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -811,15 +815,13 @@ impl ConfigManager {
     /// or invalid file must not be confused with one.
     #[cfg(test)]
     pub fn load_settings_checked(&self) -> Result<OverlaySettings, String> {
-        self.load_settings_document().map(|(settings, _, _)| settings)
+        self.load_settings_document().map(|(settings, _)| settings)
     }
 
     /// Retain unknown top-level values when saving a settings document created
     /// by a compatible newer version. Keep these values out of the serialized
     /// settings returned to the UI.
-    fn load_settings_document(
-        &self,
-    ) -> Result<(OverlaySettings, Option<serde_json::Map<String, serde_json::Value>>, bool), String> {
+    fn load_settings_document(&self) -> Result<(OverlaySettings, SettingsDocument), String> {
         let path = self.settings_path();
         if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
             return Err("The settings file is redirected".into());
@@ -843,8 +845,7 @@ impl ConfigManager {
                 }
                 let value: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
                     .map_err(|_| "The existing settings file is not valid JSON")?;
-                let object = value.as_object().ok_or("The settings file is not a JSON object")?;
-                if let Some(version) = object.get("schemaVersion") {
+                if let Some(version) = value.get("schemaVersion") {
                     let version = version.as_u64().ok_or("The settings schema version is invalid")?;
                     if version > u64::from(CURRENT_SCHEMA_VERSION) {
                         return Err("Settings were created by a newer application".into());
@@ -852,27 +853,28 @@ impl ConfigManager {
                 }
                 let settings = OverlaySettings::from_json_migrated(&value)
                     .map_err(|_| "The existing settings cannot be safely loaded".to_string())?;
-                let mut document = object.clone();
-                let mut current = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
-                if let Some(current_obj) = current.as_object_mut() {
-                    preserve_provider_extensions(&document, current_obj);
-                    document.extend(current_obj.clone());
-                }
-                let needs_save = serde_json::Value::Object(document) != value;
-                Ok((settings, Some(object.clone()), needs_save))
+                let serde_json::Value::Object(document) = value else {
+                    return Err("The settings file is not a JSON object".into());
+                };
+                Ok((settings, document))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = OverlaySettings::default();
                 settings.migrate();
-                Ok((settings, None, true))
+                Ok((settings, SettingsDocument::new()))
             }
             Err(_) => Err("Could not inspect the existing settings file".into()),
         }
     }
 
     pub fn initialize_settings(&self) -> Result<OverlaySettings, String> {
-        let (settings, _, needs_save) = self.load_settings_document()?;
-        if needs_save {
+        let (settings, existing) = self.load_settings_document()?;
+        // Render safely, but leave the original numbers available for inspection
+        // until a user action saves settings.
+        let recovered = existing.get("scalePercent").is_some_and(|v| *v != settings.scale_percent)
+            || existing.get("backgroundTransparencyPercent").is_some_and(|v| *v != settings.background_transparency_percent);
+        self.display_recovered.store(recovered, Ordering::Release);
+        if !recovered && (existing.is_empty() || merged_settings(&settings, existing.clone())? != existing) {
             if let Err(error) = self.save_settings_checked(&settings) {
                 eprintln!("Could not save initial settings: {error}");
             }
@@ -891,12 +893,8 @@ impl ConfigManager {
             return Err("Settings were created by a newer application; refusing to overwrite them".into());
         }
         // Recheck before every save. This does not coordinate concurrent writers.
-        let (_, existing, _) = self.load_settings_document()?;
-        let mut document = existing.unwrap_or_default();
-        let mut current = serde_json::to_value(settings).map_err(|e| e.to_string())?;
-        let current = current.as_object_mut().ok_or("Settings did not serialize as an object")?;
-        preserve_provider_extensions(&document, current);
-        document.extend(current.clone());
+        let (_, existing) = self.load_settings_document()?;
+        let document = merged_settings(settings, existing)?;
         let json = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
         let tmp = self.runtime_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
@@ -907,7 +905,9 @@ impl ConfigManager {
         written
             .and_then(|()| agent_bridge::rename_with_retry(&tmp, &path))
             .inspect_err(|_| { let _ = fs::remove_file(&tmp); })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.display_recovered.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub fn load_position(&self) -> Option<WindowPosition> {
@@ -1665,10 +1665,10 @@ mod independent_preferences_tests {
             assert!(!manager.settings_path().with_extension("json.tmp").exists());
         }
         fs::write(manager.settings_path(), r#"{"schemaVersion":2,"scalePercent":150}"#).unwrap();
-        let (old, _, needs_save) = manager.load_settings_document().unwrap();
-        assert!(needs_save);
+        let old = manager.initialize_settings().unwrap();
         assert_eq!(old.scale_percent, 150);
-        manager.save_settings_checked(&old).unwrap();
+        let doc = manager.load_settings_document().unwrap().1;
+        assert_eq!(doc["schemaVersion"], CURRENT_SCHEMA_VERSION);
         assert_eq!(manager.load_settings().scale_percent, 150);
         fs::remove_file(manager.settings_path()).unwrap();
         fs::create_dir(manager.settings_path()).unwrap();
@@ -1689,7 +1689,6 @@ mod independent_preferences_tests {
         let bytes = serde_json::to_vec(&initial).unwrap();
         fs::write(&path, &bytes).unwrap();
         fs::write(&pending, b"interrupted save").unwrap();
-        assert!(!manager.load_settings_document().unwrap().2);
         manager.initialize_settings().unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
         manager.save_settings_checked(&initial).unwrap();
@@ -1748,6 +1747,81 @@ mod independent_preferences_tests {
 #[cfg(test)]
 mod partial_migration_repair_tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_faults_are_local_and_ambiguous_active_switches_preserve_the_file() {
+        let dir = std::env::temp_dir().join(format!("quota-partial-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        let path = manager.settings_path();
+        let mut doc = json!({
+            "schemaVersion": 2, "refreshIntervalSeconds": "50", "autoPauseOnLowQuota": true,
+            "autoPauseFiveHourThresholdPercent": 10, "fiveHourResetNotification": false,
+            "weeklySoundMode": 12, "future": {"enabled": true},
+            "providerPreferences": {"claude": {"weeklyThresholdPercent": 8}}
+        });
+        fs::write(&path, doc.to_string()).unwrap();
+        for _ in 0..2 {
+            let settings = manager.initialize_settings().unwrap();
+            let codex = settings.preference(Provider::Codex);
+            assert!(codex.protection_enabled);
+            assert_eq!(codex.five_hour_threshold_percent, 10);
+            assert!(!codex.five_hour_reset_notification);
+            assert_eq!(codex.refresh_interval_seconds, default_refresh_interval());
+            assert_eq!(settings.preference(Provider::Claude).weekly_threshold_percent, 8);
+            assert_eq!(manager.load_settings_document().unwrap().1["future"], doc["future"]);
+        }
+        doc["autoPauseOnLowQuota"] = json!("unknown");
+        fs::write(&path, doc.to_string()).unwrap();
+        assert!(manager.initialize_settings().is_err());
+        assert!(manager.save_settings_checked(&OverlaySettings::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), doc.to_string());
+        doc["providerPreferences"]["codex"] = json!({"protectionEnabled": false});
+        assert!(!OverlaySettings::from_json_migrated(&doc).unwrap().preference(Provider::Codex).protection_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_dsh_preferences_recover_each_threshold_from_its_own_defaults() {
+        for version in [4, 5] {
+            for (entry, expected) in [
+                (json!({"protectionEnabled": true}), (0, 0)),
+                (json!({"fiveHourThresholdPercent": "0", "weeklyThresholdPercent": -1}), (0, 0)),
+                (json!({"weeklyThresholdPercent": 4}), (0, 4)),
+                (json!({"fiveHourThresholdPercent": 9, "weeklyThresholdPercent": 0}), (9, 0)),
+            ] {
+                let doc = json!({"schemaVersion": version, "providerPreferences": {"dsh": entry, "codex": {}}});
+                let settings = OverlaySettings::from_json_migrated(&doc).unwrap();
+                let dsh = settings.preference(Provider::Dsh);
+                assert_eq!((dsh.five_hour_threshold_percent, dsh.weekly_threshold_percent), expected);
+                assert_eq!(settings.preference(Provider::Codex).weekly_threshold_percent, 2);
+                assert_eq!(OverlaySettings::from_json_migrated(&json!(settings)).unwrap(), settings);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_display_numbers_recover_in_memory_without_startup_overwrite() {
+        let dir = std::env::temp_dir().join(format!("quota-scale-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::with_runtime_dir(dir.clone());
+        for (scale, alpha, expected) in [
+            (0, 129, (175, 23)), (u32::MAX, 1, (175, 1)), (101, 80, (175, 80)),
+            (100, 0, (100, 0)), (250, 80, (250, 80)), (200, 81, (200, 23)),
+        ] {
+            let bytes = json!({"scalePercent": scale, "backgroundTransparencyPercent": alpha}).to_string();
+            fs::write(manager.settings_path(), &bytes).unwrap();
+            let settings = manager.initialize_settings().unwrap();
+            assert_eq!((settings.scale_percent, settings.background_transparency_percent), expected);
+            assert_eq!(manager.display_recovered(), expected != (scale, alpha));
+            if expected != (scale, alpha) {
+                assert_eq!(fs::read_to_string(manager.settings_path()).unwrap(), bytes);
+            }
+            manager.clone().save_settings_checked(&settings).unwrap();
+            assert!(!manager.display_recovered());
+            assert_eq!(manager.initialize_settings().unwrap(), settings);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn quota_modes_inherit_legacy_visibility_once_and_recover_per_provider() {

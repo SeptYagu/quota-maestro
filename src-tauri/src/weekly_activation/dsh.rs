@@ -5,7 +5,7 @@ use crate::commands::ProviderRuntime;
 use crate::dsh::{WeeklyFailure, WEEKLY_ACTIVATE, WEEKLY_MODELS};
 
 use super::{
-    choose_model, normalized_efforts, valid_text, Binding, Delivery, Model, ResultState, Rule,
+    choose_model, normalized_efforts, valid_text, Delivery, Model, ResultState, Rule,
     Selection,
 };
 
@@ -64,7 +64,7 @@ async fn catalog(
                     .unwrap_or(id)
                     .into(),
                 efforts,
-                cost_rank: matches!(id, "gpt-6-luna" | "gpt-5.6-luna").then_some(0),
+                cost_rank: item["costRank"].as_u64().and_then(|value| value.try_into().ok()),
             })
         })
         .collect();
@@ -91,7 +91,6 @@ pub(super) async fn prepare(
     source: &ProviderRuntime,
     account: &str,
     rule: &Rule,
-    _binding: Option<&Binding>,
 ) -> Result<Prepared, ResultState> {
     let (account, instance, profile, models) = catalog(source, Some(account)).await?;
     let selection = choose_model(&models, &rule.preferences.model, None)?;

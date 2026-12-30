@@ -76,14 +76,22 @@ export const App: React.FC = () => {
     void invoke('webview_ready').catch((error) => console.error('Could not confirm page readiness', error));
   }, [pageReady]);
 
-  const notices = (subscriptionFailed || failures.length > 0) && (
+  const displayRecovered = page === 'settings' && confirmedSource?.effects?.displayRecovered;
+  const notices = (displayRecovered || subscriptionFailed || failures.length > 0) && (
     <div role="alert" className="settings-notices shrink-0 space-y-1 px-2 py-1 text-xs text-rose-700 dark:text-rose-300">
+      {displayRecovered && <div>
+        {t('displayRecovered', { scale: settings.scalePercent, alpha: settings.backgroundTransparencyPercent })}{' '}
+        <button type="button" className="underline" onClick={() => queue.edit({
+          scalePercent: settings.scalePercent, backgroundTransparencyPercent: settings.backgroundTransparencyPercent,
+        }, false)}>{t('saveDisplayValues')}</button>
+      </div>}
       {subscriptionFailed && <div><span>{t('settingsSubscriptionFailed')}</span> <button type="button" className="underline" onClick={loadSettings}>{t('retry')}</button></div>}
-      {failures.map(({ path, target, reason }) => <div key={path}>
-        <span>{t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
+      {failures.map(({ path, target, reason, conflict, value }) => <div key={path}>
+        <span>{conflict ? t('settingsConflict', { current: String(conflict.current), value: String(value) })
+          : t(reason === 'persistence' ? 'settingsRollbackFailed' : reason === 'rollback' ? 'settingsOptionReverted' : 'settingsSaveFailed',
           { target: target === 'common' ? t('commonSettings') : target })} <code>{path}</code></span>{' '}
         <span>
-          <button type="button" className="underline" onClick={() => queue.retry(path)}>{t('retry')}</button>{' '}
+          <button type="button" className="underline" onClick={() => queue.retry(path, confirmedSource)}>{t('retry')}</button>{' '}
           <button type="button" className="underline" onClick={() => queue.discard(path)}>{t('settingsDiscard')}</button>
         </span>
       </div>)}

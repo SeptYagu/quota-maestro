@@ -7,12 +7,10 @@
 //! last only as long as their Mux WebSocket. Companion bearer credentials stay
 //! native/in memory and are never persisted in overlay settings or sent to UI.
 //! Public profile identity selects a reconnect; instance/account identify data.
-//! Automatic attachment reads the plugin's active account but authorizes no
-//! pause sessions. Quota reads require the selected *active* account. Status-before
-//! and status-after are consistency checks, not an atomic host snapshot. The
-//! public session API cannot prove a running turn's Codex account: target binding
-//! is the user's declaration, verified only against the current active account
-//! and the running session's last-used provider. A session may finish between
+//! Only protection enabled for this source can trigger a fresh running-session
+//! scan. Status-before and status-after are consistency checks, not an atomic
+//! Host snapshot. Without per-turn identity, the public API exposes only the
+//! active subscription and last-used route. A session may finish between
 //! list and steer; the public host API can then cold-start it. This is a
 //! cooperative pause message, never a hard gate or confirmed execution stop.
 pub(crate) mod auto;
@@ -43,6 +41,21 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message},
 };
 use uuid::Uuid;
+
+/// Only errors with a still-verified binding may keep a rotation candidate.
+#[derive(Debug)]
+pub(crate) enum UsageError {
+    Binding(String),
+    Temporary(String),
+}
+
+impl UsageError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Binding(message) | Self::Temporary(message) => message,
+        }
+    }
+}
 
 const HTTP_BUDGET: Duration = Duration::from_secs(5);
 // The bridge allows 15 seconds for each weekly operation. Allow another
@@ -84,14 +97,28 @@ pub struct ConnectionStatus {
     pub accounts: Vec<Account>,
     pub sessions: Vec<Session>,
     pub sessions_error: bool,
+    #[serde(skip)]
+    checked_steer: bool,
+    #[serde(skip)]
+    pub(crate) read_only: bool,
     pub error: Option<String>,
     pub auto_phase: String,
     pub auto_message: Option<String>,
     pub auto_revision: u64,
 }
+impl ConnectionStatus {
+    pub(crate) fn permits_pause(&self, settings: &crate::config::OverlaySettings) -> bool {
+        self.connected && !self.read_only && self.error.is_none()
+            && self.instance_id.as_deref() == Some(&settings.dsh_instance_id)
+            && self.origin.as_deref() == Some(&settings.dsh_base_url)
+            && self.active_account_id.as_deref() == Some(&settings.dsh_account_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum PauseOutcome {
+    Skipped,
     NotSent,
     Accepted,
     Rejected,
@@ -112,6 +139,7 @@ pub struct SessionPauseResult {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PauseResult {
+    pub sessions_error: bool,
     pub accepted: bool,
     pub stopped: bool,
     pub sessions: Vec<SessionPauseResult>,
@@ -120,6 +148,7 @@ pub struct PauseResult {
 impl PauseResult {
     fn not_sent(ids: &[String], reason: &str) -> Self {
         Self {
+            sessions_error: false,
             accepted: false,
             stopped: false,
             sessions: ids.iter().map(|id| SessionPauseResult {
@@ -153,6 +182,12 @@ pub(crate) struct PreparedConnection {
     epoch: u64,
 }
 impl PreparedConnection {
+    pub(crate) fn profile_id(&self) -> Option<&str> {
+        match &self.connection.auth {
+            Auth::Bridge { profile_id, .. } => profile_id.as_deref(),
+            Auth::Cookie(_) => None,
+        }
+    }
     pub(crate) fn status(&self) -> &ConnectionStatus {
         &self.status
     }
@@ -168,6 +203,12 @@ impl Installation<'_> {
     pub(crate) fn accepts(&self, prepared: &PreparedConnection) -> bool {
         self.manager.epoch.load(Ordering::Acquire) == prepared.epoch
             && prepared.connection.alive.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_read_only(&mut self, read_only: bool) {
+        if let Some(connection) = self.state.connection.as_mut() {
+            connection.read_only = read_only;
+            self.manager.cached.lock().unwrap_or_else(|p| p.into_inner()).read_only = read_only;
+        }
     }
     pub(crate) fn install(&mut self, prepared: PreparedConnection) -> ConnectionStatus {
         // The owner must keep its cancellation gate through accepts/save/install.
@@ -195,6 +236,7 @@ struct State {
     last_usage_ms: std::collections::HashMap<String, i64>,
 }
 struct Connection {
+    read_only: bool,
     client: Client,
     origin: Url,
     auth: Auth,
@@ -206,6 +248,8 @@ enum Auth {
     Cookie(HeaderValue),
     Bridge {
         bearer: HeaderValue,
+        profile_id: Option<String>,
+        checked_steer: bool,
         discovery_path: std::path::PathBuf,
         discovery_directory: std::path::PathBuf,
     },
@@ -358,49 +402,56 @@ impl Manager {
 
     #[cfg(test)]
     async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
-        self.read_usage_inner(account_id, None).await
+        self.read_usage_inner(account_id, None).await.map_err(UsageError::message)
     }
 
     pub(crate) async fn read_bound_usage(
         &self, account_id: &str, instance: &str, origin: &str,
-    ) -> Result<RawCodexUsage, String> {
+    ) -> Result<RawCodexUsage, UsageError> {
         self.read_usage_inner(account_id, Some((instance, origin))).await
     }
 
     async fn read_usage_inner(
         &self, account_id: &str, expected: Option<(&str, &str)>,
-    ) -> Result<RawCodexUsage, String> {
+    ) -> Result<RawCodexUsage, UsageError> {
         let mut state = self.inner.lock().await;
-        let connection = live_connection(&state)?;
+        let connection = live_connection(&state).map_err(UsageError::Binding)?;
         // Keep binding, before/after account checks and quota on one connection.
         // A quota poll does not need the pause-target session catalog.
         if let Some((instance, origin)) = expected {
             if connection.instance_id != instance || connection.origin.origin().ascii_serialization() != origin {
-                return Err("DSH instance binding changed; reconnect the selected bridge".into());
+                return Err(UsageError::Binding("DSH instance binding changed; reconnect the selected bridge".into()));
             }
         }
         let started_ms = now_ms();
         let previous_ms = state.last_usage_ms.get(account_id).copied();
+        // HTTP 401/403, revoked discovery and lost bridges all invalidate
+        // this connection. Classify while holding its lock, before reconnect.
+        let rpc_error = |error| {
+            if connection.alive.load(Ordering::Acquire) {
+                UsageError::Temporary(error)
+            } else {
+                UsageError::Binding(error)
+            }
+        };
+        let accounts = || async {
+            let status = connection.rpc("codex-subscription/status", json!({})).await.map_err(rpc_error)?;
+            parser::accounts_with_plan(&status, account_id).map_err(UsageError::Binding)
+        };
         let (raw, fetched_ms) = timeout(Duration::from_secs(20), async {
-            let before = parser::accounts(
-                &connection
-                    .rpc("codex-subscription/status", json!({}))
-                    .await?,
-            )?;
-            parser::active_account(&before, account_id)?;
+            let (before, was_pro) = accounts().await?;
+            parser::active_account(&before, account_id).map_err(UsageError::Binding)?;
             let reading = connection
                 .rpc("codex-subscription/usage/accounts", json!({"force":true}))
-                .await?;
-            let after = parser::accounts(
-                &connection
-                    .rpc("codex-subscription/status", json!({}))
-                    .await?,
-            )?;
-            parser::consistent_usage_identity(&before, &reading, &after, account_id)?;
-            parser::fresh_usage(&reading, account_id, now_ms(), started_ms, previous_ms)
+                .await.map_err(rpc_error)?;
+            let (after, is_pro) = accounts().await?;
+            parser::consistent_identity(&before, &after, account_id).map_err(UsageError::Binding)?;
+            parser::fresh_usage(
+                &reading, account_id, now_ms(), started_ms, previous_ms, &before, was_pro && is_pro,
+            ).map_err(UsageError::Temporary)
         })
         .await
-        .map_err(|_| "DSH quota read timed out".to_owned())??;
+        .map_err(|_| rpc_error("DSH quota read timed out".to_owned()))??;
         state
             .last_usage_ms
             .insert(account_id.to_owned(), fetched_ms);
@@ -434,6 +485,21 @@ impl Manager {
             Ok(Ok(response)) => Ok(response),
             _ => Err(failure),
         }
+    }
+
+    // Discovery happens only on a qualifying sample. Never cache the list as
+    // authorization or hold up routine account checks on an optional service.
+    pub(crate) async fn active_sessions(&self, account_id: &str) -> Result<Vec<String>, String> {
+        timeout(HTTP_BUDGET, async {
+            let state = self.inner.lock().await;
+            let connection = live_connection(&state)?;
+            let before = parser::accounts(&connection.rpc("codex-subscription/status", json!({})).await?)?;
+            parser::active_account(&before, account_id)?;
+            let listed = connection.rpc("session/list", json!({"args":{"_request":{}}})).await?;
+            let after = parser::accounts(&connection.rpc("codex-subscription/status", json!({})).await?)?;
+            parser::consistent_identity(&before, &after, account_id)?;
+            parser::pause_targets(&listed, account_id)
+        }).await.map_err(|_| "DSH active-session lookup timed out".to_string())?
     }
 
     /// Sends a normal public session collaboration request only. Acceptance is
@@ -475,11 +541,14 @@ impl Manager {
 
 fn bridge_connection(record: bridge::Record) -> Result<Connection, String> {
     Ok(Connection {
+        read_only: false,
         client: http_client()?,
         origin: record.origin,
         instance_id: record.instance_id,
         auth: Auth::Bridge {
             bearer: record.bearer,
+            profile_id: record.profile_id,
+            checked_steer: record.checked_steer,
             discovery_path: record.path,
             discovery_directory: record.directory,
         },
@@ -514,6 +583,8 @@ async fn status_locked(state: &mut State) -> ConnectionStatus {
 async fn connection_status(connection: &Connection) -> ConnectionStatus {
     let mut result = ConnectionStatus {
         connected: connection.alive.load(Ordering::Acquire),
+        read_only: connection.read_only,
+        checked_steer: matches!(connection.auth, Auth::Bridge { checked_steer: true, .. }),
         instance_id: Some(connection.instance_id.clone()),
         origin: Some(connection.origin.origin().ascii_serialization()),
         ..Default::default()
@@ -525,16 +596,6 @@ async fn connection_status(connection: &Connection) -> ConnectionStatus {
     {
         Ok(accounts) => result.accounts = accounts,
         Err(error) => result.error = Some(error),
-    }
-    match connection
-        .rpc("session/list", json!({"args":{"_request":{}}}))
-        .await
-        .and_then(|value| parser::sessions(&value))
-    {
-        Ok(sessions) => result.sessions = sessions,
-        // Session enumeration is needed only to bind pause targets. Quota
-        // reading remains connected when DSH's optional session API fails.
-        Err(_) => result.sessions_error = true,
     }
     if !connection.alive.load(Ordering::Acquire) {
         result.connected = false;
@@ -624,6 +685,7 @@ async fn establish(pairing: url::PairingUrl) -> Result<Connection, String> {
         worker_alive.store(false, Ordering::Release);
     });
     Ok(Connection {
+        read_only: false,
         client,
         origin: pairing.origin,
         auth: Auth::Cookie(cookie),
@@ -678,6 +740,9 @@ impl Connection {
         if !self.alive.load(Ordering::Acquire) {
             return Err("DSH gateway connection has closed; pair again".into());
         }
+        if self.read_only && !matches!(method, "codex-subscription/status" | "codex-subscription/usage/accounts") {
+            return Err("DSH companion upgrade required for session operations".into());
+        }
         if !matches!(
             method,
             "codex-subscription/status"
@@ -702,6 +767,8 @@ impl Connection {
             Auth::Cookie(cookie) => request.header(COOKIE, cookie.clone()),
             Auth::Bridge {
                 bearer,
+                profile_id,
+                checked_steer,
                 discovery_path,
                 discovery_directory,
             } => {
@@ -713,6 +780,8 @@ impl Connection {
                     current.instance_id == self.instance_id
                         && current.origin == self.origin
                         && current.bearer == *bearer
+                        && current.profile_id == *profile_id
+                        && current.checked_steer == *checked_steer
                 }) {
                     self.alive.store(false, Ordering::Release);
                     return Err(
@@ -734,7 +803,7 @@ impl Connection {
             .send()
             .await
             .map_err(|_| {
-                if matches!(&self.auth, Auth::Bridge { .. }) {
+                if method != "session/list" && matches!(&self.auth, Auth::Bridge { .. }) {
                     self.alive.store(false, Ordering::Release);
                 }
                 "DSH RPC transport failed".to_owned()
@@ -786,6 +855,7 @@ async fn pause_sessions(
 ) -> PauseResult {
     let mut results = Vec::with_capacity(session_ids.len());
     let mut exhausted = false;
+    let mut sessions_error = false;
     for id in session_ids {
         let request_id = Uuid::new_v4().to_string();
         let mut outcome = PauseOutcome::NotSent;
@@ -796,23 +866,33 @@ async fn pause_sessions(
                     .await?,
             )?;
             parser::active_account(&before, account_id)?;
-            let listed = connection
-                .rpc("session/list", json!({"args":{"_request":{}}}))
-                .await?;
-            parser::pause_target(&listed, id)?;
+            let listed = connection.rpc("session/list", json!({"args":{"_request":{}}})).await
+                .and_then(|value| parser::pause_target(&value, id, account_id));
+            match listed {
+                Ok(true) => {}
+                Ok(false) => { outcome = PauseOutcome::Skipped; return Ok(()); }
+                Err(error) => {
+                    sessions_error = true;
+                    outcome = PauseOutcome::Skipped;
+                    return Err(error);
+                }
+            }
             let after = parser::accounts(
                 &connection
                     .rpc("codex-subscription/status", json!({}))
                     .await?,
             )?;
             parser::consistent_identity(&before, &after, account_id)?;
+            let mut payload = json!({"args":{"request":{
+                "requestId":request_id,"sessionId":id,"mode":"steer",
+                "content":[{"type":"text","text":prompt}]
+            }}});
+            let checked = matches!(connection.auth, Auth::Bridge { checked_steer: true, .. });
+            if checked { payload["expectedAccountId"] = json!(account_id); }
             let result = connection
                 .rpc_if(
                     "session/prompt",
-                    json!({"args":{"request":{
-                        "requestId":request_id,"sessionId":id,"mode":"steer",
-                        "content":[{"type":"text","text":prompt}]
-                    }}}),
+                    payload,
                     || {
                         if tokio::time::Instant::now() >= deadline || !may_send(id) {
                             return false;
@@ -827,6 +907,11 @@ async fn pause_sessions(
                     outcome = PauseOutcome::Accepted;
                     Ok(())
                 }
+                Some(false) if checked && result["skipped"] == true => {
+                    sessions_error |= result["sessionsUnavailable"] == true;
+                    outcome = PauseOutcome::Skipped;
+                    Ok(())
+                }
                 Some(false) => {
                     outcome = PauseOutcome::Rejected;
                     Err("DSH did not accept the session collaboration request".to_owned())
@@ -836,12 +921,17 @@ async fn pause_sessions(
         };
         let result = if exhausted || tokio::time::Instant::now() >= deadline {
             drop(attempt);
+            outcome = PauseOutcome::Skipped;
             Err("DSH pause budget exhausted; this target was not requested".to_owned())
         } else {
             match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(result) => result,
                 Err(_) => {
                     exhausted = true;
+                    if outcome == PauseOutcome::NotSent {
+                        outcome = PauseOutcome::Skipped;
+                        sessions_error = true;
+                    }
                     Err(
                         "DSH pause timed out; request acceptance and stopping are not confirmed"
                             .to_owned(),
@@ -852,7 +942,7 @@ async fn pause_sessions(
         let accepted = outcome == PauseOutcome::Accepted;
         results.push(SessionPauseResult {
             id: id.clone(),
-            request_id: (outcome != PauseOutcome::NotSent).then_some(request_id),
+            request_id: (!matches!(outcome, PauseOutcome::NotSent | PauseOutcome::Skipped)).then_some(request_id),
             outcome,
             accepted,
             method: "session/prompt:steer".into(),
@@ -868,6 +958,7 @@ async fn pause_sessions(
     // accepted means at least one target accepted; per-target receipts preserve
     // partial success and prevent claiming a global stop from an RPC receipt.
     PauseResult {
+        sessions_error,
         accepted: results.iter().any(|result| result.accepted),
         stopped: false,
         sessions: results,

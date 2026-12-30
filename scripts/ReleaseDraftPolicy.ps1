@@ -22,12 +22,12 @@ function Assert-LegacyReleaseChannel {
 
 function Assert-ReleaseDraft {
     param($Release, [string]$Tag, [string]$ExpectedCommit)
-    if (-not $Release -or $Release.tagName -cne $Tag -or $Release.isDraft -cne $true) {
+    if (-not $Release -or $Release.tagName -cne $Tag -or $Release.isDraft -isnot [bool] -or -not $Release.isDraft) {
         throw 'The matching GitHub Release must already exist as a draft.'
     }
-    if ($Tag -cmatch '-preview\.[1-9][0-9]*$' -and
-        ($Release.isPrerelease -isnot [bool] -or -not $Release.isPrerelease)) {
-        throw 'A preview draft must be marked as a prerelease.'
+    $preview = $Tag -cmatch '-preview\.[1-9][0-9]*$'
+    if ($Release.isPrerelease -isnot [bool] -or $Release.isPrerelease -ne $preview) {
+        throw 'The draft prerelease flag must match the release tag.'
     }
     $target = [string]$Release.targetCommitish
     if ($target -and $target -cnotin @('main', 'refs/heads/main', $ExpectedCommit)) {

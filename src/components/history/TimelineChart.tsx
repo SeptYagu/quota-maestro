@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   HistoryViewData, KIND_COLOR, KIND_LABEL_KEY, WindowKind,
-  historyDateFormatter, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks,
+  historyDateFormatter, isolatedPoints, linePath, nearestIndex, stackLabels, timeTicks, windowPercentFormatter,
 } from '../../history';
 import { Legend } from './Legend';
 import { useChartWidth } from './useChartWidth';
@@ -37,7 +37,7 @@ export const TimelineChart: React.FC<{
     isolated: isolatedPoints(view.points, kind),
   })), [kinds, view.points, view.from, span, plotW, showUsed]);
   // Keep the recorded precision near a threshold, including 99.6% used.
-  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }), [locale]);
+  const percent = useMemo(() => windowPercentFormatter(locale), [locale]);
   const latest = view.points[view.points.length - 1];
   const point = active !== null ? view.points[active] : null;
   const thresholdKinds = kinds.filter(kind => thresholds[kind] !== undefined);
@@ -69,7 +69,7 @@ export const TimelineChart: React.FC<{
     <div className="viz-plot">
       <div className="viz-toolbar">
         <Legend kinds={kinds} reading={latest && (kind =>
-          latest[kind] == null ? '—' : percent.format(shown(latest[kind]) / 100))} />
+          latest[kind] == null ? '—' : percent(shown(latest[kind])))} />
         {latest && <span className="viz-hint">{t('historyLastSample', { time: formatDateTime(latest.t) })}</span>}
       </div>
       <div ref={ref} className="relative">
@@ -137,7 +137,7 @@ export const TimelineChart: React.FC<{
                   <span aria-hidden className="inline-block h-0.5 w-3 rounded" style={{ background: KIND_COLOR[kind] }} />
                   {t(KIND_LABEL_KEY[kind])}
                 </span>
-                <strong>{point[kind] == null ? '—' : percent.format(shown(point[kind]) / 100)}</strong>
+                <strong>{point[kind] == null ? '—' : percent(shown(point[kind]))}</strong>
               </div>
             ))}
           </div>

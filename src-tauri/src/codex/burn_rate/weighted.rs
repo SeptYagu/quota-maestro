@@ -50,32 +50,16 @@ pub fn weighted_fit(
         return None;
     }
     let end = state.last_observed_at?;
-    let events: Vec<_> = state
-        .crossings
-        .iter()
-        .filter(|event| {
-            event.segment_id == state.segment_id
-                && event.observed_at <= end
-                && end.saturating_sub(event.observed_at) <= horizon
-        })
-        .collect();
-    let newest = *events.last()?;
-    // Locality is relative to the newest crossing; accepted idle must not erase
-    // an otherwise eligible fit before its hard evidence horizon expires.
-    let local: Vec<_> = events
-        .into_iter()
-        .filter(|event| {
-            newest
-                .observed_at
-                .saturating_sub(event.observed_at)
-                <= parameters.window
-        })
-        .collect();
-    if newest.level.saturating_sub(local.first()?.level) < span {
+    let events = super::eligible_crossings(state, end, horizon);
+    let newest = events.clone().next_back()?;
+    // Locality is relative to the newest crossing, not to an idle observation.
+    let mut local = events.filter(|event| {
+        newest.observed_at.saturating_sub(event.observed_at) <= parameters.window
+    }).peekable();
+    if newest.level.saturating_sub(local.peek()?.level) < span {
         return None;
     }
     let points: Vec<_> = local
-        .iter()
         .map(|event| {
             let t = event.observed_at.saturating_sub(newest.observed_at) as f64;
             (t, event.level as f64, (t / parameters.half_life).exp2())

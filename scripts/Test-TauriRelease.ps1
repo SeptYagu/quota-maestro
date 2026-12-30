@@ -9,6 +9,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Build-TauriRelease.ps1') -Destination $buildScript
     $mergeScript = Join-Path $fixtureRoot 'scripts\Merge-TauriRelease.ps1'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Merge-TauriRelease.ps1') -Destination $mergeScript
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ReleaseAssets.ps1') -Destination (Join-Path $fixtureRoot 'scripts')
+    $companionRoot = Join-Path $fixtureRoot 'integrations/dsh-bridge'
+    New-Item -ItemType Directory -Path $companionRoot -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $companionRoot 'package.json'), '{"name":"dsh-codex-usage-overlay-bridge","version":"0.1.0"}')
     # First branded version in release-verifier. Earlier versions use legacy asset names.
     [IO.File]::WriteAllText((Join-Path $fixtureRoot 'src-tauri\tauri.conf.json'), '{"version":"1.12.2"}')
     foreach ($relative in @('README.md', 'README.en.md')) {
@@ -75,7 +79,15 @@ try {
             [IO.File]::WriteAllText((Join-Path $fixtureRoot $relative), $encodedSignature)
         }
     }
-    [IO.File]::WriteAllText((Join-Path $cliDirectory 'tauri.cmd'), '@echo off' + "`r`n" + 'pwsh.exe -NoProfile -File "%~dp0signer-stub.ps1" "%~3"' + "`r`n" + 'exit /b %errorlevel%' + "`r`n")
+    if ($IsWindows) {
+        [IO.File]::WriteAllText((Join-Path $cliDirectory 'tauri.cmd'), '@echo off' + "`r`n" + 'pwsh.exe -NoProfile -File "%~dp0signer-stub.ps1" "%~3"' + "`r`n" + 'exit /b %errorlevel%' + "`r`n")
+    } else {
+        # Keep the Windows CLI filename but use the current pwsh on Unix.
+        $shim = Join-Path $cliDirectory 'tauri.cmd'
+        $command = '#!/bin/sh' + "`n" + 'exec "' + [Environment]::ProcessPath + '" -NoProfile -File "$(dirname "$0")/signer-stub.ps1" "$3"' + "`n"
+        [IO.File]::WriteAllText($shim, $command)
+        [IO.File]::SetUnixFileMode($shim, [IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+    }
     $stub = @'
 param([string]$ArchivePath)
 $signature = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'signature.fixture.txt') -Raw
@@ -165,14 +177,31 @@ exit 0
         $part.pub_date = $dates[$i]
         [IO.File]::WriteAllText($path, ($part | ConvertTo-Json -Depth 8))
     }
+    $failure = $null
+    try { & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'missing-companion') | Out-Null }
+    catch { $failure = $_.Exception.Message }
+    if (-not $failure -or -not $failure.Contains('dsh-codex-usage-overlay-bridge')) { throw "Merge accepted missing companion and checksum: $failure" }
+    $companionName = 'dsh-codex-usage-overlay-bridge-0.1.0.tgz'
+    $companion = Join-Path $mergedParts[0] $companionName
+    [IO.File]::WriteAllText($companion, 'fixture companion')
+    $digest = (Get-FileHash -LiteralPath $companion -Algorithm SHA256).Hash.ToLowerInvariant()
+    Add-Content -LiteralPath (Join-Path $mergedParts[0] 'SHA256SUMS.txt') -Value "$digest  $companionName"
+    $extra = Join-Path $mergedParts[0] 'unexpected.txt'
+    [IO.File]::WriteAllText($extra, 'extra')
+    $failure = $null
+    try { & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory (Join-Path $fixtureRoot 'extra-asset') | Out-Null }
+    catch { $failure = $_.Exception.Message }
+    finally { Remove-Item -LiteralPath $extra }
+    if (-not $failure -or -not $failure.Contains('unexpected.txt')) { throw "Merge accepted an unexpected asset: $failure" }
+    Write-Output 'PASS: missing companion and unexpected local assets rejected'
     & $mergeScript -Tag v1.12.2 -InputDirectory $mergedParts -OutputDirectory $mergedOutput | Out-Null
     $merged = Get-Content -LiteralPath (Join-Path $mergedOutput 'latest.json') -Raw | ConvertFrom-Json
     if (@($merged.platforms.PSObject.Properties).Count -ne 6 -or $merged.version -cne '1.12.2') { throw 'Merged manifest is incomplete' }
     if (@($merged.platforms.PSObject.Properties.Value | Where-Object {
         $_.url -cnotlike 'https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.2/*'
     }).Count -gt 0) { throw 'The destination manifest must point to the release repository' }
-    if (@(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt')).Count -ne 6) { throw 'Merged checksums are incomplete' }
-    if (@(Get-ChildItem -LiteralPath $mergedOutput -File).Count -ne 14) { throw 'Expected fourteen merged assets' }
+    if (@(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt')).Count -ne 7) { throw 'Merged checksums are incomplete' }
+    if (@(Get-ChildItem -LiteralPath $mergedOutput -File).Count -ne 15) { throw 'Expected fifteen merged assets' }
 
     $sums = @(Get-Content -LiteralPath (Join-Path $mergedOutput 'SHA256SUMS.txt'))
     foreach ($arch in 'x64', 'arm64') {
@@ -217,7 +246,7 @@ exit 0
     $draft = [pscustomobject]@{ tagName = 'v1.12.2'; isDraft = $true; isPrerelease = $false; assets = $existing }
     $retryFiles = @(Get-ChildItem -LiteralPath $retryOutput -File)
     $pending = @(Get-DraftAssetsToUpload $draft 'v1.12.2' $retryFiles)
-    if ($pending.Count -ne 12 -or $pending.Name -ccontains 'latest.json' -or $pending.Name -ccontains 'SHA256SUMS.txt') {
+    if ($pending.Count -ne 13 -or $pending.Name -ccontains 'latest.json' -or $pending.Name -ccontains 'SHA256SUMS.txt') {
         throw 'Draft retry should upload only missing assets'
     }
     $retryManifest = Join-Path $retryOutput 'latest.json'
@@ -282,8 +311,8 @@ exit 0
     $env:CODEX_PACKAGING_TEST_MODE = $originalMode
     # Delete only this newly-created fixture under the system temp root.
     $absoluteFixture = [IO.Path]::GetFullPath($fixtureRoot)
-    $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-    if (-not $absoluteFixture.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+    $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+    if ([IO.Path]::GetDirectoryName($absoluteFixture) -cne $tempRoot -or
         [IO.Path]::GetFileName($absoluteFixture) -notmatch '^codex-release-test-[a-f0-9]{32}$') {
         throw 'Unexpected test fixture cleanup path'
     }

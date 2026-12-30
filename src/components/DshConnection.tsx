@@ -11,7 +11,8 @@ interface DshConnectionViewProps {
   onCatalogBinding?: (binding: DshCatalogBinding | null) => void;
 }
 
-type Action = 'retry' | 'setup' | 'manual' | 'disconnect' | 'bind';
+type Action = 'retry' | 'setup' | 'manual' | 'disconnect' | 'bind' | 'bridge' | 'refresh';
+type Bridge = { id: string; origin: string; label: string };
 
 // Show only a public origin even if a malformed/older backend sends a full URL.
 function publicOrigin(value: string): string {
@@ -39,11 +40,9 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
   const [status, setStatus] = useState<DshConnectionStatus | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const [failed, setFailed] = useState<'connection' | 'binding' | null>(null);
-  const [invalidBinding, setInvalidBinding] = useState<string | null>(null);
-  const bindingSignature = JSON.stringify([settings.dshInstanceId, settings.dshAccountId, settings.dshSessionIds]);
-  const currentBinding = useRef(bindingSignature);
-  currentBinding.current = bindingSignature;
-  const connectionEpoch = useRef<string | null>(null);
+  const [bridges, setBridges] = useState<Bridge[] | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
   const liveStatus = useRef<DshConnectionStatus | null>(null);
   const lifecycle = useRef(0);
   const operation = useRef(0);
@@ -59,13 +58,6 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
       || next.autoRevision < accepted.current.revision
       || (next.autoRevision === accepted.current.revision && token < accepted.current.request)) return;
     accepted.current = { revision: next.autoRevision, request: token };
-    const nextEpoch = next.connected ? JSON.stringify([next.instanceId, next.connectionRevision]) : null;
-    if (!next.connected || (connectionEpoch.current !== null && connectionEpoch.current !== nextEpoch)) {
-      // A settings broadcast can trail the new status. Old selected IDs must
-      // not look authorized in a reconnected instance, even if IDs are reused.
-      setInvalidBinding(currentBinding.current);
-    }
-    connectionEpoch.current = nextEpoch;
     liveStatus.current = next;
     setStatus(next);
     setFailed(current => current === 'binding' ? current : null);
@@ -120,7 +112,7 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
     if (recheck) void refresh();
   };
 
-  const run = async (mode: Exclude<Action, 'bind'>) => {
+  const run = async (mode: Exclude<Action, 'bind'>, bridge?: Bridge) => {
     if (actionInFlight.current || (mode === 'manual' && !connectionUrl.trim())) return;
     actionInFlight.current = true;
     const epoch = lifecycle.current;
@@ -130,15 +122,21 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
     setStatus(null);
     setBusy(mode);
     setFailed(null);
+    setBridges(null);
+    setDiscovering(false);
     let completed = false;
     try {
-      if (mode === 'retry' || mode === 'setup') {
+      if (mode === 'refresh') {
+        const next = await invoke<DshConnectionStatus>('dsh_connection_status', { refresh: true });
+        acceptStatus(next, epoch, action, token);
+      } else if (mode === 'retry' || mode === 'setup') {
         // No arguments: these commands idempotently wake the native worker.
         await invoke<void>(mode === 'retry' ? 'dsh_auto_retry' : 'dsh_auto_setup');
       } else {
         // Pairing links remain ephemeral, never settings, logs or storage.
-        const next = await invoke<DshConnectionStatus>(mode === 'manual' ? 'dsh_connect' : 'dsh_disconnect',
-          mode === 'manual' ? { connectionUrl: connectionUrl.trim() } : undefined);
+        const next = await invoke<DshConnectionStatus>(mode === 'disconnect' ? 'dsh_disconnect' : 'dsh_connect',
+          bridge ? { bridgeId: bridge.id, expectedOrigin: bridge.origin }
+            : mode === 'manual' ? { connectionUrl: connectionUrl.trim() } : undefined);
         acceptStatus(next, epoch, action, token);
       }
       if (epoch !== lifecycle.current || action !== operation.current) return;
@@ -157,6 +155,22 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
     }
   };
 
+  const discover = async () => {
+    if (actionInFlight.current || discovering) return;
+    const epoch = lifecycle.current, action = operation.current;
+    setDiscovering(true);
+    setDiscoveryFailed(false);
+    setBridges(null);
+    try {
+      const list = await invoke<Bridge[]>('dsh_discover');
+      if (epoch === lifecycle.current && action === operation.current) setBridges(list);
+    } catch {
+      if (epoch === lifecycle.current && action === operation.current) setDiscoveryFailed(true);
+    } finally {
+      if (epoch === lifecycle.current && action === operation.current) setDiscovering(false);
+    }
+  };
+
   const connected = !!status?.connected;
   const { instanceId, activeAccountId, connectionRevision } = status ?? {};
   const verifiedConnection = connected && !!status?.instanceId && Number.isSafeInteger(status.connectionRevision)
@@ -168,38 +182,28 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
   }, [verifiedConnection, instanceId, activeAccountId, connectionRevision, onCatalogBinding]);
   const bindingMatches = connected && !!status?.instanceId && settings.dshInstanceId === status.instanceId;
   const accountId = bindingMatches ? settings.dshAccountId : '';
-  const selectedSessions = bindingMatches && accountId && invalidBinding !== bindingSignature ? settings.dshSessionIds : [];
   const accounts = status?.accounts ?? [];
-  const sessions = (status?.sessions ?? []).filter(session => session.provider === 'openai-codex');
-  const missingSessions = selectedSessions.filter(id => !sessions.some(session => session.id === id));
   const origin = publicOrigin(status?.origin ?? '');
-  const canBind = verifiedConnection && !status?.sessionsError;
+  const canBind = verifiedConnection;
 
-  const bind = async (nextAccount: string, sessionIds: string[]) => {
+  const bind = async (nextAccount: string) => {
     const snapshot = status;
     if (!canBind || !snapshot || liveStatus.current !== snapshot || actionInFlight.current) return;
     actionInFlight.current = true;
     const epoch = lifecycle.current;
     const action = ++operation.current;
     setBusy('bind');
+    setDiscovering(false);
     setFailed(null);
     try {
       // Never replay IDs through patch_settings: only this command atomically
       // checks the displayed connection epoch. App consumes settings_updated.
       await invoke<SettingsEnvelope>('dsh_bind_targets', {
         accountId: nextAccount,
-        sessionIds,
+        sessionIds: [],
         expectedInstanceId: snapshot.instanceId,
         expectedConnectionRevision: snapshot.connectionRevision,
       });
-      if (epoch === lifecycle.current && action === operation.current
-        && liveStatus.current?.instanceId === snapshot.instanceId
-        && liveStatus.current.connectionRevision === snapshot.connectionRevision) {
-        // A deliberate rebind of exactly the same IDs is valid only after the
-        // guarded native command confirms it, never because settings lagged.
-        const confirmed = JSON.stringify([snapshot.instanceId, nextAccount, sessionIds]);
-        setInvalidBinding(current => current === confirmed ? null : current);
-      }
     } catch {
       if (epoch === lifecycle.current && action === operation.current) setFailed('binding');
     } finally {
@@ -211,56 +215,58 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
   };
 
   const connectionFailed = failed === 'connection' || !!status?.error || status?.autoPhase === 'error';
-  const label = connectionFailed ? 'dshAutoFailed' : connected
-    ? status?.sessionsError ? 'dshConnected' : selectedSessions.length ? 'dshConnectedBound' : 'dshConnectedReadOnly'
-    : phaseLabels[status?.autoPhase ?? ''] ?? 'dshAutoSearching';
+  const ambiguous = status?.autoPhase === 'ambiguous';
+  const upgradeFailed = status?.autoPhase === 'upgrade-failed';
+  const label = ambiguous ? 'dshAutoAmbiguous' : connectionFailed ? 'dshAutoFailed' : connected
+    ? 'dshConnected' : phaseLabels[status?.autoPhase ?? ''] ?? 'dshAutoSearching';
+  const picker = <>
+    <button type="button" disabled={!!busy || discovering} onClick={() => { void discover(); }}
+      className="text-xs underline">{t(discovering ? 'dshWorking' : 'dshDetect')}</button>
+    {discoveryFailed && <p role="alert">{t('dshDiscoveryFailed')}</p>}
+    {bridges?.length === 0 && <p>{t('dshNoBridges')}</p>}
+    {!!bridges?.length && <fieldset className="space-y-1 text-xs" disabled={!!busy}>
+      <legend>{t('dshChooseInstance')}</legend>
+      {bridges.map(bridge => <button key={bridge.id} type="button" onClick={() => { void run('bridge', bridge); }}
+        className="block w-full break-all rounded border p-1.5 text-left">
+        {bridge.label} · {publicOrigin(bridge.origin)} · {bridge.id.slice(0, 8)}
+      </button>)}
+    </fieldset>}
+  </>;
 
   return <section role="group" aria-label={t('dshConnection')} className="space-y-2 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5">
     <h3 className="text-sm font-semibold">{t('dshConnection')}</h3>
     <p role="status" className="text-xs">{t(label)}</p>
-    <p className="text-xs text-slate-500 dark:text-slate-400">{t('dshAutoHint')}</p>
+    {ambiguous && picker}
+    {upgradeFailed && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('protectionReasons.dshUpgradeFailed')}</p>}
     {status?.autoPhase === 'restart-required' && <p className="text-xs text-amber-700 dark:text-amber-300">{t('dshRestartHint')}</p>}
-    {(!connected || connectionFailed) && <div className="flex flex-wrap gap-2">
+    {(!connected || connectionFailed || upgradeFailed) && <div className="flex flex-wrap gap-2">
       <button type="button" disabled={!!busy} onClick={() => { void run('retry'); }} className="rounded-md border border-slate-300 dark:border-slate-600 px-2 py-1 text-xs disabled:opacity-50">{t(busy === 'retry' ? 'dshWorking' : 'dshRetry')}</button>
       <button type="button" disabled={!!busy} onClick={() => { void run('setup'); }} className="rounded-md bg-cyan-600 px-2 py-1 text-xs text-white disabled:opacity-50">{t(busy === 'setup' ? 'dshWorking' : 'dshAutoSetup')}</button>
     </div>}
     {connectionFailed && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('dshConnectionFailed')}</p>}
-    {connected && status?.sessionsError && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('dshSessionsUnavailable')}</p>}
+    {connected && status?.sessionsError && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('protectionReasons.dshSessionsUnavailable')}</p>}
     {failed === 'binding' && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('dshBindingFailed')}</p>}
-    {origin && <p className="text-xs break-all text-slate-500 dark:text-slate-400">{origin}</p>}
     <label htmlFor="dsh-account" className="block text-xs font-medium">{t('dshAccount')}</label>
     <select id="dsh-account" value={accountId} disabled={!canBind}
-      onChange={event => { void bind(event.target.value, []); }}
+      onChange={event => { void bind(event.target.value); }}
       className="w-full rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2 py-1 text-xs disabled:opacity-50">
       <option value="">{t('dshChooseAccount')}</option>
       {accountId && !accounts.some(account => account.id === accountId)
         && <option value={accountId}>{t('dshUnavailableAccount')}</option>}
-      {accounts.map(account => <option key={account.id} value={account.id}>
+      {accounts.map(account => <option key={account.id} value={account.id} disabled={!account.active}>
         {account.label || account.id}{account.active ? ` · ${t('dshAccountActive')}` : ''}
       </option>)}
     </select>
-    <fieldset disabled={!canBind || !accountId} className="space-y-1 text-xs disabled:opacity-50">
-      <legend className="font-medium">{t('dshSessions')}</legend>
-      {sessions.map(session => <label key={session.id} className="flex items-center gap-2 py-0.5">
-        <input type="checkbox" checked={selectedSessions.includes(session.id)}
-          onChange={event => { void bind(accountId, event.target.checked
-            ? [...new Set([...selectedSessions, session.id])]
-            : selectedSessions.filter(id => id !== session.id)); }} className="accent-cyan-500" />
-        <span className="break-words">{session.title || session.id} · {t(session.busy ? 'dshSessionBusy' : 'dshSessionIdle')}</span>
-      </label>)}
-      {missingSessions.map(id => <label key={id} className="flex items-center gap-2 py-0.5">
-        <input type="checkbox" checked onChange={() => { void bind(accountId, selectedSessions.filter(existing => existing !== id)); }} className="accent-cyan-500" />
-        <span>{t('dshUnavailableSession', { id })}</span>
-      </label>)}
-      {!sessions.length && !status?.sessionsError && <p>{t('dshNoSessions')}</p>}
-    </fieldset>
-    <p className="text-xs text-slate-500 dark:text-slate-400">{t('dshBindingHint')}</p>
     <details onToggle={event => {
       setAdvanced(event.currentTarget.open);
       if (!event.currentTarget.open) setConnectionUrl('');
     }} className="space-y-1.5 text-xs">
       <summary className="cursor-pointer">{t('dshManualConnection')}</summary>
       {advanced && <>
+        {origin && <p className="break-all text-slate-500 dark:text-slate-400">{origin}</p>}
+        <p>{t('dshAutoHint')}</p>
+        <p>{t('dshBindingHint')}</p>
+        {!ambiguous && picker}
         <form onSubmit={event => { event.preventDefault(); void run('manual'); }} className="space-y-1.5">
           <label htmlFor="dsh-connection-url" className="block text-xs font-medium">{t('dshConnectionUrl')}</label>
           <input id="dsh-connection-url" type="password" value={connectionUrl} autoComplete="off" spellCheck={false}
@@ -272,7 +278,7 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
         </form>
         <div className="flex gap-2">
           {connected && <button type="button" disabled={!!busy} onClick={() => { void run('disconnect'); }} className="px-1 text-xs underline">{t('dshDisconnect')}</button>}
-          <button type="button" disabled={!!busy} onClick={() => { void refresh(); }} className="px-1 text-xs underline">{t('dshRefresh')}</button>
+          <button type="button" disabled={!!busy} onClick={() => { void run('refresh'); }} className="px-1 text-xs underline">{t('dshRefresh')}</button>
         </div>
       </>}
     </details>

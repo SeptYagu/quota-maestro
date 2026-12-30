@@ -1,5 +1,7 @@
 export type FiveHourBurnRateAlgorithm = 'legacy' | 'weighted' | 'personalized';
 export interface CodexUsage {
+  /** The source supplied just a weekly limit, independent of the display mode. */
+  weeklyOnly?: boolean;
   autoQuotaLayout?: QuotaLayout;
   presentationRevision?: number;
   settingsRevision?: number;
@@ -39,7 +41,8 @@ export interface HistoryStorageInfo {
   deleteBytesEstimate: number;
   deleteRecords: number;
   deleteBefore: number | null;
-  cleanupError: string | null;
+  damagedLines?: number;
+  cleanupError: 'invalidData' | 'locked' | 'storageFull' | 'io' | null;
 }
 
 export type QuotaLayout = 'both' | 'fiveHourOnly' | 'weeklyOnly';
@@ -170,6 +173,7 @@ export interface OverlaySettings {
 
 export interface SettingsEnvelope {
   effects?: {
+    displayRecovered?: boolean;
     rolledBack: ('autoEdgeHide' | 'mousePassthrough')[];
     rollbackPersistenceFailed: boolean;
     historyCleanupIncomplete: boolean;

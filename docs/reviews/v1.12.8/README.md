@@ -2,6 +2,8 @@
 
 2026-12-30 · 审查基线 [5c08d3a](https://github.com/SeptYagu/quota-maestro/commit/5c08d3ab6666bf635da71f41a2ec06a67e2b717a) · [验证记录与复现步骤](verification.md) · [文档索引](../../README.md)
 
+**新版进展**　[修复结果与验收边界](fix-results.md)逐项对应原报告编号。[v1.12.9 发布说明](../../releases/v1.12.9.md)列出了升级后保护范围的变化。
+
 **建议先修复 10 项 P1。** 换号或换模型后，旧快照仍可能拦截新请求。投递或配置保存失败后，重试可能重复写入或覆盖用户的新选择。断开 CLI 桥接或手动安装更新时，用户可能丢失配置。下文逐项列出证据和修复验收条件。
 
 > [v1.12.9 修复方案与新增反馈](fix-plan.md)补充了活动会话自动保护、GPT Pro 单周额度和设置精简三项要求。下文保留 v1.12.8 审查时的行为与统计，源码行号以[原审查提交](https://github.com/SeptYagu/quota-maestro/tree/c90cefe6456c730f73df05f09a520e3f7eaa856a/docs/reviews/v1.12.8)为准。

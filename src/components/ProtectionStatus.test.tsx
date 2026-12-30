@@ -209,7 +209,8 @@ describe('protection status', () => {
     tauri.invoke.mockResolvedValue(snapshot({ provider: 'dsh', summary: 'needsAttention', reason: 'dshBindingRequired',
       confirmedCount: 0, acceptedRequestCount: 0, confirmedInterruptionCount: 0, targets: [], pausedThreads: [] }));
     render(<ProtectionStatusView settings={{ ...settings, provider: 'dsh' }} />);
-    await screen.findByText('Connect the DSH bridge and explicitly select the active subscription account and target sessions.');
+    const explanation = await screen.findByText(i18n.t('protectionReasons.dshBindingRequired'));
+    expect(explanation.textContent).not.toContain('target sessions');
     expect(screen.queryByText(i18n.t('protectionReasons.statusUnavailable'))).toBeNull();
   });
 

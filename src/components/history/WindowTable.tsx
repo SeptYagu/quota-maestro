@@ -1,7 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { HistoryTable } from './HistoryTable';
-import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, historyDateFormatter, formatDuration, formatPercent } from '../../history';
+import { HistoryWindow, KIND_COLOR, KIND_LABEL_KEY, WINDOW_KINDS, WindowKind, historyDateFormatter, formatDuration, windowPercentFormatter } from '../../history';
 
 interface WindowTableProps {
   windows: HistoryWindow[];
@@ -12,6 +12,7 @@ interface WindowTableProps {
 export const WindowTable = React.memo(function WindowTable({ windows, filter, onFilterChange }: WindowTableProps) {
   const { t, i18n } = useTranslation();
   const formatDateTime = historyDateFormatter(i18n.resolvedLanguage, 'dateTime');
+  const formatPercent = windowPercentFormatter(i18n.resolvedLanguage);
   const kinds = WINDOW_KINDS.filter(kind => windows.some(window => window.kind === kind));
   const shown = filter === 'all' ? windows : windows.filter(window => window.kind === filter);
   const filters: (WindowKind | 'all')[] = ['all', ...kinds];

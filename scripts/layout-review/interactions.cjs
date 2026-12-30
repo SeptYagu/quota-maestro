@@ -102,6 +102,39 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   pass('Portable controls and touch rotation toggle in Traditional Chinese');
   await mobile.close();
 
+  const weekly = await open('settings', 960, 700, {
+    locale: 'zh-CN',
+    usage: { weeklyOnly: true, fiveHourRemainingPercent: null, fiveHourResetsAt: null, fiveHourBurnRatePerHour: null },
+    settings: { dshInstanceId: 'lab', dshAccountId: 'lab-user', dshSessionIds: ['old'],
+      providerPreferences: {
+        codex: { monitorEnabled: true, protectionEnabled: true, quotaDisplayMode: 'fiveHourOnly' },
+        dsh: { monitorEnabled: true, protectionEnabled: false, quotaDisplayMode: 'fiveHourOnly' },
+      } },
+  });
+  for (const provider of ['codex', 'dsh']) {
+    await selectPage(weekly, provider);
+    const display = weekly.locator('#' + provider + '-quota-display');
+    assert.equal(await display.inputValue(), 'weeklyOnly');
+    assert(await display.isDisabled());
+    assert.equal(await weekly.locator('.setting-thresholds input[type=range]').count(), 1);
+    assert.equal(await weekly.evaluate(id => fixture.settings.providerPreferences[id].quotaDisplayMode, provider), 'fiveHourOnly');
+    await capture(weekly, 'settings-weekly-only-' + provider);
+  }
+  assert(!(await calls(weekly)).includes('patch_settings'));
+  pass('Weekly-only Codex and DSH show one threshold and preserve the saved five-hour view');
+  const account = weekly.locator('#dsh-account');
+  assert.equal(await account.inputValue(), 'lab-user');
+  assert(await account.isEnabled());
+  const connection = weekly.getByRole('group', { name: 'DSH 连接' });
+  assert.equal(await connection.count(), 1);
+  assert.equal(await connection.locator('input[type=checkbox]').count(), 0);
+  await weekly.locator('[aria-describedby="dsh-guard-hint"]').check();
+  await weekly.waitForFunction(() => fixture.settings.providerPreferences.dsh.protectionEnabled);
+  assert(!(await calls(weekly)).includes('dsh_bind_targets'));
+  assert(!(await weekly.getByText('Interface review').count()));
+  await weekly.close();
+  pass('DSH protection needs only its source switch, with a verified account and no session picker');
+
   const data = await open('history', 1040, 760);
   const graph = data.locator('.viz-chart[role=img]');
   const provider = data.locator('[role=tab][aria-selected=true]');
@@ -224,7 +257,10 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   await saved(tray, 'language', 'ru-RU');
   await menu.locator('[aria-expanded]').click();
   await tray.keyboard.press('Escape');
-  await command(tray, 'plugin:window|hide');
+  await command(tray, 'dismiss_tray_menu');
+  const dismissal = await tray.evaluate(() => fixture.calls.filter(([cmd]) => cmd === 'dismiss_tray_menu').at(-1)[1]);
+  assert.deepEqual(dismissal, { generation: 1, page: 1 });
+  assert(!(await calls(tray)).includes('plugin:window|hide'));
   assert(!(await calls(tray)).includes('exit_app'));
   await tray.close();
   pass('Clamped tray scrolling, language radio, relayout and Escape');

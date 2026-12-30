@@ -85,6 +85,9 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview_recovery::page_started(webview.label());
+                if webview.label() == tray::TRAY_MENU_WINDOW_LABEL {
+                    tray::tray_page_started();
+                }
                 if webview.label() == "settings" {
                     webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
                 }
@@ -165,11 +168,13 @@ pub fn run() {
             commands::retry_history_cleanup,
             commands::is_installed_version,
             commands::get_tray_menu_generation,
+            commands::dismiss_tray_menu,
             tray::release_idle_tray,
             commands::layout_tray_menu,
             notify::get_notification_status,
             commands::pick_sound_file,
             commands::preview_sound,
+            commands::notification_sound_error,
             commands::stop_preview_sound,
             commands::set_autostart,
             commands::start_dragging,
@@ -179,6 +184,7 @@ pub fn run() {
             commands::dock_window_resized,
             commands::exit_app,
             exit::settings_exit_ack,
+            exit::close_saved_history,
             commands::show_overlay_menu,
             commands::toggle_overlay_window,
             commands::show_overlay_window,
@@ -308,6 +314,7 @@ pub fn run() {
                         pause_control::status::publish(&status_handle, &runtime).await;
                     }
                     status_state.monitors.publish(&status_handle).await;
+                    commands::maintain_usage_history(&status_handle, &status_state);
                     tokio::select! {
                         _ = status_state.services.status_wake.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(fallback)) => {}

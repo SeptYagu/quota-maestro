@@ -1,7 +1,7 @@
+import { watchWindowScale } from '../hooks/watchWindowScale';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
 import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
@@ -106,7 +106,7 @@ type UpdateState =
   | { kind: 'checking' }
   | { kind: 'current' }
   | { kind: 'available'; update: UpdateInfo }
-  | { kind: 'ready'; update: UpdateInfo }
+  | { kind: 'ready'; update: UpdateInfo; message?: string }
   | { kind: 'installing'; progress: UpdateProgress }
   | { kind: 'ownership'; reason: 'msi' | 'unavailable' }
   | { kind: 'error'; update?: UpdateInfo; message?: string };
@@ -123,8 +123,9 @@ const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
   const reason = ownershipIssue(error);
   if (reason) return { kind: 'ownership', reason };
   if (installing) return { kind: 'installing', progress: progress ?? { downloaded: 0, total: null } };
+  if (ready && available) return { kind: 'ready', update: available, message: error ?? undefined };
   if (error) return { kind: 'error', update: checked ? available ?? undefined : undefined, message: error };
-  if (available) return { kind: ready ? 'ready' : 'available', update: available };
+  if (available) return { kind: 'available', update: available };
   return { kind: checked ? 'current' : 'idle' };
 };
 
@@ -139,6 +140,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
+  const pageRef = useRef<number>();
   const idleTimer = useRef<number>();
   const actions = useRef(0);
   const safeToRelease = useRef<() => boolean>(() => false);
@@ -161,7 +163,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, [cancelRelease]);
   const closeMenu = useCallback(() => {
     const generation = generationRef.current;
-    void getCurrentWindow().hide().then(() => scheduleRelease(generation)).catch(console.error);
+    const page = pageRef.current;
+    if (generation && page !== undefined) {
+      // Native dismissal also wakes rotation and emits tray_menu_hidden.
+      void invoke('dismiss_tray_menu', { generation, page }).then(() => scheduleRelease(generation)).catch(console.error);
+    }
   }, [scheduleRelease]);
   useEffect(() => {
     let active = true;
@@ -205,7 +211,8 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const measureMenu = useCallback(async () => {
     const content = menuRef.current;
     const generation = generationRef.current;
-    if (!content || !generation || !scaleReadyRef.current) return;
+    const page = pageRef.current;
+    if (!content || !generation || page === undefined || !scaleReadyRef.current) return;
     // 20px covers the outer `p-2.5` padding on both axes.
     const height = Math.ceil(content.getBoundingClientRect().height + 20);
     if (height <= 20) return;
@@ -220,6 +227,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     try {
       await invoke('layout_tray_menu', {
         generation,
+        page,
         revision,
         heightLogical: height * dprComp,
         widthLogical: width * dprComp,
@@ -233,20 +241,13 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, []);
 
   useEffect(() => {
-    const currentWindow = getCurrentWindow();
     let active = true;
     let unlistenOpen: (() => void) | undefined;
-    let unlistenScale: (() => void) | undefined;
-    const updateScale = async () => {
-      try {
-        const scale = await currentWindow.scaleFactor();
-        dprCompRef.current = window.devicePixelRatio > 0 ? window.devicePixelRatio / scale : 1;
-      } catch {
-        dprCompRef.current = 1;
-      }
+    const unlistenScale = watchWindowScale(factor => {
+      dprCompRef.current = factor;
       scaleReadyRef.current = true;
       void measureMenu();
-    };
+    });
     listen<number>('tray_menu_opened', (event) => {
       if (!active || event.payload <= generationRef.current) return;
       cancelRelease();
@@ -257,19 +258,18 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
       .then(async () => {
         if (!active) return;
-        const generation = await invoke<number>('get_tray_menu_generation');
-        if (!active || generation <= generationRef.current) return;
-        generationRef.current = generation;
+        const { generation, page } = await invoke<{ generation: number, page: number }>('get_tray_menu_generation');
+        if (!active) return;
+        // A click can arrive after subscription and before the page handshake.
+        generationRef.current = Math.max(generationRef.current, generation);
+        pageRef.current = page;
         void measureMenu();
       }).catch(console.error);
-    currentWindow.onScaleChanged(() => { void updateScale(); })
-      .then((fn) => { if (active) unlistenScale = fn; else fn(); }).catch(console.error);
-    void updateScale();
     document.fonts?.ready.then(() => { if (active) void measureMenu(); });
     return () => {
       active = false;
       unlistenOpen?.();
-      unlistenScale?.();
+      unlistenScale();
     };
   }, [measureMenu, refreshSnapshot, cancelRelease]);
 
@@ -361,8 +361,8 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         if (!active || eventSeen || latestUpdate.current || updateActionRevision.current !== 0) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
         else if (ownershipIssue(error)) setUpdateState({ kind: 'ownership', reason: ownershipIssue(error)! });
+        else if (ready && update) setUpdateState({ kind: 'ready', update, message: error ?? undefined });
         else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
-        else if (ready && update) setUpdateState({ kind: 'ready', update });
         else if (update) setUpdateState({ kind: 'available', update });
       })
       .catch((error) => console.error('Could not load update status:', error));
@@ -379,7 +379,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         return;
       }
       if (event.altKey || event.metaKey || event.ctrlKey || !menuRef.current) return;
-      const items = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const menu = menuRef.current.querySelector('[role="menu"]');
+      const focus = document.activeElement;
+      if (!menu || (menuRef.current.contains(focus) && !menu.contains(focus))) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)'));
       const index = items.findIndex(item => item === document.activeElement);
       const last = items.length - 1;
       if (last < 0) return;
@@ -428,6 +431,13 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     } catch (error) {
       console.error('Update check failed:', error);
       if (updateInvalidation.current !== revision) return;
+      if (latestUpdate.current) await refreshSnapshot();
+      if (updateInvalidation.current !== revision) return;
+      const cached = latestUpdate.current;
+      if (cached?.ready && cached.available && !cached.installing && !ownershipIssue(cached.error) && !ownershipIssue(error)) {
+        setUpdateState({ kind: 'ready', update: cached.available, revision: cached.revision, message: String(error) });
+        return;
+      }
       const reason = ownershipIssue(error) ?? ownershipIssue(latestUpdate.current?.error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', message: String(error) });
     }
@@ -445,6 +455,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     try {
       if (expectedRevision === undefined) await invoke('install_update');
       else await invoke('install_update', { expectedRevision });
+      // A cancelled pre-install save is a normal return. Recover the ready
+      // state even if this webview missed the cancellation snapshot.
+      if (latestUpdate.current) await refreshSnapshot();
     } catch (error) {
       console.error('Update installation failed:', error);
       if (latestUpdate.current) await refreshSnapshot();
@@ -490,7 +503,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
               {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
             </p>
           )}
-          {updateState.kind === 'error' && (
+          {updateState.kind === 'ready' && settings.autoInstallUpdates && (
+            <p className="px-2.5 py-1 text-xs text-slate-500 whitespace-normal">{t('autoInstallUpdatesHint')}</p>
+          )}
+          {(updateState.kind === 'error' || (updateState.kind === 'ready' && updateState.message)) && (
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
           )}
         </>}

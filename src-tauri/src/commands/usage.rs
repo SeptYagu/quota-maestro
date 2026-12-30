@@ -113,7 +113,7 @@ async fn read_claude_usage(state: &ProviderRuntime, generation: u64, live_enable
     let result = if live_enabled {
         let login = || live::credentials_path().as_deref().and_then(live::stored_login);
         let renew = || live::renew_login(move || claude_read_current(state, generation));
-        match read_claude_live(state, generation, now, live::fetch, login, renew).await {
+        match read_claude_live(state, generation, now, crate::claude::shared::account_identity, live::fetch, login, renew).await {
             Ok(snapshot) => Ok(crate::claude::source::sample(&snapshot, now)),
             Err(failure) if failure.kind == FailureKind::Cancelled => {
                 return Err("Usage source changed during the read".into());
@@ -125,6 +125,14 @@ async fn read_claude_usage(state: &ProviderRuntime, generation: u64, live_enable
     };
     let _source_commit = state.source_commit.lock().await;
     if !claude_read_current(state, generation) { return Err("Usage source changed during the read".into()); }
+    let current = crate::claude::shared::account_identity();
+    bind_claude_account(state, current.as_deref());
+    let result = result.and_then(|sample| {
+        if sample.usage.account_id != current {
+            return Err(ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse));
+        }
+        Ok(sample)
+    });
     let mut status = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     status.observation = None;
     match result {
@@ -276,12 +284,22 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
         &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url,
     ).await;
     let _source_commit = state.source_commit.lock().await;
-    if state.source_generation.load(Ordering::Acquire) != generation { return Err("Usage source changed during the read".into()); }
+    if state.source_generation.load(Ordering::Acquire) != generation
+        || !state.is_current() || !state.monitor_enabled.load(Ordering::Acquire) {
+        return Err("Usage source changed during the read".into());
+    }
+    if matches!(result, Err(crate::dsh::UsageError::Binding(_))) {
+        // Keep historical observations but withdraw the current display until
+        // a successful read publishes freshly verified account data.
+        state.has_reading.store(false, Ordering::Release);
+        *state.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        state.display_wake.notify_one();
+    }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     reader.observation = None;
     reader.failure = None;
     reader.phase = if result.is_ok() { "success" } else { "error" };
-    result
+    result.map_err(crate::dsh::UsageError::message)
 }
 
 // A mode change increments source_generation even if the user switches back.
@@ -289,6 +307,23 @@ fn claude_read_current(state: &ProviderRuntime, generation: u64) -> bool {
     state.is_current()
         && state.monitor_enabled.load(Ordering::Acquire)
         && state.source_generation.load(Ordering::Acquire) == generation
+}
+
+/// Serialize login completion with both live publication and the outer poll
+/// deadline. A request started before this point cannot consume the wakeup.
+pub(super) async fn request_claude_login_refresh(state: &ProviderRuntime) -> Option<u64> {
+    let _commit = state.source_commit.lock().await;
+    if !state.is_current() || !state.monitor_enabled.load(Ordering::Acquire)
+        || !state.settings.lock().await.claude_live_polling
+    {
+        return None;
+    }
+    let generation = state.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    state.codex_read_invalidated.notify_waiters();
+    state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).retry_now();
+    state.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
+    state.poll_wake.notify_one();
+    Some(generation)
 }
 
 async fn claude_live_commit(
@@ -302,12 +337,24 @@ async fn claude_live_commit(
     Ok(commit)
 }
 
+// Caller holds source_commit. A last-known reading is safe to retain across
+// network errors, but it must not follow a different account into the UI.
+fn bind_claude_account(state: &ProviderRuntime, account: Option<&str>) {
+    let changed = state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).bind_account(account);
+    if changed {
+        *state.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        state.has_reading.store(false, Ordering::Release);
+        *state.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 // Only the I/O is injectable. The real generation checks protect both the
 // renewal reservation and the final live state / bridge-file publication.
 async fn read_claude_live<F, R>(
     state: &ProviderRuntime,
     generation: u64,
     now: i64,
+    identity: impl Fn() -> Option<String>,
     mut fetch: impl FnMut(i64) -> F,
     login: impl Fn() -> Option<crate::claude::live::StoredLogin>,
     renew: impl FnOnce() -> R,
@@ -318,17 +365,30 @@ where
 {
     use crate::claude::live::{self, LiveStep};
     use crate::claude::shared;
-    let step = {
+    let account = {
         let _commit = claude_live_commit(state, generation).await?;
-        state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).step(std::time::Instant::now())
+        let account = identity();
+        bind_claude_account(state, account.as_deref());
+        let mut poll = state.claude_live.lock().unwrap_or_else(|p| p.into_inner());
+        let at = std::time::Instant::now();
+        match poll.step(at) {
+            LiveStep::Answer(snapshot) => return Ok(snapshot),
+            LiveStep::Failure(failure) => return Err(failure),
+            LiveStep::Request => poll.reserve(at),
+        }
+        account
     };
-    match step {
-        LiveStep::Answer(snapshot) => return Ok(snapshot),
-        LiveStep::Failure(failure) => return Err(failure),
-        LiveStep::Request => {}
-    }
+    let verify_account = || {
+        let current = identity();
+        if current != account {
+            bind_claude_account(state, current.as_deref());
+            return Err(ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse));
+        }
+        Ok(())
+    };
     let mut result = fetch(now).await;
     let mut commit = claude_live_commit(state, generation).await?;
+    verify_account()?;
     let mut renewal_failed = false;
     if let Err(failure) = &result {
         // Past the login's renewal end date only `/login` helps, so Claude
@@ -339,31 +399,39 @@ where
             drop(commit);
             let renewed = renew().await;
             commit = claude_live_commit(state, generation).await?;
+            verify_account()?;
             if renewed {
+                state.claude_live.lock().unwrap_or_else(|p| p.into_inner()).reserve(std::time::Instant::now());
                 drop(commit);
                 result = fetch(reader::unix_now()).await;
                 commit = claude_live_commit(state, generation).await?;
+                verify_account()?;
             }
             renewal_failed = result.is_err();
         }
     }
+    if let Ok(snapshot) = &mut result {
+        if snapshot.account_id.is_some() && !snapshot.matches_account(account.as_deref()) {
+            return Err(ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse));
+        }
+        snapshot.account_id.clone_from(&account);
+        match shared::publish_snapshot(state.config_manager.runtime_dir(), snapshot, true, &identity) {
+            Ok(Some(winner)) => *snapshot = winner,
+            Ok(None) => {
+                bind_claude_account(state, identity().as_deref());
+                return Err(ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse));
+            }
+            Err(error) => eprintln!("Could not store the live Claude limits: {error}"),
+        }
+    }
+    verify_account()?;
     {
         let mut live_state = state.claude_live.lock().unwrap_or_else(|p| p.into_inner());
         live_state.sign_in = live::sign_in_alert(live_state.sign_in, result.as_ref().err(), login(), renewal_failed, reader::unix_now());
         live_state.record(std::time::Instant::now(), &result);
     }
-    let snapshot = result?;
-    let dir = state.config_manager.runtime_dir();
-    let mut stored = snapshot.clone();
-    // The bridge's capture keeps its Claude Code version.
-    if let Some(previous) = shared::read_snapshot(dir) {
-        stored.claude_version = previous.claude_version;
-    }
-    if let Err(error) = shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &stored) {
-        eprintln!("Could not store the live Claude limits: {error}");
-    }
     drop(commit);
-    Ok(snapshot)
+    result
 }
 
 pub(crate) async fn observe_read_event<S: TrayPresentationSink>(sink: &S, state: &ProviderRuntime, event: ReadEvent) {
@@ -469,7 +537,7 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
 
     state.polling.lock().unwrap_or_else(|p| p.into_inner()).started(std::time::Instant::now());
     state.config_manager.write_status("reading", None);
-    let raw_result = if state.provider == Provider::Codex {
+    let raw_result = if matches!(state.provider, Provider::Codex | Provider::Claude) {
         // Subscribe before rechecking the generation. Dropping the read also
         // drops its kill-on-drop CLI child, stderr drain and pending retries.
         let invalidated = state.codex_read_invalidated.notified();
@@ -628,7 +696,7 @@ mod refresh_coalescing_tests {
         }
     }
     fn sample() -> RawCodexUsage {
-        RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), antigravity_weekly: None, quota_pool: None, notification_five_hour: None }
+        RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None }
     }
     #[tokio::test]
     async fn disabled_codex_releases_the_read_without_waiting_for_a_cli_timeout() {
@@ -749,8 +817,9 @@ mod shadow_refresh_tests {
             credits_balance: None,
             has_credits: false,
             fetched_at: at,
+            weekly_only: false,
             antigravity_weekly: None,
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
     }
 

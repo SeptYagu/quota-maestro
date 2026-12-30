@@ -48,6 +48,8 @@ const MSI_DETECTED: &str = "update-msi-detected";
 const MSI_CHECK_UNAVAILABLE: &str = "update-msi-check-unavailable";
 const UPDATE_OPERATION_WAIT: Duration = Duration::from_secs(5);
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 async fn wait_for_update_operation(
     lock: &tokio::sync::Mutex<()>,
@@ -319,33 +321,53 @@ pub async fn install_update(
 
     // Both paths claim the exact same checked offer immediately before
     // dispatch. Only a pre-downloaded package may be cached again on failure.
-    let result: Result<(), InstallFailure> = async {
+    let result: Result<Option<()>, InstallFailure> = async {
         let package = &attempt.offer.package;
         ensure_current_target(package).map_err(|message| InstallFailure { message, retryable: false })?;
         let payload = match bytes.take() {
             Some(cached) => cached,
             None => {
-                let mut downloaded = 0_u64;
-                package.download(|chunk, total| {
-                    downloaded += chunk as u64;
-                    let next = updates.lock().progress(&attempt, UpdateProgress { downloaded, total });
-                    if let Some(next) = next {
-                        next.publish(&app);
-                        let _ = app.emit("update_progress", &next.progress);
-                    }
-                }, || {}).await.map_err(|error| error.to_string())?
+                let attempt = &attempt;
+                let app = &app;
+                updates.download(&attempt.offer, None, |tick| async move {
+                    let mut downloaded = 0_u64;
+                    package.download(|chunk, total| {
+                        if chunk > 0 { tick.notify_one(); }
+                        downloaded += chunk as u64;
+                        let next = updates.lock().progress(attempt, UpdateProgress { downloaded, total });
+                        if let Some(next) = next {
+                            next.publish(app);
+                            let _ = app.emit("update_progress", &next.progress);
+                        }
+                    }, || {}).await.map_err(|error| error.to_string())
+                }).await?
             }
+        };
+        let Some(permit) = crate::exit::before_manual_install(&app).await else {
+            bytes = Some(payload);
+            return Ok(None);
         };
         let installer = app.clone();
         let offer = attempt.offer.clone();
-        let task = updates.handoff(&attempt, || tokio::task::spawn_blocking(move || {
-            let result = install_verified_bytes(&installer, &offer.package, &payload, false);
-            (payload, result)
-        }))?;
-        let (payload, outcome) = task.await.map_err(|error| error.to_string())?;
+        let Some(task) = permit.schedule(|| updates.handoff(&attempt, || {
+            tokio::task::spawn_blocking(move || {
+                let result = install_verified_bytes(&installer, &offer.package, &payload, false);
+                (payload, result)
+            })
+        })) else { return Ok(None); };
+        let (payload, outcome) = task?.await.map_err(|error| error.to_string())?;
         bytes = Some(payload);
-        outcome
+        outcome?;
+        permit.finish();
+        Ok(Some(()))
     }.await;
+    if matches!(result, Ok(None)) {
+        let cancelled = updates.lock().cancelled(&attempt, bytes);
+        if let Some(snapshot) = cancelled {
+            snapshot.publish(&app);
+        }
+        return Ok(());
+    }
     if let Err(error) = result {
         let message = error.message.clone();
         let failure = updates.lock().failed(&attempt, bytes, error);
@@ -470,7 +492,11 @@ async fn prepare_update(
     };
     let package = &offer.package;
     ensure_current_target(package)?;
-    let result = package.download(|_, _| {}, || {}).await.map_err(|error| error.to_string());
+    let result = updates.download(offer, Some(cache_epoch), |tick| async move {
+        package.download(|chunk, _| {
+            if chunk > 0 { tick.notify_one(); }
+        }, || {}).await.map_err(|error| error.to_string())
+    }).await;
     ensure_current_target(package)?;
     let next = updates.lock().prepared(offer, cache_epoch, result);
     if let Some(snapshot) = next {

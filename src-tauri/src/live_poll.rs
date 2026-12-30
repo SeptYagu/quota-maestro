@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::codex::reader::ReadFailure;
+use crate::codex::reader::{FailureKind, ReadFailure, ReadStage};
 
 /// Minimum interval between consecutive live usage requests.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -13,6 +13,7 @@ pub struct LiveState<T> {
     pub answer: Option<(Instant, T)>,
     pub failure: Option<ReadFailure>,
     next_request: Option<Instant>,
+    server_limited: bool,
 }
 
 impl<T> Default for LiveState<T> {
@@ -21,6 +22,7 @@ impl<T> Default for LiveState<T> {
             answer: None,
             failure: None,
             next_request: None,
+            server_limited: false,
         }
     }
 }
@@ -40,8 +42,25 @@ impl<T: Clone> LiveState<T> {
         match (&self.failure, &self.answer) {
             (Some(failure), _) => LiveStep::Failure(failure.clone()),
             (None, Some((_, snapshot))) => LiveStep::Answer(snapshot.clone()),
-            (None, None) => LiveStep::Request,
+            // A mode or account change invalidated the old result, but it
+            // must not grant a second request. Try the local bridge for now.
+            (None, None) => LiveStep::Failure(ReadFailure::new(ReadStage::Discovery, FailureKind::NotConnected)),
         }
+    }
+
+    /// Explicit sign-in can bypass our local minimum, never Retry-After.
+    pub fn retry_after_login(&mut self) {
+        self.answer = None;
+        self.failure = None;
+        if !self.server_limited {
+            self.next_request = None;
+        }
+    }
+
+    /// Reserve before I/O. An interrupted request still consumed its slot.
+    pub fn reserve(&mut self, now: Instant) {
+        self.server_limited = false;
+        self.next_request = now.checked_add(MIN_INTERVAL);
     }
 
     pub fn record(&mut self, now: Instant, result: &Result<T, ReadFailure>) {
@@ -59,14 +78,24 @@ impl<T: Clone> LiveState<T> {
                     .max(MIN_INTERVAL)
             }
         };
-        self.next_request = Some(now + wait);
+        self.server_limited = result.as_ref().is_err_and(|failure| failure.retry_after_seconds.is_some());
+        self.next_request = now.checked_add(wait).or_else(|| now.checked_add(MIN_INTERVAL));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codex::reader::{FailureKind, ReadStage};
+    #[test]
+    fn unrepresentable_retry_after_preserves_the_minimum_interval() {
+        let now = Instant::now();
+        let mut state = LiveState::<()>::default();
+        let mut limited = ReadFailure::new(ReadStage::Quota, FailureKind::Rpc);
+        limited.retry_after_seconds = Some(u64::MAX);
+        state.record(now, &Err(limited.clone()));
+        assert_eq!(state.step(now + Duration::from_secs(59)), LiveStep::Failure(limited));
+        assert_eq!(state.step(now + MIN_INTERVAL), LiveStep::Request);
+    }
 
     #[test]
     fn live_polls_reuse_answers_and_wait_to_retry_failures() {

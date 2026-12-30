@@ -49,9 +49,6 @@ fn parse_models(values: &[Value]) -> Vec<Model> {
             if efforts.is_empty() {
                 return None;
             }
-            // These are labeled affordable in the Codex host catalog. Catalog order
-            // is preserved for accounts with neither known model nor explicit rank.
-            let known_rank = matches!(id, "gpt-6-luna" | "gpt-5.6-luna").then_some(0);
             Some(Model {
                 id: id.to_owned(),
                 label: item["displayName"]
@@ -62,8 +59,7 @@ fn parse_models(values: &[Value]) -> Vec<Model> {
                 efforts,
                 cost_rank: item["costRank"]
                     .as_u64()
-                    .and_then(|rank| rank.try_into().ok())
-                    .or(known_rank),
+                    .and_then(|rank| rank.try_into().ok()),
             })
         })
         .collect()
@@ -320,6 +316,19 @@ fn parse_creation(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_cost_beats_fallback_names_and_manual_selection_still_wins() {
+        let mut data = vec![
+            json!({"model":"standard","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}),
+            json!({"model":"gpt-6-luna","supportedReasoningEfforts":[{"reasoningEffort":"minimal"}]}),
+        ];
+        assert_eq!(choose_model(&parse_models(&data), "", None).unwrap().model, "gpt-6-luna");
+        data[0]["costRank"] = json!(1);
+        let models = parse_models(&data);
+        assert_eq!(choose_model(&models, "", None).unwrap().model, "standard");
+        assert_eq!(choose_model(&models, "gpt-6-luna", None).unwrap().effort, "minimal");
+    }
 
     #[test]
     fn an_unloaded_thread_requires_an_unarchived_record_for_the_current_account() {

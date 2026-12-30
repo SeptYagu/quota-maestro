@@ -69,6 +69,8 @@ struct Identity {
 }
 
 pub(crate) struct Reading {
+    /// Taken under the source commit gate, before the confirmed rollover is saved.
+    pub(crate) message_key: Option<String>,
     identity: Identity,
     window: Option<Window>,
     used: Option<f64>,
@@ -115,10 +117,6 @@ impl Reading {
             })
     }
 
-    pub(crate) fn account_and_pool(&self) -> (&str, &str) {
-        (&self.identity.account, &self.identity.pool)
-    }
-
     fn from_provider(
         account: Option<&str>,
         pool: &str,
@@ -131,6 +129,7 @@ impl Reading {
         let used = usage.filter(|used| weekly && (0.0..=100.0).contains(used));
         let window = used.and(ends_at).and_then(|end| Window::observed(end, at));
         Some(Self {
+            message_key: None,
             identity: Identity {
                 account: account.into(),
                 pool: pool.into(),
@@ -157,6 +156,8 @@ pub(crate) struct Evidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActivationWindow {
+    pub detected_at: i64,
+    pub message_key: Option<String>,
     pub account: String,
     pub pool: String,
     /// First confirmed deadline, stable across idle drift and legacy receipts.
@@ -166,15 +167,41 @@ pub(crate) struct ActivationWindow {
     pub prior_observed_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EarlyWindow {
+pub(crate) struct EarlyWindow {
     window: Window,
     observed_at: i64,
     idle: bool,
 }
 
 impl EarlyWindow {
+    fn first(previous: Option<Self>, window: Window, used: f64, at: i64) -> Self {
+        previous.filter(|first| first.matches(window, at)).unwrap_or(Self {
+            window,
+            observed_at: at,
+            idle: used == 0.0,
+        })
+    }
+
+    fn waiting(&self, at: i64) -> bool {
+        at.saturating_sub(self.observed_at) < EARLY_CONFIRM_SECS
+    }
+
+    /// Reminders keep their own reset semantics and timers. Only a large
+    /// early shift to a low-usage week needs the same corroboration as activation.
+    pub(crate) fn pending_reminder(
+        previous: Option<Self>, old_end: i64, new_end: i64, used: f64, at: i64,
+    ) -> Option<Self> {
+        if at >= old_end || new_end <= old_end.saturating_add(WINDOW_JITTER_SECS)
+            || !(0.0..=EARLY_MAX_USED_PERCENT).contains(&used)
+        {
+            return None;
+        }
+        let first = Self::first(previous, Window::observed(new_end, at)?, used, at);
+        first.waiting(at).then_some(first)
+    }
+
     fn matches(&self, window: Window, at: i64) -> bool {
         (0..=EARLY_MAX_GAP_SECS).contains(&at.saturating_sub(self.observed_at))
             && (same_deadline(window.ends_at, self.window.ends_at)
@@ -197,6 +224,8 @@ struct Saved {
     #[serde(default)]
     cycle_id: Option<i64>,
     rollover: Option<Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollover_message_key: Option<String>,
 }
 
 impl Saved {
@@ -256,15 +285,8 @@ impl Saved {
                 // An early replacement must agree with another low reading. A
                 // flash back to the old window discards this candidate, not the
                 // trusted baseline. Never wait for a superseded future deadline.
-                let Some(first) = candidate.filter(|first| first.matches(window, at)) else {
-                    self.early = Some(EarlyWindow {
-                        window,
-                        observed_at: at,
-                        idle: used == 0.0,
-                    });
-                    return;
-                };
-                if at.saturating_sub(first.observed_at) < EARLY_CONFIRM_SECS {
+                let first = EarlyWindow::first(candidate, window, used, at);
+                if first.waiting(at) {
                     self.early = Some(first);
                     return;
                 }
@@ -272,6 +294,7 @@ impl Saved {
             } else {
                 return;
             };
+        self.rollover_message_key = reading.message_key.clone();
         self.rollover = Some(Evidence {
             pool: reading.identity.pool.clone(),
             early: prior_ended_at < previous.ends_at,
@@ -300,6 +323,7 @@ impl Saved {
 pub(crate) struct Tracker {
     saved: Saved,
     checked_identity: bool,
+    identity_updated: bool,
     latest_activation: Option<(i64, ActivationWindow)>,
     pending_probe: Option<(uuid::Uuid, i64)>,
 }
@@ -325,6 +349,12 @@ impl Tracker {
             saved: agent_bridge::read_json(&path(config, provider)).unwrap_or_default(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn take_identity_update(&mut self) -> Option<(&str, &str)> {
+        if !std::mem::take(&mut self.identity_updated) { return None; }
+        let verified = self.saved.identity.as_ref()?;
+        Some((&verified.account, &verified.pool))
     }
 
     pub(crate) fn evidence(&self) -> Option<Evidence> {
@@ -475,6 +505,7 @@ impl Tracker {
         }
         self.persist(config, provider, next)?;
         self.checked_identity = identity_seen;
+        self.identity_updated = identity_seen && !older;
         // History tolerates small clock corrections. Delivery requires a new
         // observation so an older reply cannot restore a withdrawn window.
         self.latest_activation = if !older {
@@ -544,6 +575,8 @@ impl Tracker {
         // A locally elapsed timer or an unconfirmed early reading is not enough.
         (at >= rollover.prior_ended_at && same_deadline(sample.ends_at, rollover.new_ends_at)).then(
             || ActivationWindow {
+                detected_at: rollover.observed_at,
+                message_key: self.saved.rollover_message_key.clone(),
                 account: identity.account.clone(),
                 pool: identity.pool.clone(),
                 cycle_id: self.saved.cycle_id.unwrap_or(rollover.new_ends_at),
@@ -565,6 +598,8 @@ mod tests {
     #[test]
     fn preflight_uses_observer_jitter_without_relaxing_identity_or_freshness() {
         let activation = ActivationWindow {
+            detected_at: END - 800,
+            message_key: None,
             account: "account-a".into(),
             pool: "gemini".into(),
             cycle_id: END,
@@ -629,9 +664,10 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at: at,
+            weekly_only: false,
             antigravity_weekly: None,
             quota_pool: None,
-            notification_five_hour: None,
+            notification_five_hour: None, captured_windows: None,
         }
     }
 
@@ -672,6 +708,31 @@ mod tests {
     }
 
     const SOURCES: [Provider; 3] = [Provider::Codex, Provider::Dsh, Provider::Antigravity];
+
+    #[test]
+    fn confirmed_rollover_keeps_the_original_message_key_even_after_restart() {
+        let config = config();
+        let provider = Provider::Antigravity;
+        let mut tracker = Tracker::default();
+        for (at, end, message) in [
+            (END - 50, END, "before"),
+            (END + 10, END + WEEK_SECONDS, "when-confirmed"),
+            (END + 60, END + WEEK_SECONDS, "later"),
+        ] {
+            let mut reading = Reading::from_provider(Some("a"), "gemini", true, Some(30.0), Some(end), at).unwrap();
+            reading.message_key = Some(message.into());
+            let window = tracker.record(&config, provider, Some(reading), at, at).unwrap();
+            assert_eq!(tracker.take_identity_update(), Some(("a", "gemini")));
+            assert!(tracker.take_identity_update().is_none());
+            if at > END {
+                let window = window.unwrap();
+                assert_eq!(window.detected_at, END + 10);
+                assert_eq!(window.message_key.as_deref(), Some("when-confirmed"));
+            }
+            tracker = Tracker::load(&config, provider);
+        }
+        std::fs::remove_dir_all(config.runtime_dir()).unwrap();
+    }
 
     #[test]
     fn weekly_flicker_cannot_erase_the_old_deadline_or_create_a_claim() {

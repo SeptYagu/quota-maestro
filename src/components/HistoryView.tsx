@@ -8,6 +8,7 @@ import {
   HISTORY_RANGES, HistoryRange, HistorySeriesInfo, HistoryViewData, RANGE_SECONDS, WINDOW_KINDS, WindowKind,
   historyDateFormatter, seriesLabels, sortSeries, usedThresholds,
 } from '../history';
+import { HistoryMode } from './history/HistoryMode';
 import { TimelineChart } from './history/TimelineChart';
 import { appIcon, WindowIcon } from './WindowIcon';
 import { DailyBars } from './history/DailyBars';
@@ -47,6 +48,7 @@ export const HistoryView: React.FC<{
   const [filter, setFilter] = useState<WindowKind | 'all'>('all');
   const [refresh, setRefresh] = useState(0);
   const lastRefresh = useRef(0);
+  const retryDamaged = useRef(false);
   const [revision, setRevision] = useState(0);
   const latestRevision = useRef(0);
   const visible = useWindowVisible();
@@ -91,7 +93,11 @@ export const HistoryView: React.FC<{
   useEffect(() => {
     if (!visible) return;
     let active = true;
-    void invoke<HistorySeriesInfo[]>('get_usage_history_series').then(series => {
+    const listRequest = retryDamaged.current
+      ? invoke<HistorySeriesInfo[]>('get_usage_history_series', { retry: true })
+      : invoke<HistorySeriesInfo[]>('get_usage_history_series');
+    retryDamaged.current = false;
+    void listRequest.then(series => {
       if (!active || revision !== latestRevision.current) return;
       const list = sortSeries(series);
       setSeriesFailed(false);
@@ -231,7 +237,10 @@ export const HistoryView: React.FC<{
           <div role="alert" className="viz-status">
             <p>{t(failed ? 'historyLoadFailed' : 'historyPartial')}</p>
             {view && current?.failed && <p>{t('historyLastUpdated', { time: new Date(view.to * 1000).toLocaleString(locale) })}</p>}
-            <button type="button" className="window-button primary" onClick={() => setRefresh(value => value + 1)}>{t('retry')}</button>
+            <button type="button" className="window-button primary" onClick={() => {
+              retryDamaged.current = !!partial;
+              setRefresh(value => value + 1);
+            }}>{t('retry')}</button>
           </div>
         )}
         {!failed && seriesList?.length === 0 && <p role="status" className="viz-empty"><WindowIcon name="history" size={32} />{t('historyEmpty')}</p>}
@@ -253,19 +262,7 @@ export const HistoryView: React.FC<{
               <section className="viz-card" aria-labelledby="history-timeline-title">
                 <div className="viz-toolbar">
                   <h2 tabIndex={-1} id="history-timeline-title">{timelineTitle}</h2>
-                  {onPatchSettings && (
-                    <label className="viz-mode">
-                      {t('historyTimelineModeLabel')}
-                      <select className="window-select" value={showUsed ? 'used' : 'remaining'}
-                        onChange={event => {
-                          const used = event.target.value === 'used';
-                          if (showUsed !== used) onPatchSettings({ historyShowUsed: used });
-                        }}>
-                        <option value="remaining">{t('historyTimelineModeRemaining')}</option>
-                        <option value="used">{t('historyTimelineModeUsed')}</option>
-                      </select>
-                    </label>
-                  )}
+                  {onPatchSettings && <HistoryMode className="viz-mode" showUsed={showUsed} save={onPatchSettings} />}
                 </div>
                 <p className="viz-hint">{t(showUsed ? 'historyTimelineHintUsed' : 'historyTimelineHint')}</p>
                 {kinds.some(kind => thresholds[kind] !== undefined) && (

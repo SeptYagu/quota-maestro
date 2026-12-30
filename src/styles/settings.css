@@ -170,7 +170,7 @@
 .setting-switch:disabled { opacity: .6; }
 .setting-toggle:hover .setting-switch:enabled, .setting-switch:hover:enabled { box-shadow: 0 0 0 4px var(--accent-subtle); }
 .setting-range { padding-top: var(--space-lg); }
-.setting-thresholds { display: grid; gap: var(--space-md); }
+.setting-thresholds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: var(--space-md); }
 .setting-slider { display: block; width: 100%; height: 24px; cursor: pointer; }
 .setting-value { font-weight: 600; color: var(--accent); }
 .setting-marks { display: flex; justify-content: space-between; }
@@ -204,9 +204,9 @@
   box-shadow: none;
 }
 .source-header nav { margin: var(--space-md) 0 0 calc(-1 * var(--space-md)); }
-.notification-option { display: grid; gap: var(--space-md); padding-block: var(--space-xs); }
-.notification-option + .notification-option { border-top: 1px solid var(--line); padding-top: var(--space-lg); }
-.notification-option h4 { font-weight: 600; }
+.settings-surface > .notification-option { margin-block: 0; }
+.notification-option + .notification-option { border-top: 1px solid var(--line); }
+.notification-option > .setting-select { border-top: 0; padding-top: 0; min-height: var(--control-height); }
 .settings-disclosure { border-top: 1px solid var(--line); padding-top: var(--space-sm); }
 .settings-disclosure > summary { padding-block: var(--space-xs); font-weight: 500; }
 .settings-disclosure[open] > summary { margin-bottom: var(--space-sm); }

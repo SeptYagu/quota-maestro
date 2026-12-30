@@ -26,6 +26,7 @@ struct Control {
     suspended: bool,
     setting_up: bool,
     setup_attempted: bool,
+    setup_failed: bool,
     reload_deadline: Option<std::time::Instant>,
     phase: String,
     message: Option<String>,
@@ -38,6 +39,7 @@ impl Default for Control {
             suspended: false,
             setting_up: false,
             setup_attempted: false,
+            setup_failed: false,
             reload_deadline: None,
             phase: "inactive".into(),
             message: None,
@@ -119,11 +121,22 @@ impl Controller {
         control.suspended = false;
         control.setting_up = false;
         control.setup_attempted = false;
+        control.setup_failed = false;
         control.reload_deadline = None;
         control.phase = "discovering".into();
         control.message = None;
         control.revision += 1;
         manager.revoke();
+    }
+    #[cfg(test)]
+    pub(super) fn failed_upgrade(&self) {
+        let mut control = self.control.lock().unwrap();
+        control.setup_attempted = true;
+        control.setup_failed = true;
+    }
+    pub(crate) fn manual_connection(&self) -> bool {
+        let control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        control.suspended && matches!(control.phase.as_str(), "connected-unbound" | "ready")
     }
     pub(crate) fn source_changed(&self) {
         let mut control = self.control.lock().unwrap_or_else(|p| p.into_inner());
@@ -175,17 +188,24 @@ struct Candidate {
     id: String,
     origin: String,
     profile_id: Option<String>,
+    label: String,
     path: PathBuf,
 }
 
 async fn discover(directory: &Path) -> Result<Vec<Candidate>, String> {
+    tokio::time::timeout(Duration::from_secs(5), scan(directory)).await
+        .map_err(|_| "DSH discovery timed out".to_string())?
+}
+
+async fn scan(directory: &Path) -> Result<Vec<Candidate>, String> {
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err("Could not inspect DSH companion discovery".into()),
     };
     let mut candidates = Vec::new();
-    for index in 0..=64 {
+    let mut records = 0;
+    for index in 0..=4096 {
         let Some(entry) = entries
             .next_entry()
             .await
@@ -193,11 +213,13 @@ async fn discover(directory: &Path) -> Result<Vec<Candidate>, String> {
         else {
             break;
         };
-        if index == 64 {
+        if index == 4096 {
             return Err("DSH discovery exceeds the bounded candidate limit".into());
         }
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        if path.extension().and_then(|s| s.to_str()) != Some("json")
+            || !path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| uuid::Uuid::parse_str(stem).is_ok())
+        {
             continue;
         }
         if !entry
@@ -207,6 +229,10 @@ async fn discover(directory: &Path) -> Result<Vec<Candidate>, String> {
         {
             continue;
         }
+        records += 1;
+        if records > 64 {
+            return Err("Too many DSH companion records to select an instance safely".into());
+        }
         let Ok(record) = bridge::read_record_in_directory(&path, directory).await else {
             continue;
         };
@@ -214,6 +240,7 @@ async fn discover(directory: &Path) -> Result<Vec<Candidate>, String> {
             id: record.instance_id,
             origin: record.origin.origin().ascii_serialization(),
             profile_id: record.profile_id,
+            label: record.profile_label.unwrap_or_else(|| "DSH companion".into()),
             path,
         });
     }
@@ -255,10 +282,20 @@ fn select<'a>(candidates: &'a [Candidate], settings: &OverlaySettings) -> Select
     }
 }
 
-fn publish_status<S: TrayPresentationSink>(sink: &S, state: &AppState) {
-    if let Some(app) = sink.app_handle() {
-        let _ = app.emit("dsh_connection_updated", state.dsh_auto.status(&state.dsh));
-    }
+// Resolve ambiguity using the same bounded, authenticated discovery as the
+// worker. Expose only public labels, origins and instance IDs to the webview.
+pub(crate) async fn available_instances(directory: &Path) -> Result<Vec<crate::commands::DshBridgeInstance>, String> {
+    let candidates = discover(directory).await?;
+    let checks = stream::iter(candidates.into_iter().map(|candidate| probe_candidate(candidate, directory)))
+        .buffer_unordered(4)
+        .filter_map(|candidate| async move { candidate })
+        .map(|candidate| crate::commands::DshBridgeInstance {
+            id: candidate.id, label: candidate.label, origin: candidate.origin,
+        }).collect::<Vec<_>>();
+    let mut result = tokio::time::timeout(Duration::from_secs(20), checks).await
+        .map_err(|_| "DSH instance verification timed out".to_string())?;
+    result.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+    Ok(result)
 }
 
 pub(crate) fn start(app: tauri::AppHandle, state: Arc<AppState>) {
@@ -273,8 +310,7 @@ pub(crate) fn start(app: tauri::AppHandle, state: Arc<AppState>) {
     });
 }
 
-// Only the selected connection needs a session catalog. In particular,
-// probing two live profiles for ambiguity must not fetch either catalog.
+// Discovery and authentication must never enumerate prompt targets.
 async fn probe_candidate(candidate: Candidate, directory: &Path) -> Option<Candidate> {
     let probe = async {
         let record = bridge::read_record_in_directory(&candidate.path, directory).await.ok()?;
@@ -310,10 +346,10 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
     let mut candidates = match discover(&directory).await {
         Ok(candidates) => candidates,
         Err(_) => {
+            suspend_unverified(sink, state, epoch, generation).await;
             state
                 .dsh_auto
                 .phase(epoch, "error", Some("DSH discovery is unavailable"));
-            publish_status(sink, state);
             return;
         }
     };
@@ -355,12 +391,12 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
         match checked {
             Ok(results) => candidates = results,
             Err(_) => {
+                suspend_unverified(sink, state, epoch, generation).await;
                 state.dsh_auto.phase(
                     epoch,
                     "error",
                     Some("DSH discovery health checks timed out"),
                 );
-                publish_status(sink, state);
                 return;
             }
         }
@@ -371,15 +407,16 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
     let candidate = match select(&candidates, &settings) {
         Selection::One(candidate) => candidate.clone(),
         Selection::Ambiguous => {
+            suspend_unverified(sink, state, epoch, generation).await;
             state.dsh_auto.phase(
                 epoch,
                 "ambiguous",
                 Some("Multiple DSH profiles are available; select the intended instance"),
             );
-            publish_status(sink, state);
             return;
         }
         Selection::Missing => {
+            suspend_unverified(sink, state, epoch, generation).await;
             if allow_setup && (discovery_empty || (settings.dsh_profile_id.is_empty() && candidates.is_empty())) {
                 setup(sink, state, false).await;
             } else {
@@ -400,7 +437,6 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
                         Some("Waiting for a running DSH companion"),
                     );
                 }
-                publish_status(sink, state);
             }
             return;
         }
@@ -410,8 +446,13 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
     if allow_setup {
         match super::setup::managed_bridge_upgrade_needed(state.config_manager.runtime_dir()) {
             Ok(true) => {
-                setup(sink, state, false).await;
-                return;
+                let attempted = state.dsh_auto.control.lock().unwrap_or_else(|p| p.into_inner()).setup_attempted;
+                if !attempted {
+                    setup(sink, state, false).await;
+                    // A real CLI attempt advances the epoch and wakes the
+                    // worker. An unavailable installer must not block reads.
+                    if !state.dsh_auto.current(epoch) { return; }
+                }
             }
             Ok(false) => {}
             Err(error) => {
@@ -426,19 +467,24 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
         && cached.origin.as_deref() == Some(candidate.origin.as_str());
     let result = if existing {
         let status = tokio::select! { biased; _ = state.dsh_auto.cancelled(epoch) => return, status = state.dsh.status() => status };
-        if !status.connected {
+        if !status.connected || status.error.is_some() || status.active_account_id.is_none() {
             Err("DSH companion disconnected".to_owned())
         } else {
             commit(sink, state, epoch, generation, &candidate, status, None).await
         }
     } else {
         state.dsh_auto.phase(epoch, "connecting", None);
-        publish_status(sink, state);
         let prepared = tokio::select! {
             biased; _ = state.dsh_auto.cancelled(epoch) => return,
             prepared = state.dsh.prepare_bridge_in_directory(&candidate.path, &directory) => prepared,
         };
         match prepared {
+            Ok(prepared) if prepared.status().error.is_some() || prepared.status().active_account_id.is_none()
+                || prepared.profile_id() != candidate.profile_id.as_deref()
+                || prepared.status().instance_id.as_ref() != Some(&candidate.id)
+                || prepared.status().origin.as_ref() != Some(&candidate.origin) => {
+                Err("DSH subscription identity unavailable".to_owned())
+            }
             Ok(prepared) => {
                 let status = prepared.status().clone();
                 commit(
@@ -456,13 +502,39 @@ pub(crate) async fn reconcile<S: TrayPresentationSink>(
         }
     };
     if result.is_err() && state.dsh_auto.current(epoch) {
+        suspend_unverified(sink, state, epoch, generation).await;
         state.dsh_auto.phase(
             epoch,
             "error",
             Some("Could not connect to the selected DSH companion"),
         );
     }
-    publish_status(sink, state);
+}
+
+// A temporary status failure is not evidence of a different account. Withdraw
+// the live transport and presentation while retaining persisted identity and
+// weekly evidence. The next authenticated connection must take a fresh sample.
+async fn suspend_unverified<S: TrayPresentationSink>(
+    sink: &S, state: &Arc<AppState>, epoch: u64, generation: u64,
+) {
+    let _patch = state.settings_patch.lock().await;
+    let runtime = state.monitors.get(Provider::Dsh);
+    let _commit = runtime.source_commit.lock().await;
+    if !state.dsh_auto.current(epoch) || !runtime.is_current()
+        || runtime.source_generation.load(Ordering::Acquire) != generation
+        || state.dsh.cached_status().instance_id.is_none()
+    { return; }
+    if state.dsh_auto.with_operation(epoch, || {
+        state.dsh.revoke();
+        runtime.source_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }).is_err() { return; }
+    runtime.has_reading.store(false, Ordering::Release);
+    *runtime.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    *runtime.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    crate::commands::process_usage_error(sink, &runtime).await;
+    runtime.status_wake.notify_one();
+    runtime.display_wake.notify_one();
 }
 
 async fn commit<S: TrayPresentationSink>(
@@ -515,9 +587,8 @@ async fn commit<S: TrayPresentationSink>(
         next.dsh_base_url = candidate.origin.clone();
         next.dsh_instance_id = candidate.id.clone();
         next.dsh_profile_id = candidate.profile_id.clone().unwrap_or_default();
-        next.dsh_account_id = status.active_account_id.clone().unwrap_or_default();
-        // A new automatic attachment/account is data-only. Never inherit target
-        // authorization from a previous connection, profile or active account.
+        next.dsh_account_id = status.active_account_id.clone().ok_or("Cannot verify the active DSH account")?;
+        // Legacy manual session selections are not target authority.
         if prepared.is_some() || next.dsh_account_id != settings.dsh_account_id
             || next.dsh_profile_id != settings.dsh_profile_id {
             next.dsh_session_ids.clear();
@@ -530,6 +601,7 @@ async fn commit<S: TrayPresentationSink>(
         if let Some(prepared) = prepared {
             installation.install(prepared);
         }
+        installation.set_read_only(control.setup_failed && !status.checked_steer);
         if source_changed {
             *settings = next.clone();
         }
@@ -551,14 +623,16 @@ async fn commit<S: TrayPresentationSink>(
     if source_changed {
         crate::tray::repaint_tray(sink, state).await;
     }
-    let restart_required = {
+    let (restart_required, upgrade_failed) = {
         let mut control = state.dsh_auto.control.lock().unwrap_or_else(|p| p.into_inner());
-        let required = status.sessions_error && (control.phase == "restart-required"
+        let required = !status.checked_steer && (control.phase == "restart-required"
             || control.reload_deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()));
-        if required || !status.sessions_error { control.reload_deadline = None; }
-        required
+        if required || status.checked_steer { control.reload_deadline = None; }
+        (required, control.setup_failed && !status.checked_steer)
     };
-    if restart_required {
+    if upgrade_failed {
+        state.dsh_auto.phase(epoch, "upgrade-failed", Some("DSH upgrade unavailable; using the authenticated bridge"));
+    } else if restart_required {
         state.dsh_auto.phase(epoch, "restart-required", Some("Restart DSH safely to load the upgraded bridge"));
     } else {
         state.dsh_auto.phase(
@@ -573,7 +647,7 @@ async fn commit<S: TrayPresentationSink>(
 /// Both the explicit command and the one-per-process background bootstrap use
 /// this gate. Re-scanning alone never repeatedly invokes the official CLI.
 pub(crate) async fn setup<S: TrayPresentationSink>(
-    sink: &S,
+    _sink: &S,
     state: &Arc<AppState>,
     explicit: bool,
 ) {
@@ -610,7 +684,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
                 control.revision += 1;
             }
             drop(control);
-            publish_status(sink, state);
             return;
         }
     }
@@ -628,7 +701,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
                 "discovering",
                 Some("Waiting for DSH Desktop to start"),
             );
-            publish_status(sink, state);
             return;
         }
         Err(_) => {
@@ -637,7 +709,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
                 "error",
                 Some("Could not identify a supported running DSH Desktop"),
             );
-            publish_status(sink, state);
             return;
         }
     }
@@ -662,7 +733,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
         control.revision += 1;
         control.epoch
     };
-    publish_status(sink, state);
     let result = tokio::select! { biased;
         _ = state.dsh_auto.cancelled(epoch) => return,
         result = super::setup::install_bridge(state.config_manager.runtime_dir()) => result,
@@ -677,6 +747,7 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
             return;
         }
         control.setting_up = false;
+        control.setup_failed = result.is_err();
         match result {
             Ok(_) => {
                 control.phase = "discovering".into();
@@ -696,7 +767,6 @@ pub(crate) async fn setup<S: TrayPresentationSink>(
         control.revision += 1;
     }
     state.dsh_auto.wake.notify_one();
-    publish_status(sink, state);
 }
 
 #[cfg(test)]
@@ -707,6 +777,7 @@ mod tests {
             id: id.into(),
             origin: "http://127.0.0.1:1234".into(),
             profile_id: profile.map(str::to_owned),
+            label: "Desktop".into(),
             path: PathBuf::new(),
         }
     }
