@@ -1,5 +1,7 @@
 # QuotaMaestro v1.12.8 分模块代码审查与修复方案
 
+[查看版本验收记录、设置页前后对照和原生验证结果](release-validation.md)
+
 2026-12-30 · 审查基线 [5c08d3a](https://github.com/SeptYagu/quota-maestro/commit/5c08d3ab6666bf635da71f41a2ec06a67e2b717a) · [验证记录与复现步骤](verification.md) · [文档索引](../../README.md)
 
 **新版进展**　[修复结果与验收边界](fix-results.md)逐项对应原报告编号。[v1.12.9 发布说明](../../releases/v1.12.9.md)列出了升级后保护范围的变化。

@@ -1,5 +1,7 @@
 # v1.12.9 修复记录与验收边界
 
+[查看版本验收记录、设置页前后对照和原生验证结果](release-validation.md)
+
 对应 [v1.12.8 分模块审查](README.md)、[实施前的修复方案](fix-plan.md)和[新版发布说明](../../releases/v1.12.9.md)。每个编号链接到原始触发条件、需求依据和源码证据。原审查引用的 495 处源码行号已固定到 [5c08d3a](https://github.com/SeptYagu/quota-maestro/commit/5c08d3ab6666bf635da71f41a2ec06a67e2b717a)。
 
 ## 新要求与升级影响
