@@ -2,6 +2,7 @@
 
 ## v1.12.9 stable source — 2026-12-30
 
+- [v1.12.9](https://github.com/SeptYagu/quota-maestro/releases/tag/v1.12.9) is public. [Windows CI](https://github.com/SeptYagu/quota-maestro/actions/runs/52684431931) passed on both architectures. The [release run](https://github.com/SeptYagu/quota-maestro/actions/runs/52685235501) produced all 15 assets. The [published update check](https://github.com/SeptYagu/quota-maestro/actions/runs/52687950294) selected 1.12.9 on both channels and verified all six downloads. See the [post-release checks and settings comparison](docs/reviews/v1.12.8/release-validation.md).
 - The [release notes](docs/releases/v1.12.9.md) cover active-session pause, weekly-only GPT Pro detection and the simplified settings view. The [implementation report](docs/reviews/v1.12.8/fix-results.md) maps the changes and remaining checks to all 79 items from the v1.12.8 review.
 - The Windows [CI](https://github.com/SeptYagu/quota-maestro/actions/workflows/ci.yml) and [release](https://github.com/SeptYagu/quota-maestro/actions/workflows/release.yml) workflows track compilation and signed packages. Native installation, upgrade, recovery, live host and paid-account checks remain pending. Host-side pause can still race with session changes. Automatic task resumption and cache warming are deferred.
 

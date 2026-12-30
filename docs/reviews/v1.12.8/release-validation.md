@@ -47,3 +47,36 @@
 - 两种架构另行运行了 Windows 原生设置与浮窗恢复、最小化退出和恢复重启、5 小时通知回放。便携更新保留、Claude 续期进程树、单实例启动、打包脚本、发布草稿和离线更新发现检查均通过。历史计时步骤按文件变动条件跳过。没有将专项检查重复计入常规测试。
 - Chromium 156 的[全量界面回放](../../../scripts/layout-review/README.md)生成 67 份截图，完成 24 项交互、968 种布局、88 次 axe-core 扫描，未报告错误。90 天图表的独立模拟指针测试在 90 帧中没有重建路径。自动扫描无法涵盖全部辅助功能。
 - [显示控件回放](../../../scripts/display-controls-qa/README.md)共运行 3,950 个场景。448 个多来源、672 个轮播、1,152 个贴边刻度、192 个设置导航和 6 个托盘视口场景通过。基础脚本的 1,480 个场景没有报告裁切或交互错误。它另对照了 Windows 的尺寸基准，其中 45 组不同，导致脚本退出非零。同机复跑 v1.12.8 得到完全相同的差异，保留仓内基准，待 Windows Edge 原生复测。
+
+## 发布包与升级兼容性
+
+[Release overlay](https://github.com/SeptYagu/quota-maestro/actions/runs/52685235501) 完成两种架构的原生构建、清单合并、更新验签和草稿上传。独立复核通过后，[v1.12.9](https://github.com/SeptYagu/quota-maestro/releases/tag/v1.12.9) 于 2026-12-30 05:35:49 UTC 公开发布为最新稳定版。标签指向通过 CI 的 `075161c021a1faee44c7d8062031ac421c7647f0`。
+
+| 检查对象 | 结果 |
+| --- | --- |
+| 公开页面与附件 | 公开页面和附件列表均可访问。下载到本地的 15 个文件逐一匹配 GitHub 的文件长度与 SHA-256。含六个软件包、六份更新签名、DSH 伴随桥、[六平台清单](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/latest.json)与[校验文件](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/SHA256SUMS.txt)。 |
+| 更新签名 | 分别用 v1.12.8 和 v1.12.9 的发布验证器及配置公钥校验新版六个包。平台、下载地址、版本、清单签名和对应的 `.sig` 文件均匹配。该项验证应用更新签名。 |
+| 安装类型与架构 | 解包检查 x64 和 ARM64 的主程序、更新助手和两个桥接程序，PE 架构正确。同架构 MSI 与 NSIS 的主程序和便携版逐字节比较，差异仅在 Tauri 安装类型标识。两个安装包内的更新助手一致。便携助手另行构建。 |
+| MSI 升级 | 两种架构的产品版本均为 1.12.9。对照 1.12.8 实际 MSI，升级标识均为 `11409595-8169-536D-B99D-59B7831A5755`，升级检测条目存在。 |
+| 便携版兼容性 | 两个 ZIP 都有七个预期条目。新旧名称的主程序内容一致，两个说明文件匹配对应标签。分别用 1.12.8 和 1.12.9 的暂存代码读取两代、两种架构的 ZIP，四个输出程序均与原包对应。模拟桥接文件已存在时，1.12.9 中止暂存并保留旧文件。未运行下载的 Windows 程序。 |
+| DSH 伴随桥 | `0.1.7` 压缩包的六个文件与标签源码对应，包含插件入口、周激活、权限处理、补丁、元数据和使用说明。公开下载的压缩包与草稿字节一致。 |
+| 公开更新发现 | 独立使用未登录的公开接口，1.12.8 和 1.12.9 两版发布验证器都在稳定和包含预览的通道选出 1.12.9。稳定入口的清单与标签下载地址一致。[发布后的 Windows 更新发现检查](https://github.com/SeptYagu/quota-maestro/actions/runs/52687950294)和独立执行的 `Test-UpdateDiscovery.ps1` 均通过，两个通道都选中 1.12.9，六个公开下载包全部验签通过。 |
+
+### 七个发布文件的 SHA-256
+
+| 文件 | SHA-256 |
+| --- | --- |
+| [QuotaMaestro-v1.12.9-Windows-arm64.zip](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro-v1.12.9-Windows-arm64.zip) | `d1ec88a20bfcebfd44451cfa8d4020bd03d5eb6437b8242ab09875e6a17725f2` |
+| [QuotaMaestro-v1.12.9-Windows-x64.zip](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro-v1.12.9-Windows-x64.zip) | `21bbbccb053295299e6c2fdbea33cfcea0fab672e25d2159fbf5f2e966996dd6` |
+| [QuotaMaestro_1.12.9_arm64-setup.exe](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro_1.12.9_arm64-setup.exe) | `59839d87ed4b89c901860e542cf2bf322dd470cd017bf810b35b529b27f0d278` |
+| [QuotaMaestro_1.12.9_arm64_en-US.msi](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro_1.12.9_arm64_en-US.msi) | `54fdb892338e8493ecdaa299af16691a9256a8633aa34082e5e31a312da0b93b` |
+| [QuotaMaestro_1.12.9_x64-setup.exe](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro_1.12.9_x64-setup.exe) | `db5ab6a26b5f9885fc61f03471f34b80d629d2968f7fefcf08f44988b3860149` |
+| [QuotaMaestro_1.12.9_x64_en-US.msi](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/QuotaMaestro_1.12.9_x64_en-US.msi) | `30332ccc73407c1769a9500180fea082a9d4792ceef8af8d1453ff25d56b71e1` |
+| [dsh-codex-usage-overlay-bridge-0.1.7.tgz](https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.9/dsh-codex-usage-overlay-bridge-0.1.7.tgz) | `9bd3945da73cf5b61395a952ca3c0e1533927a038358cfa15be06472e1772dfb` |
+
+## 待实机核验
+
+- Windows 10/11 上的六种包仍需逐一完成安装或首次启动、旧版升级、用户数据保留、回滚恢复及卸载。以上静态检查仅确认包内容与兼容条件。
+- 多屏混合缩放、任务栏、交互式 WebView、真实音频输出和 Edge 基准尺寸需在目标设备复核。
+- 真实 GPT Pro 账号、DSH 与其他宿主的会话变化、登录续期、自然换周、投递和实际费用仍待验证。本次没有对真实账户发消息或产生测试消费。
+- 原任务自动继续与自动保温暂缓，具体依赖和验收条件见[逐项记录](fix-results.md)中的 02-06 与 04-09。
