@@ -13,7 +13,7 @@
 | `cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude codex-usage-overlay --locked --offline --no-fail-fast` | 50 项通过，1 项失败 | Linux 上单独运行四个子库。agent-bridge 29/30、legacy-msi-owner 4/4、portable-update-archive 5/5、release-verifier 12/12 |
 | `python3 -B scripts/test_overlay_diagnostics.py` | 导入阶段退出，未运行用例 | 诊断模块只支持 Windows，当前主机无法执行 |
 
-**短路径用例**　`antigravity::tests::recognizes_unquoted_windows_short_path_and_quoted_legacy_commands` 在 [antigravity.rs 第 1185 行](../../../src-tauri/crates/agent-bridge/src/antigravity.rs#L1185) 失败。第 808–820 行在 Windows 上会尝试展开短路径，再用当前平台的 `Path::file_name` 取文件名。Linux 将反斜线视为普通字符，取到的名称以盘符开头，无法匹配 `antigr` 前缀。这说明用例依赖平台。建议把 Windows 路径展开断言留在原生 CI，把命令拆分、参数与文件名判断抽成跨平台用例，保留误匹配的反例。完整 Windows 路径契约不能靠改用正斜线来代替。
+**短路径用例**　`antigravity::tests::recognizes_unquoted_windows_short_path_and_quoted_legacy_commands` 在 [antigravity.rs 第 1185 行](https://github.com/SeptYagu/quota-maestro/blob/5c08d3ab6666bf635da71f41a2ec06a67e2b717a/src-tauri/crates/agent-bridge/src/antigravity.rs#L1185) 失败。第 808–820 行在 Windows 上会尝试展开短路径，再用当前平台的 `Path::file_name` 取文件名。Linux 将反斜线视为普通字符，取到的名称以盘符开头，无法匹配 `antigr` 前缀。这说明用例依赖平台。建议把 Windows 路径展开断言留在原生 CI，把命令拆分、参数与文件名判断抽成跨平台用例，保留误匹配的反例。完整 Windows 路径契约不能靠改用正斜线来代替。
 
 **构建体积**　[此前 WebView2 实验](../v1.12.6-ui-performance.md)拆分设置和历史后的私有工作集中位数改善约 4.34%，低于当次实验的 5% 门槛。先记录本版体积和附窗首次打开耗时，在同机同负载复测后再决定是否拆包。保留就绪回执、加载失败重试、退出时保存草稿，以免为消除构建警告而引入白窗或丢失编辑。
 
@@ -23,7 +23,7 @@
 
 ### 周激活保存、提交资格与选模
 
-临时 Rust 工程提取 [weekly_activation.rs](../../../src-tauri/src/weekly_activation.rs) 第 27–625、859–874 行以及 [Codex 模型解析](../../../src-tauri/src/weekly_activation/codex.rs#L34-L70)，沿用原始配置枚举、工作区规范化、时间函数和 `agent-bridge` 的文件写入。在临时目录重建服务来模拟重启，不调用真实 CLI、Tauri 或会话接口。
+临时 Rust 工程提取 [weekly_activation.rs](../../../src-tauri/src/weekly_activation.rs) 第 27–625、859–874 行以及 [Codex 模型解析](https://github.com/SeptYagu/quota-maestro/blob/5c08d3ab6666bf635da71f41a2ec06a67e2b717a/src-tauri/src/weekly_activation/codex.rs#L34-L70)，沿用原始配置枚举、工作区规范化、时间函数和 `agent-bridge` 的文件写入。在临时目录重建服务来模拟重启，不调用真实 CLI、Tauri 或会话接口。
 
 | 编号 | 注入状态 | 实际结果与解释 |
 | --- | --- | --- |
