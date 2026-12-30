@@ -5,7 +5,7 @@ use crate::commands::ProviderRuntime;
 use crate::dsh::{WeeklyFailure, WEEKLY_ACTIVATE, WEEKLY_MODELS};
 
 use super::{
-    choose_model, normalized_efforts, valid_text, Binding, Delivery, Model, ResultState, Rule,
+    choose_model, normalized_efforts, valid_text, Delivery, Model, ResultState, Rule,
     Selection,
 };
 
@@ -16,6 +16,7 @@ async fn catalog(
     let settings = source.settings.lock().await;
     let bound_account = settings.dsh_account_id.clone();
     let instance = settings.dsh_instance_id.clone();
+    let bound_profile = settings.dsh_profile_id.clone();
     drop(settings);
     if bound_account.is_empty() || account.is_some_and(|account| account != bound_account) {
         return Err(ResultState::Unavailable);
@@ -34,6 +35,7 @@ async fn catalog(
         .as_str()
         .filter(|profile| {
             profile.len() == 64 && profile.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && (bound_profile.is_empty() || *profile == bound_profile)
         })
         .ok_or(ResultState::Unavailable)?
         .to_owned();
@@ -62,7 +64,7 @@ async fn catalog(
                     .unwrap_or(id)
                     .into(),
                 efforts,
-                cost_rank: matches!(id, "gpt-6-luna" | "gpt-5.6-luna").then_some(0),
+                cost_rank: item["costRank"].as_u64().and_then(|value| value.try_into().ok()),
             })
         })
         .collect();
@@ -89,7 +91,6 @@ pub(super) async fn prepare(
     source: &ProviderRuntime,
     account: &str,
     rule: &Rule,
-    _binding: Option<&Binding>,
 ) -> Result<Prepared, ResultState> {
     let (account, instance, profile, models) = catalog(source, Some(account)).await?;
     let selection = choose_model(&models, &rule.preferences.model, None)?;

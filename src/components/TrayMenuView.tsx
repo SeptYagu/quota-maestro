@@ -1,12 +1,13 @@
+import { watchWindowScale } from '../hooks/watchWindowScale';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
 import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
 import { APP_VERSION } from '../version';
 import { PROVIDER_LABEL_KEY } from '../providers';
+import { carouselStatusKey } from '../carouselStatus';
 import { ProtectionStatusView } from './ProtectionStatus';
 
 interface UpdateInfo {
@@ -105,7 +106,7 @@ type UpdateState =
   | { kind: 'checking' }
   | { kind: 'current' }
   | { kind: 'available'; update: UpdateInfo }
-  | { kind: 'ready'; update: UpdateInfo }
+  | { kind: 'ready'; update: UpdateInfo; message?: string }
   | { kind: 'installing'; progress: UpdateProgress }
   | { kind: 'ownership'; reason: 'msi' | 'unavailable' }
   | { kind: 'error'; update?: UpdateInfo; message?: string };
@@ -122,8 +123,9 @@ const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
   const reason = ownershipIssue(error);
   if (reason) return { kind: 'ownership', reason };
   if (installing) return { kind: 'installing', progress: progress ?? { downloaded: 0, total: null } };
+  if (ready && available) return { kind: 'ready', update: available, message: error ?? undefined };
   if (error) return { kind: 'error', update: checked ? available ?? undefined : undefined, message: error };
-  if (available) return { kind: ready ? 'ready' : 'available', update: available };
+  if (available) return { kind: 'available', update: available };
   return { kind: checked ? 'current' : 'idle' };
 };
 
@@ -138,6 +140,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const updateInvalidation = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
+  const pageRef = useRef<number>();
   const idleTimer = useRef<number>();
   const actions = useRef(0);
   const safeToRelease = useRef<() => boolean>(() => false);
@@ -160,7 +163,11 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, [cancelRelease]);
   const closeMenu = useCallback(() => {
     const generation = generationRef.current;
-    void getCurrentWindow().hide().then(() => scheduleRelease(generation)).catch(console.error);
+    const page = pageRef.current;
+    if (generation && page !== undefined) {
+      // Native dismissal also wakes rotation and emits tray_menu_hidden.
+      void invoke('dismiss_tray_menu', { generation, page }).then(() => scheduleRelease(generation)).catch(console.error);
+    }
   }, [scheduleRelease]);
   useEffect(() => {
     let active = true;
@@ -179,7 +186,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
-  const [maxCssHeight, setMaxCssHeight] = useState<number | undefined>();
 
   const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
     if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
@@ -205,7 +211,8 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const measureMenu = useCallback(async () => {
     const content = menuRef.current;
     const generation = generationRef.current;
-    if (!content || !generation || !scaleReadyRef.current) return;
+    const page = pageRef.current;
+    if (!content || !generation || page === undefined || !scaleReadyRef.current) return;
     // 20px covers the outer `p-2.5` padding on both axes.
     const height = Math.ceil(content.getBoundingClientRect().height + 20);
     if (height <= 20) return;
@@ -218,15 +225,13 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     lastLayoutKey.current = key;
     const revision = ++layoutRevision.current;
     try {
-      const actualLogicalHeight = await invoke<number>('layout_tray_menu', {
+      await invoke('layout_tray_menu', {
         generation,
+        page,
         revision,
         heightLogical: height * dprComp,
         widthLogical: width * dprComp,
       });
-      if (generation === generationRef.current && revision === layoutRevision.current) {
-        setMaxCssHeight(actualLogicalHeight / dprComp);
-      }
     } catch (error) {
       if (generation === generationRef.current && revision === layoutRevision.current) {
         lastLayoutKey.current = '';
@@ -236,44 +241,35 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, []);
 
   useEffect(() => {
-    const currentWindow = getCurrentWindow();
     let active = true;
     let unlistenOpen: (() => void) | undefined;
-    let unlistenScale: (() => void) | undefined;
-    const updateScale = async () => {
-      try {
-        const scale = await currentWindow.scaleFactor();
-        dprCompRef.current = window.devicePixelRatio > 0 ? window.devicePixelRatio / scale : 1;
-      } catch {
-        dprCompRef.current = 1;
-      }
+    const unlistenScale = watchWindowScale(factor => {
+      dprCompRef.current = factor;
       scaleReadyRef.current = true;
       void measureMenu();
-    };
+    });
     listen<number>('tray_menu_opened', (event) => {
       if (!active || event.payload <= generationRef.current) return;
       cancelRelease();
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
-      setMaxCssHeight(undefined);
       void refreshSnapshot();
       void measureMenu();
     }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
       .then(async () => {
         if (!active) return;
-        const generation = await invoke<number>('get_tray_menu_generation');
-        if (!active || generation <= generationRef.current) return;
-        generationRef.current = generation;
+        const { generation, page } = await invoke<{ generation: number, page: number }>('get_tray_menu_generation');
+        if (!active) return;
+        // A click can arrive after subscription and before the page handshake.
+        generationRef.current = Math.max(generationRef.current, generation);
+        pageRef.current = page;
         void measureMenu();
       }).catch(console.error);
-    currentWindow.onScaleChanged(() => { void updateScale(); })
-      .then((fn) => { if (active) unlistenScale = fn; else fn(); }).catch(console.error);
-    void updateScale();
     document.fonts?.ready.then(() => { if (active) void measureMenu(); });
     return () => {
       active = false;
       unlistenOpen?.();
-      unlistenScale?.();
+      unlistenScale();
     };
   }, [measureMenu, refreshSnapshot, cancelRelease]);
 
@@ -365,8 +361,8 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         if (!active || eventSeen || latestUpdate.current || updateActionRevision.current !== 0) return;
         if (installing) setUpdateState({ kind: 'installing', progress: { downloaded: 0, total: null } });
         else if (ownershipIssue(error)) setUpdateState({ kind: 'ownership', reason: ownershipIssue(error)! });
+        else if (ready && update) setUpdateState({ kind: 'ready', update, message: error ?? undefined });
         else if (error) setUpdateState({ kind: 'error', update: update ?? undefined, message: error });
-        else if (ready && update) setUpdateState({ kind: 'ready', update });
         else if (update) setUpdateState({ kind: 'available', update });
       })
       .catch((error) => console.error('Could not load update status:', error));
@@ -383,7 +379,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
         return;
       }
       if (event.altKey || event.metaKey || event.ctrlKey || !menuRef.current) return;
-      const items = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const menu = menuRef.current.querySelector('[role="menu"]');
+      const focus = document.activeElement;
+      if (!menu || (menuRef.current.contains(focus) && !menu.contains(focus))) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)'));
       const index = items.findIndex(item => item === document.activeElement);
       const last = items.length - 1;
       if (last < 0) return;
@@ -432,6 +431,13 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     } catch (error) {
       console.error('Update check failed:', error);
       if (updateInvalidation.current !== revision) return;
+      if (latestUpdate.current) await refreshSnapshot();
+      if (updateInvalidation.current !== revision) return;
+      const cached = latestUpdate.current;
+      if (cached?.ready && cached.available && !cached.installing && !ownershipIssue(cached.error) && !ownershipIssue(error)) {
+        setUpdateState({ kind: 'ready', update: cached.available, revision: cached.revision, message: String(error) });
+        return;
+      }
       const reason = ownershipIssue(error) ?? ownershipIssue(latestUpdate.current?.error);
       setUpdateState(reason ? { kind: 'ownership', reason } : { kind: 'error', message: String(error) });
     }
@@ -449,6 +455,9 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     try {
       if (expectedRevision === undefined) await invoke('install_update');
       else await invoke('install_update', { expectedRevision });
+      // A cancelled pre-install save is a normal return. Recover the ready
+      // state even if this webview missed the cancellation snapshot.
+      if (latestUpdate.current) await refreshSnapshot();
     } catch (error) {
       console.error('Update installation failed:', error);
       if (latestUpdate.current) await refreshSnapshot();
@@ -470,125 +479,138 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   };
 
   return (
-    <div className="overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none" style={{ maxHeight: maxCssHeight }}>
-      <div ref={menuRef} role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
+    // Paint the whole native viewport, even while a shorter menu is waiting
+    // for a resize. Only the inner menu's intrinsic height is measured above.
+    <main className="h-full overflow-y-auto bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 font-sans select-none">
+      <h1 className="sr-only">QuotaMaestro</h1>
+      <div ref={menuRef} className="tray-menu window-ui space-y-0.5">
+        {/* Live status and recovery notices are not menu items. Measure them
+            with the actions, but keep them outside the ARIA menu. */}
         {notices}
-        {recovery ? <>
+        {recovery ? (
           <p role={recovery.failed ? 'alert' : 'status'} className="px-2.5 py-1 text-xs">
             {t(recovery.failed ? 'settingsLoadFailed' : 'settingsLoading')}
           </p>
-          <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
-          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
-            {t('menuSettings')}
-          </button>
-        </> : <>
-        {display?.carouselEnabled&&<div className="tray-menu-item text-xs text-slate-500" role="status">{t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · {t(`carouselStatus_${display.status}`)}</div>}
-        <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
-          {t('menuToggleOverlay')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('fetch_usage'))}>
-          {t('menuRefreshUsage')}
-        </button>
-        <div className="tray-menu-separator" />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_history_window'))}>
-          {t('menuUsageHistory')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
-          {t('menuSettings')}
-        </button>
-        <button className="tray-menu-item" role="menuitem" onClick={checkForUpdates} disabled={updateState.kind === 'checking' || updateState.kind === 'installing'}>
-          {updateState.kind === 'checking' ? t('checkingUpdates') : t('menuCheckUpdates', { version: APP_VERSION })}
-        </button>
-
-        {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}
-        {updateState.kind === 'available' && (
-          <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
-            {t('clickToInstallUpdate', { version: updateState.update.version })}
-          </button>
-        )}
-        {updateState.kind === 'ready' && (
-          <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
-            {t('updateReadyInstallNow', { version: updateState.update.version })}
-          </button>
-        )}
-        {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
-        {updateState.kind === 'ownership' && (
-          <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
-            {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
-          </p>
-        )}
-        {updateState.kind === 'error' && (
-          <div>
+        ) : <>
+          {display?.carouselEnabled && <div className="tray-menu-item text-xs" role="status">
+            {`${t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · ${t(carouselStatusKey(display))}`}
+          </div>}
+          <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
+          {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}
+          {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
+          {updateState.kind === 'ownership' && (
+            <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
+              {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
+            </p>
+          )}
+          {updateState.kind === 'ready' && settings.autoInstallUpdates && (
+            <p className="px-2.5 py-1 text-xs text-slate-500 whitespace-normal">{t('autoInstallUpdatesHint')}</p>
+          )}
+          {(updateState.kind === 'error' || (updateState.kind === 'ready' && updateState.message)) && (
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
-            {updateState.update && <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>{t('retryInstallUpdate')}</button>}
-          </div>
-        )}
-
-        <div className="tray-menu-separator" />
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitem"
-          aria-expanded={languageOpen}
-          onClick={() => setLanguageOpen((open) => !open)}
-        >
-          <span>{t('menuLanguage')}</span><span className="text-slate-400">{languageOpen ? '⌄' : '›'}</span>
-        </button>
-        {languageOpen && (
-          <div role="group" aria-label={t('menuLanguage')} className="ml-3 border-l border-slate-200 dark:border-slate-700 pl-2">
-            {languageOptions.map(([language, label]) => (
-              <button
-                key={language}
-                role="menuitemradio"
-                autoFocus={settings.language === language}
-                aria-checked={settings.language === language}
-                className="tray-menu-item justify-between"
-                onClick={() => chooseLanguage(language)}
-              >
-                <span>{t(label)}</span><span>{settings.language === language ? '✓' : ''}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitemcheckbox"
-          aria-checked={settings.autoEdgeHide}
-          onClick={() => onPatchSettings({ autoEdgeHide: !settings.autoEdgeHide })}
-        >
-          <span>{t('menuAutoEdgeHide')}</span>
-          <span aria-hidden="true">{settings.autoEdgeHide ? '✓' : ''}</span>
-        </button>
-
-        <button
-          className="tray-menu-item justify-between"
-          role="menuitemcheckbox"
-          aria-checked={settings.mousePassthrough}
-          onClick={() => onPatchSettings({ mousePassthrough: !settings.mousePassthrough })}
-        >
-          <span>{t('menuMousePassthrough')}</span>
-          <span aria-hidden="true">{settings.mousePassthrough ? '✓' : ''}</span>
-        </button>
-
-        {isInstalled && (
-          <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
-            aria-checked={settings.autoStart} onClick={() => {
-              const enable = !settings.autoStart;
-              if (setAutostart) return setAutostart(enable);
-              invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
-            }}>
-            <span>{t('menuAutoStart')}</span>
-            <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
-          </button>
-        )}
-
+          )}
         </>}
-        <div className="tray-menu-separator" />
-        <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
-          {t('menuExit')}
-        </button>
+        <div role="menu" aria-label={t('menuSettings')} className="space-y-0.5">
+          {recovery ? <>
+            <button className="tray-menu-item" role="menuitem" onClick={recovery.retry}>{t('retry')}</button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+              {t('menuSettings')}
+            </button>
+          </> : <>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('toggle_overlay_window'))}>
+              {t('menuToggleOverlay')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('fetch_usage'))}>
+              {t('menuRefreshUsage')}
+            </button>
+            <div className="tray-menu-separator" role="separator" />
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_history_window'))}>
+              {t('menuUsageHistory')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('open_settings_window'))}>
+              {t('menuSettings')}
+            </button>
+            <button className="tray-menu-item" role="menuitem" onClick={checkForUpdates} disabled={updateState.kind === 'checking' || updateState.kind === 'installing'}>
+              {updateState.kind === 'checking' ? t('checkingUpdates') : t('menuCheckUpdates', { version: APP_VERSION })}
+            </button>
+            {updateState.kind === 'available' && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
+                {t('clickToInstallUpdate', { version: updateState.update.version })}
+              </button>
+            )}
+            {updateState.kind === 'ready' && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>
+                {t('updateReadyInstallNow', { version: updateState.update.version })}
+              </button>
+            )}
+            {updateState.kind === 'error' && updateState.update && (
+              <button className="tray-menu-item text-cyan-700 dark:text-cyan-300" role="menuitem" onClick={installUpdate}>{t('retryInstallUpdate')}</button>
+            )}
+            <div className="tray-menu-separator" role="separator" />
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitem"
+              aria-expanded={languageOpen}
+              onClick={() => setLanguageOpen((open) => !open)}
+            >
+              <span>{t('menuLanguage')}</span><span aria-hidden="true">{languageOpen ? '⌄' : '›'}</span>
+            </button>
+            {languageOpen && (
+              <div role="group" aria-label={t('menuLanguage')} className="ml-3 border-l border-slate-200 dark:border-slate-700 pl-2">
+                {languageOptions.map(([language, label]) => (
+                  <button
+                    key={language}
+                    role="menuitemradio"
+                    autoFocus={settings.language === language}
+                    aria-checked={settings.language === language}
+                    className="tray-menu-item justify-between"
+                    onClick={() => chooseLanguage(language)}
+                  >
+                    <span>{t(label)}</span><span aria-hidden="true">{settings.language === language ? '✓' : ''}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitemcheckbox"
+              aria-checked={settings.autoEdgeHide}
+              onClick={() => onPatchSettings({ autoEdgeHide: !settings.autoEdgeHide })}
+            >
+              <span>{t('menuAutoEdgeHide')}</span>
+              <span aria-hidden="true">{settings.autoEdgeHide ? '✓' : ''}</span>
+            </button>
+
+            <button
+              className="tray-menu-item justify-between"
+              role="menuitemcheckbox"
+              aria-checked={settings.mousePassthrough}
+              onClick={() => onPatchSettings({ mousePassthrough: !settings.mousePassthrough })}
+            >
+              <span>{t('menuMousePassthrough')}</span>
+              <span aria-hidden="true">{settings.mousePassthrough ? '✓' : ''}</span>
+            </button>
+
+            {isInstalled && (
+              <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
+                aria-checked={settings.autoStart} onClick={() => {
+                  const enable = !settings.autoStart;
+                  if (setAutostart) return setAutostart(enable);
+                  invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
+                }}>
+                <span>{t('menuAutoStart')}</span>
+                <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
+              </button>
+            )}
+
+          </>}
+          <div className="tray-menu-separator" role="separator" />
+          <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>
+            {t('menuExit')}
+          </button>
+        </div>
       </div>
-    </div>
+    </main>
   );
 };

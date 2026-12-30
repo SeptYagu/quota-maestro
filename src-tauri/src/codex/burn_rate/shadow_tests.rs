@@ -24,8 +24,9 @@ fn usage(at: i64, five: f64, week: f64) -> RawCodexUsage {
         credits_balance: None,
         has_credits: false,
         fetched_at: at,
+        weekly_only: false,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
     }
 }
 

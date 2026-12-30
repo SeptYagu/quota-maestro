@@ -161,6 +161,19 @@ pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
 
+/// Recheck the on-disk projection on every sync, including after a failed
+/// update or an external edit. Only skip the atomic replacement if identical.
+pub fn write_json_if_changed(path: &Path, value: &impl Serialize) -> std::io::Result<bool> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && fs::read(path).is_ok_and(|current| current == bytes)
+    {
+        return Ok(false);
+    }
+    write_atomic(path, &bytes)?;
+    Ok(true)
+}
+
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
@@ -238,6 +251,26 @@ pub fn record_block(dir: &Path, guard_state_file: &str, now: i64) {
     if let Ok(state) = next_guard_state(&path, now) {
         let _ = write_json_atomic(&path, &state);
     }
+}
+
+/// Recognize only a direct command of the form emitted by an installer.
+/// Shell wrappers, extra arguments and markers elsewhere are user commands.
+fn bridge_executable<'a>(command: Option<&'a Value>, args: &str) -> Option<&'a str> {
+    let command = command?.as_str()?.trim();
+    let (exe, tail) = if let Some(quoted) = command.strip_prefix('"') {
+        let (exe, tail) = quoted.split_once('"')?;
+        if !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (exe, tail)
+    } else {
+        let (exe, tail) = command.split_once(char::is_whitespace)?;
+        if exe.contains(['"', '\'', '&', '|', ';', '<', '>', '`']) {
+            return None;
+        }
+        (exe, tail)
+    };
+    (tail.trim() == args).then_some(exe)
 }
 
 pub fn disconnect_status_line(
@@ -532,6 +565,24 @@ mod atomic_write_tests {
         ));
         fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn config_sync_skips_identical_bytes_but_repairs_external_changes_and_retries() {
+        let dir = fixture();
+        let path = dir.join("guard.json");
+        assert!(write_json_if_changed(&path, &12).unwrap());
+        assert!(!write_json_if_changed(&path, &12).unwrap());
+        fs::write(&path, b"34").unwrap();
+        assert!(write_json_if_changed(&path, &12).unwrap());
+        assert_eq!(read_json::<u32>(&path), Some(12));
+        assert!(write_json_if_changed(&path, &13).unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(write_json_if_changed(&path, &13).is_err());
+        fs::remove_dir(&path).unwrap();
+        assert!(write_json_if_changed(&path, &13).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

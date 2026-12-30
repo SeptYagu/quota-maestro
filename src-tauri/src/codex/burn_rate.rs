@@ -571,10 +571,14 @@ fn accept_quota_sample(
         return (false, false);
     };
 
-    let (boundary_changed, actual_cycle_transition) =
-        accept_reset_boundary(state, snapshot.resets_at, observed_at);
-    let mut changed = boundary_changed;
-    if actual_cycle_transition {
+    // A cached snapshot may be polled repeatedly. Neither it nor a delayed
+    // prior observation can confirm or cancel the pending correction.
+    if state.last_observed_at.is_some_and(|last| observed_at <= last)
+        || state.correction_candidate.as_ref().is_some_and(|candidate| observed_at <= candidate.observed_at) {
+        return (false, false);
+    }
+
+    if accept_reset_boundary(state, snapshot.resets_at, observed_at) {
         start_new_segment(state);
         set_baseline(state, current, observed_at);
         return (true, true);
@@ -586,9 +590,6 @@ fn accept_quota_sample(
     };
     let previous = state.last_observed_percent.unwrap_or(current);
 
-    if observed_at < previous_at {
-        return (changed, false);
-    }
     if observed_at.saturating_sub(previous_at) > max_gap_secs {
         start_new_segment(state);
         set_baseline(state, current, observed_at);
@@ -610,13 +611,7 @@ fn accept_quota_sample(
         }
     }
 
-    if state.correction_candidate.take().is_some() {
-        changed = true;
-    }
-
-    if observed_at == previous_at {
-        return (changed, false);
-    }
+    state.correction_candidate = None;
 
     if current > previous + EPSILON {
         let first_level = previous.floor() as i64 + 1;
@@ -642,23 +637,13 @@ fn accept_quota_sample(
     (true, false)
 }
 
-fn accept_reset_boundary(
-    state: &mut QuotaRateState,
-    incoming: Option<i64>,
-    now: i64,
-) -> (bool, bool) {
-    let Some(new_boundary) = incoming.filter(|v| *v > 0) else {
-        return (false, false);
+/// Keep the most recent scheduled reset. Only a boundary already passed
+/// starts a new segment when the provider moves it forward.
+fn accept_reset_boundary(state: &mut QuotaRateState, incoming: Option<i64>, now: i64) -> bool {
+    let Some(next) = incoming.filter(|t| *t > 0 && state.resets_at.is_none_or(|old| *t > old)) else {
+        return false;
     };
-    let Some(old_boundary) = state.resets_at else {
-        state.resets_at = Some(new_boundary);
-        return (true, false);
-    };
-    if new_boundary <= old_boundary {
-        return (false, false);
-    }
-    state.resets_at = Some(new_boundary);
-    (true, old_boundary <= now)
+    state.resets_at.replace(next).is_some_and(|old| old <= now)
 }
 
 fn start_new_segment(state: &mut QuotaRateState) {
@@ -682,24 +667,24 @@ fn prune_crossings(state: &mut QuotaRateState) {
     }
 }
 
+fn eligible_crossings(
+    state: &QuotaRateState, end: i64, horizon: i64,
+) -> impl DoubleEndedIterator<Item = &CrossingEvent> + Clone {
+    state.crossings.iter().filter(move |event| {
+        event.segment_id == state.segment_id && event.observed_at <= end
+            && end.saturating_sub(event.observed_at) <= horizon
+    })
+}
+
 fn estimate_rate(
     state: &QuotaRateState,
     horizon_secs: i64,
     minimum_level_span: u32,
 ) -> Option<f64> {
     let end_time = state.last_observed_at?;
-    let eligible: Vec<&CrossingEvent> = state
-        .crossings
-        .iter()
-        .filter(|event| {
-            event.segment_id == state.segment_id
-                && event.observed_at <= end_time
-                && end_time.saturating_sub(event.observed_at) <= horizon_secs
-        })
-        .collect();
-    let latest = *eligible.last()?;
-
-    let earliest = eligible.into_iter().find(|event| {
+    let mut eligible = eligible_crossings(state, end_time, horizon_secs);
+    let latest = eligible.next_back()?;
+    let earliest = eligible.find(|event| {
         let span = latest.level.saturating_sub(event.level);
         span >= minimum_level_span && span <= 3
     })?;
@@ -743,8 +728,9 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at: at,
+            weekly_only: false,
             antigravity_weekly: None,
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
     }
 
@@ -1089,5 +1075,28 @@ mod tests {
             BurnRateStateFile::default()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correction_requires_a_newer_sample_even_after_reload() {
+        let mut tracker = BurnRateTracker::from_state(BurnRateStateFile::default());
+        for (t, used) in [(1000, 20.0), (1060, 21.0), (1120, 18.0)] {
+            tracker.accept_usage(&usage(t, used, used));
+        }
+        let saved = serde_json::to_string(&tracker.state).unwrap();
+        for next in [19.0, 22.0] {
+            let mut tracker = BurnRateTracker::from_state(load_state(&saved));
+            let baseline = tracker.state.clone();
+            for (at, used) in [(1120, 18.0), (1110, 17.0), (1090, 22.0)] {
+                tracker.accept_usage(&usage(at, used, used));
+                assert_eq!(tracker.state, baseline);
+            }
+            tracker.accept_usage(&usage(1180, next, next));
+            for quota in [&tracker.state.five_hour, &tracker.state.weekly] {
+                assert_eq!(quota.last_observed_percent, Some(next));
+                assert_eq!(quota.segment_id, u64::from(next < 21.0));
+                assert!(quota.correction_candidate.is_none());
+            }
+        }
     }
 }

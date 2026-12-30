@@ -21,8 +21,9 @@ export interface WeeklyPreferences {
 export interface WeeklyState {
   preferences: WeeklyPreferences;
   retryMatches?: boolean;
+  accountTag?: string | null;
   session: string | null;
-  last: { status: string; model: string; effort: string; requestId: string; recordedAt: number } | null;
+  last: { status: string; model: string; effort: string; requestId: string; recordedAt: number; detectedAt?: number; targetHint?: string } | null;
   verifiedTarget?: { pool: 'gemini' | 'argon' | '3p'; model: string; effort: string } | null;
 }
 
@@ -32,12 +33,20 @@ export const weeklyError = (failure: unknown) =>
   typeof failure === 'string' && errors.has(failure) ? failure : 'unavailable';
 
 type Write = () => Promise<WeeklyState>;
-type Reserve = (provider: WeeklySource, preferences: WeeklyPreferences, modelOnly: boolean) => Promise<Write>;
+type Reserve = (provider: WeeklySource, preferences: WeeklyPreferences, modelOnly: boolean,
+  supersede: () => void) => Promise<Write>;
 
 /** Keep registrations ordered across tabs, without serializing long Antigravity validation. */
 export function useWeeklyActivationReservation(): Reserve {
   const tail = useRef<Promise<unknown>>(Promise.resolve());
-  return useCallback((provider, preferences, modelOnly) => {
+  const localEnable = useRef<{ provider: WeeklySource; supersede: () => void } | null>(null);
+  return useCallback((provider, preferences, modelOnly, supersede) => {
+    // Only one local enable can be intended. Drop its predecessor now, so an
+    // exit retry cannot register it again after the newer choice has saved.
+    if (provider !== 'antigravity' && !modelOnly && preferences.enabled) {
+      if (localEnable.current?.provider !== provider) localEnable.current?.supersede();
+      localEnable.current = { provider, supersede };
+    }
     const reservation = tail.current.then(async () => {
       if (modelOnly && provider !== 'antigravity') {
         const result = invoke<WeeklyState>('set_local_weekly_model', { provider, model: preferences.model });
@@ -147,7 +156,13 @@ export function useWeeklyActivationEditor(provider: WeeklySource, active: boolea
     if (!current) return;
     window.clearTimeout(record.pending?.timer);
     const preferences = change(current);
-    const write = reserve(provider, preferences, modelOnly);
+    const write = reserve(provider, preferences, modelOnly, () => {
+      if (record.pending !== pending) return;
+      window.clearTimeout(pending.timer);
+      record.pending = null;
+      record.writeError = null;
+      redraw();
+    });
     // The reservation can fail before the debounce timer flushes it.
     void write.catch(() => {});
     const pending: Pending = { preferences, write, modelOnly };

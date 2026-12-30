@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,63 +41,73 @@ pub struct ActiveThread {
     pub turn_id: Option<String>,
 }
 
-/// Collects the eligible targets of one listing.
-fn collect_active_threads(
-    items: &[Value],
-    threads: &mut Vec<ActiveThread>,
-    seen: &mut HashSet<(Option<String>, String)>,
-) {
-    for item in items {
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        if item.get("kind").and_then(Value::as_str) != Some("codex") {
-            continue;
-        }
-        if item.get("status").and_then(Value::as_str) != Some("active") {
-            continue;
-        }
-        let host_id = item
-            .get("hostId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|host| !host.is_empty())
-            .map(ToOwned::to_owned);
-        let turn_id = item
-            .get("turnId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|turn| !turn.is_empty())
-            .map(ToOwned::to_owned);
-        if !seen.insert((host_id.clone(), id.to_owned())) {
-            continue;
-        }
-        threads.push(ActiveThread {
-            id: id.to_owned(),
-            host_id,
-            turn_id,
-        });
-    }
+pub(super) struct SessionListing {
+    pub targets: Vec<ActiveThread>,
+    pub conflicts: HashSet<String>,
 }
 
-/// Parses the `list_threads` payload into the sessions that may be targeted.
-///
-/// Only `kind == "codex"` and `status == "active"` records with a non-empty id
-/// survive, and the `pinnedThreads` and `threads` groups are merged and
-/// de-duplicated by `(hostId, id)`.
-pub fn parse_active_threads(text: &str) -> Result<Vec<ActiveThread>, BridgeError> {
-    let value = parse_thread_listing(text)?;
-    let mut threads = Vec::new();
-    let mut seen = HashSet::new();
-    for items in thread_groups(&value)? {
-        collect_active_threads(items, &mut threads, &mut seen);
+fn identity<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn account_conflicts(row: &Value, expected: Option<&str>) -> bool {
+    expected.is_some_and(|account| {
+        [row, &row["account"]]
+            .into_iter()
+            .any(|entry| identity(entry, "accountId").is_some_and(|id| id != account))
+    })
+}
+
+/// Group the sidebar and pinned rows once in first-seen order. Some bridge versions
+/// omit hostId. A single explicit host can disambiguate those rows, but two hosts
+/// or two different turns for one thread must never be resolved by list order.
+fn session_listing(
+    value: &Value,
+    account: Option<&str>,
+    resume: bool,
+) -> Result<SessionListing, BridgeError> {
+    let mut targets: Vec<ActiveThread> = Vec::new();
+    let mut indices: HashMap<&str, usize> = HashMap::new();
+    let mut conflicts = HashSet::new();
+    let mut excluded = HashSet::new();
+    let wrong_account = account_conflicts(value, account);
+    for row in thread_groups(value)?.into_iter().flatten() {
+        if row["kind"] != "codex" { continue; }
+        let Some(id) = identity(row, "id") else { continue; };
+        let status = row["status"].as_str().or_else(|| row["status"]["type"].as_str());
+        let eligible = status == Some("active")
+            || (resume && matches!(status, Some("idle" | "notLoaded")));
+        if !eligible || row["isArchived"] == true || row["archived"] == true {
+            excluded.insert(id);
+            continue;
+        }
+        if wrong_account || account_conflicts(row, account) {
+            conflicts.insert(id.to_owned());
+            continue;
+        }
+        let host_id = identity(row, "hostId").map(str::to_owned);
+        let turn_id = identity(row, "turnId").map(str::to_owned);
+        if let Some(&index) = indices.get(id) {
+            let thread = &mut targets[index];
+            if thread.host_id.as_ref().zip(host_id.as_ref()).is_some_and(|(a,b)| a != b)
+                || (!resume && thread.turn_id.as_ref().zip(turn_id.as_ref()).is_some_and(|(a,b)| a != b))
+            {
+                conflicts.insert(id.to_owned());
+            }
+            if thread.host_id.is_none() { thread.host_id = host_id; }
+            if thread.turn_id.is_none() { thread.turn_id = turn_id; }
+        } else {
+            indices.insert(id, targets.len());
+            targets.push(ActiveThread { id: id.to_owned(), host_id, turn_id });
+        }
     }
-    Ok(threads)
+    targets.retain(|thread| !excluded.contains(thread.id.as_str()) && !conflicts.contains(&thread.id));
+    Ok(SessionListing { targets, conflicts })
+}
+
+#[cfg(test)]
+fn parse_active_threads(text: &str) -> Result<Vec<ActiveThread>, BridgeError> {
+    Ok(session_listing(&parse_thread_listing(text)?, None, false)?.targets)
 }
 
 pub(crate) fn parse_thread_listing(text: &str) -> Result<Value, BridgeError> {
@@ -671,29 +681,47 @@ async fn read_frame(
     Ok(body)
 }
 
-/// What one candidate reported about the active sessions.
-pub(super) enum Handshake {
-    Targets(Vec<ActiveThread>),
-    NoActiveSession,
-}
-
-/// Performs the read-only `list_threads` handshake against one candidate.
+/// Both discovery and the last check before a pause require a matching RPC id.
 pub(super) async fn handshake(
     transport: &dyn BridgeTransport,
     candidate: &BridgeCandidate,
-) -> Result<Handshake, BridgeError> {
-    let text = read_thread_listing(transport.call_tool(
-        &candidate.pipe,
-        &candidate.caller_thread_id,
-        "list_threads",
-        json!({ "limit": 50 }),
-    ))
-    .await?;
-    let threads = parse_active_threads(&text)?;
-    if threads.is_empty() {
-        return Ok(Handshake::NoActiveSession);
+    account: Option<&str>,
+) -> Result<SessionListing, BridgeError> {
+    let text = request_thread_listing(transport, candidate).await?;
+    session_listing(&parse_thread_listing(&text)?, account, false)
+}
+
+/// An acknowledged pause can be idle or no longer in the recent sidebar.
+/// Never pick another pipe or host when validating the original route.
+pub(crate) async fn confirm_resume_target(
+    transport: &dyn BridgeTransport,
+    target: &super::ResumeTarget,
+) -> Result<(), String> {
+    let unavailable = "noResumePlanAvailable";
+    let text = request_thread_listing(transport, &target.bridge)
+        .await.map_err(|_| unavailable)?;
+    let value = parse_thread_listing(&text).map_err(|_| unavailable)?;
+    let id = &target.thread.id;
+    let account = Some(target.account_id.as_str());
+    let listed = thread_groups(&value).map_err(|_| unavailable)?
+        .into_iter().flatten().any(|row| identity(row, "id") == Some(id.as_str()));
+    let listing = if listed {
+        session_listing(&value, account, true)
+    } else {
+        if account_conflicts(&value, account) { return Err(unavailable.into()); }
+        let mut args = json!({"threadId":id, "includeTurns":false});
+        if let Some(host) = &target.thread.host_id { args["hostId"] = json!(host); }
+        let detail = request_workspace_listing(transport, &target.bridge, "read_thread", args)
+            .await.map_err(|_| unavailable)?;
+        let detail = parse_thread_listing(&detail).map_err(|_| unavailable)?;
+        if account_conflicts(&detail, account) { return Err(unavailable.into()); }
+        session_listing(&json!([detail["thread"]]), account, true)
+    }.map_err(|_| unavailable)?;
+    if listing.targets.iter().any(|thread| &thread.id == id && thread.host_id == target.thread.host_id) {
+        Ok(())
+    } else {
+        Err(unavailable.into())
     }
-    Ok(Handshake::Targets(threads))
 }
 
 pub(crate) async fn request_thread_listing(
@@ -729,38 +757,6 @@ pub(crate) async fn request_workspace_listing(
     outcome
         .text
         .ok_or_else(|| BridgeError::Protocol(format!("the {method} result carries no content")))
-}
-
-async fn read_thread_listing(
-    request: impl Future<Output = Result<ToolCallOutcome, BridgeError>>,
-) -> Result<String, BridgeError> {
-    let outcome = tokio::time::timeout(CALL_TIMEOUT, request)
-        .await
-        .map_err(|_| BridgeError::Unavailable("the list_threads call timed out".into()))??;
-    if !outcome.success {
-        return Err(BridgeError::Protocol(
-            "the list_threads call was not confirmed".into(),
-        ));
-    }
-    outcome.text.ok_or_else(|| {
-        BridgeError::Protocol("the list_threads result carries no content".into())
-    })
-}
-
-/// Reduces the listed records to one target per session, preferring entries with `hostId`.
-pub(super) fn session_targets(threads: &[ActiveThread]) -> Vec<&ActiveThread> {
-    let mut targets: Vec<&ActiveThread> = Vec::new();
-    for thread in threads {
-        match targets.iter_mut().find(|target| target.id == thread.id) {
-            Some(existing) => {
-                if existing.host_id.is_none() && thread.host_id.is_some() {
-                    *existing = thread;
-                }
-            }
-            None => targets.push(thread),
-        }
-    }
-    targets
 }
 
 /// Sends a cooperative message to one thread on the specified bridge.
@@ -893,6 +889,26 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_turns_and_accounts_are_rejected_across_pinned_and_recent_rows() {
+        let mut value = json!({
+            "pinnedThreads": [
+                {"kind":"codex","id":"turn","status":"active","turnId":"old"},
+                {"kind":"codex","id":"unknown","status":{"type":"active"}}
+            ],
+            "threads": [
+                {"kind":"codex","id":"turn","status":"active","turnId":"new"},
+                {"kind":"codex","id":"other","status":"active","account":{"accountId":"other"}}
+            ]
+        });
+        let listing = session_listing(&value, Some("current"), false).unwrap();
+        assert_eq!(listing.conflicts, HashSet::from(["other".into(), "turn".into()]));
+        assert_eq!(listing.targets.len(), 1);
+        assert_eq!(listing.targets[0].id, "unknown");
+        value["accountId"] = json!("other");
+        assert!(session_listing(&value, Some("current"), false).unwrap().targets.is_empty());
+    }
+
+    #[test]
     fn the_live_listing_shape_is_parsed_as_expected() {
         let payload = json!({
             "pinnedThreads": [],
@@ -947,7 +963,7 @@ mod tests {
                 text: Some(text.into()),
             });
             assert!(matches!(
-                handshake(&transport, &candidate).await,
+                handshake(&transport, &candidate, None).await,
                 Err(BridgeError::Protocol(_))
             ));
         }
@@ -961,8 +977,8 @@ mod tests {
                 text: Some(text.into()),
             });
             assert!(matches!(
-                handshake(&transport, &candidate).await,
-                Ok(Handshake::NoActiveSession)
+                handshake(&transport, &candidate, None).await,
+                Ok(listing) if listing.targets.is_empty() && listing.conflicts.is_empty()
             ));
         }
     }

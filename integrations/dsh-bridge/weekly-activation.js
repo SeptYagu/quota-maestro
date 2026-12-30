@@ -22,9 +22,14 @@ export function weeklyPayload(payload, activate) {
   return Object.fromEntries(names.map(key => [key, payload[key]]));
 }
 
-function activeAccount(value, requested) {
+export function activeAccount(value, requested) {
   if (value?.authenticated !== true || value.provider !== PROVIDER ||
       !Array.isArray(value.accounts) || value.accounts.length > 256) return false;
+  const ids = new Set();
+  for (const account of value.accounts) {
+    if (!field(account?.id, 256) || typeof account.active !== 'boolean' || ids.has(account.id)) return false;
+    ids.add(account.id);
+  }
   const active = value.accounts.filter(account => account.active === true);
   return active.length === 1 && active[0].id === requested;
 }
@@ -35,23 +40,35 @@ async function readBinding(filename) {
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024) throw new Error('Invalid activation binding');
     const value = JSON.parse(await fs.readFile(filename, 'utf8'));
     if (!SESSION.test(value.sessionId)) throw new Error('Invalid activation session');
-    return value.sessionId;
+    if (value.pendingName !== undefined && typeof value.pendingName !== 'boolean') throw new Error('Invalid activation state');
+    return value;
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;
     throw error;
   }
 }
 
-async function writeBinding(filename, sessionId, secure, signal) {
+async function writeBinding(filename, binding, secure, signal) {
   const tmp = filename + '.' + randomUUID();
   try {
-    await fs.writeFile(tmp, JSON.stringify({ sessionId }), { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(tmp, JSON.stringify(binding), { flag: 'wx', mode: 0o600 });
     await secure(tmp, 'file', signal);
     signal.throwIfAborted();
     await fs.rename(tmp, filename);
   } finally {
     await fs.unlink(tmp).catch(() => {});
   }
+}
+
+// Host controller methods can ignore cancellation. Never let a late resolution
+// resume an abandoned activation or retain its per-account lock.
+export function abortable(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
 }
 
 export function createWeeklyActivation({ root, profileId, getController, getArchivedSessionIds, call, secure }) {
@@ -62,12 +79,17 @@ export function createWeeklyActivation({ root, profileId, getController, getArch
         typeof controller.modelCatalog !== 'function') return undefined;
     const status = await call('codex-subscription/status', {}, signal);
     if (!activeAccount(status, accountId)) return undefined;
-    const catalog = await controller.modelCatalog();
+    signal.throwIfAborted();
+    const catalog = await abortable(controller.modelCatalog(), signal);
     const group = catalog.groups?.find(group => group.id === PROVIDER);
     const models = (group?.models ?? []).slice(0, 100).flatMap(model => {
       const efforts = model.reasoning?.efforts?.map(effort => effort.id).filter(id => EFFORTS.has(id)) ?? [];
-      return field(model.id, 200) && field(model.name, 200) && efforts.length ?
-        [{ id: model.id, label: model.name, efforts }] : [];
+      if (!field(model.id, 200) || !field(model.name, 200) || !efforts.length) return [];
+      const entry = { id: model.id, label: model.name, efforts };
+      if (Number.isSafeInteger(model.costRank) && model.costRank >= 0 && model.costRank <= 0xffffffff) {
+        entry.costRank = model.costRank;
+      }
+      return [entry];
     });
     return { profileId, models };
   }
@@ -88,7 +110,9 @@ export function createWeeklyActivation({ root, profileId, getController, getArch
       const file = path.join(root, 'weekly-' + profileId + '-' + key + '.json');
       const archivedSessionIds = getArchivedSessionIds?.();
       if (!Array.isArray(archivedSessionIds)) return incomplete();
-      let sessionId = await readBinding(file);
+      const binding = await readBinding(file);
+      let sessionId = binding?.sessionId;
+      let pendingName = binding?.pendingName === true;
       if (sessionId !== undefined && archivedSessionIds.includes(sessionId)) {
         sessionId = undefined;
       } else if (sessionId !== undefined) {
@@ -104,15 +128,25 @@ export function createWeeklyActivation({ root, profileId, getController, getArch
         }
       }
       if (sessionId === undefined) {
+        signal.throwIfAborted();
         const created = await call('session/create', { args: { request: {} } }, signal);
         if (typeof created?.sessionId !== 'string' || !SESSION.test(created.sessionId)) return incomplete();
         sessionId = created.sessionId;
-        await writeBinding(file, sessionId, secure, signal);
+        pendingName = true;
+        await writeBinding(file, { sessionId, pendingName }, secure, signal);
+      }
+      if (pendingName) {
+        const account = await call('codex-subscription/status', {}, signal);
+        const archives = getArchivedSessionIds?.();
+        if (!activeAccount(account, accountId) || !Array.isArray(archives) || archives.includes(sessionId)) return incomplete();
+        signal.throwIfAborted();
         await call('session/rename', { args: { request: { sessionId, title: TITLE } } }, signal);
+        await writeBinding(file, { sessionId }, secure, signal);
       }
 
       const controller = getController?.();
-      const resolved = await controller?.resolveAgent(sessionId);
+      signal.throwIfAborted();
+      const resolved = await abortable(controller?.resolveAgent(sessionId), signal);
       if (resolved?.agent?.id !== sessionId) return incomplete();
       const selected = { provider: PROVIDER, model, reasoningEffort: effort };
       const status = await call('codex-subscription/status', {}, signal);

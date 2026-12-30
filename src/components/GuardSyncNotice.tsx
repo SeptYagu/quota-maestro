@@ -31,7 +31,7 @@ export function GuardSyncNotice({ sync, retry, compact = false }: {
       {!compact && sync.error && <p className="break-all">{sync.error}</p>}
       {failedRevision === sync.desiredRevision && <p>{t('guardSyncRetryFailed')}</p>}
     </div>
-    <button type="button" role={compact ? 'menuitem' : undefined} aria-describedby={noticeId} disabled={busy}
+    <button type="button" aria-describedby={noticeId} disabled={busy}
       className={compact ? 'tray-menu-item' : 'rounded border border-current px-2 py-1 disabled:opacity-50'}
       onClick={() => void run()}>{t(busy ? 'guardSyncRetrying' : 'retry')}</button>
   </div>;

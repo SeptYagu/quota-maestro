@@ -8,7 +8,9 @@ import {
   HISTORY_RANGES, HistoryRange, HistorySeriesInfo, HistoryViewData, RANGE_SECONDS, WINDOW_KINDS, WindowKind,
   historyDateFormatter, seriesLabels, sortSeries, usedThresholds,
 } from '../history';
+import { HistoryMode } from './history/HistoryMode';
 import { TimelineChart } from './history/TimelineChart';
+import { appIcon, WindowIcon } from './WindowIcon';
 import { DailyBars } from './history/DailyBars';
 import { WindowTable } from './history/WindowTable';
 import { useWindowVisible } from '../hooks/useWindowActivity';
@@ -46,6 +48,7 @@ export const HistoryView: React.FC<{
   const [filter, setFilter] = useState<WindowKind | 'all'>('all');
   const [refresh, setRefresh] = useState(0);
   const lastRefresh = useRef(0);
+  const retryDamaged = useRef(false);
   const [revision, setRevision] = useState(0);
   const latestRevision = useRef(0);
   const visible = useWindowVisible();
@@ -90,7 +93,11 @@ export const HistoryView: React.FC<{
   useEffect(() => {
     if (!visible) return;
     let active = true;
-    void invoke<HistorySeriesInfo[]>('get_usage_history_series').then(series => {
+    const listRequest = retryDamaged.current
+      ? invoke<HistorySeriesInfo[]>('get_usage_history_series', { retry: true })
+      : invoke<HistorySeriesInfo[]>('get_usage_history_series');
+    retryDamaged.current = false;
+    void listRequest.then(series => {
       if (!active || revision !== latestRevision.current) return;
       const list = sortSeries(series);
       setSeriesFailed(false);
@@ -164,111 +171,113 @@ export const HistoryView: React.FC<{
     selectedTab.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [selected, labels]);
 
+  const timelineTitle = t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle');
+  const sections = [
+    ['timeline', 'timeline', timelineTitle],
+    ['daily', 'history', t('historyDailyTitle')],
+    ['windows', 'table', t('historyWindowsTitle')],
+  ] as const;
   return (
-    <div className="viz-root h-screen overflow-y-auto flex flex-col bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-sans">
+    <div className="window-ui viz-root">
       {notices}
-      <header className="shrink-0 flex flex-wrap items-center gap-3 px-5 pt-4 pb-3 border-b border-slate-200 dark:border-slate-700">
-        <h1 className="text-base font-semibold mr-2">{t('historyTitle')}</h1>
-        {seriesList && seriesList.length > 0 && (
-          <nav role="tablist" aria-label={t('historyProviders')} className="flex min-w-0 max-w-full overflow-x-auto gap-1 py-1">
-            {seriesList.map((item, index) => (
-              <button
-                key={item.series}
-                ref={selected === item.series ? selectedTab : undefined}
-                type="button"
-                role="tab"
-                tabIndex={selected === item.series ? 0 : -1}
-                aria-selected={selected === item.series}
-                onClick={() => setSelected(item.series)}
-                onKeyDown={event => {
-                  const count = seriesList.length;
-                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
-                    : event.key === 'ArrowRight' ? (index + 1) % count
-                      : event.key === 'ArrowLeft' ? (index + count - 1) % count : -1;
-                  if (next < 0) return;
-                  event.preventDefault();
-                  setSelected(seriesList[next].series);
-                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
-                }}
-                className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1 text-sm font-medium ${selected === item.series ? 'bg-white dark:bg-slate-800 text-cyan-700 dark:text-cyan-300 border border-slate-200 dark:border-slate-700' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-100'}`}
-              >
-                {labels[item.series]}
-              </button>
-            ))}
-          </nav>
-        )}
-        <div role="group" aria-label={t('historyRangeLabel')} className="ml-auto flex flex-wrap gap-1">
+      <header className="viz-header">
+        <div className="viz-heading">
+          <img src={appIcon} width="36" height="36" alt="" />
+          <div>
+            <h1>{t('historyTitle')}</h1>
+            {recordingDate !== null && <p className="viz-hint">{t('historyRecordingSince', { date: recordingDate })}</p>}
+          </div>
+        </div>
+        <div role="group" aria-label={t('historyRangeLabel')} className="viz-range">
           {HISTORY_RANGES.map(option => (
-            <button
-              key={option}
-              type="button"
-              aria-pressed={range === option}
-              onClick={() => setRange(option)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium border ${range === option ? 'border-cyan-600 bg-cyan-600 text-white' : 'border-slate-300 dark:border-slate-600'}`}
-            >
+            <button key={option} type="button" aria-pressed={range === option} onClick={() => setRange(option)}>
               {t(`historyRange${option}`)}
             </button>
           ))}
         </div>
-      </header>
-      <main className="min-h-36 flex-1 overflow-auto px-5 py-4 space-y-4">
-        {!settings.recordUsageHistory && <p role="status" className="text-sm rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-3 py-2">{t('historyDisabled')}</p>}
-        {(failed || partial) && (
-          <div role="alert" className="text-sm space-y-2">
-            <p>{t(failed ? 'historyLoadFailed' : 'historyPartial')}</p>
-            {view && current?.failed && <p>{t('historyLastUpdated', { time: new Date(view.to * 1000).toLocaleString(locale) })}</p>}
-            <button type="button" className="rounded-md bg-cyan-600 px-3 py-1 text-white" onClick={() => setRefresh(value => value + 1)}>{t('retry')}</button>
+        {seriesList && seriesList.length > 0 && (
+          <div className="viz-providers" data-many={seriesList.length > 4}>
+            <select className="viz-picker window-select" aria-label={t('historyProviders')}
+              value={selected ?? ''} onChange={event => setSelected(event.target.value)}>
+              {seriesList.map(item => <option key={item.series} value={item.series}>{labels[item.series]}</option>)}
+            </select>
+            <nav role="tablist" aria-label={t('historyProviders')}>
+              {seriesList.map((item, index) => (
+                <button
+                  key={item.series}
+                  ref={selected === item.series ? selectedTab : undefined}
+                  type="button"
+                  role="tab"
+                  aria-controls="history-content"
+                  tabIndex={selected === item.series ? 0 : -1}
+                  aria-selected={selected === item.series}
+                  onClick={() => setSelected(item.series)}
+                  onKeyDown={event => {
+                    const count = seriesList.length;
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+                      : event.key === 'ArrowRight' ? (index + 1) % count
+                        : event.key === 'ArrowLeft' ? (index + count - 1) % count : -1;
+                    if (next < 0) return;
+                    event.preventDefault();
+                    setSelected(seriesList[next].series);
+                    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+                  }}
+                >
+                  <WindowIcon name={item.provider} />
+                  {labels[item.series]}
+                </button>
+              ))}
+            </nav>
           </div>
         )}
-        {!failed && seriesList?.length === 0 && <p role="status" className="text-sm" style={{ color: 'var(--viz-ink-2)' }}>{t('historyEmpty')}</p>}
-        {loading && <p role="status" className="text-sm" style={{ color: 'var(--viz-ink-2)' }}>{t('historyLoading')}</p>}
+      </header>
+      <main id="history-content">
+        {!settings.recordUsageHistory && <p role="status" className="viz-status">{t('historyDisabled')}</p>}
+        {(failed || partial) && (
+          <div role="alert" className="viz-status">
+            <p>{t(failed ? 'historyLoadFailed' : 'historyPartial')}</p>
+            {view && current?.failed && <p>{t('historyLastUpdated', { time: new Date(view.to * 1000).toLocaleString(locale) })}</p>}
+            <button type="button" className="window-button primary" onClick={() => {
+              retryDamaged.current = !!partial;
+              setRefresh(value => value + 1);
+            }}>{t('retry')}</button>
+          </div>
+        )}
+        {!failed && seriesList?.length === 0 && <p role="status" className="viz-empty"><WindowIcon name="history" size={32} />{t('historyEmpty')}</p>}
+        {loading && <p role="status" className="viz-empty">{t('historyLoading')}</p>}
         {view && (
           <>
-            <nav className="flex flex-wrap gap-2 text-xs" aria-label={t('historyTitle')}>
-              {(['timeline', 'daily', 'windows'] as const).map((key, i) =>
-                <button key={key} type="button" className="rounded-md border border-slate-300 dark:border-slate-600 px-2 py-1 hover:underline"
+            <nav className="section-jumps" aria-label={t('historyTitle')}>
+              {sections.map(([key, icon, title]) =>
+                <button key={key} type="button" aria-controls={`history-${key}-title`}
                   onClick={() => {
                     const heading = document.getElementById(`history-${key}-title`);
                     heading?.focus({ preventScroll: true });
-                    heading?.parentElement?.closest('section')?.scrollIntoView?.({ block: 'start' });
-                  }}>{[t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle'), t('historyDailyTitle'), t('historyWindowsTitle')][i]}</button>)}
+                    heading?.closest('section')?.scrollIntoView?.({ block: 'start' });
+                  }}>
+                  <WindowIcon name={icon} size={16} />{title}
+                </button>)}
             </nav>
-            {recordingDate !== null && (
-              <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyRecordingSince', { date: recordingDate })}</p>
-            )}
-            <section className="viz-card p-4 space-y-2" aria-labelledby="history-timeline-title">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 tabIndex={-1} id="history-timeline-title" className="text-sm font-semibold">{t(showUsed ? 'historyTimelineTitleUsed' : 'historyTimelineTitle')}</h2>
-                {onPatchSettings && (
-                  <label className="ml-auto flex flex-wrap items-center gap-2 text-xs font-medium">
-                    <span>{t('historyTimelineModeLabel')}</span>
-                    <select
-                      value={showUsed ? 'used' : 'remaining'}
-                      onChange={event => {
-                        const used = event.target.value === 'used';
-                        if (showUsed !== used) onPatchSettings({ historyShowUsed: used });
-                      }}
-                      className="bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md px-2 py-1 focus:outline-none focus:ring-1 focus:ring-cyan-500"
-                    >
-                      <option value="remaining">{t('historyTimelineModeRemaining')}</option>
-                      <option value="used">{t('historyTimelineModeUsed')}</option>
-                    </select>
-                  </label>
+            <div className="viz-grid">
+              <section className="viz-card" aria-labelledby="history-timeline-title">
+                <div className="viz-toolbar">
+                  <h2 tabIndex={-1} id="history-timeline-title">{timelineTitle}</h2>
+                  {onPatchSettings && <HistoryMode className="viz-mode" showUsed={showUsed} save={onPatchSettings} />}
+                </div>
+                <p className="viz-hint">{t(showUsed ? 'historyTimelineHintUsed' : 'historyTimelineHint')}</p>
+                {kinds.some(kind => thresholds[kind] !== undefined) && (
+                  <p className="viz-hint">{t(view.provider === 'dsh' ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
                 )}
-              </div>
-              <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t(showUsed ? 'historyTimelineHintUsed' : 'historyTimelineHint')}</p>
-              {kinds.some(kind => thresholds[kind] !== undefined) && (
-                <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t(view.provider === 'dsh' ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
-              )}
-              <TimelineChart view={view} kinds={kinds} thresholds={thresholds} showUsed={showUsed} />
-            </section>
-            <section className="viz-card p-4 space-y-2" aria-labelledby="history-daily-title">
-              <h2 tabIndex={-1} id="history-daily-title" className="text-sm font-semibold">{t('historyDailyTitle')}</h2>
-              <p className="text-xs" style={{ color: 'var(--viz-ink-2)' }}>{t('historyDailyHint')}</p>
-              <DailyBars days={view.days} kinds={kinds} />
-            </section>
-            <section className="viz-card p-4 space-y-2" aria-labelledby="history-windows-title">
-              <h2 tabIndex={-1} id="history-windows-title" className="text-sm font-semibold">{t('historyWindowsTitle')}</h2>
+                <TimelineChart view={view} kinds={kinds} thresholds={thresholds} showUsed={showUsed} />
+              </section>
+              <section className="viz-card" aria-labelledby="history-daily-title">
+                <h2 className="viz-toolbar" tabIndex={-1} id="history-daily-title">{t('historyDailyTitle')}</h2>
+                <p className="viz-hint">{t('historyDailyHint')}</p>
+                <DailyBars days={view.days} kinds={kinds} />
+              </section>
+            </div>
+            <section className="viz-card viz-windows" aria-labelledby="history-windows-title">
+              <h2 tabIndex={-1} id="history-windows-title">{t('historyWindowsTitle')}</h2>
               <WindowTable windows={view.windows} filter={filter} onFilterChange={setFilter} />
             </section>
           </>

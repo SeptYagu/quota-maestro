@@ -3,7 +3,7 @@ import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { assertSafeDirectory, prepareDirectory, publishDiscovery, removeOwnedDiscovery, restrictPath } from './file-security.js';
-import { createWeeklyActivation, weeklyPayload } from './weekly-activation.js';
+import { abortable, activeAccount, createWeeklyActivation, weeklyPayload } from './weekly-activation.js';
 
 export const name = 'codex-usage-overlay-bridge';
 export const inject = ['connection'];
@@ -35,7 +35,9 @@ function listPayload(payload) {
   return { args: { _request: {} } };
 }
 function pausePayload(payload) {
-  if (!keysAre(payload, ['args']) || !keysAre(payload.args, ['request'])) return;
+  if (!keysAre(payload, ['args'], ['expectedAccountId']) || !keysAre(payload.args, ['request'])) return;
+  const expected = payload.expectedAccountId;
+  if (expected !== undefined && (typeof expected !== 'string' || !expected || expected.length > 256 || /[\x00-\x1f\x7f]/u.test(expected))) return;
   const request = payload.args.request;
   if (!keysAre(request, ['requestId', 'sessionId', 'mode', 'content']) ||
       typeof request.requestId !== 'string' || !UUID.test(request.requestId) ||
@@ -43,8 +45,22 @@ function pausePayload(payload) {
       !Array.isArray(request.content) || request.content.length !== 1) return;
   const content = request.content[0];
   if (!keysAre(content, ['type', 'text']) || content.type !== 'text' || !PAUSE_TEXTS.has(content.text)) return;
-  return { args: { request: { requestId: request.requestId, sessionId: request.sessionId,
+  return { ...(expected === undefined ? {} : { expectedAccountId: expected }), args: { request: { requestId: request.requestId, sessionId: request.sessionId,
     mode: 'steer', content: [{ type: 'text', text: content.text }] } } };
+}
+
+function eligibleForSteer(list, sessionId, accountId, archives) {
+  if (!Array.isArray(archives) || !Array.isArray(list?.items) || list.items.length > 10_000) throw Error('Session lookup unavailable');
+  const matches = list.items.filter(row => row.sessionId === sessionId);
+  if (matches.length > 1) throw Error('Duplicate session');
+  const row = matches[0];
+  const values = row?.projections?.values;
+  const last = values?.modelSelection?.lastUsed;
+  return !!row && row.running === true && row.agentAvailable === true && row.blank === false &&
+    row.origin == null && row.parentSessionId == null && (row.formatStatus === undefined || row.formatStatus === 'current') &&
+    !archives.includes(sessionId) && !row.archived && !row.projections?.archived && !values?.archived &&
+    last?.provider === 'openai-codex' &&
+    [row.accountId, values?.accountId, last.accountId].every(id => id === undefined || id === accountId);
 }
 
 export function validateRpc(routePath, envelope) {
@@ -60,14 +76,6 @@ export function validateRpc(routePath, envelope) {
 
 function failure(status, code, message) {
   return Object.assign(new Error(message), { status, code });
-}
-function abortable(promise, signal) {
-  if (signal.aborted) return Promise.reject(failure(503, 'unavailable', 'Bridge unavailable'));
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(failure(503, 'unavailable', 'Bridge unavailable'));
-    signal.addEventListener('abort', abort, { once: true });
-    Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
 }
 function headerCount(request, key) {
   let count = 0;
@@ -219,6 +227,7 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
     const shared = connection.createSharedFetchHandler('/api');
     if (!shared || typeof shared.fetch !== 'function') throw new Error('DSH shared Fetch handler is unavailable');
     const callHost = async (method, payload, callSignal) => {
+      callSignal.throwIfAborted();
       const rpcId = randomUUID();
       const request = new Request('http://dsh.internal/api/' + method, { method: 'POST',
         headers: { 'content-type': 'application/json' }, signal: callSignal,
@@ -246,7 +255,8 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
     const address = server.address();
     if (!address || typeof address === 'string' || address.address !== '127.0.0.1') throw new Error('Invalid bridge listener');
     const origin = `http://127.0.0.1:${address.port}`;
-    record = { schemaVersion: 1, instanceId, origin, token, ...(profileLabel === undefined ? {} : { profileLabel }),
+    record = { schemaVersion: 1, instanceId, origin, token,
+      ...(getArchivedSessionIds ? { checkedSteer: true } : {}), ...(profileLabel === undefined ? {} : { profileLabel }),
       ...(profileId === undefined ? {} : { profileId }) };
     recordPath = await publishDiscovery(root, record, controller.signal, securePath);
     controller.signal.throwIfAborted();
@@ -292,6 +302,29 @@ export async function startBridge({ connection, discoveryDirectory, profileLabel
           if (value === undefined) throw failure(503, 'unavailable', 'Weekly activation support is unavailable');
           send(response, 200, { type: 'server-response', rpcId: externalRpcId, result: { ok: true, value } });
           return;
+        }
+        // The additional account field is local to this bridge. Older clients
+        // keep the original wire format. Never forward bridge fields to DSH.
+        if (valid.method === 'session/prompt' && valid.payload.expectedAccountId !== undefined) {
+          const account = valid.payload.expectedAccountId;
+          delete valid.payload.expectedAccountId;
+          let eligible = false, sessionsUnavailable = false;
+          try {
+            const status = await callHost('codex-subscription/status', {}, local.signal);
+            if (!activeAccount(status, account)) throw Error('Active account changed');
+            const list = await callHost('session/list', { args: { _request: {} } }, local.signal);
+            local.signal.throwIfAborted();
+            eligible = eligibleForSteer(list, valid.payload.args.request.sessionId, account, getArchivedSessionIds?.());
+          } catch {
+            // No prompt was attempted. A malformed/failed lookup is visible
+            // separately from a session simply finishing during preflight.
+            sessionsUnavailable = true;
+          }
+          if (!eligible) {
+            send(response, 200, { type: 'server-response', rpcId: externalRpcId,
+              result: { ok: true, value: { accepted: false, skipped: true, sessionsUnavailable } } });
+            return;
+          }
         }
         const internalRpcId = randomUUID();
         const upstream = new Request(`http://dsh.internal${request.url}`, { method: 'POST',

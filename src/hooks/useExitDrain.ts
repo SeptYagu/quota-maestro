@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { SettingsQueue } from '../settingsQueue';
 
 type ExitRequest = { requestId: number; retry: boolean };
@@ -13,9 +14,16 @@ export function useExitDrain(label: string, queue: SettingsQueue) {
     let active = true;
     let lastRequest = 0;
     let locked = false;
-    let previous = false;
+    let previous: boolean | undefined;
+    const freeze = () => {
+      if (previous !== undefined) return;
+      previous = !!document.body.inert;
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      document.body.inert = true;
+    };
     const unlock = () => {
-      if (locked) document.body.inert = previous;
+      if (previous !== undefined) document.body.inert = previous;
+      previous = undefined;
       locked = false;
     };
     const drain = async ({ requestId, retry }: ExitRequest) => {
@@ -23,12 +31,8 @@ export function useExitDrain(label: string, queue: SettingsQueue) {
       lastRequest = requestId;
       let saved = false;
       try {
-        if (!locked) {
-          previous = document.body.inert;
-          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-          document.body.inert = true;
-          locked = true;
-        }
+        freeze();
+        locked = true;
         saved = await (settingsDrain.current ?? queue.drain)(retry);
       } catch (error) {
         console.error('Could not finish settings before exit:', error);
@@ -44,6 +48,30 @@ export function useExitDrain(label: string, queue: SettingsQueue) {
     // Subscribe to cancellation first. A late save from an abandoned round
     // cannot acknowledge or unlock a newer round.
     const stops: (() => void)[] = [];
+    if (label === 'history') {
+      // Tauri defers destruction to this listener. pagehide alone cannot wait
+      // for the second edit behind an outstanding patch_settings call.
+      let closing = false;
+      void getCurrentWindow().onCloseRequested(async event => {
+        event.preventDefault();
+        if (!active || locked || closing) return;
+        closing = true;
+        try {
+          // Blur may finish the active edit. Include it in the final drain,
+          // and stop new edits while the window is waiting for native close.
+          freeze();
+          if (await queue.drain() && active && !locked) {
+            await invoke('close_saved_history');
+          }
+        } catch (error) {
+          console.error('Could not close history:', error);
+        } finally {
+          closing = false;
+          if (!locked) unlock();
+        }
+      }).then(stop => { if (active) stops.push(stop); else stop(); })
+        .catch(error => console.error('Could not wait for history edits:', error));
+    }
     const subscribe = async () => {
       const cancel = await listen<number>('settings_exit_cancelled', ({ payload }) => {
         if (!active || payload < lastRequest) return;

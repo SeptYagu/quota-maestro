@@ -111,17 +111,14 @@ pub fn stage(bytes: &[u8], staging: &Path) -> Result<(), String> {
     stage_entry(entry, &staging.join(PORTABLE_HELPER), MAX_HELPER_BYTES)
         .map_err(|error| format!("Could not stage {PORTABLE_HELPER}: {error}"))?;
     for name in BRIDGES {
-        if let Ok(entry) = archive.by_name(name) {
-            let path = staging.join(name);
-            if stage_entry(entry, &path, MAX_HELPER_BYTES).is_err() {
-                match fs::remove_file(&path) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(format!("Could not discard incomplete {name}: {error}"))
-                    }
-                    _ => {}
-                }
-            }
-        }
+        // Old archives may omit a bridge. If present it must stage intact.
+        let entry = match archive.by_name(name) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => continue,
+            Err(error) => return Err(format!("Could not open {name}: {error}")),
+        };
+        stage_entry(entry, &staging.join(name), MAX_HELPER_BYTES)
+            .map_err(|error| format!("Could not stage {name}: {error}"))?;
     }
     Ok(())
 }
@@ -139,14 +136,21 @@ fn stage_entry<R: Read>(
         ));
     }
     let mut file = fs::File::create_new(path)?;
-    let written = io::copy(&mut entry.take(limit + 1), &mut file)?;
-    if written != expected || written > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "archive entry length mismatch",
-        ));
+    let result = io::copy(&mut entry.take(limit + 1), &mut file).and_then(|written| {
+        if written == expected && written <= limit {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive entry length mismatch",
+            ))
+        }
+    });
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
     }
-    Ok(())
+    result
 }
 
 fn matches_staged<R: Read>(
@@ -256,6 +260,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(dir.path().join(BRIDGES[0])).unwrap(), b"bridge");
+        assert!(!dir.path().join(BRIDGES[1]).exists());
+    }
+
+    #[test]
+    fn failed_bridge_creation_rejects_the_whole_update_and_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join(BRIDGES[1]);
+        fs::write(&blocked, b"preexisting").unwrap();
+        let bytes = package(&[
+            (NEW_APP, b"new main"),
+            (PORTABLE_HELPER, b"helper"),
+            (BRIDGES[0], b"first"),
+            (BRIDGES[1], b"second"),
+        ]);
+        let error = stage(&bytes, dir.path()).unwrap_err();
+        assert!(error.contains(BRIDGES[1]));
+        assert_eq!(fs::read(blocked).unwrap(), b"preexisting");
+    }
+
+    #[test]
+    fn unreadable_bridge_is_not_treated_as_an_omitted_optional_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = package(&[
+            (NEW_APP, b"new main"),
+            (PORTABLE_HELPER, b"helper"),
+            (BRIDGES[0], b"first"),
+            (BRIDGES[1], b"second"),
+        ]);
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
+        let start = archive.by_name(BRIDGES[1]).unwrap().data_start();
+        drop(archive);
+        bytes[start as usize] ^= 0xff;
+        let error = stage(&bytes, dir.path()).unwrap_err();
+        assert!(error.contains(BRIDGES[1]));
         assert!(!dir.path().join(BRIDGES[1]).exists());
     }
 

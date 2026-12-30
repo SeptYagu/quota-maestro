@@ -148,15 +148,10 @@ mod tests {
     #[test]
     fn independent_channels_use_semver_and_skip_drafts() {
         let stable = release("v1.12.5");
-        let mut draft = release("v2.0.0");
-        draft.draft = true;
-        let page = [
-            release("v1.12.6-preview.2"),
-            draft,
-            release("v1.12.5"),
-            release("v1.12.6-preview.10"),
-            release("other"),
-        ];
+        let page: Vec<Release> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/release-discovery.json"
+        ))
+        .unwrap();
         let targets = plan(REPO, &stable, &page).unwrap();
         assert_eq!(targets["stable"]["version"], "1.12.5");
         assert_eq!(targets["preview"]["version"], "1.12.6-preview.10");

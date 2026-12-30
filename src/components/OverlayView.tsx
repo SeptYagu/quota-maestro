@@ -1,3 +1,4 @@
+import { watchWindowScale } from '../hooks/watchWindowScale';
 import { burnRatePresentation } from '../burnRatePresentation';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -6,10 +7,10 @@ import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { CodexUsage, DockStateInfo, OverlaySettings, MonitorSnapshot, Provider, SignInAlert } from '../types';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import i18n from '../i18n';
+import i18n, { formatReadingTime } from '../i18n';
 import { providerPreference } from '../providerSettings';
 import { ProviderLogo } from './ProviderLogo';
-import { nextAvailableProvider, PROVIDER_LABEL_KEY } from '../providers';
+import { isWeeklyOnly, nextAvailableProvider, PROVIDER_LABEL_KEY } from '../providers';
 
 interface OverlayViewProps {
   settings: OverlaySettings;
@@ -59,7 +60,9 @@ const PERCENTAGE_GRID_TICKS = [10, 20, 30, 40, 50, 60, 70, 80, 90];
 function quotaReadings(settings: OverlaySettings, provider: Provider, usage: CodexUsage | null, t: TFunction) {
   const stacked = settings.overlayLayout === 'stacks';
   const mode = providerPreference(settings, provider).quotaDisplayMode ?? 'auto';
-  const layout = mode === 'auto' ? usage?.autoQuotaLayout ?? 'both' : mode;
+  // An explicitly weekly-only subscription has no five-hour window. Show
+  // the actual week even with a saved 5H preference, without changing it.
+  const layout = isWeeklyOnly(provider, usage) ? 'weeklyOnly' : mode === 'auto' ? usage?.autoQuotaLayout ?? 'both' : mode;
   const readings = [
     { key: 'five', name: t('fiveHourLabel'), label: stacked ? t('fiveHourLabel') : t('fiveHourShort'),
       percent: usage?.fiveHourRemainingPercent, reset: usage?.fiveHourResetsAt,
@@ -109,7 +112,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   const [, refreshTimezone] = useState(0);
   const timezoneChanged = useCallback(() => refreshTimezone(n => n + 1), []);
   const rootRef = useRef<HTMLDivElement>(null);
-  const lastSizeRef = useRef({ width: 0, height: 0 });
+  const lastSizeRef = useRef({ width: 0, height: 0, factor: 1 });
   // Tracks the dock state and backend size invalidations already accounted for,
   // so a programmatic resize drops the cached measurement exactly once.
   const lastDockStateRef = useRef(dockState);
@@ -129,15 +132,15 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   // An expired Claude Code login keeps the last reading on screen, dimmed and
   // badged, so it is not mistaken for a current one.
   const signInExpired = signInKind === 'expired';
-  const readingTime = usage ? new Date(usage.fetchedAt * 1000).toLocaleTimeString() : '—';
+  const readingTime = formatReadingTime(usage?.fetchedAt);
   const quotas = quotaReadings(settings, activeProvider, usage, t);
   const hint = availabilityHint(quotas, usage, t);
-  const surfaceTitle = signInExpired
+  const statusTitle = signInExpired
     ? `${providerLabel(activeProvider)} · ${t('signInExpiredTooltip', { time: readingTime })}`
     : `${providerLabel(activeProvider)} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
       + (signInKind === 'expiring' && expiresAt
-        ? ` ${t('signInExpiringTooltip', { time: new Date(expiresAt * 1000).toLocaleString() })}` : '')
-      + (hint ? `\n${hint}` : '');
+        ? ` ${t('signInExpiringTooltip', { time: formatReadingTime(expiresAt, true) })}` : '');
+  const surfaceTitle = hint ? `${statusTitle}\n${hint}` : statusTitle;
   const attentionBadge = signInExpired
     ? <span role="img" aria-label={t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
 
@@ -147,47 +150,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     window.addEventListener('blur',clear);window.addEventListener('pagehide',clear);
     return()=>{window.removeEventListener('blur',clear);window.removeEventListener('pagehide',clear);clear();};
   },[]);
-  // WebView2 renders content at devicePixelRatio = monitor DPI scale x system
-  // text scaling (Windows "make text bigger"), while Tauri converts window
-  // logical/physical sizes using the monitor DPI scale only. When the user
-  // has text scaling != 100% the two diverge and the capsule overflows its
-  // window. Compensate with comp = devicePixelRatio / window scaleFactor:
-  // render the capsule at scale/comp and size the window at rect*comp, which
-  // keeps the physical size identical on every machine.
-  useEffect(() => {
-    const currentWindow = getCurrentWindow();
-    let unlisten: (() => void) | null = null;
-    const update = async () => {
-      try {
-        const sf = await currentWindow.scaleFactor();
-        setDprComp(window.devicePixelRatio > 0 ? window.devicePixelRatio / sf : 1);
-      } catch {
-        setDprComp(1);
-      }
-    };
-    // WebView2 picks up a new monitor scale asynchronously, so devicePixelRatio
-    // can still hold the old value when Tauri's scale-change event arrives (a
-    // remote-desktop virtual display switches DPI exactly like this). Re-read
-    // the ratio whenever it actually changes, or the compensation stays stale.
-    let resolution: MediaQueryList | null = null;
-    const onResolutionChange = () => { watchResolution(); void update(); };
-    function watchResolution() {
-      resolution?.removeEventListener('change', onResolutionChange);
-      resolution = typeof window.matchMedia === 'function'
-        ? window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
-        : null;
-      resolution?.addEventListener('change', onResolutionChange);
-    }
-    watchResolution();
-    void update();
-    currentWindow.onScaleChanged(() => { void update(); })
-      .then((fn) => { unlisten = fn; })
-      .catch(() => {});
-    return () => {
-      resolution?.removeEventListener('change', onResolutionChange);
-      if (unlisten) unlisten();
-    };
-  }, []);
+  useEffect(() => watchWindowScale(setDprComp), []);
 
   // The backend resizes the window programmatically (provisional expand size,
   // show/hide). The cached content measurement is stale afterwards, so force a
@@ -211,8 +174,8 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     const width = Math.ceil(rect.width);
     const height = Math.ceil(rect.height);
     if (width <= 0 || height <= 0 ||
-      (width === lastSizeRef.current.width && height === lastSizeRef.current.height)) return;
-    lastSizeRef.current = { width, height };
+      (width === lastSizeRef.current.width && height === lastSizeRef.current.height && dprComp === lastSizeRef.current.factor)) return;
+    lastSizeRef.current = { width, height, factor: dprComp };
     try {
       await getCurrentWindow().setSize(new LogicalSize(width * dprComp, height * dprComp));
       // setSize grows the window right and down from its top-left corner, so the
@@ -220,7 +183,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
       // its edge, a free one at its anchor inside the work area.
       void invoke('dock_window_resized').catch((err) => console.error('Failed to reposition overlay:', err));
     } catch (err) {
-      lastSizeRef.current = { width: 0, height: 0 };
+      lastSizeRef.current = { width: 0, height: 0, factor: 1 };
       console.error('Failed to fit overlay size:', err);
     }
   }, [collapsed, dprComp]);
@@ -266,7 +229,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     if (lastDockStateRef.current !== dockState || lastInvalidationRef.current !== sizeInvalidation) {
       lastDockStateRef.current = dockState;
       lastInvalidationRef.current = sizeInvalidation;
-      lastSizeRef.current = { width: 0, height: 0 };
+      lastSizeRef.current = { width: 0, height: 0, factor: 1 };
     }
     void fitCapsuleSize();
     checkPillWindow();
@@ -299,7 +262,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
       // Nothing written yet (a fit is pending anyway), or minimized (0x0).
       if (width === 0 || viewportWidth <= 0 || viewportHeight <= 0) return;
       if (Math.abs(viewportWidth - width) <= 1 && Math.abs(viewportHeight - height) <= 1) return;
-      lastSizeRef.current = { width: 0, height: 0 };
+      lastSizeRef.current = { width: 0, height: 0, factor: 1 };
       void fitCapsuleSize();
     };
     window.addEventListener('resize', onResize);
@@ -343,7 +306,8 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     const pillLogo = settings.quotaCarouselEnabled && showLogo;
     const quotaLabel = quotas.map(quota => quota.name).join(' / ');
     return (
-      <div className="overlay-shell overlay-shell-pill">
+      <main className="overlay-shell overlay-shell-pill">
+        <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
         <div
           ref={rootRef}
           className="overlay-surface overlay-pill-host"
@@ -402,12 +366,13 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
           )}
           {attentionBadge}
         </div>
-      </div>
+      </main>
     );
   }
 
   return (
-    <div className="overlay-shell">
+    <main className="overlay-shell">
+      <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
       <div
         ref={rootRef}
         data-layout={layout}
@@ -447,7 +412,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
         <CapsuleReadings hidden={!!dockState?.hidden} onTimezoneChange={timezoneChanged} settings={settings} quotas={quotas} showCredits={showCredits} usage={usage} isLoading={isLoading} />
         {attentionBadge}
       </div>
-    </div>
+    </main>
   );
 });
 
@@ -461,7 +426,8 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
   settings: OverlaySettings; quotas: ReturnType<typeof quotaReadings>; showCredits: boolean;
   usage: CodexUsage | null; isLoading: boolean;
 }) {
-  const {t}=useTranslation();const layout=settings.overlayLayout;
+  const { t } = useTranslation();
+  const layout = settings.overlayLayout;
   // Render new props immediately. Only invalidate this subtree when the visible
   // text changes, even for offset reset times, clock corrections and resume.
   const [, refresh] = useState(0);
@@ -484,21 +450,42 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hidden, onTimezoneChange]);
-  const raw=usage?.creditsDisplay??'—';const numeric=Number(raw);
+  const raw = usage?.creditsDisplay ?? '—';
+  const numeric = Number(raw);
   const formattedCredit = raw.trim() !== '' && Number.isFinite(numeric) ? numeric.toFixed(2) : raw;
   const credit = i18n.resolvedLanguage === 'ru-RU' ? formattedCredit.replace('.', ',') : formattedCredit;
   return <>
-    {quotas.map((quota,index)=><React.Fragment key={quota.key}>
-      {index>0&&layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-quota" role="group" aria-label={quota.name}>
-        <div className="overlay-reading"><span className="overlay-label" title={quota.name}>{quota.label}</span><span className={`overlay-value overlay-${usageTone(quota.percent)}`}>{quota.percent==null?'--%':`${quota.percent}%`}</span></div>
-        <div className="overlay-meta-row"><span className="overlay-countdown">{labels[index]}</span>{settings.showBurnRate&&quota.burn&&<span className="overlay-burn-rate" title={quota.key==='five'?burnRatePresentation(usage,t):undefined}>{quota.burn}</span>}</div>
+    {quotas.map((quota, index) => {
+      const percent = quota.percent;
+      const tone = usageTone(percent);
+      return <React.Fragment key={quota.key}>
+        {index > 0 && layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
+        <div className="overlay-quota" role="group" aria-label={quota.name}>
+          <div className="overlay-reading">
+            <span className="overlay-label" title={quota.name}>{quota.label}</span>
+            <span className={`overlay-value overlay-${tone}`}>{percent == null ? '--%' : `${percent}%`}</span>
+            <span aria-hidden="true" className={`overlay-meter overlay-${tone}`}>
+              {percent != null && <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />}
+            </span>
+          </div>
+          <div className="overlay-meta-row">
+            <span className="overlay-countdown">{labels[index]}</span>
+            {settings.showBurnRate && quota.burn && <span className="overlay-burn-rate"
+              title={quota.key === 'five' ? burnRatePresentation(usage, t) : undefined}>{quota.burn}</span>}
+          </div>
+        </div>
+      </React.Fragment>;
+    })}
+    {showCredits && <>
+      {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
+      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}>
+        <div className="overlay-reading">
+          <span className="overlay-label" title={t('creditsLabel')}>{layout === 'stacks' ? t('creditsLabel') : t('creditsShort')}</span>
+          <span className="overlay-value">{credit}</span>
+        </div>
+        {layout === 'stacks' && <span className="overlay-countdown">{t('balanceLabel')}</span>}
       </div>
-    </React.Fragment>)}
-    {showCredits&&<>
-      {layout==='grouped'&&<span aria-hidden="true" className="overlay-divider"/>}
-      <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}><div className="overlay-reading"><span className="overlay-label" title={t('creditsLabel')}>{layout==='stacks'?t('creditsLabel'):t('creditsShort')}</span><span className="overlay-value">{credit}</span></div>{layout==='stacks'&&<span className="overlay-countdown">{t('balanceLabel')}</span>}</div>
     </>}
-    {isLoading&&<span role="status" aria-label={t('refreshing')} className="overlay-loading"/>}
+    {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}
   </>;
 }

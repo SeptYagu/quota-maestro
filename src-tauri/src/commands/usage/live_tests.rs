@@ -43,6 +43,7 @@ async fn switching_claude_during_a_fetch_discards_success_and_failure_before_any
                 &state,
                 0,
                 10,
+                || None,
                 |_| async {
                     started.notify_one();
                     finish.notified().await;
@@ -105,6 +106,7 @@ async fn disabling_claude_during_renewal_skips_the_retry() {
         &state,
         0,
         reader::unix_now(),
+        || None,
         |_| async {
             requests.set(requests.get() + 1);
             Err(ReadFailure::new(
@@ -141,6 +143,7 @@ async fn valid_claude_renewal_retries_once_and_preserves_the_bridge_version() {
         &state,
         0,
         20,
+        || None,
         |_| async {
             if first.replace(false) {
                 Err(ReadFailure::new(
@@ -164,6 +167,171 @@ async fn valid_claude_renewal_retries_once_and_preserves_the_bridge_version() {
     assert_eq!(cached.answer.as_ref().unwrap().1, snapshot);
     assert_eq!(cached.sign_in.unwrap().kind, claude::SignInKind::Expiring);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn claude_switching_accounts_while_fetching_discards_quota_and_auth_failures() {
+    for next in [Some("b"), None] {
+        for success in [true, false] {
+            let app = owner();
+            let state = app.monitors.get(Provider::Claude);
+            let dir = state.config_manager.runtime_dir();
+            let current = Cell::new(Some("a"));
+            let started = Notify::new();
+            let finish = Notify::new();
+            let read = read_claude_live(
+                &state, 0, 10, || current.get().map(str::to_owned),
+                |_| async {
+                    started.notify_one();
+                    finish.notified().await;
+                    if success {
+                        Ok(claude_sample(10))
+                    } else {
+                        Err(ReadFailure::new(ReadStage::Quota, FailureKind::Authentication))
+                    }
+                },
+                login,
+                || async { panic!("do not renew another account") },
+            );
+            tokio::pin!(read);
+            tokio::select! {
+                _ = started.notified() => {},
+                _ = &mut read => panic!("old request must be pending"),
+            }
+            current.set(next);
+            let mut newer = claude_sample(20);
+            newer.account_id = next.map(str::to_owned);
+            bridge::write_json_atomic(&dir.join(bridge::SNAPSHOT_FILE), &newer).unwrap();
+            finish.notify_one();
+            assert_eq!(read.await.unwrap_err().kind, FailureKind::InvalidResponse);
+            assert_eq!(bridge::read_snapshot(dir), Some(newer));
+            let live = state.claude_live.lock().unwrap();
+            assert!(live.answer.is_none() && live.failure.is_none() && live.sign_in.is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_preserves_a_newer_statusline_and_never_reuses_it_for_another_login() {
+    for identity in [None, Some("a")] {
+        let app = owner();
+        let state = app.monitors.get(Provider::Claude);
+        let dir = state.config_manager.runtime_dir();
+        let mut newer = claude_sample(20);
+        newer.account_id = identity.map(str::to_owned);
+        let winner = read_claude_live(
+            &state, 0, 10, || identity.map(str::to_owned),
+            |_| async {
+                bridge::write_json_atomic(&dir.join(bridge::SNAPSHOT_FILE), &newer).unwrap();
+                Ok(claude_sample(10))
+            },
+            login, || async { false },
+        ).await.unwrap();
+        assert_eq!(winner, newer);
+        assert_eq!(bridge::read_snapshot(dir), Some(newer.clone()));
+        assert_eq!(state.claude_live.lock().unwrap().answer.as_ref().unwrap().1, newer);
+        let changed = read_claude_live(
+            &state, 0, 21, || Some("b".to_string()),
+            |_| async { panic!("account switch does not reset the one minute limit") },
+            login, || async { false },
+        ).await;
+        assert!(changed.is_err());
+        assert!(state.claude_live.lock().unwrap().answer.is_none());
+        assert_eq!(bridge::read_snapshot(dir), Some(newer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closing_login_while_a_request_is_pending_requires_one_new_read() {
+    for success in [true, false] {
+        let app = owner();
+        let state = app.monitors.get(Provider::Claude);
+        let dir = state.config_manager.runtime_dir();
+        let started = Notify::new();
+        let finish = Notify::new();
+        let calls = Cell::new(0);
+        let old = read_claude_live(
+            &state, 0, 10, || Some("a".into()),
+            |_| async {
+                calls.set(calls.get() + 1);
+                started.notify_one();
+                finish.notified().await;
+                if success {
+                    Ok(claude_sample(10))
+                } else {
+                    Err(ReadFailure::new(ReadStage::Quota, FailureKind::Authentication))
+                }
+            },
+            login, || async { panic!("do not renew old credentials") },
+        );
+        tokio::pin!(old);
+        tokio::select! {
+            _ = started.notified() => {},
+            _ = &mut old => panic!("old request must be pending"),
+        }
+        let generation = request_claude_login_refresh(&state).await.unwrap();
+        assert_eq!(generation, 1);
+        finish.notify_one();
+        assert_eq!(old.await.unwrap_err().kind, FailureKind::Cancelled);
+        assert!(bridge::read_snapshot(dir).is_none());
+        {
+            let live = state.claude_live.lock().unwrap();
+            assert!(live.failure.is_none() && live.answer.is_none());
+            let now = std::time::Instant::now();
+            assert!(state.polling.lock().unwrap().deadline(now) <= now);
+        }
+        for _ in 0..2 {
+            let fresh = read_claude_live(
+                &state, generation, 20, || Some("a".into()),
+                |_| async {
+                    calls.set(calls.get() + 1);
+                    Ok(claude_sample(20))
+                },
+                login, || async { false },
+            ).await.unwrap();
+            assert_eq!(fresh.captured_at, 20);
+            assert_eq!(bridge::read_snapshot(dir), Some(fresh));
+        }
+        assert_eq!(calls.get(), 2);
+        state.monitor_enabled.store(false, Ordering::Release);
+        assert_eq!(request_claude_login_refresh(&state).await, None);
+        assert_eq!(state.source_generation.load(Ordering::Acquire), generation);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repeated_live_toggles_cannot_relaunch_the_renewal_command() {
+    let app = owner();
+    let state = app.monitors.get(Provider::Claude);
+    let renewals = Cell::new(0);
+    let reads = Cell::new(0);
+    for i in 0..3 {
+        if i > 0 {
+            let mut settings = app.settings.lock().await.clone();
+            for enabled in [false, true] {
+                settings.claude_live_polling = enabled;
+                app.monitors.synchronize(&app, &settings).await;
+            }
+        }
+        let generation = state.source_generation.load(Ordering::Acquire);
+        let _ = read_claude_live(
+            &state, generation, reader::unix_now(), || Some("a".into()),
+            |_| async {
+                reads.set(reads.get() + 1);
+                Err(ReadFailure::new(ReadStage::Quota, FailureKind::Authentication))
+            },
+            login,
+            || async { renewals.set(renewals.get() + 1); false },
+        ).await;
+        assert_eq!((reads.get(), renewals.get()), (1, 1));
+    }
+    let mut live = state.claude_live.lock().unwrap();
+    let denied = ReadFailure::new(ReadStage::Quota, FailureKind::Authentication);
+    assert!(!live.take_renewal(std::time::Instant::now(), &denied));
+    let _ = std::fs::remove_dir_all(state.config_manager.runtime_dir());
 }
 
 fn agy_sample(account: Option<&str>, at: i64, credits: Option<u32>) -> agy::Snapshot {

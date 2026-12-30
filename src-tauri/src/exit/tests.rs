@@ -166,3 +166,22 @@ async fn last_report_wakes_the_waiter_without_waiting_for_timeout() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn only_the_current_saved_exit_round_can_dispatch_a_manual_install() {
+    let mut state = ExitState::default();
+    let id = state.begin(None, ["settings"]).unwrap().request_id;
+    assert!(!state.authorized(id));
+    assert!(state.report(id, "settings", false));
+    assert_eq!(state.review(id, WRITERS).unwrap(), WRITERS);
+    assert!(state.finish(id, false)); // cancelled from the prompt
+    assert!(!state.authorized(id));
+    let fresh = state.begin(None, ["settings"]).unwrap().request_id;
+    assert!(state.report(fresh, "settings", true));
+    assert!(state.review(fresh, ["settings"]).unwrap().is_empty());
+    assert!(!state.authorized(id));
+    assert!(state.authorized(fresh));
+    state.stop(); // system shutdown preempts the install
+    assert!(!state.authorized(fresh));
+    assert!(!state.finish(fresh, false));
+}

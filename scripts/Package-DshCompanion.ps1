@@ -4,13 +4,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ReleaseAssets.ps1')
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $packageRoot = Join-Path $repositoryRoot 'integrations\dsh-bridge'
 $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
-$metadata = Get-Content -LiteralPath (Join-Path $packageRoot 'package.json') -Raw | ConvertFrom-Json
-if ($metadata.name -cne 'dsh-codex-usage-overlay-bridge' -or $metadata.version -notmatch '^\d+\.\d+\.\d+$') {
-    throw 'Unexpected DSH companion package identity.'
-}
+$metadata = Get-CompanionMetadata
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 $packOutput = & npm.cmd pack $packageRoot --ignore-scripts --json --pack-destination $outputPath
 if ($LASTEXITCODE -ne 0) { throw 'DSH companion npm pack failed.' }

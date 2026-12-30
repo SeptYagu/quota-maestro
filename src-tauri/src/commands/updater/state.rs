@@ -1,5 +1,6 @@
 use super::{is_msi_issue, AvailableUpdate, InstallFailure, UpdateProgress};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::Notify;
 
 const INSTALLING: &str = "An update installation has already started. Wait for the application to restart.";
 const CHANGED: &str = "The checked update changed. Check again before installing.";
@@ -52,6 +53,7 @@ pub(super) struct UpdateState<T> {
 pub(in crate::commands) struct UpdateService<T = tauri_plugin_updater::Update> {
     // Checks and downloads serialize with installs, but never with preference changes.
     pub(super) operation: tokio::sync::Mutex<()>,
+    preferences_changed: Notify,
     state: Mutex<UpdateState<T>>,
 }
 
@@ -59,6 +61,7 @@ impl<T> Default for UpdateService<T> {
     fn default() -> Self {
         Self {
             operation: Default::default(),
+            preferences_changed: Notify::new(),
             state: Mutex::new(UpdateState {
                 revision: 0,
                 channel: 0,
@@ -114,7 +117,42 @@ impl<T> UpdateService<T> {
         if channel_changed || state.installation.as_ref().is_some_and(|i| i.exiting) {
             state.installation = None;
         }
+        self.preferences_changed.notify_one();
         Ok(Some(state.changed()))
+    }
+
+    // Operation serialization guarantees a single downloader. A retained
+    // notification always causes an epoch recheck, never a blind abort.
+    pub(super) async fn download<F>(
+        &self,
+        offer: &Arc<Offer<T>>,
+        cache_epoch: Option<u64>,
+        start: impl FnOnce(Arc<Notify>) -> F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: std::future::Future<Output = Result<Vec<u8>, String>>,
+    {
+        let progress = Arc::new(Notify::new());
+        let transfer = start(progress.clone());
+        tokio::pin!(transfer);
+        let deadline = tokio::time::Instant::now() + super::DOWNLOAD_LIMIT;
+        let mut idle = tokio::time::Instant::now() + super::DOWNLOAD_IDLE;
+        loop {
+            {
+                let state = self.lock();
+                if !state.current(offer) || cache_epoch.is_some_and(|e| e != state.cache_epoch) {
+                    return Err(CHANGED.into());
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err("Update download timed out; try again".into()),
+                _ = self.preferences_changed.notified() => continue,
+                _ = progress.notified() => idle = tokio::time::Instant::now() + super::DOWNLOAD_IDLE,
+                _ = tokio::time::sleep_until(idle) => return Err("Update download stalled; try again".into()),
+                result = &mut transfer => return result,
+            }
+        }
     }
 
     pub(super) fn handoff<R>(&self, attempt: &Attempt<T>, dispatch: impl FnOnce() -> R) -> Result<R, String> {
@@ -264,21 +302,36 @@ impl<T> UpdateState<T> {
         Some(self.changed())
     }
 
+    fn release_attempt(&mut self, attempt: &Attempt<T>, bytes: Option<Vec<u8>>) -> Option<()> {
+        if !self.active(attempt) {
+            return None;
+        }
+        self.installation = None;
+        if attempt.cached_at == Some(self.cache_epoch) {
+            self.prepared = bytes;
+        }
+        Some(())
+    }
+
+    pub(super) fn cancelled(
+        &mut self,
+        attempt: &Attempt<T>,
+        bytes: Option<Vec<u8>>,
+    ) -> Option<UpdateSnapshot> {
+        self.release_attempt(attempt, bytes)?;
+        Some(self.changed())
+    }
+
     pub(super) fn failed(
         &mut self,
         attempt: &Attempt<T>,
         bytes: Option<Vec<u8>>,
         failure: InstallFailure,
     ) -> Option<UpdateSnapshot> {
-        if !self.active(attempt) {
-            return None;
-        }
-        self.installation = None;
+        self.release_attempt(attempt, bytes)?;
         if !failure.retryable {
             self.pending = None;
             self.prepared = None;
-        } else if attempt.cached_at == Some(self.cache_epoch) {
-            self.prepared = bytes;
         }
         self.error = Some(failure.message);
         Some(self.changed())

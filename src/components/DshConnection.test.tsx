@@ -40,11 +40,13 @@ function deferred<T>() {
 async function settle() { await act(async () => {}); }
 async function poll() { await act(async () => { await vi.advanceTimersByTimeAsync(3_000); }); }
 async function openAdvanced() {
-  fireEvent.click(screen.getByText('Advanced: manual connection link (CLI Web)'));
+  fireEvent.click(screen.getByText(i18n.t('dshManualConnection')));
   return screen.findByLabelText('DSH connection link') as Promise<HTMLInputElement>;
 }
 function connectionActions() { return tauri.invoke.mock.calls.filter(([name]) => name !== 'dsh_connection_status'); }
-function sessionInput() { return screen.getByRole('checkbox', { name: 'Fixture session · Busy' }) as HTMLInputElement; }
+function chooseAccount(id = 'a') {
+  fireEvent.change(screen.getByLabelText('DSH subscription account'), { target: { value: id } });
+}
 
 beforeEach(async () => {
   cached = disconnected;
@@ -74,7 +76,7 @@ it('mounts passively and polls only cached status every three seconds, with no m
   expect(screen.getByRole('heading', { name: i18n.t('dshConnection') })).toBeTruthy();
   expect(screen.getByRole('button', { name: i18n.t('dshRetry') })).toBeTruthy();
   expect(screen.queryByLabelText('DSH connection link')).toBeNull();
-  expect(screen.getByText(/No manual plugin installation or pairing is required/)).toBeTruthy();
+  expect(screen.queryByRole('checkbox')).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_999); });
   expect(tauri.invoke).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
@@ -101,17 +103,17 @@ it.each([
   }
 });
 
-it.each(['ready', 'connected-unbound'])('shows %s as read-only and never automatically binds sessions or patches settings', async autoPhase => {
+it.each(['ready', 'connected-unbound'])('shows %s without requiring session selection or patching settings', async autoPhase => {
   cached = { ...connected, autoPhase };
   const view = render(<DshConnectionView settings={settings} />);
   await settle();
-  expect(screen.getByRole('status').textContent).toBe('Connected (quota read-only; no pause sessions bound)');
+  expect(screen.getByRole('status').textContent).toBe('Connected');
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('');
   // The native singleton selects the active account data-only and broadcasts
   // settings. Rendering that broadcast must not perform a second write.
   view.rerender(<DshConnectionView settings={boundAccount} />);
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('a');
-  for (const input of screen.getAllByRole('checkbox') as HTMLInputElement[]) expect(input.checked).toBe(false);
+  expect(screen.queryByRole('checkbox')).toBeNull();
   expect(screen.queryByRole('checkbox', { name: /Wrong local provider/ })).toBeNull();
   expect(screen.queryByRole('checkbox', { name: /Claude task/ })).toBeNull();
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
@@ -139,31 +141,48 @@ it.each([
   expect(tauri.invoke.mock.calls.slice(-1)[0]).toEqual(['dsh_connection_status']);
 });
 
-it('binds only explicit real openai-codex selections with atomic source guards and never replays patch_settings', async () => {
-  cached = connected;
-  const view = render(<DshConnectionView settings={boundAccount} />);
+it('ignores legacy session IDs and confirms the active account even when the session service fails', async () => {
+  cached = { ...connected, sessionsError: true };
+  render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
   await settle();
-  fireEvent.click(sessionInput());
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.getByRole('alert').textContent).toBe(i18n.t('protectionReasons.dshSessionsUnavailable'));
+  expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(false);
+  expect((screen.getByRole('option', { name: 'B' }) as HTMLOptionElement).disabled).toBe(true);
+  chooseAccount();
   await settle();
-  expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
-    accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
-  });
-  expect(sessionInput().checked).toBe(false); // Await the authoritative broadcast, not optimistic consent.
-  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
-  expect(sessionInput().checked).toBe(true);
-  expect(screen.getByRole('status').textContent).toBe('Connected (pause sessions explicitly bound)');
-  fireEvent.change(screen.getByLabelText('DSH subscription account'), { target: { value: 'b' } });
-  await settle();
-  expect(tauri.invoke).toHaveBeenLastCalledWith('dsh_connection_status');
-  expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
-    accountId: 'b', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
-  });
-  expect(connectionActions().map(([name]) => name)).toEqual([
-    'dsh_bind_targets', 'dsh_bind_targets',
-  ]);
+  expect(connectionActions()).toEqual([['dsh_bind_targets', {
+    accountId: 'a', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4,
+  }]]);
 });
 
-it('fails closed on rejected binding, refreshes identity and permits a deliberate guarded retry', async () => {
+it('verifies and selects an explicit companion when a connected Host has a live twin', async () => {
+  cached = { ...connected, autoPhase: 'ambiguous' };
+  const bridge = { id: '12345678-abcd', label: 'Desktop', origin: 'http://127.0.0.1:4444' };
+  const twin = { ...bridge, id: '87654321-abcd' };
+  render(<DshConnectionView settings={boundAccount} />);
+  await settle();
+  expect(screen.getByRole('status').textContent).toBe(i18n.t('dshAutoAmbiguous'));
+  tauri.invoke.mockResolvedValueOnce([bridge, twin]);
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('dshDetect') }));
+  await settle();
+  expect(connectionActions()).toEqual([['dsh_discover']]);
+  fireEvent.click(screen.getByRole('button', { name: /87654321/ }));
+  await settle();
+  expect(connectionActions()[1]).toEqual(['dsh_connect', { bridgeId: twin.id, expectedOrigin: twin.origin }]);
+});
+
+it('requests a live manual status only on explicit refresh', async () => {
+  cached = connected;
+  render(<DshConnectionView settings={boundAccount} />);
+  await settle();
+  await openAdvanced();
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('dshRefresh') }));
+  await settle();
+  expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status', { refresh: true }], ['dsh_connection_status']]);
+});
+
+it('fails closed on rejected account binding, refreshes identity and keeps diagnostics private', async () => {
   cached = connected;
   tauri.invoke.mockImplementation(async (command: string) => {
     if (command === 'dsh_bind_targets') throw new Error('secret-binding-error');
@@ -171,52 +190,27 @@ it('fails closed on rejected binding, refreshes identity and permits a deliberat
   });
   const { container } = render(<DshConnectionView settings={boundAccount} />);
   await settle();
-  fireEvent.click(sessionInput());
+  chooseAccount();
   await settle();
-  expect(screen.getByRole('alert').textContent).toContain('binding failed');
-  expect(sessionInput().checked).toBe(false);
-  expect(sessionInput().disabled).toBe(false);
+  expect(screen.getByRole('alert').textContent).toBe(i18n.t('dshBindingFailed'));
   expect(container.textContent).not.toContain('secret-binding-error');
   expect(connectionActions().map(([name]) => name)).toEqual(['dsh_bind_targets']);
   expect(tauri.invoke.mock.calls.slice(-1)[0]).toEqual(['dsh_connection_status']);
 });
 
-it('does not mix old bindings with another instance even when it reuses session IDs', async () => {
-  vi.useFakeTimers();
-  cached = connected;
-  const view = render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
-  await settle();
-  expect(sessionInput().checked).toBe(true);
-  cached = { ...connected, instanceId: 'replacement-instance', origin: 'http://127.0.0.1:4321', connectionRevision: 5, autoRevision: 6 };
-  await poll();
-  expect(sessionInput().checked).toBe(false);
-  expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('');
-  expect(screen.getByRole('status').textContent).toContain('no pause sessions bound');
-  expect(screen.queryByText('http://127.0.0.1:3210')).toBeNull();
-  // Native reconnect settings broadcast also contains no pause targets.
-  view.rerender(<DshConnectionView settings={{ ...boundAccount, dshInstanceId: 'replacement-instance', dshSessionIds: [] }} />);
-  fireEvent.click(sessionInput());
-  await settle();
-  expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
-    accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'replacement-instance', expectedConnectionRevision: 5,
-  });
-});
-
-it('does not resurrect old selections after reconnecting to the same instance with a new connection revision', async () => {
+it('does not carry old bindings across a reconnect to the same instance', async () => {
   vi.useFakeTimers();
   cached = connected;
   render(<DshConnectionView settings={{ ...boundAccount, dshSessionIds: [firstSession] }} />);
   await settle();
-  expect(sessionInput().checked).toBe(true);
   cached = { ...connected, connectionRevision: 5, autoRevision: 6 };
   await poll();
-  expect(sessionInput().checked).toBe(false);
-  fireEvent.click(sessionInput());
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  chooseAccount();
   await settle();
   expect(tauri.invoke).toHaveBeenCalledWith('dsh_bind_targets', {
-    accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'public-instance', expectedConnectionRevision: 5,
+    accountId: 'a', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 5,
   });
-  expect(sessionInput().checked).toBe(true); // Only the guarded explicit rebind can restore identical IDs.
 });
 
 it('ignores a late binding result after the native source changes while binding is pending', async () => {
@@ -226,15 +220,15 @@ it('ignores a late binding result after the native source changes while binding 
   tauri.invoke.mockImplementation(async (command: string) => command === 'dsh_bind_targets' ? pending.promise : cached);
   render(<DshConnectionView settings={boundAccount} />);
   await settle();
-  fireEvent.click(sessionInput());
+  chooseAccount();
   cached = { ...connected, instanceId: 'replacement-instance', connectionRevision: 5, autoRevision: 6 };
   await poll();
   await act(async () => { pending.resolve({ revision: 9, settings: { ...boundAccount, dshSessionIds: [firstSession] } }); });
-  expect(sessionInput().checked).toBe(false);
+  expect(screen.queryByRole('checkbox')).toBeNull();
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).value).toBe('');
-  expect(screen.getByRole('status').textContent).toContain('no pause sessions bound');
+  expect(screen.getByRole('status').textContent).toBe('Connected');
   expect(connectionActions()).toEqual([
-    ['dsh_bind_targets', { accountId: 'a', sessionIds: [firstSession], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4 }],
+    ['dsh_bind_targets', { accountId: 'a', sessionIds: [], expectedInstanceId: 'public-instance', expectedConnectionRevision: 4 }],
   ]);
 });
 
@@ -244,7 +238,7 @@ it('does not refresh or apply a pending binding result after unmount', async () 
   tauri.invoke.mockImplementation(async (command: string) => command === 'dsh_bind_targets' ? pending.promise : cached);
   const view = render(<DshConnectionView settings={boundAccount} />);
   await settle();
-  fireEvent.click(sessionInput());
+  chooseAccount();
   view.unmount();
   await act(async () => { pending.resolve({ revision: 9, settings: { ...boundAccount, dshSessionIds: [firstSession] } }); });
   expect(tauri.invoke.mock.calls.map(([name]) => name)).toEqual(['dsh_connection_status', 'dsh_bind_targets']);
@@ -255,8 +249,8 @@ it.each(['connecting', 'error'])('does not authorize binding during transitional
   render(<DshConnectionView settings={boundAccount} />);
   await settle();
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(true);
-  expect(sessionInput().closest('fieldset')?.disabled).toBe(true);
-  fireEvent.click(sessionInput());
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  chooseAccount();
   await settle();
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
 });
@@ -325,8 +319,8 @@ it('disables stale binding controls after status failure and recovers through po
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(true);
   expect(screen.queryByRole('checkbox')).toBeNull();
   await poll();
-  expect(sessionInput().checked).toBe(false);
-  expect(sessionInput().disabled).toBe(false);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(false);
 });
 
 it('cancels polling on unmount and ignores late status/action results without post-unmount reads', async () => {
@@ -370,7 +364,7 @@ it('keeps optional advanced pairing local, password-masked and cleared on succes
   expect(input.value).toBe('');
   expect(setItem).not.toHaveBeenCalled();
   fireEvent.change(input, { target: { value: connectionUrl } });
-  fireEvent.click(screen.getByText('Advanced: manual connection link (CLI Web)'));
+  fireEvent.click(screen.getByText(i18n.t('dshManualConnection')));
   await waitFor(() => expect(screen.queryByLabelText('DSH connection link')).toBeNull());
   expect((await openAdvanced()).value).toBe('');
 });
@@ -381,8 +375,8 @@ it('never renders or logs raw errors/auto messages or secret URL components', as
   const { container } = render(<DshConnectionView settings={settings} />);
   await settle();
   expect(container.textContent).not.toContain('secret');
-  expect(screen.getByText('http://127.0.0.1:3210')).toBeTruthy();
   await openAdvanced();
+  expect(screen.getByText('http://127.0.0.1:3210')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('DSH connection link'), { target: { value: 'http://dsh.test/connect?token=secret' } });
   tauri.invoke.mockRejectedValueOnce(new Error('secret'));
   fireEvent.click(screen.getByRole('button', { name: 'Pair with link' }));

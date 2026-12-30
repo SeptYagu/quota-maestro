@@ -151,7 +151,11 @@ fn quota_frame(
     status: TrayReadStatus,
     auto: QuotaLayout,
 ) -> TrayPresentation {
-    let mode = auto.resolve(settings.preference(settings.provider).quota_display_mode);
+    let mode = if usage.is_some_and(CodexUsage::weekly_only) {
+        QuotaLayout::WeeklyOnly
+    } else {
+        auto.resolve(settings.preference(settings.provider).quota_display_mode)
+    };
     // Retain the selected provider's last reading during transient failures,
     // just as the overlay does. The tooltip separately reports read health.
     let visible_usage = usage;
@@ -302,7 +306,39 @@ pub const TRAY_MENU_CLICK_DEBOUNCE: Duration = Duration::from_millis(280);
 /// Length of the focus grace period that follows a successful `window.show()`.
 pub const TRAY_MENU_FOCUS_GRACE: Duration = Duration::from_millis(180);
 static TRAY_MENU_GENERATION: AtomicU64 = AtomicU64::new(0);
-static TRAY_MENU_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(0);
+// The page can reload inside the same visible click generation. Never reset
+// its "shown" flag on recovery, or a late layout could reopen a closed popup.
+#[derive(Default)]
+struct TrayLayout {
+    page: u64,
+    revision: u64,
+}
+
+impl TrayLayout {
+    fn page_started(&mut self) {
+        self.page += 1;
+        self.revision = 0;
+    }
+
+    fn accept(&mut self, page: u64, revision: u64) -> bool {
+        if page != self.page || revision <= self.revision {
+            return false;
+        }
+        self.revision = revision;
+        true
+    }
+}
+
+static TRAY_LAYOUT: StdMutex<TrayLayout> = StdMutex::new(TrayLayout { page: 0, revision: 0 });
+
+pub(crate) fn tray_page_started() {
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).page_started();
+}
+
+pub(crate) fn tray_page() -> u64 {
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).page
+}
+
 /// The click-opened generation whose first layout already showed the popup.
 /// Later layouts of that generation may resize it but never show it again.
 static TRAY_MENU_SHOWN_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -561,6 +597,7 @@ pub(crate) fn hide_tray_menu_window(app: &AppHandle) {
     }
     if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         if window.hide().is_ok() {
+            crate::display::tray_menu_changed(app, false);
             let _ = window.emit("tray_menu_hidden", generation);
         }
     }
@@ -598,6 +635,7 @@ pub(crate) fn release_idle_tray(window: tauri::WebviewWindow, generation: u64) {
 }
 
 pub(crate) fn tray_menu_destroyed(app: &AppHandle) {
+    crate::display::tray_menu_changed(app, false);
     if !TRAY_RETIRING.swap(false, Ordering::SeqCst) { return; }
     let reopen = TRAY_REOPEN.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(anchor) = reopen {
@@ -651,13 +689,13 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
     let Ok(mut layout_anchor) = TRAY_MENU_ANCHOR.lock() else { return };
     *layout_anchor = Some(anchor);
     let generation = TRAY_MENU_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    TRAY_MENU_LAYOUT_REVISION.store(0, Ordering::SeqCst);
-    let window = if let Some(window) = app.get_webview_window("tray-menu") {
+    TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).revision = 0;
+    let window = if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         window
     } else {
         match WebviewWindowBuilder::new(
             app,
-            "tray-menu",
+            TRAY_MENU_WINDOW_LABEL,
             WebviewUrl::App("index.html#tray-menu".into()),
         )
         .title("Tray Menu")
@@ -668,6 +706,7 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
         .always_on_top(true)
         .skip_taskbar(true)
         .visible(false)
+        .focused(false)
         .shadow(true)
         .build()
         {
@@ -675,10 +714,12 @@ fn open_tray_menu_window(app: &AppHandle, anchor: TrayMenuAnchor) {
                 crate::webview_recovery::watch(&window);
                 window
             }
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("Could not create the tray menu window: {error}");
+                return;
+            }
         }
     };
-    let _ = window.hide();
     drop(layout_anchor);
     let _ = window.emit("tray_menu_opened", generation);
 }
@@ -703,13 +744,29 @@ pub fn should_hide_on_tray_menu_blur(focus: &mut TrayMenuFocusState, now: Instan
     focus.on_blur(now) == TrayMenuFocusAction::Hide
 }
 
-/// Drives the grace period for a `Focused(false)` event on the tray popup.
-///
-/// Returns true when the caller must hide the popup right away — i.e. when the blur
-/// arrived *after* the grace window, or when no focus state is available at all.
-pub fn on_tray_menu_blur(app: &AppHandle) -> bool {
-    with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
+fn can_dismiss_tray_on_blur(generation: u64, shown: u64, dismissed: u64) -> bool {
+    generation != 0 && generation == shown && generation != dismissed
+}
+
+/// A WebView2 focus event can arrive while the popup is still hidden during cold
+/// creation, or after the previous popup was closed. Neither can cancel a new click.
+pub(crate) fn on_tray_menu_blur(window: &tauri::Window) {
+    let generation = tray_menu_generation();
+    if !can_dismiss_tray_on_blur(
+        generation,
+        TRAY_MENU_SHOWN_GENERATION.load(Ordering::SeqCst),
+        TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst),
+    ) || !window.is_visible().unwrap_or(false)
+        || window.is_focused().unwrap_or(false)
+    {
+        return;
+    }
+    let app = window.app_handle();
+    if with_tray_menu_focus(app, |focus| should_hide_on_tray_menu_blur(focus, Instant::now()))
         .unwrap_or(true)
+    {
+        hide_tray_menu_window(app);
+    }
 }
 
 /// The grace timer: the only place where a blur *inside* the grace window can close
@@ -752,15 +809,13 @@ fn resolve_tray_menu_anchor<M>(
     (monitor_at(anchor.click.x, anchor.click.y), (click.x, click.y, 0, 0))
 }
 
-/// The physical rectangle the tray popup is placed at, plus the logical height it
-/// reports back to the frontend.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The physical rectangle the tray popup is placed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrayMenuPlacement {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub height_logical: f64,
 }
 
 /// Places the popup next to the given icon or click anchor inside its work area.
@@ -797,7 +852,6 @@ fn plan_tray_menu_placement(
         y,
         width: width as u32,
         height: height as u32,
-        height_logical: height as f64 / scale,
     }
 }
 
@@ -840,22 +894,22 @@ fn show_tray_menu_generation<E>(
 pub fn layout_tray_menu(
     app: &AppHandle,
     generation: u64,
+    page: u64,
     revision: u64,
     height_logical: f64,
     width_logical: f64,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     let layout_anchor = TRAY_MENU_ANCHOR.lock().map_err(|e| e.to_string())?;
     if generation != tray_menu_generation()
-        || revision <= TRAY_MENU_LAYOUT_REVISION.load(Ordering::SeqCst)
         || !height_logical.is_finite()
         || height_logical <= 0.0
         || !width_logical.is_finite()
-        || width_logical <= 0.0 {
+        || width_logical <= 0.0
+        || !TRAY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).accept(page, revision) {
         return Err("Stale or invalid tray menu layout request".into());
     }
-    TRAY_MENU_LAYOUT_REVISION.store(revision, Ordering::SeqCst);
     if TRAY_MENU_DISMISSED_GENERATION.load(Ordering::SeqCst) == generation {
-        return Ok(height_logical);
+        return Ok(());
     }
     let window = app.get_webview_window(TRAY_MENU_WINDOW_LABEL).ok_or("Tray menu window unavailable")?;
     let mode = plan_tray_menu_layout_mode(
@@ -865,7 +919,7 @@ pub fn layout_tray_menu(
     );
     if mode == TrayMenuLayoutMode::Skip {
         // Nothing to place; the next tray click starts a new generation.
-        return Ok(height_logical);
+        return Ok(());
     }
     // Every resize belongs to the original click, even after the shell closes
     // the overflow flyout and the icon rectangle is no longer available.
@@ -892,12 +946,13 @@ pub fn layout_tray_menu(
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(placement.x, placement.y)));
     if mode == TrayMenuLayoutMode::Open {
         show_tray_menu_generation(generation, &TRAY_MENU_SHOWN_GENERATION, || window.show(), || {
+            crate::display::tray_menu_changed(app, true);
             note_tray_menu_shown(app);
             let _ = window.set_focus();
             schedule_tray_menu_grace_check(app);
         }).map_err(|error| error.to_string())?;
     }
-    Ok(placement.height_logical)
+    Ok(())
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -1331,6 +1386,22 @@ fn blend_over(dst: [f64; 4], src: [f64; 4]) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reloading_page_resets_only_its_layout_revision_and_rejects_old_callbacks() {
+        let mut layout = TrayLayout::default();
+        layout.page_started();
+        let old = layout.page;
+        assert!(layout.accept(old, 10));
+        assert!(!layout.accept(old, 9));
+        layout.page_started();
+        let current = layout.page;
+        assert!(!layout.accept(old, 100));
+        assert!(layout.accept(current, 1));
+        assert!(!layout.accept(current, 1));
+        assert_eq!(plan_tray_menu_layout_mode(7, 7, true), TrayMenuLayoutMode::Resize);
+        assert_eq!(plan_tray_menu_layout_mode(7, 7, false), TrayMenuLayoutMode::Skip);
+    }
+
     use super::*;
     use crate::config::{ConfigManager, SettingsWindowGeometry};
 
@@ -1401,16 +1472,18 @@ mod tests {
             five_hour: QuotaSnapshot { used_percent: Some(10.0), resets_at: None, window_duration_mins: Some(300) },
             weekly: window(21.0),
             credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: 1,
+            weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
         };
         assert_eq!(tooltip(&settings, &gemini_pool), "Antigravity | 5H 90% | WK 79%");
 
         // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
+            weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
             ..gemini_pool.clone()
         };
         assert_eq!(tooltip(&settings, &argon_pool), "Antigravity | 5H 90% | WK 42%");
@@ -1463,6 +1536,12 @@ mod tests {
         settings.preference_mut(Provider::Codex).quota_display_mode = QuotaDisplayMode::FiveHourOnly;
         assert_eq!(frame(&settings).tooltip, "5H --% (unavailable) | WK 0%");
         assert_eq!(frame(&settings).icon.rgba(), generate_quota_icon(QuotaLayout::FiveHourOnly, None, Some(0.0)).rgba());
+
+        let mut weekly = usage.clone();
+        weekly.weekly_only = true;
+        let frame = quota_frame(&settings, Some(&weekly), TrayReadStatus::Success, QuotaLayout::Both);
+        assert_eq!(frame.tooltip, "WK 0%");
+        assert_eq!(frame.icon.rgba(), generate_quota_icon(QuotaLayout::WeeklyOnly, None, Some(0.0)).rgba());
     }
 
     #[tokio::test]
@@ -1560,8 +1639,8 @@ mod tests {
                     account_id: Some("offline-test-account".into()),
                     five_hour: crate::codex::QuotaSnapshot { used_percent: Some(20.0), resets_at: Some(50000), window_duration_mins: Some(300) },
                     weekly: crate::codex::QuotaSnapshot { used_percent: Some(70.0), resets_at: Some(90000), window_duration_mins: Some(10080) },
-                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, antigravity_weekly: None,
-                    quota_pool: None, notification_five_hour: None,
+                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, weekly_only: false, antigravity_weekly: None,
+                    quota_pool: None, notification_five_hour: None, captured_windows: None,
                 };
                 // Warm real crossing history while 5H presentation is hidden
                 // in one branch. Acceptance/persistence must remain independent.
@@ -1736,6 +1815,16 @@ mod tests {
         assert!(harness.opens <= 1);
     }
 
+    #[test]
+    fn only_the_current_shown_and_undismissed_menu_can_blur() {
+        // A hidden new WebView or a queued event from the last open must not
+        // dismiss the click before the first layout has a chance to show it.
+        assert!(!can_dismiss_tray_on_blur(1, 0, 0));
+        assert!(!can_dismiss_tray_on_blur(4, 3, 3));
+        assert!(can_dismiss_tray_on_blur(4, 4, 3));
+        assert!(!can_dismiss_tray_on_blur(4, 4, 4));
+    }
+
     /// P3-1: the guard is `pending_blur == true && !is_focused`.
     #[test]
     fn grace_period_hides_only_after_an_observed_blur_and_a_lost_focus() {
@@ -1831,9 +1920,8 @@ mod tests {
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 100.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 280.0).width, 280);
         assert_eq!(plan_tray_menu_placement(icon, work, 1.0, 300.0, 900.0).width, 500);
-        // The reported logical height divides the clamped physical height back out.
         let scaled = plan_tray_menu_placement(icon, work, 2.0, 300.0, 300.0);
-        assert!((scaled.height_logical - 300.0).abs() < 0.001, "was {}", scaled.height_logical);
+        assert_eq!((scaled.width, scaled.height), (600, 600));
     }
 
     /// Primary display 1920x1080 @100% at the origin, secondary 2560x1440 @150%

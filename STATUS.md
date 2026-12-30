@@ -1,5 +1,10 @@
 # Status
 
+## v1.12.9 stable source — 2026-12-30
+
+- The [release notes](docs/releases/v1.12.9.md) cover active-session pause, weekly-only GPT Pro detection and the simplified settings view. The [implementation report](docs/reviews/v1.12.8/fix-results.md) maps the changes and remaining checks to all 79 items from the v1.12.8 review.
+- The Windows [CI](https://github.com/SeptYagu/quota-maestro/actions/workflows/ci.yml) and [release](https://github.com/SeptYagu/quota-maestro/actions/workflows/release.yml) workflows track compilation and signed packages. Native installation, upgrade, recovery, live host and paid-account checks remain pending. Host-side pause can still race with session changes. Automatic task resumption and cache warming are deferred.
+
 ## v1.11.1 stable source — 2026-11-28
 
 - Combines `v1.11.0-preview.1` and `v1.11.0-preview.2` (sidebar Settings window, the labeled Remaining / Used choice and history retention) with a fix that reports an expired Claude Code sign-in. With Claude live reading on, the overlay reads `refreshTokenExpiresAt` from the credentials file (never the tokens). It stops renewing past that date and shows the expiry on the overlay, in the tray tooltip, in a one-time notification and in Settings → Claude. App and MSI versions are aligned to `1.11.1`; [release notes](docs/releases/v1.11.1.md).

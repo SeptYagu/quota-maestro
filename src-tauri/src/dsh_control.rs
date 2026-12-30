@@ -38,6 +38,7 @@ struct Plan {
 
 #[derive(Clone)]
 struct Receipt {
+    source: String,
     result: SessionPauseResult,
     cycles: Vec<Cycle>,
     at: i64,
@@ -46,36 +47,55 @@ struct Receipt {
 #[derive(Default, Clone)]
 pub struct ControlState {
     epoch: u64,
-    // The ledger survives source replacement. Only explicit pairing resets it.
+    // Reconnecting a verified profile cannot authorize a second submission.
     attempted: HashMap<Key, Attempt>,
-    // The latest receipts are scoped to the current binding, never copied
-    // as active work into a different account.
+    // Keep receipts through transient failures. Only the matching verified
+    // profile/instance and account can see them in a snapshot.
     recent: Vec<Receipt>,
     pub running: bool,
     pub accepted: u64,
     pub last_accepted_at: Option<i64>,
     pub ledger_full: bool,
+    pub sessions_error: bool,
+}
+
+// Host restarts change the port and instance, but the same verified profile
+// and account can still contain the same session and an ambiguous receipt.
+fn ledger_source(settings: &OverlaySettings) -> String {
+    crate::config::dsh_history_identity(settings)
+        .map(|(profile, account)| format!("profile:{profile}:{account}"))
+        .unwrap_or_else(|| crate::config::source_key_for(Provider::Dsh, settings))
 }
 
 impl ControlState {
-    fn plan(&mut self, settings: &OverlaySettings, cycles: &[Cycle], now: i64) -> Option<Plan> {
-        // A newer reading can supersede a queued worker. Once a worker has
-        // the commit gate, a new reading cannot be committed until it ends.
-        if self.running {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.running = false;
-        }
+    fn begin_scan(&mut self, settings: &OverlaySettings, cycles: &[Cycle], now: i64) -> Option<u64> {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.running = !cycles.is_empty();
         self.ledger_full = false;
+        if !self.running { self.sessions_error = false; }
         self.attempted.retain(|key, _| key.cycle.reset > now);
-        for receipt in &mut self.recent {
-            receipt.cycles.retain(|cycle| cycles.contains(cycle));
-        }
-        if cycles.is_empty() { return None; }
+        let source = ledger_source(settings);
+        let live: std::collections::HashSet<_> = self.attempted.keys()
+            .map(|key| (&key.source, &key.session)).collect();
+        self.recent.retain_mut(|receipt| {
+            if receipt.source == source {
+                receipt.cycles.retain(|cycle| cycles.contains(cycle));
+            }
+            live.contains(&(&receipt.source, &receipt.result.id))
+        });
+        self.running.then_some(self.epoch)
+    }
 
-        let source = crate::config::source_key_for(Provider::Dsh, settings);
+    fn plan(&mut self, settings: &OverlaySettings, cycles: &[Cycle], sessions: &[String]) -> Option<Plan> {
+        self.running = false;
+        self.sessions_error = false;
+        let source = ledger_source(settings);
         let mut targets = Vec::new();
         let mut keys = Vec::new();
-        for session in &settings.dsh_session_ids {
+        // Filter the ledger before applying the transport batch limit, so
+        // subsequent reads can reach newly active sessions past the first 32.
+        for session in sessions {
+            if targets.len() == 32 { break; }
             let start = keys.len();
             for &cycle in cycles {
                 let key = Key { source: source.clone(), session: session.clone(), cycle };
@@ -112,7 +132,16 @@ impl ControlState {
     fn finish(&mut self, plan: &Plan, batch: PauseResult, now: i64) {
         if self.epoch != plan.epoch || !self.running { return; }
         self.running = false;
+        self.sessions_error = batch.sessions_error;
         for result in batch.sessions {
+            if result.outcome == PauseOutcome::Skipped {
+                // Ineligible, outside the budget or definitively declined at
+                // the bridge before a Host prompt. No delivery was attempted.
+                for key in plan.keys.iter().filter(|key| key.session == result.id) {
+                    self.attempted.remove(key);
+                }
+                continue;
+            }
             let mut cycles = Vec::new();
             for key in plan.keys.iter().filter(|k| k.session == result.id && k.cycle.reset > now) {
                 cycles.push(key.cycle);
@@ -128,15 +157,18 @@ impl ControlState {
                 self.accepted = self.accepted.saturating_add(1);
                 self.last_accepted_at = Some(now);
             }
-            self.recent.retain(|previous| previous.result.id != result.id);
-            self.recent.push(Receipt { result, cycles, at: now });
+            let source = plan.keys[0].source.clone();
+            self.recent.retain(|previous| previous.source != source || previous.result.id != result.id);
+            self.recent.push(Receipt { source, result, cycles, at: now });
         }
     }
 
-    pub(crate) fn targets(&self, now: i64) -> Vec<TargetStatus> {
-        self.recent.iter().map(|receipt| {
+    pub(crate) fn targets(&self, settings: &OverlaySettings, now: i64) -> Vec<TargetStatus> {
+        let source = ledger_source(settings);
+        self.recent.iter().filter(|receipt| receipt.source == source).map(|receipt| {
             let result = &receipt.result;
             let (phase, reason) = match result.outcome {
+                PauseOutcome::Skipped => unreachable!("skipped targets have no receipt"),
                 PauseOutcome::Accepted => ("accepted", None),
                 PauseOutcome::Unknown => ("unknown", Some("submissionUnknown")),
                 PauseOutcome::NotSent | PauseOutcome::Rejected => ("failed", Some("deliveryFailed")),
@@ -159,13 +191,9 @@ impl ControlState {
     pub fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.running = false;
-        self.recent.clear();
+        self.sessions_error = false;
+        // A failed read cancels work but cannot erase an ambiguous receipt.
         self.ledger_full = false;
-    }
-
-    pub fn reset(&mut self) {
-        let epoch = self.epoch.wrapping_add(1);
-        *self = Self { epoch, ..Self::default() };
     }
 }
 
@@ -173,7 +201,7 @@ fn trigger_cycles(settings: &OverlaySettings, raw: &RawCodexUsage, now: i64) -> 
     let pref = settings.preference(Provider::Dsh);
     if settings.provider != Provider::Dsh || !(pref.monitor_enabled && pref.protection_enabled)
         || settings.dsh_instance_id.is_empty() || settings.dsh_base_url.is_empty()
-        || settings.dsh_account_id.is_empty() || settings.dsh_session_ids.is_empty()
+        || settings.dsh_account_id.is_empty()
         || raw.account_id.as_deref() != Some(settings.dsh_account_id.as_str())
         || raw.fetched_at > now.saturating_add(5) || now.saturating_sub(raw.fetched_at) > 60 {
         return Vec::new();
@@ -195,33 +223,45 @@ pub fn schedule(state: &Arc<ProviderRuntime>, settings: OverlaySettings, raw: Ra
     let now = unix_now();
     let cycles = trigger_cycles(&settings, &raw, now);
     let revision = state.settings_revision.load(Ordering::Acquire);
-    let plan = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).plan(&settings, &cycles, now);
-    let Some(plan) = plan else { return; };
+    let epoch = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).begin_scan(&settings, &cycles, now);
+    let Some(epoch) = epoch else { return; };
     let state = state.clone();
     tauri::async_runtime::spawn(async move {
-        // Serialize actual dispatch with source replacement. A queued job can
-        // still be retired without consuming any of its planned targets.
-        let _commit = state.source_commit.lock().await;
-        let current = state.settings.lock().await.clone();
         let valid = || state.monitor_enabled.load(Ordering::Acquire) && state.is_current()
             && state.source_generation.load(Ordering::Acquire) == generation
             && state.settings_revision.load(Ordering::Acquire) == revision;
         let control = || state.dsh_control.lock().unwrap_or_else(|p| p.into_inner());
-        if !valid() || !crate::config::same_source(&settings, &current)
-            || trigger_cycles(&current, &raw, unix_now()).is_empty()
-            || control().epoch != plan.epoch
-        {
-            let mut previous = control();
-            if previous.epoch == plan.epoch { previous.running = false; }
+        let bound = || state.dsh.cached_status().permits_pause(&settings);
+        // No network calls under the source commit gate for target discovery.
+        // A concurrent disable, reconnect or new sample supersedes this scan.
+        let discovered = if valid() && bound() && control().epoch == epoch {
+            state.dsh.active_sessions(&settings.dsh_account_id).await
+        } else { Err("DSH binding changed".into()) };
+        let _commit = state.source_commit.lock().await;
+        let current = state.settings.lock().await.clone();
+        let cycles = trigger_cycles(&current, &raw, unix_now());
+        let plan = {
+            let mut c = control();
+            if c.epoch != epoch { return; }
+            if !valid() || !bound() || !crate::config::same_source(&settings, &current) || cycles.is_empty() {
+                c.running = false;
+                None
+            } else if let Ok(sessions) = discovered {
+                c.plan(&current, &cycles, &sessions)
+            } else {
+                c.running = false;
+                c.sessions_error = true;
+                None
+            }
+        };
+        let Some(plan) = plan else {
+            state.status_wake.notify_one();
             return;
-        }
+        };
         let prompt = crate::pause_control::pause_message_for_language(&current.language);
         let result = state.dsh.pause(&current.dsh_account_id, &plan.targets, prompt, |id| {
             let now = unix_now();
-            let connection = state.dsh.cached_status();
-            valid() && connection.connected
-                && connection.instance_id.as_deref() == Some(current.dsh_instance_id.as_str())
-                && connection.origin.as_deref() == Some(current.dsh_base_url.as_str())
+            valid() && bound()
                 && !trigger_cycles(&current, &raw, now).is_empty()
                 && control().begin_attempt(&plan, id, now)
         }).await;
@@ -234,6 +274,11 @@ pub fn schedule(state: &Arc<ProviderRuntime>, settings: OverlaySettings, raw: Ra
 mod tests {
     use super::*;
     use crate::codex::QuotaSnapshot;
+    // Exercise the planner with deterministic results from a simulated scan.
+    fn fixture_plan(c: &mut ControlState, settings: &OverlaySettings, cycles: &[Cycle], now: i64) -> Option<Plan> {
+        c.begin_scan(settings, cycles, now)?;
+        c.plan(settings, cycles, &settings.dsh_session_ids)
+    }
     fn setup() -> (OverlaySettings, RawCodexUsage) {
         let mut settings = OverlaySettings { provider: Provider::Dsh,
             dsh_base_url: "http://127.0.0.1:1".into(), dsh_instance_id: "instance".into(),
@@ -242,7 +287,7 @@ mod tests {
         let raw = RawCodexUsage { account_id: Some("account".into()),
             five_hour: QuotaSnapshot { used_percent: Some(100.0), resets_at: Some(2000), ..Default::default() },
             weekly: QuotaSnapshot { used_percent: Some(60.0), resets_at: Some(9000), ..Default::default() },
-            credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: 1000, antigravity_weekly: None, quota_pool: None, notification_five_hour: None };
+            credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: 1000, weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None };
         (settings, raw)
     }
     #[tokio::test]
@@ -277,20 +322,42 @@ mod tests {
         let mut control = ControlState::default();
         let (mut settings, raw) = setup();
         let cycles = trigger_cycles(&settings, &raw, 1000);
-        let queued = control.plan(&settings, &cycles, 1000).unwrap();
+        let queued = fixture_plan(&mut control, &settings, &cycles, 1000).unwrap();
         control.invalidate();
         assert!(!control.begin_attempt(&queued, "session", 1000));
         assert!(control.attempted.is_empty());
-        let dispatched = control.plan(&settings, &cycles, 1000).unwrap();
+        let dispatched = fixture_plan(&mut control, &settings, &cycles, 1000).unwrap();
         assert!(control.begin_attempt(&dispatched, "session", 1000));
         control.invalidate();
         settings.dsh_account_id = "b".into();
-        assert!(control.plan(&settings, &cycles, 1000).is_some());
+        assert!(fixture_plan(&mut control, &settings, &cycles, 1000).is_some());
         control.invalidate();
         settings.dsh_account_id = "account".into();
-        assert!(control.plan(&settings, &cycles, 1000).is_none());
-        control.reset();
-        assert!(control.attempted.is_empty(), "only explicit re-pair clears the ledger");
+        assert!(fixture_plan(&mut control, &settings, &cycles, 1000).is_none());
+        assert!(fixture_plan(&mut control, &settings, &[], 2001).is_none());
+        assert!(control.attempted.is_empty(), "only expired cycles leave the ledger");
+    }
+
+    #[test]
+    fn verified_profile_preserves_deduplication_across_reconnects_and_disabled_modes_do_not_scan() {
+        let mut control = ControlState::default();
+        let (mut settings, raw) = setup();
+        settings.dsh_profile_id = "a".repeat(64);
+        let cycles = trigger_cycles(&settings, &raw, 1000);
+        let first = fixture_plan(&mut control, &settings, &cycles, 1000).unwrap();
+        assert!(control.begin_attempt(&first, "session", 1000));
+        control.invalidate();
+        settings.dsh_instance_id = "new".into();
+        settings.dsh_base_url = "http://127.0.0.1:42".into();
+        assert!(fixture_plan(&mut control, &settings, &cycles, 1010).is_none());
+        settings.dsh_account_id = "other".into();
+        assert!(fixture_plan(&mut control, &settings, &cycles, 1010).is_some());
+        settings.dsh_account_id = "account".into();
+        settings.preference_mut(Provider::Dsh).protection_enabled = false;
+        assert!(trigger_cycles(&settings, &raw, 1000).is_empty());
+        settings.preference_mut(Provider::Dsh).protection_enabled = true;
+        settings.preference_mut(Provider::Dsh).monitor_enabled = false;
+        assert!(trigger_cycles(&settings, &raw, 1000).is_empty());
     }
 
     #[tokio::test]
@@ -301,18 +368,18 @@ mod tests {
         let cycles = trigger_cycles(&settings, &raw, 1000);
         let disconnected = crate::dsh::Manager::default();
         for now in [1000, 1015] {
-            let plan = control.plan(&settings, &cycles, now).unwrap();
+            let plan = fixture_plan(&mut control, &settings, &cycles, now).unwrap();
             assert_eq!(plan.targets, settings.dsh_session_ids);
             let result = disconnected.pause("account", &plan.targets, "stop", |_| {
                 panic!("a disconnected manager cannot dispatch")
             }).await;
             control.finish(&plan, result, now);
         }
-        assert!(control.plan(&settings, &cycles, 1030).is_none());
-        assert_eq!(control.targets(1030).iter().filter(|t| t.active).count(), 2);
-        assert!(control.targets(2000).iter().all(|t| !t.active));
+        assert!(fixture_plan(&mut control, &settings, &cycles, 1030).is_none());
+        assert_eq!(control.targets(&settings, 1030).iter().filter(|t| t.active).count(), 2);
+        assert!(control.targets(&settings, 2000).iter().all(|t| !t.active));
         let new_cycle = [Cycle { name: "five", reset: 3000 }];
-        let plan = control.plan(&settings, &new_cycle, 2001).unwrap();
+        let plan = fixture_plan(&mut control, &settings, &new_cycle, 2001).unwrap();
         assert_eq!(plan.targets.len(), 2);
         assert!(!control.begin_attempt(&plan, "session", 3000));
         assert!(control.attempted.is_empty());
@@ -323,14 +390,14 @@ mod tests {
         let (mut settings, mut raw) = setup();
         let mut control = ControlState::default();
         let five = trigger_cycles(&settings, &raw, 1000);
-        let first = control.plan(&settings, &five, 1000).unwrap();
+        let first = fixture_plan(&mut control, &settings, &five, 1000).unwrap();
         assert!(control.begin_attempt(&first, "session", 1000));
         control.invalidate();
         settings.dsh_session_ids.push("second".into());
         raw.weekly.used_percent = Some(100.0);
         raw.weekly.resets_at = Some(1010);
         let both = trigger_cycles(&settings, &raw, 1005);
-        let plan = control.plan(&settings, &both, 1005).unwrap();
+        let plan = fixture_plan(&mut control, &settings, &both, 1005).unwrap();
         assert!(!control.begin_attempt(&plan, "session", 1010));
         assert!(control.begin_attempt(&plan, "second", 1010));
         assert!(!control.begin_attempt(&plan, "second", 1010));

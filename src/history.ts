@@ -27,6 +27,7 @@ export interface HistorySeriesInfo {
 export interface HistoryPoint {
   t: number;
   seg: number;
+  breakBefore?: WindowKind[];
   fiveHour: number | null;
   weekly: number | null;
   argon: number | null;
@@ -169,6 +170,16 @@ export function timeTicks(from: number, to: number, locale: string | undefined, 
   return ticks;
 }
 
+/** Use the same precision as stored history and timeline tooltips. */
+export function windowPercentFormatter(locale?: string) {
+  const format = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 });
+  return (value: number | null) => value === null ? '—' : format.format(value / 100);
+}
+
+function connected(a: HistoryPoint | undefined, b: HistoryPoint | undefined, kind: WindowKind): boolean {
+  return a?.[kind] != null && b?.[kind] != null && a.seg === b.seg && !b.breakBefore?.includes(kind);
+}
+
 /**
  * SVG path data for one series: a new subpath wherever the line breaks
  * (a gap, an account or pool switch) or the series has no reading.
@@ -180,23 +191,21 @@ export function linePath(
   y: (u: number) => number,
 ): string {
   let d = '';
-  let prevSeg: number | null = null;
-  for (const point of points) {
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i];
     const value = point[kind];
-    if (value === null || value === undefined) { prevSeg = null; continue; }
-    const command = prevSeg === point.seg ? 'L' : 'M';
+    if (value == null) continue;
+    const command = connected(points[i - 1], point, kind) ? 'L' : 'M';
     d += `${command}${x(point.t).toFixed(1)},${y(value).toFixed(1)}`;
-    prevSeg = point.seg;
   }
   return d;
 }
 
 /** Readings with no neighbour in their line segment, which a path alone would not show. */
 export function isolatedPoints(points: HistoryPoint[], kind: WindowKind): HistoryPoint[] {
-  const has = (p: HistoryPoint | undefined) => p !== undefined && p[kind] !== null && p[kind] !== undefined;
-  return points.filter((p, i) => has(p)
-    && !(has(points[i - 1]) && points[i - 1].seg === p.seg)
-    && !(has(points[i + 1]) && points[i + 1].seg === p.seg));
+  return points.filter((point, i) => point[kind] != null
+    && !connected(points[i - 1], point, kind)
+    && !connected(point, points[i + 1], kind));
 }
 
 /** Index of the point closest in time to `t`; -1 when there are none. */

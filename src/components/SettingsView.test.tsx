@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
-import { DEFAULT_SETTINGS, OverlaySettings } from '../types';
+import { DEFAULT_SETTINGS, DisplayState, OverlaySettings } from '../types';
 import { APP_VERSION } from '../version';
 import i18n from '../i18n';
 
@@ -62,6 +62,19 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
   return { ...view, panel, page, onPatchSettings };
 }
 
+it('shares a single page between compact selection and keyboard tabs', async () => {
+  const view = await mount();
+  const picker = view.getByRole('combobox', { name: i18n.t('windowSettings') }) as HTMLSelectElement;
+  expect(picker.options).toHaveLength(8);
+  fireEvent.change(picker, { target: { value: 'overlay' } });
+  expect(view.getByRole('tab', { name: 'Overlay' }).getAttribute('aria-selected')).toBe('true');
+  expect(view.container.querySelectorAll('#app-theme')).toHaveLength(1);
+  fireEvent.keyDown(view.getByRole('tab', { name: 'Overlay' }), { key: 'Home' });
+  expect(picker.value).toBe('general');
+  expect(view.container.querySelector('#app-theme')).toBeNull();
+  expect(view.onPatchSettings).not.toHaveBeenCalled();
+});
+
 it('confirms disabling active protection and does not write on cancellation', async () => {
   const { panel, onPatchSettings } = await mount({ providerPreferences: {
     ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true },
@@ -99,7 +112,7 @@ it('jumps to notifications without unmounting the monitoring controls', async ()
 
 it('opens the project repository from both the GitHub icon and version number', async () => {
   const view = await mount();
-  const button = view.getByRole('button', { name: `Open the project repository on GitHub (v${APP_VERSION})` });
+  const button = view.getByRole('button', { name: `v${APP_VERSION} · Open the project repository on GitHub` });
   expect(tauri.invoke).not.toHaveBeenCalledWith('open_project_repository');
 
   fireEvent.click(button.querySelector('svg')!);
@@ -493,7 +506,7 @@ describe('settings tabs', () => {
   });
   it('disables protection controls for a disabled source without hiding other tabs', async () => {
     const {panel} = await mount({ providerPreferences: { ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, monitorEnabled: false, protectionEnabled: false } } });
-    expect((panel('codex').getByRole('checkbox',{name:'Pause Codex when quota runs low'}) as HTMLInputElement).disabled).toBe(true);
+    expect((panel('codex').getByRole('checkbox',{name:i18n.t('autoPauseOnLowQuota')}) as HTMLInputElement).disabled).toBe(true);
     expect(panel('claude').getByRole('checkbox',{name:'Monitor this provider'})).toBeTruthy();
   });
   it('preserves a legal nonstandard refresh value instead of selecting a different default', async () => {
@@ -537,6 +550,27 @@ describe('settings tabs', () => {
   });
 });
 
+it('explains a hidden overlay on the rotation page and clears the reason on resume', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const props = { settings: { ...DEFAULT_SETTINGS, quotaCarouselEnabled: true }, onPatchSettings: vi.fn() };
+  const display: DisplayState = {
+    revision: 1, settingsRevision: 1, effectiveProvider: 'codex', manualProvider: 'codex',
+    sourceKey: 'codex', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
+    candidates: [
+      { provider: 'codex', sourceKey: 'codex', sourceGeneration: 1 },
+      { provider: 'claude', sourceKey: 'claude', sourceGeneration: 1 },
+    ],
+    status: 'paused', pauseReasons: ['focus', 'hidden'],
+  };
+  const view = render(<SettingsView {...props} display={display} />);
+  await act(async () => {});
+  fireEvent.click(view.getByRole('tab', { name: '额度轮播' }));
+  expect(view.getByRole('status').textContent).toBe('轮播已暂停（浮窗已隐藏） · 2 个合格来源');
+  view.rerender(<SettingsView {...props} display={{ ...display, revision: 2, status: 'rotating', pauseReasons: [] }} />);
+  expect(view.getByRole('status').textContent).toBe('自动轮播中 · 2 个合格来源');
+  expect(props.onPatchSettings).not.toHaveBeenCalled();
+});
+
 it('keeps carousel participation separate and saves every slider second through debounce',async()=>{
   const {page,getByRole,onPatchSettings}=await mount({quotaCarouselEnabled:true,quotaCarouselIntervalSeconds:9});
   page('settingsPageRotation');
@@ -574,6 +608,7 @@ describe('usage history settings', () => {
     });
     const view = await mount();
     await act(async () => { view.page('settingsPageHistory'); });
+    expect(view.getByText(/Check file access/)).toBeTruthy();
     const pick = () => view.getByRole('combobox', { name: 'Keep history' }) as HTMLSelectElement;
     const button = (name: string) => view.getByRole('button', { name }) as HTMLButtonElement;
     const locked = () => {
@@ -691,6 +726,25 @@ describe('usage history settings', () => {
     }
   });
 
+  it('reports preserved damaged lines and keeps partial clear failures separate from cleanup retries', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    tauri.invoke.mockImplementation(async command => {
+      if (command === 'preview_usage_history_retention') return { ...storage, damagedLines: 2 };
+      if (command === 'clear_usage_history') throw new Error('locked');
+      return null;
+    });
+    const view = await mount();
+    await act(async () => { view.page('settingsPageHistory'); });
+    expect(view.getByText(/Unreadable lines preserved/).textContent).toContain('2');
+    fireEvent.click(view.getByRole('button', { name: 'Clear history' }));
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Delete' })); });
+    expect(view.getByText(/Some files may have been deleted/)).toBeTruthy();
+    expect(view.queryByRole('button', { name: 'Retry cleanup' })).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: 'Clear history' }));
+    fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === 'clear_usage_history')).toHaveLength(1);
+  });
+
   it('toggles recording, opens the history window and clears only after confirmation', async () => {
     const view = await mount();
     view.page('settingsPageHistory');
@@ -719,7 +773,7 @@ describe('usage history settings', () => {
     view.page('settingsPageHistory');
     const shows = view.getByRole('combobox', { name: 'Display mode' }) as HTMLSelectElement;
     expect(shows.value).toBe('remaining');
-    expect(view.getByText('Open usage history to view the timeline.')).toBeTruthy();
+    expect(view.getByRole('button', { name: 'Open usage history' })).toBeTruthy();
     expect(view.queryByRole('heading', { name: 'Timeline' })).toBeNull();
     fireEvent.change(shows, { target: { value: 'used' } });
     expect(view.onPatchSettings).toHaveBeenCalledWith({ historyShowUsed: true });
@@ -876,6 +930,36 @@ describe('Claude Code sign-in', () => {
 });
 
 describe('weekly activation persistence', () => {
+  it.each(['codex', 'dsh'] as const)('does not retry a failed %s enable after choosing its alternative', async first => {
+    const second = first === 'codex' ? 'dsh' : 'codex';
+    const writes: string[] = [];
+    const enabled = 'Activate after the next confirmed weekly rollover';
+    let saved = '';
+    tauri.invoke.mockImplementation(async (command: string, args?: { provider: string }) => {
+      const provider = args?.provider;
+      if (command === 'configure_weekly_activation') {
+        writes.push(provider!);
+        if (writes.length === 1) throw 'storageUnavailable';
+        saved = provider!;
+      }
+      if (command === 'weekly_activation_status' || command === 'configure_weekly_activation') {
+        return { preferences: { enabled: saved === provider, model: '', target: null }, session: null, last: null };
+      }
+      return null;
+    });
+    const drain = { current: null as ((retry: boolean) => Promise<boolean>) | null };
+    const view = render(<SettingsView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} settingsDrain={drain} />);
+    for (const provider of [first, second]) {
+      fireEvent.click(view.getByRole('tab', { name: i18n.t(provider === 'codex' ? 'providerCodex' : 'providerDsh') }));
+      await act(async () => {});
+      await act(async () => { fireEvent.click(view.getByRole('checkbox', { name: enabled })); });
+      if (provider === first) expect(view.getByText(/Changes not saved/)).toBeTruthy();
+    }
+    await act(async () => { expect(await drain.current!(true)).toBe(true); });
+    expect(writes).toEqual([first, second]);
+    expect(saved).toBe(second);
+  });
+
   it.each([
     ['codex', 'retry'], ['codex', 'discard'], ['dsh', 'retry'], ['dsh', 'discard'],
   ])('protects a pending and failed %s disable until %s', async (provider, resolution) => {
@@ -1183,6 +1267,25 @@ describe('weekly activation receipts', () => {
     expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
   });
 
+  it.each(['unavailable', 'modelUnavailable'])('rechecks an unsent %s receipt with its own target and time', async failure => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status' ? {
+      preferences: { enabled: true, model: '', target: null }, session: null, retryMatches: true,
+      accountTag: 'ac539ca1', verifiedTarget: { pool: 'gemini', model: 'gemini', effort: 'low' },
+      last: { status: failure, model: '', effort: '', requestId: 'receipt', detectedAt: 1000,
+        recordedAt: 1010, targetHint: '#abcs1234 · …12345678' },
+    } : null);
+    const view = await mount();
+    const panel = view.panel('antigravity');
+    await act(async () => {});
+    expect(panel.getByText(/Account #ac539ca1/)).toBeTruthy();
+    expect(panel.getByText(/…12345678/)).toBeTruthy();
+    expect(panel.getByText(/Detected /)).toBeTruthy();
+    expect(panel.getByText(/Recorded /)).toBeTruthy();
+    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Recheck and send' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('retry_antigravity_weekly_activation', { requestId: 'receipt' });
+  });
+
   it('explains a changed model variant rejected after confirmation', async () => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'weekly_activation_status') return {
@@ -1257,12 +1360,12 @@ describe('weekly activation receipts', () => {
 });
 
 describe('weekly window evidence', () => {
-  it('displays the verified rollover for its observed source', async () => {
+  it.each([false, true])('displays the verified rollover for its observed source (early: %s)', async (early) => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'get_monitor_snapshots') return [{
         provider: 'codex', sourceKey: 'codex', sourceGeneration: 0, revision: 1,
         monitorEnabled: true, available: true, health: 'current', error: null, usage: null,
-        weeklyWindowEvidence: { pool: 'codex', priorEndedAt: 1_800_000_000, newEndsAt: 1_800_604_800, observedAt: 1_800_000_020 },
+        weeklyWindowEvidence: { pool: 'codex', early, priorEndedAt: 1_800_000_000, newEndsAt: 1_800_604_800, observedAt: 1_800_000_020 },
       }];
       return null;
     });
@@ -1270,6 +1373,7 @@ describe('weekly window evidence', () => {
     const panel = view.panel('codex');
     const evidence = panel.getByRole('group', { name: 'Weekly window rollover observed' });
     expect(evidence.textContent).toContain('New window ends');
+    expect(evidence.textContent).toContain(early ? 'Early reset first observed' : 'Previous window ended');
     expect(view.panel('claude').queryByText('Weekly window rollover observed')).toBeNull();
   });
 
@@ -1400,11 +1504,76 @@ describe('theme', () => {
     const theme = view.getByRole('combobox', { name: 'Theme' }) as HTMLSelectElement;
     expect(theme.value).toBe('system');
     expect([...theme.options].map(option => option.textContent)).toEqual(['Follow Windows', 'Light', 'Dark']);
-    expect(view.getByText(/Applies to the overlay, Settings, Usage history and the tray menu/)).toBeTruthy();
+    expect(theme.hasAttribute('aria-describedby')).toBe(false);
+    expect(view.getByRole('option', { name: 'Labels above values' })).toBeTruthy();
     fireEvent.change(theme, { target: { value: 'dark' } });
     expect(view.onPatchSettings).toHaveBeenCalledWith({ theme: 'dark' }, false);
 
     view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, theme: 'dark' }} onPatchSettings={view.onPatchSettings} />);
     expect(theme.value).toBe('dark');
+  });
+});
+
+describe('compact settings', () => {
+  it.each(['codex', 'dsh'])('adapts %s controls to a weekly-only plan without overwriting preferences', async provider => {
+    const snapshot = {
+      provider, sourceKey: provider, sourceGeneration: 0, revision: 1, monitorEnabled: true, health: 'current',
+      usage: { weeklyOnly: true, weekRemainingPercent: 28, fiveHourRemainingPercent: null, fetchedAt: 100 },
+    };
+    tauri.invoke.mockImplementation(async (command: string) => command === 'get_monitor_snapshots' ? [snapshot] : null);
+    const view = await mount({ providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences,
+      [provider]: { ...DEFAULT_SETTINGS.providerPreferences?.codex, monitorEnabled: true, quotaDisplayMode: 'fiveHourOnly' },
+    } });
+    const panel = view.panel(provider);
+    const layout = panel.getByRole('combobox', { name: 'Quota display' }) as HTMLSelectElement;
+    expect(layout.value).toBe('weeklyOnly');
+    expect(layout.disabled).toBe(true);
+    expect(panel.queryByRole('slider', { name: '5-hour quota threshold' })).toBeNull();
+    expect(panel.queryByText('5-hour quota reset notification')).toBeNull();
+    expect(panel.getByRole('slider', { name: 'Weekly quota threshold' })).toBeTruthy();
+    await act(async () => {
+      tauri.listeners.get('monitor_updated')!({ payload: { ...snapshot, revision: 2, usage: {
+        ...snapshot.usage, weeklyOnly: false, fiveHourRemainingPercent: 65, fetchedAt: 200,
+      } } });
+    });
+    expect(layout.value).toBe('fiveHourOnly');
+    expect(layout.disabled).toBe(false);
+    expect(panel.getByRole('slider', { name: '5-hour quota threshold' })).toBeTruthy();
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(['zh-CN','zh-Hant','en-US','ru-RU'])('keeps scope and connection side effects visible with details folded in %s', async language => {
+    await i18n.changeLanguage(language);
+    const view = await mount({ language });
+    const local = view.panel('codex');
+    expect(local.getByRole('checkbox', { name: i18n.t('autoPauseOnLowQuota') }).getAttribute('aria-describedby')).toBe('codex-guard-hint');
+    expect(local.getByText(i18n.t('autoPauseHint')).closest('details')).toBeNull();
+    const dsh = view.panel('dsh');
+    expect(dsh.getByRole('checkbox', { name: i18n.t('dshPauseOnLowQuota') }).getAttribute('aria-describedby')).toBe('dsh-guard-hint');
+    expect(dsh.getByText(i18n.t('dshPauseHint')).closest('details')).toBeNull();
+    for (const provider of ['claude', 'antigravity']) {
+      const page = view.panel(provider);
+      const disclosure = page.getByText(i18n.t('connectionDetails')).closest('details')!;
+      expect(disclosure.open).toBe(false);
+      expect(page.getByText(i18n.t('connectionEffect')).closest('details')).toBeNull();
+      expect(page.getByText(i18n.t(`${provider}LivePollingHint`)).closest('details')).toBe(disclosure);
+      fireEvent.click(disclosure.querySelector('summary')!);
+      expect(disclosure.open).toBe(true);
+    }
+    expect(view.onPatchSettings).not.toHaveBeenCalled();
+    await act(async () => {});
+  });
+
+  it('hides inactive sound settings and the Auto explanation in a fixed quota mode', async () => {
+    const view = await mount({ providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences,
+      codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, fiveHourResetNotification: false, quotaDisplayMode: 'both' },
+    } });
+    const panel = view.panel('codex');
+    expect(panel.queryByRole('combobox', { name: '5-hour quota reset notification Alert sound' })).toBeNull();
+    expect(panel.getByRole('combobox', { name: 'Weekly quota reset notification Alert sound' })).toBeTruthy();
+    expect(panel.queryByText(i18n.t('quotaDisplayHint'))).toBeNull();
+    expect(view.container.querySelector('#codex-quota-display')?.hasAttribute('aria-describedby')).toBe(false);
   });
 });

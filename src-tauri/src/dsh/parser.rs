@@ -1,6 +1,6 @@
 //! Strict parsing of the public dsh-codex-subscription 3.2.3 projections.
 //! No local Codex file, pipe, OAuth credential or alternate provider is consulted.
-use super::{Account, Session};
+use super::Account;
 use crate::codex::{QuotaSnapshot, RawCodexUsage};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -65,6 +65,16 @@ pub(super) fn accounts(value: &Value) -> Result<Vec<Account>, String> {
     Ok(result)
 }
 
+// The status and quota projections can expose different account fields.
+// Keep this signal local to the current poll, never in the connection cache.
+pub(super) fn accounts_with_plan(value: &Value, requested: &str) -> Result<(Vec<Account>, bool), String> {
+    let identities = accounts(value)?;
+    let pro = value["accounts"].as_array().into_iter().flatten()
+        .find(|row| row["id"] == requested && row["active"] == true)
+        .is_some_and(|row| crate::codex::client::pro_plan(&[row]) == Some(true));
+    Ok((identities, pro))
+}
+
 pub(super) fn active_account(accounts: &[Account], requested: &str) -> Result<String, String> {
     if requested.is_empty() {
         return Err("Select an explicit DSH active account".into());
@@ -90,37 +100,8 @@ pub(super) fn consistent_identity(
     Ok(())
 }
 
-pub(super) fn consistent_usage_identity(
-    before: &[Account],
-    reading: &Value,
-    after: &[Account],
-    requested: &str,
-) -> Result<(), String> {
-    consistent_identity(before, after, requested)?;
-    let rows = reading["accounts"]
-        .as_array()
-        .ok_or("Missing DSH account usage identities")?;
-    if rows.len() > 256 {
-        return Err("Invalid DSH account usage identities".into());
-    }
-    let mut ids = HashSet::new();
-    for row in rows {
-        if !ids.insert(text(&row["id"], 256)?) {
-            return Err("Duplicate DSH account usage identity".into());
-        }
-    }
-    let expected: HashSet<_> = before.iter().map(|account| account.id.clone()).collect();
-    if ids != expected {
-        return Err("DSH usage account identities changed during the request".into());
-    }
-    Ok(())
-}
-
-pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawCodexUsage, String> {
-    let rows = value
-        .get("accounts")
-        .and_then(Value::as_array)
-        .ok_or("Missing DSH account usage list")?;
+fn selected_usage<'a>(value: &'a Value, account_id: &str, expected: Option<&[Account]>) -> Result<&'a Value, String> {
+    let rows = value["accounts"].as_array().ok_or("Missing DSH account usage list")?;
     if rows.is_empty() || rows.len() > 256 {
         return Err("Invalid DSH account usage list".into());
     }
@@ -128,14 +109,25 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
     let mut selected = None;
     for row in rows {
         let id = text(&row["id"], 256)?;
-        if !seen.insert(id.clone()) {
+        if id == account_id { selected = Some(row); }
+        if !seen.insert(id) {
             return Err("Duplicate DSH account usage identity".into());
         }
-        if id == account_id {
-            selected = Some(row);
-        }
     }
-    let row = selected.ok_or("Selected DSH account has no usage response")?;
+    if expected.is_some_and(|accounts| accounts.len() != seen.len() || accounts.iter().any(|a| !seen.contains(&a.id))) {
+        return Err("DSH usage account identities changed during the request".into());
+    }
+    selected.ok_or_else(|| "Selected DSH account has no usage response".into())
+}
+
+#[cfg(test)]
+fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawCodexUsage, String> {
+    parse_usage(selected_usage(value, account_id, None)?, account_id, now_ms, false).map(|(raw, _)| raw)
+}
+
+fn parse_usage(
+    row: &Value, account_id: &str, now_ms: i64, verified_pro: bool,
+) -> Result<(RawCodexUsage, i64), String> {
     if row.get("error").is_some() {
         return Err("Could not read the selected DSH account usage".into());
     }
@@ -170,6 +162,7 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
     }
     let mut five_hour = None;
     let mut weekly = None;
+    let mut pro_placeholder = false;
     for window in windows {
         let seconds = window["windowSeconds"]
             .as_u64()
@@ -179,8 +172,15 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
             604_800 => &mut weekly,
             _ => return Err("Unsupported DSH Codex quota window duration".into()),
         };
-        if target.is_some() {
+        if target.is_some() || (seconds == 18_000 && pro_placeholder) {
             return Err("Duplicate DSH Codex quota window duration".into());
+        }
+        if seconds == 18_000 && window["usedPercent"].is_null()
+            && window["remainingPercent"].is_null() && window["resetsAt"].is_null()
+            && crate::codex::client::pro_plan(&[row, reading, codex[0]]).unwrap_or(verified_pro)
+        {
+            pro_placeholder = true;
+            continue;
         }
         let used = window["usedPercent"]
             .as_f64()
@@ -211,6 +211,9 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
             window_duration_mins: Some((seconds / 60) as u32),
         });
     }
+    if pro_placeholder && weekly.is_none() {
+        return Err("Missing DSH weekly quota".into());
+    }
     let mut credits_balance = None;
     let mut has_credits = false;
     let mut credits_display = "—".to_owned();
@@ -236,8 +239,9 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
             credits_display = "Unlimited".into();
         }
     }
-    Ok(RawCodexUsage {
+    Ok((RawCodexUsage {
         account_id: Some(account_id.into()),
+        weekly_only: five_hour.is_none() && weekly.is_some(),
         five_hour: five_hour.unwrap_or_default(),
         weekly: weekly.unwrap_or_default(),
         credits_display,
@@ -245,8 +249,8 @@ pub(super) fn usage(value: &Value, account_id: &str, now_ms: i64) -> Result<RawC
         has_credits,
         fetched_at,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
-    })
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
+    }, fetched_ms))
 }
 
 pub(super) fn fresh_usage(
@@ -255,13 +259,11 @@ pub(super) fn fresh_usage(
     now_ms: i64,
     started_ms: i64,
     previous_ms: Option<i64>,
+    expected: &[Account],
+    verified_pro: bool,
 ) -> Result<(RawCodexUsage, i64), String> {
-    let raw = usage(value, account_id, now_ms)?;
-    let fetched_ms = value["accounts"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["id"] == account_id))
-        .and_then(|row| row["usage"]["fetchedAt"].as_i64())
-        .ok_or("Invalid DSH usage timestamp")?;
+    let row = selected_usage(value, account_id, Some(expected))?;
+    let (raw, fetched_ms) = parse_usage(row, account_id, now_ms, verified_pro)?;
     // force:true still joins earlier flights; never relabel one as a new sample.
     if fetched_ms < started_ms || previous_ms.is_some_and(|previous| fetched_ms <= previous) {
         return Err(
@@ -294,55 +296,28 @@ fn session_rows(value: &Value) -> Result<&Vec<Value>, String> {
     }
     Ok(rows)
 }
-fn ordinary_session(row: &Value) -> bool {
-    row["agentAvailable"] == true
-        && row["blank"] == false
-        && row.get("origin").is_none_or(Value::is_null)
-        && row.get("parentSessionId").is_none_or(Value::is_null)
-        && row
-            .get("formatStatus")
-            .is_none_or(|value| value == "current")
+// The plugin exposes the active subscription and last-used provider. Some
+// Hosts also expose an account on the projection. Never ignore a conflict,
+// or infer a running route from the next model selection or a session title.
+fn eligible(row: &Value, account_id: &str) -> bool {
+    let projections = &row["projections"];
+    let values = &projections["values"];
+    let last = &values["modelSelection"]["lastUsed"];
+    row["agentAvailable"] == true && row["blank"] == false && row["running"] == true
+        && row["origin"].is_null() && row["parentSessionId"].is_null()
+        && row.get("formatStatus").is_none_or(|value| value == "current")
+        && [row, projections, values].iter().all(|value| value.get("archived").is_none_or(|v| v == false))
+        && last["provider"] == "openai-codex"
+        && [row, values, last].iter().all(|value| value.get("accountId").is_none_or(|v| v == account_id))
 }
-fn session_projection(row: &Value) -> Result<Session, String> {
-    let provider = row
-        .pointer("/projections/values/modelSelection/lastUsed/provider")
-        .filter(|value| !value.is_null())
-        .map(|value| text(value, 128))
-        .transpose()?
-        .unwrap_or_else(|| "unknown".into());
-    let title = row
-        .pointer("/projections/values/title")
-        .filter(|value| !value.is_null())
-        .map(|value| text(value, 1024))
-        .transpose()?
-        .unwrap_or_else(|| "Untitled".into());
-    Ok(Session {
-        id: text(&row["sessionId"], 256)?,
-        title,
-        provider,
-        busy: row["running"] == true,
-    })
+
+pub(super) fn pause_targets(value: &Value, account_id: &str) -> Result<Vec<String>, String> {
+    session_rows(value)?.iter().filter(|row| eligible(row, account_id))
+        .map(|row| text(&row["sessionId"], 256)).collect()
 }
-pub(super) fn sessions(value: &Value) -> Result<Vec<Session>, String> {
-    session_rows(value)?
-        .iter()
-        .filter(|row| ordinary_session(row))
-        .map(session_projection)
-        .collect()
-}
-pub(super) fn pause_target(value: &Value, session_id: &str) -> Result<Session, String> {
-    let row = session_rows(value)?
-        .iter()
-        .find(|row| row["sessionId"] == session_id)
-        .ok_or("DSH target session no longer exists")?;
-    if !ordinary_session(row) || row["running"] != true {
-        return Err("DSH pause target must be an existing running ordinary session".into());
-    }
-    let session = session_projection(row)?;
-    if session.provider != "openai-codex" {
-        return Err("DSH session is not running the Codex subscription provider".into());
-    }
-    Ok(session)
+
+pub(super) fn pause_target(value: &Value, session_id: &str, account_id: &str) -> Result<bool, String> {
+    Ok(session_rows(value)?.iter().any(|row| row["sessionId"] == session_id && eligible(row, account_id)))
 }
 
 #[cfg(test)]
@@ -366,6 +341,58 @@ mod tests {
         assert_eq!(result.fetched_at, (NOW - 1000) / 1000);
         assert_eq!(result.account_id.as_deref(), Some("active-a"));
     }
+    #[test]
+    fn weekly_only_is_distinct_from_a_zero_five_hour_window() {
+        let mut value = reading();
+        assert!(!usage(&value, "active-a", NOW).unwrap().weekly_only());
+        value["accounts"][0]["usage"]["rateLimits"][0]["windows"].as_array_mut().unwrap().pop();
+        let parsed = usage(&value, "active-a", NOW).unwrap();
+        assert!(parsed.weekly_only());
+        let ui = parsed.to_ui(None, None);
+        assert!(ui.weekly_only());
+        assert_eq!(ui.five_hour_remaining_percent, None);
+        assert_eq!(ui.week_remaining_percent, Some(29));
+    }
+    #[test]
+    fn only_selected_pro_plan_metadata_can_explain_a_blank_dsh_short_window() {
+        let mut data = reading();
+        let short = json!({"windowSeconds":18000, "usedPercent":null});
+        data["accounts"][0]["usage"]["rateLimits"][0]["windows"][1] = short.clone();
+        data["accounts"][0]["label"] = json!("GPT Pro");
+        assert!(usage(&data, "active-a", NOW).is_err());
+        data["accounts"][0]["usage"]["planName"] = json!("GPT Pro");
+        assert!(usage(&data, "active-a", NOW).unwrap().weekly_only());
+        let mut duplicate = data.clone();
+        duplicate["accounts"][0]["usage"]["rateLimits"][0]["windows"].as_array_mut().unwrap().push(short.clone());
+        assert!(usage(&duplicate, "active-a", NOW).is_err());
+        data["accounts"][0]["usage"]["rateLimits"][0]["windows"][1]["usedPercent"] = json!("bad");
+        assert!(usage(&data, "active-a", NOW).is_err());
+        data["accounts"][0]["usage"]["rateLimits"][0]["windows"] = json!([short]);
+        assert!(usage(&data, "active-a", NOW).is_err());
+    }
+
+    #[test]
+    fn status_plan_is_account_scoped_and_only_fills_missing_metadata() {
+        let status = json!({"authenticated":true, "provider":"openai-codex", "accounts":[
+            {"id":"active-a", "label":"Pro", "active":true},
+            {"id":"b", "label":"B", "active":false, "planName":"ChatGPT Pro"}
+        ]});
+        for requested in ["active-a", "b"] {
+            assert!(!accounts_with_plan(&status, requested).unwrap().1);
+        }
+        let mut status = status;
+        status["accounts"][0]["plan"] = json!({"display_name":"GPT Pro"});
+        let (accounts, pro) = accounts_with_plan(&status, "active-a").unwrap();
+        assert!(pro);
+        let parse = |data: &Value| fresh_usage(data, "active-a", NOW, NOW - 1000, None, &accounts[..1], pro);
+        let mut data = reading();
+        assert!(!parse(&data).unwrap().0.weekly_only());
+        data["accounts"][0]["usage"]["rateLimits"][0]["windows"][1] = json!({"windowSeconds":18000});
+        assert!(parse(&data).unwrap().0.weekly_only());
+        data["accounts"][0]["usage"]["planName"] = json!("Plus");
+        assert!(parse(&data).is_err());
+    }
+
     #[test]
     fn only_an_explicit_zero_five_hour_row_can_omit_the_reset_time() {
         let mut value = reading();
@@ -428,29 +455,31 @@ mod tests {
     #[test]
     fn all_three_responses_must_have_the_same_account_id_set() {
         let before = identity();
-        assert!(consistent_usage_identity(&before, &reading(), &before, "active-a").is_err());
+        assert!(selected_usage(&reading(), "active-a", Some(&before)).is_err());
         let mut complete = reading();
         complete["accounts"]
             .as_array_mut()
             .unwrap()
             .push(json!({"id":"b","error":"Unavailable"}));
-        assert!(consistent_usage_identity(&before, &complete, &before, "active-a").is_ok());
+        assert!(selected_usage(&complete, "active-a", Some(&before)).is_ok());
         complete["accounts"][1]["id"] = json!("unexpected");
-        assert!(consistent_usage_identity(&before, &complete, &before, "active-a").is_err());
+        assert!(selected_usage(&complete, "active-a", Some(&before)).is_err());
     }
     #[test]
     fn rejects_earlier_flights_duplicate_and_backwards_observations() {
-        assert!(fresh_usage(&reading(), "active-a", NOW, NOW, None).is_err());
-        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW - 1000)).is_err());
-        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW)).is_err());
-        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW - 1001)).is_ok());
+        assert!(fresh_usage(&reading(), "active-a", NOW, NOW, None, &identity()[..1], false).is_err());
+        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW - 1000), &identity()[..1], false).is_err());
+        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW), &identity()[..1], false).is_err());
+        assert!(fresh_usage(&reading(), "active-a", NOW, NOW - 1000, Some(NOW - 1001), &identity()[..1], false).is_ok());
     }
     #[test]
     fn pause_targets_require_existing_running_ordinary_last_used_route() {
         let original = json!({"items":[{"sessionId":"ordinary","agentAvailable":true,"running":true,"blank":false,"formatStatus":"current","projections":{"kind":"cached","asOfSeq":1,"values":{"title":"Work","modelSelection":{"lastUsed":{"provider":"openai-codex"},"next":{"provider":"other"}}}}}]});
-        assert!(pause_target(&original, "ordinary").is_ok());
-        assert!(pause_target(&original, "missing").is_err());
+        assert!(pause_target(&original, "ordinary", "a").unwrap());
+        assert!(!pause_target(&original, "missing", "a").unwrap());
         for (field, value) in [
+            ("archived", json!(true)),
+            ("accountId", json!("b")),
             ("running", json!(false)),
             ("agentAvailable", json!(false)),
             ("blank", json!(true)),
@@ -460,17 +489,23 @@ mod tests {
         ] {
             let mut listed = original.clone();
             listed["items"][0][field] = value;
-            assert!(pause_target(&listed, "ordinary").is_err());
+            assert!(!pause_target(&listed, "ordinary", "a").unwrap());
+        }
+        for field in ["/projections/archived", "/projections/values/archived", "/projections/values/modelSelection/lastUsed/accountId"] {
+            let mut listed = original.clone();
+            let (parent, name) = field.rsplit_once('/').unwrap();
+            listed["items"][0].pointer_mut(parent).unwrap()[name] = if name == "archived" { json!(true) } else { json!("b") };
+            assert!(pause_targets(&listed, "a").unwrap().is_empty());
         }
         let mut listed = original.clone();
         listed["items"][0]["projections"]["values"]["modelSelection"]["lastUsed"] = json!(null);
         listed["items"][0]["projections"]["values"]["modelSelection"]["next"] =
             json!({"provider":"openai-codex"});
-        assert!(pause_target(&listed, "ordinary").is_err());
+        assert!(!pause_target(&listed, "ordinary", "a").unwrap());
         let mut listed = original.clone();
         listed["items"][0]["projections"]["values"]["modelSelection"]["lastUsed"]["provider"] =
             json!("other");
-        assert!(pause_target(&listed, "ordinary").is_err());
+        assert!(!pause_target(&listed, "ordinary", "a").unwrap());
     }
     #[test]
     fn validates_rpc_identity_and_redacts_server_errors() {

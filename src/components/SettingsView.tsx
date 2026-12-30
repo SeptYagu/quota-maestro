@@ -5,9 +5,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { OverlaySettings, Provider, ProviderPreference, SettingsPatch, OrdinarySetting, DisplayState, HistoryRetention, HistoryStorageInfo } from '../types';
 import { providerPreference } from '../providerSettings';
+import { carouselStatusKey } from '../carouselStatus';
 import { useProviderMonitors } from '../hooks/useProviderMonitors';
 import { useWindowVisible } from '../hooks/useWindowActivity';
 import { useWeeklyActivationEditor, useWeeklyActivationReservation, type WeeklyActivationEditor } from '../hooks/useWeeklyActivationEditor';
+import { appIcon, type IconName, WindowIcon } from './WindowIcon';
 import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
@@ -16,7 +18,8 @@ import { type CatalogState, useWorkspaceCatalog, WorkspaceCatalogView, Workspace
 import { type AntigravityCliSetup, useAntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
 import { type ClaudeLogin, useClaudeLogin } from '../hooks/useClaudeLogin';
 import { WeeklyActivation } from './WeeklyActivation';
-import { PROVIDER_LABEL_KEY, PROVIDER_ORDER } from '../providers';
+import { isWeeklyOnly, PROVIDER_LABEL_KEY, PROVIDER_ORDER } from '../providers';
+import { HistoryMode } from './history/HistoryMode';
 import { BurnRateOptions } from './BurnRateOptions';
 import { SoundPicker } from './SoundPicker';
 import { ProtectionStatusView } from './ProtectionStatus';
@@ -50,32 +53,34 @@ const providerPages = PROVIDER_ORDER.map(provider => ({
 const settingsPages = [...appPages, ...providerPages];
 type SettingsPage = typeof settingsPages[number]['id'];
 
-const toggleRow = 'flex items-center justify-between gap-3 px-1 py-2 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer transition-colors';
-const selectRow = 'flex items-center justify-between gap-3 px-1 py-2 rounded-md';
-const checkbox = 'w-4 h-4 shrink-0 rounded text-cyan-600 focus:ring-cyan-500 accent-cyan-500 cursor-pointer';
-const select = 'bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-xs rounded-md px-2 py-1 focus:outline-none focus:ring-1 focus:ring-cyan-500';
-const slider = 'w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-cyan-500 disabled:cursor-not-allowed';
-const hint = 'px-1 text-xs text-slate-500 dark:text-slate-400';
-const button = 'text-xs rounded border border-slate-300 dark:border-slate-600 px-2.5 py-1';
+const toggleRow = 'setting-row setting-toggle';
+const selectRow = 'setting-row setting-select';
+const checkbox = 'setting-switch';
+const select = 'window-select';
+const slider = 'setting-slider';
+const hint = 'setting-hint';
+const button = 'window-button';
 
-/** A headed group of related settings on a page. */
 function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
-  return <section aria-labelledby={id} className="settings-group space-y-2">
-    <h3 id={id} tabIndex={-1} className="text-sm font-semibold text-slate-800 dark:text-slate-100">{title}</h3>
-    {children}
+  return <section aria-labelledby={id} className="settings-group">
+    <h3 id={id} tabIndex={-1}>{title}</h3>
+    <div className="settings-surface">{children}</div>
   </section>;
 }
 
-function Toggle({ label, checked, onChange, hintText, hintId, disabled = false }: {
-  label: string; checked: boolean; onChange: (checked: boolean) => void; hintText?: string; hintId?: string; disabled?: boolean;
+function Toggle({ label, checked, onChange, hintText, hintId, icon, disabled = false }: {
+  label: string; checked: boolean; onChange: (checked: boolean) => void;
+  hintText?: string; hintId?: string; icon?: IconName; disabled?: boolean;
 }) {
-  return <>
-    <label className={toggleRow}>
-      <span className="text-sm font-medium">{label}</span>
-      <input type="checkbox" className={checkbox} checked={checked} disabled={disabled} aria-describedby={hintText ? hintId : undefined} onChange={e => onChange(e.target.checked)} />
-    </label>
-    {hintText && <p id={hintId} className={hint}>{hintText}</p>}
-  </>;
+  return <label className={toggleRow}>
+    {icon && <WindowIcon name={icon} />}
+    <span className="setting-copy">
+      <span>{label}</span>
+      {hintText && <span id={hintId} className={hint}>{hintText}</span>}
+    </span>
+    <input type="checkbox" className={checkbox} checked={checked} disabled={disabled}
+      aria-label={label} aria-describedby={hintText ? hintId : undefined} onChange={e => onChange(e.target.checked)} />
+  </label>;
 }
 
 function Slider({ label, value, unit = '%', min, max, step, defaultValue, onChange, marks, hintText, hintId }: {
@@ -83,19 +88,19 @@ function Slider({ label, value, unit = '%', min, max, step, defaultValue, onChan
   onChange: (value: number) => void; marks: [string, string, string]; hintText?: string; hintId?: string;
 }) {
   const { t } = useTranslation();
-  return <div className="space-y-1.5">
+  return <div className="setting-range">
     <div className="flex flex-wrap gap-y-1 justify-between items-center text-sm font-medium">
       <span>{label}</span>
       {value !== defaultValue && <button type="button"
-        className="ml-auto mr-3 text-xs font-normal text-cyan-700 dark:text-cyan-300 hover:underline"
+        className="setting-reset"
         aria-label={`${t('sliderReset')} · ${label} · ${marks[1]}`}
         onClick={() => onChange(defaultValue)}>{t('sliderReset')}</button>}
-      <span className="font-mono text-cyan-700 dark:text-cyan-300 text-sm">
+      <span className="setting-value">
         {value === defaultValue ? marks[1] : `${value}${unit}`}
       </span>
     </div>
     <input aria-label={label} aria-describedby={hintText ? hintId : undefined} type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(parseInt(e.target.value, 10))} className={slider} />
-    <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">{[marks[0], marks[2]].map(mark => <span key={mark}>{mark}</span>)}</div>
+    <div className="setting-marks">{[marks[0], marks[2]].map(mark => <span key={mark}>{mark}</span>)}</div>
     {hintText && <p id={hintId} className={hint}>{hintText}</p>}
   </div>;
 }
@@ -195,7 +200,7 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
     }
     setActivePage(page);
   }
-  const content = useRef<HTMLElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   // Each page opens at its top, not at the previous page's scroll position.
   useEffect(() => { content.current?.scrollTo?.({ top: 0 }); }, [activePage]);
   useEffect(() => {
@@ -219,51 +224,75 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
             : event.key === 'ArrowUp' ? (index - 1 + settingsPages.length) % settingsPages.length : -1;
         if (next >= 0) { event.preventDefault(); navigate(settingsPages[next].id); document.getElementById(`settings-tab-${settingsPages[next].id}`)?.focus(); }
       }}
-      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-sm font-medium ${selected ? 'bg-white dark:bg-slate-800 text-cyan-700 dark:text-cyan-300 border border-slate-200 dark:border-slate-700' : 'border border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'}`}>
-      <span className="min-w-0 break-words">{t(item.label)}</span>
-      {provider === displayed && <span role="img" aria-label={t('currentlyDisplayed')} title={t('currentlyDisplayed')} className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-500" />}
+      className="settings-tab">
+      <WindowIcon name={item.id} />
+      <span>{t(item.label)}</span>
+      {provider === displayed && <span role="img" aria-label={t('currentlyDisplayed')} title={t('currentlyDisplayed')} className="showing-provider">
+        <WindowIcon name="monitor" size={16} />
+      </span>}
     </button>;
   };
 
-  return <div className="settings-shell bg-[#F5F6F8] dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-sans select-none">
-    <header className="flex shrink-0 justify-between items-center border-b border-slate-200 dark:border-slate-800 pb-3">
-      <h2 className="text-base font-bold">{t('windowSettings')}</h2>
-      <button
-        type="button"
-        aria-label={`${t('openProjectRepository')} (v${APP_VERSION})`}
-        title={t('openProjectRepository')}
-        onClick={() => { void invoke('open_project_repository').catch(console.error); }}
-        className="inline-flex items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs hover:bg-slate-200 dark:hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-cyan-400"
-      >
-        {/* GitHub brand mark from Simple Icons 16.36.0 (CC0-1.0). */}
-        <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-        </svg>
-        <span>v{APP_VERSION}</span>
-      </button>
-    </header>
+  return <main className="settings-shell window-ui">
     <div ref={body} className="settings-body">
+      <header className="settings-brand">
+        <img src={appIcon} width="36" height="36" alt="" />
+        <h1 aria-label={t('windowSettings')}>
+          QuotaMaestro
+          <span>{t('settingsHeading')}</span>
+        </h1>
+      </header>
+      <select className="settings-picker window-select" aria-label={t('windowSettings')}
+        value={activePage} onChange={event => navigate(event.target.value as SettingsPage)}>
+        <optgroup label={t('commonSettings')}>
+          {appPages.map(item => <option key={item.id} value={item.id}>{t(item.label)}</option>)}
+        </optgroup>
+        <optgroup label={t('settingsProviders')}>
+          {providerPages.map(item => <option key={item.id} value={item.id}>
+            {t(item.label)}{item.provider === displayed ? ` · ${t('currentlyDisplayed')}` : ''}
+          </option>)}
+        </optgroup>
+      </select>
       <nav role="tablist" aria-orientation="vertical" aria-label={t('windowSettings')} className="settings-nav">
         {appPages.map((item, index) => navButton(item, index))}
-        <p className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400" aria-hidden>{t('settingsProviders')}</p>
+        <p aria-hidden>{t('settingsProviders')}</p>
         {providerPages.map((item, index) => navButton(item, appPages.length + index))}
       </nav>
-      <main ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`} tabIndex={0} className="settings-content rounded-xl border border-slate-200 dark:border-slate-700 bg-white/60 dark:bg-slate-800/30">
+      <div ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`}
+        tabIndex={0} className="settings-content">
         {'provider' in page
           ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
-          : <div className="space-y-5 p-4" data-app-settings={page.id}>
-            <h3 className="text-base font-semibold">{t(page.label)}</h3>
+          : <div className="settings-page" data-app-settings={page.id}>
+            <h2>{t(page.label)}</h2>
             {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
             {page.id === 'overlay' && <OverlayPage settings={settings} savePatch={onPatchSettings} overlayHidden={overlayHidden} />}
             {page.id === 'rotation' && <RotationPage settings={settings} savePatch={onPatchSettings} display={display} />}
             {page.id === 'history' && <HistoryPage cleanupRevision={cleanupRevision} onCleanup={queue?.cleanupSucceeded}
               mutating={historyMutating || savingRetention} setMutating={setHistoryMutating} settings={settings} savePatch={onPatchSettings} />}
           </div>}
-      </main>
+      </div>
+      <footer className="settings-footer">
+        <details>
+          <summary><WindowIcon name="feedback" size={16} />{t('feedbackTitle')}</summary>
+          <span className="select-text">septwind@agent.qq.com</span>
+        </details>
+        <button
+          type="button"
+          aria-label={`v${APP_VERSION} · ${t('openProjectRepository')}`}
+          title={t('openProjectRepository')}
+          onClick={() => { void invoke('open_project_repository').catch(console.error); }}
+          className="settings-version"
+        >
+          {/* GitHub brand mark from Simple Icons 16.36.0 (CC0-1.0). */}
+          <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+          </svg>
+          <span>v{APP_VERSION}</span>
+        </button>
+      </footer>
     </div>
     {notices}
-    <footer className="shrink-0 text-center text-xs text-slate-400">{t('feedback')} <span className="select-text">septwind@agent.qq.com</span></footer>
-  </div>;
+  </main>;
 };
 
 function GeneralPage({ setAutostart, settings, savePatch, isInstalled, notificationStatus }: {
@@ -273,20 +302,21 @@ function GeneralPage({ setAutostart, settings, savePatch, isInstalled, notificat
   return <>
     <Section id="settings-language-startup" title={t('sectionLanguageStartup')}>
       <label className={selectRow}>
-        <span className="text-sm font-medium">{t('language')}</span>
+        <WindowIcon name="language" />
+        <span>{t('language')}</span>
         <select value={settings.language} onChange={event => savePatch({ language: event.target.value }, false)} className={select}>
           {languageOptions.map(([locale, label]) => <option key={locale} value={locale}>{t(label)}</option>)}
         </select>
       </label>
       {/* Autostart is only meaningful for installed builds. */}
-      {isInstalled && <Toggle label={t('autoStart')} checked={settings.autoStart} onChange={setAutostart ?? (enable => { invoke('set_autostart', { enable }).catch(console.error); })} />}
+      {isInstalled && <Toggle icon="power" label={t('autoStart')} checked={settings.autoStart} onChange={setAutostart ?? (enable => { invoke('set_autostart', { enable }).catch(console.error); })} />}
     </Section>
     <Section id="settings-updates" title={t('sectionUpdates')}>
-      <Toggle label={t('autoCheckUpdates')} checked={settings.autoCheckUpdates}
+      <Toggle icon="rotation" label={t('autoCheckUpdates')} checked={settings.autoCheckUpdates}
         onChange={checked => savePatch(checked ? { autoCheckUpdates: true } : { autoCheckUpdates: false, autoInstallUpdates: false }, false)} />
-      <Toggle label={t('autoInstallUpdates')} checked={settings.autoInstallUpdates} hintText={t('autoInstallUpdatesHint')} hintId="auto-install-hint"
+      <Toggle icon="install" label={t('autoInstallUpdates')} checked={settings.autoInstallUpdates} hintText={t('autoInstallUpdatesHint')} hintId="auto-install-hint"
         onChange={checked => savePatch(checked ? { autoInstallUpdates: true, autoCheckUpdates: true } : { autoInstallUpdates: false }, false)} />
-      <Toggle label={t('includePrereleaseUpdates')} checked={settings.includePrereleaseUpdates} hintText={t('includePrereleaseUpdatesHint')} hintId="prerelease-hint"
+      <Toggle icon="preview" label={t('includePrereleaseUpdates')} checked={settings.includePrereleaseUpdates} hintText={t('includePrereleaseUpdatesHint')} hintId="prerelease-hint"
         onChange={includePrereleaseUpdates => savePatch({ includePrereleaseUpdates }, false)} />
     </Section>
     {notificationStatus === 'disabled' && <p role="status" className={hint}>{t('notifyPermissionDenied')}</p>}
@@ -309,23 +339,21 @@ function OverlayPage({ settings, savePatch, overlayHidden }: {
     <Section id="settings-appearance" title={t('sectionAppearance')}>
       <div className={selectRow}>
         <label htmlFor="app-theme" className="text-sm font-medium">{t('theme')}</label>
-        <select id="app-theme" aria-describedby="app-theme-hint" value={settings.theme ?? 'system'}
+        <select id="app-theme" value={settings.theme ?? 'system'}
           onChange={e => update('theme', e.target.value as OverlaySettings['theme'])} className={select}>
           <option value="system">{t('themeSystem')}</option>
           <option value="light">{t('themeLight')}</option>
           <option value="dark">{t('themeDark')}</option>
         </select>
       </div>
-      <p id="app-theme-hint" className={hint}>{t('themeHint')}</p>
       <div className={selectRow}>
         <label htmlFor="overlay-layout" className="text-sm font-medium">{t('overlayLayout')}</label>
-        <select id="overlay-layout" aria-describedby="overlay-layout-hint" value={settings.overlayLayout}
+        <select id="overlay-layout" value={settings.overlayLayout}
           onChange={e => update('overlayLayout', e.target.value as OverlaySettings['overlayLayout'])} className={select}>
           <option value="grouped">{t('groupedLayout')}</option>
           <option value="stacks">{t('stacksLayout')}</option>
         </select>
       </div>
-      <p id="overlay-layout-hint" className={hint}>{t('overlayLayoutHint')}</p>
       <Slider label={t('scale')} value={settings.scalePercent} min={100} max={250} step={5} defaultValue={175} marks={['100%', t('defaultScale'), '250%']}
         onChange={value => update('scalePercent', value)} />
       <Slider label={t('transparency')} value={settings.backgroundTransparencyPercent} min={0} max={80} step={1} defaultValue={23} marks={[t('opaque'), t('defaultAlpha'), t('transparent')]}
@@ -335,7 +363,7 @@ function OverlayPage({ settings, savePatch, overlayHidden }: {
     <Section id="settings-show-on-overlay" title={t('sectionShowOnOverlay')}>
       <Toggle label={t('showProviderLogo')} checked={settings.showProviderLogo} onChange={v => update('showProviderLogo', v)} />
       {settings.provider !== 'claude' && <Toggle label={t('showCredits')} checked={settings.showCredits} onChange={v => update('showCredits', v)} />}
-      <Toggle label={t('showBurnRate')} checked={settings.showBurnRate} hintText={t('showBurnRateHint')} hintId="burn-rate-hint" onChange={v => update('showBurnRate', v)} />
+      <Toggle label={t('showBurnRate')} checked={settings.showBurnRate} onChange={v => update('showBurnRate', v)} />
     </Section>
     <Section id="settings-behavior" title={t('sectionBehavior')}>
       {overlayHidden !== undefined && <div className="flex flex-wrap items-center justify-between gap-2">
@@ -357,16 +385,18 @@ function RotationPage({ settings, savePatch, display }: { settings: OverlaySetti
   const { t } = useTranslation();
   const interval = settings.quotaCarouselIntervalSeconds ?? 8;
   return <>
-    <div className="space-y-2" data-carousel-settings>
+    <div className="settings-surface" data-carousel-settings>
       <Toggle label={t('quotaCarouselEnabled')} checked={settings.quotaCarouselEnabled ?? false} onChange={quotaCarouselEnabled => savePatch({ quotaCarouselEnabled })} />
       <Slider label={t('quotaCarouselInterval')} value={interval} unit={` ${t('seconds')}`} min={3} max={30} step={1} defaultValue={8}
         marks={[`3 ${t('seconds')}`, t('carouselDefault'), `30 ${t('seconds')}`]} onChange={quotaCarouselIntervalSeconds => savePatch({ quotaCarouselIntervalSeconds }, true)} />
       <p className={hint}>{t('carouselHint')}</p>
-      {display?.carouselEnabled && <p role="status" className="px-1 text-xs text-cyan-600">{t(`carouselStatus_${display.status}`)} · {display.candidates.length} {t('carouselSources')}</p>}
+      {display?.carouselEnabled && <p role="status" className="setting-status">
+        {t(carouselStatusKey(display))} · {display.candidates.length} {t('carouselSources')}
+      </p>}
     </div>
     <Section id="settings-rotation-providers" title={t('sectionRotationProviders')}>
       {providerPages.map(({ provider, label }) => (
-        <Toggle key={provider} label={t(label)} checked={providerPreference(settings, provider).carouselIncluded ?? true}
+        <Toggle key={provider} icon={provider} label={t(label)} checked={providerPreference(settings, provider).carouselIncluded ?? true}
           onChange={carouselIncluded => savePatch({ providerPreferences: { [provider]: { carouselIncluded } } })} />
       ))}
     </Section>
@@ -392,6 +422,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
   const [storageError, setStorageError] = useState(false);
   const [choice, setChoice] = useState<HistoryChoice | null>(null);
   const pendingRetention = choice?.kind === 'retention' ? choice : null;
+  const damagedLines = pendingRetention?.info.damagedLines ?? storage?.damagedLines ?? 0;
   const locked = mutating || choice !== null;
   const previewVersion = useRef(0);
   useLayoutEffect(() => {
@@ -463,7 +494,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
   };
   return <>
     <Section id="settings-history-recording" title={t('sectionRecording')}>
-      <div className="space-y-2" data-usage-history-settings>
+      <div data-usage-history-settings>
         <Toggle label={t('recordUsageHistory')} checked={settings.recordUsageHistory ?? true} hintText={t('recordUsageHistoryHint')} hintId="record-history-hint"
           onChange={recordUsageHistory => savePatch({ recordUsageHistory })} />
         <label className={selectRow}>
@@ -476,6 +507,9 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
             <option value="all">{t('historyRetentionAll')}</option>
           </select>
         </label>
+        {damagedLines > 0 && !mutating && <p role="alert" className={hint}>
+          {t('historyDamagedLines', { lines: damagedLines.toLocaleString(locale) })}
+        </p>}
         {pendingRetention && <div role="group" aria-label={t('historyRetentionConfirmTitle')} className="px-1 space-y-2 text-xs">
           <p>{t('historyRetentionConfirm', {
             choice: t(`historyRetention${pendingRetention.value === '3m' ? '3m' : pendingRetention.value === '6m' ? '6m' : pendingRetention.value === '1y' ? '1y' : 'All'}`),
@@ -484,7 +518,7 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
             first: historyDate(pendingRetention.info.firstAt),
             before: historyDate(pendingRetention.info.deleteBefore),
           })}</p>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button type="button" className="rounded bg-red-600 px-2.5 py-1 text-white" onClick={() => {
               savePatch({ historyRetention: pendingRetention.value });
               setChoice(null);
@@ -493,33 +527,29 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
           </div>
         </div>}
         {(storageBusy || mutating || choice?.kind === 'preview') && <p className={hint} role="status">{t('historyLoading')}</p>}
-        {storage && !mutating && <p className={hint}>{t('historyStorageSummary', {
-          asOf: historyDate(storage.asOf),
-          bytes: storage.totalBytes.toLocaleString(locale),
-          first: historyDate(storage.firstAt),
-          last: historyDate(storage.lastAt),
-        })}</p>}
+        {storage && !mutating && <details className="settings-disclosure text-xs">
+          <summary>{t('historyStorageDetails', { bytes: storage.totalBytes.toLocaleString(locale) })}</summary>
+          <p className={hint}>{t('historyStorageSummary', {
+            asOf: historyDate(storage.asOf),
+            first: historyDate(storage.firstAt),
+            last: historyDate(storage.lastAt),
+          })}</p>
+        </details>}
         {(cleanupRevision !== undefined || storage?.cleanupError) && (
           <p role="alert" className="px-1 text-xs text-red-600">
             {t(cleanupRevision !== undefined ? 'historyRetentionSaved' : 'historyCleanupIncomplete')}{' '}
+            {storage?.cleanupError && <>{t(`historyCleanupReason.${storage.cleanupError}`)}{' '}</>}
             <button type="button" className="underline" disabled={locked} onClick={retryCleanup}>{t('retryHistoryCleanup')}</button>
           </p>
         )}
         {storageError && <p role="alert" className="px-1 text-xs text-red-600">{t('historyStorageFailed')}</p>}
-        <label className={selectRow}>
-          <span className="text-sm font-medium">{t('historyTimelineModeLabel')}</span>
-          <select value={settings.historyShowUsed ? 'used' : 'remaining'} onChange={event => savePatch({ historyShowUsed: event.target.value === 'used' })} className={select}>
-            <option value="remaining">{t('historyTimelineModeRemaining')}</option>
-            <option value="used">{t('historyTimelineModeUsed')}</option>
-          </select>
-        </label>
-        <div className="flex flex-wrap items-center gap-2 px-1">
-          <button type="button" className={button} onClick={() => void invoke('open_history_window').catch(error => console.error('Could not open usage history:', error))}>
+        <HistoryMode className={selectRow} labelClassName="text-sm font-medium" showUsed={settings.historyShowUsed ?? false} save={savePatch} />
+        <div className="setting-action">
+          <button type="button" className="window-button primary" onClick={() => void invoke('open_history_window').catch(error => console.error('Could not open usage history:', error))}>
             {t('openUsageHistory')}
           </button>
         </div>
-        <p className={hint}>{t('historyOpenHint')}</p>
-        <div className="border-t border-slate-200 dark:border-slate-700 pt-4 px-1">
+        <div className="setting-action danger-zone">
           {choice?.kind === 'clear' ? (
             <span role="group" aria-label={t('clearUsageHistory')} className="flex flex-wrap items-center gap-2 text-xs">
               <span>{t('clearUsageHistoryConfirm')}</span>
@@ -527,10 +557,10 @@ function HistoryPage({ settings, savePatch, cleanupRevision, onCleanup, mutating
               <button type="button" className={button} onClick={() => setChoice(null)}>{t('clearUsageHistoryCancel')}</button>
             </span>
           ) : (
-            <button type="button" className={`${button} text-red-700 dark:text-red-300`} disabled={locked} onClick={() => { setStatus('idle'); setChoice({ kind: 'clear' }); }}>{t('clearUsageHistory')}</button>
+            <button type="button" className="window-button destructive" disabled={locked} onClick={() => { setStatus('idle'); setChoice({ kind: 'clear' }); }}>{t('clearUsageHistory')}</button>
           )}
         </div>
-        {status === 'cleared' && <p role="status" className="px-1 text-xs text-cyan-600">{t('clearUsageHistoryDone')}</p>}
+        {status === 'cleared' && <p role="status" className="setting-status">{t('clearUsageHistoryDone')}</p>}
         {status === 'failed' && <p role="alert" className="px-1 text-xs text-red-600">{t('clearUsageHistoryFailed')}</p>}
       </div>
     </Section>
@@ -584,7 +614,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
     && dshBinding.activeAccountId === settings.dshAccountId;
   const modelScope = dsh
     ? JSON.stringify([monitor?.sourceKey, monitor?.sourceGeneration, settings.dshInstanceId,
-        settings.dshAccountId, settings.dshSessionIds, dshBinding, preference.monitorEnabled])
+        settings.dshAccountId, dshBinding, preference.monitorEnabled])
     : antigravity
       ? JSON.stringify([cliSetup.dataRevision, settings.antigravityPool, settings.antigravityCliPath, settings.antigravityLivePolling])
       : provider;
@@ -598,43 +628,67 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
     || (settings.antigravityLivePolling && monitor?.sourceKey === `antigravity-${settings.antigravityPool ?? 'auto'}`))
     ? monitor?.weeklyWindowEvidence : undefined;
   const weeklyTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
-  const guardLabel = t(claude ? 'claudeGuardOnLowQuota' : antigravity ? 'antigravityGuardOnLowQuota' : 'autoPauseOnLowQuota');
+  const guardLabel = t(claude ? 'claudeGuardOnLowQuota' : antigravity ? 'antigravityGuardOnLowQuota' : dsh ? 'dshPauseOnLowQuota' : 'autoPauseOnLowQuota');
+  const weeklyOnly = preference.monitorEnabled && monitor?.health === 'current' && isWeeklyOnly(provider, monitor.usage);
+  const autoDisplay = !weeklyOnly && (preference.quotaDisplayMode ?? 'auto') === 'auto';
   const sectionId = (name: string) => `${provider}-${name}-title`;
 
-  return <section data-provider-settings={provider} aria-label={label} className="settings-provider-column">
-    <header className="source-header sticky top-0 z-10 border-b border-slate-200 bg-white dark:bg-slate-800 dark:border-slate-700">
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="font-semibold text-base mr-auto">{label}</h3>
-        <span className={protectionEnabled ? 'text-xs font-medium text-emerald-700 dark:text-emerald-300' : 'text-xs text-slate-500 dark:text-slate-300'}>
+  // Wrapped translations and the controls above the jumps vary in height.
+  // Keep keyboard focus and scrollIntoView targets below the pinned header.
+  const header = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = header.current;
+    const panel = bar?.closest<HTMLElement>('.settings-content');
+    if (!bar || !panel || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      panel.style.setProperty('--source-height', bar.offsetHeight + 'px');
+    });
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      panel.style.removeProperty('--source-height');
+    };
+  }, []);
+
+  return <section data-provider-settings={provider} aria-label={label} className="settings-provider-column settings-page">
+    <header ref={header} className="source-header">
+      <div className="source-title">
+        <h2><WindowIcon name={provider} size={24} />{label}</h2>
+        <span className="source-guard" data-enabled={protectionEnabled}>
+          {protectionEnabled && <WindowIcon name="shield" size={16} />}
           {t(protectionEnabled ? 'guardSettingOn' : 'guardSettingOff')}
         </span>
-        <button type="button" aria-pressed={displayed === provider} disabled={!monitors[provider]?.available} onClick={() => savePatch({ provider })} className="text-xs rounded border px-2 py-1 disabled:opacity-50">
+        <button type="button" aria-pressed={displayed === provider} disabled={!monitors[provider]?.available}
+          onClick={() => savePatch({ provider })} className="window-button">
+          <WindowIcon name={displayed === provider ? 'check' : 'monitor'} size={16} />
           {t(displayed === provider ? 'currentlyDisplayed' : 'displayThisProvider')}
         </button>
       </div>
-      <nav aria-label={label} className="flex flex-wrap gap-1">
+      <nav aria-label={label} className="section-jumps">
         {([
           ['monitoring', 'sourceOverview'], ['protection', 'sectionProtection'],
           ['reset-notifications', 'notificationSection'], ['display', 'sourceMore'],
         ] as const).map(([key, title]) => (
           <button key={key} type="button" aria-controls={sectionId(key)}
-            className="rounded-md px-2.5 py-1.5 text-xs font-medium text-cyan-800 bg-cyan-50 hover:bg-cyan-100 dark:bg-slate-700 dark:text-cyan-200 dark:hover:bg-slate-600"
-            onClick={event => {
+            onClick={() => {
               const heading = document.getElementById(sectionId(key));
-              const panel = event.currentTarget.closest('.settings-content');
-              if (!heading || !panel) return;
-              const top = event.currentTarget.closest('header')!.getBoundingClientRect().bottom;
+              if (!heading) return;
               heading.focus({ preventScroll: true });
-              panel.scrollTop += heading.getBoundingClientRect().top - top - 12;
+              heading.scrollIntoView?.({ block: 'start' });
             }}>{t(title)}</button>
         ))}
       </nav>
     </header>
-    <div className="settings-provider-body space-y-4 p-4">
+    <div className="settings-provider-body">
       <Section id={sectionId('monitoring')} title={t('sectionMonitoring')}>
         <label className={toggleRow}>
-          <span className="text-sm font-medium">{t('monitorProvider')}</span>
-          <input type="checkbox" className={checkbox} checked={preference.monitorEnabled}
+          <span className="setting-copy">
+            <span>{t('monitorProvider')}</span>
+            <span role="status" className={hint}>
+              {t(`monitorHealth.${monitor?.health ?? (preference.monitorEnabled ? 'checking' : 'disabled')}`)}
+            </span>
+          </span>
+          <input type="checkbox" className={checkbox} checked={preference.monitorEnabled} aria-label={t('monitorProvider')}
             aria-describedby={protectionEnabled ? 'stop-warning' : undefined}
             onChange={event => {
               if (event.target.checked) patchPreference({ monitorEnabled: true });
@@ -642,22 +696,22 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
               else stopBoth();
             }} />
         </label>
-        {protectionEnabled && <div className={confirmStop ? 'rounded-lg bg-amber-50 dark:bg-amber-950 p-3 text-xs space-y-2' : hint}>
+        {protectionEnabled && <div className={confirmStop ? 'rounded-lg bg-amber-50 dark:bg-amber-950 p-3 text-xs space-y-2' : 'sr-only'}>
           <p id="stop-warning">{t('stopMonitorWarning')}</p>
           {confirmStop && <div className="flex flex-wrap gap-2" role="group" aria-describedby="stop-warning">
             <button type="button" className={button} autoFocus onClick={() => setConfirmStop(false)}>{t('clearUsageHistoryCancel')}</button>
             <button type="button" className="rounded bg-red-700 text-white px-3 py-1" onClick={stopBoth}>{t('stopMonitorBoth')}</button>
           </div>}
         </div>}
-        <p role="status" className={hint}>
-          {t(`monitorHealth.${monitors[provider]?.health ?? (preference.monitorEnabled ? 'checking' : 'disabled')}`)}
-        </p>
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} login={claudeLogin} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
         {dsh && <DshConnectionView settings={settings} onCatalogBinding={setDshBinding} />}
         <div className={selectRow}>
-          <span className="text-sm font-medium">{t('refreshInterval')}</span>
-          <select aria-label={t('refreshInterval')} aria-describedby={`${provider}-refresh-interval-hint`} value={preference.refreshIntervalSeconds}
+          <span className="setting-copy">
+            <span>{t('refreshInterval')}</span>
+            <span id={`${provider}-refresh-interval-hint`} className={claude ? hint : 'sr-only'}>{t(claude ? 'refreshIntervalHint' : 'providerRefreshHint')}</span>
+          </span>
+          <select aria-label={t('refreshInterval')} title={t(claude ? 'refreshIntervalHint' : 'providerRefreshHint')} aria-describedby={`${provider}-refresh-interval-hint`} value={preference.refreshIntervalSeconds}
             onChange={(e) => patchPreference({ refreshIntervalSeconds: parseInt(e.target.value, 10) })} className={`${select} font-mono`}>
             {![30, 60, 120, 300].includes(preference.refreshIntervalSeconds) && <option value={preference.refreshIntervalSeconds}>{preference.refreshIntervalSeconds} s</option>}
             <option value="30">{t('sec30')}</option>
@@ -666,19 +720,18 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
             <option value="300">{t('min5')}</option>
           </select>
         </div>
-        <p id={`${provider}-refresh-interval-hint`} className={hint}>{t(claude ? 'refreshIntervalHint' : 'providerRefreshHint')}</p>
         {weeklyEvidence && (
-          <div className="space-y-1 text-xs" aria-label={t('weeklyWindowEvidenceTitle')} role="group">
-            <p className="font-medium">
+          <details className="settings-disclosure text-xs" aria-label={t('weeklyWindowEvidenceTitle')}>
+            <summary>
               {t('weeklyWindowEvidenceTitle')}
               {weeklyEvidence.pool !== 'codex' && <> · {t(`antigravityPool_${weeklyEvidence.pool}`)}</>}
-            </p>
-            <p className={hint}>{t('weeklyWindowEvidenceTimes', {
+            </summary>
+            <p className={hint}>{t(weeklyEvidence.early ? 'weeklyWindowEarlyTimes' : 'weeklyWindowEvidenceTimes', {
               oldEnd: weeklyTime(weeklyEvidence.priorEndedAt),
               newEnd: weeklyTime(weeklyEvidence.newEndsAt),
               observed: weeklyTime(weeklyEvidence.observedAt),
             })}</p>
-          </div>
+          </details>
         )}
         {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
         {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
@@ -698,31 +751,36 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
           or, for Claude, lets the Claude Code hooks refuse new requests */}
       <Section id={sectionId('protection')} title={t('sectionProtection')}>
         <label className={toggleRow}>
-          <span className="text-sm font-medium">{guardLabel}</span>
-          <input type="checkbox" aria-label={guardLabel} checked={protectionEnabled} disabled={!preference.monitorEnabled}
+          <span className="setting-copy">
+            <span>{guardLabel}</span>
+            <span id={`${provider}-guard-hint`} className={hint}>
+              {t(claude ? 'claudeGuardHint' : antigravity ? 'antigravityGuardHint' : dsh ? 'dshPauseHint' : 'autoPauseHint')}
+            </span>
+          </span>
+          <input type="checkbox" aria-label={guardLabel} aria-describedby={`${provider}-guard-hint`}
+            checked={protectionEnabled} disabled={!preference.monitorEnabled}
             onChange={(e) => patchPreference({ protectionEnabled: e.target.checked })} className={checkbox} />
         </label>
-        <div className={`space-y-2.5 px-1 ${autoPauseDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}>
+        <div className="setting-thresholds">
           {([
             { label: 'autoPauseFiveHourThreshold', value: preference.fiveHourThresholdPercent, max: 15, key: 'fiveHourThresholdPercent' },
             { label: 'autoPauseWeeklyThreshold', value: preference.weeklyThresholdPercent, max: 10, key: 'weeklyThresholdPercent' },
-          ] as const).map(item => (
+          ] as const).filter(item => !weeklyOnly || item.key === 'weeklyThresholdPercent').map(item => (
             <div key={item.key} className="space-y-1">
               <div className="flex justify-between items-center text-sm font-semibold">
                 <span>{t(item.label)}</span>
-                <span className="font-mono text-cyan-600 dark:text-cyan-400 text-sm">{item.value}%</span>
+                <span className="setting-value">{item.value}%</span>
               </div>
-              <input aria-label={t(item.label)} type="range" min={dsh ? 0 : 1} max={item.max} step="1" disabled={autoPauseDisabled} value={item.value}
+              <input aria-label={t(item.label)} title={t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')} aria-describedby={`${provider}-threshold-hint`} type="range" min={dsh ? 0 : 1} max={item.max} step="1" disabled={autoPauseDisabled} value={item.value}
                 onChange={(e) => patchPreference({ [item.key]: parseInt(e.target.value, 10) }, true)} className={slider} />
             </div>
           ))}
         </div>
-        <p className={`${hint} leading-relaxed`}>{t(claude ? 'claudeGuardHint' : antigravity ? 'antigravityGuardHint' : dsh ? 'dshPauseHint' : 'autoPauseHint')}</p>
-        <p className={hint}>{t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
+        <p id={`${provider}-threshold-hint`} className={dsh ? hint : 'sr-only'}>{t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
         {!claude && !antigravity && <ProtectionStatusView settings={settings} provider={provider} />}
         {provider === 'codex' && <details className="settings-disclosure">
           <summary>{t('codexOptions')}</summary>
-          <CodexOptions settings={settings} disabled={autoPauseDisabled} onPatchSettings={onPatchSettings} />
+          <CodexOptions settings={settings} weeklyOnly={weeklyOnly} disabled={autoPauseDisabled} onPatchSettings={onPatchSettings} />
         </details>}
       </Section>
 
@@ -730,22 +788,21 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         {([
           { title: 'fiveHourResetNotify', enabled: 'fiveHourResetNotification', mode: 'fiveHourSoundMode', path: 'fiveHourSoundPath' },
           { title: 'weeklyResetNotify', enabled: 'weeklyResetNotification', mode: 'weeklySoundMode', path: 'weeklySoundPath' },
-        ] as const).map(({ title, enabled, mode, path }) => (
-          <div key={enabled} className="space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5">
-            <h4 className="text-sm font-medium">{t(title)}</h4>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>{t('enableNotification')}</span>
+        ] as const).filter(item => !weeklyOnly || item.enabled === 'weeklyResetNotification').map(({ title, enabled, mode, path }) => (
+          <div key={enabled} className="notification-option">
+            <label className={toggleRow}>
+              <span>{t(title)}</span>
               <input type="checkbox" aria-label={`${t(title)} ${t('enableNotification')}`} checked={preference[enabled]}
                 onChange={(e) => patchPreference({ [enabled]: e.target.checked })} className={checkbox} />
             </label>
-            <label className={`flex items-center justify-between gap-3 text-sm ${!preference[enabled] ? 'opacity-50' : ''}`}>
+            {preference[enabled] && <label className={selectRow}>
               <span>{t('soundMode')}</span>
-              <select aria-label={`${t(title)} ${t('soundMode')}`} disabled={!preference[enabled]} value={preference[mode]}
-                onChange={(e) => patchPreference({ [mode]: e.target.value as 'windows' | 'custom' })} className={`max-w-36 ${select} disabled:cursor-not-allowed`}>
+              <select aria-label={`${t(title)} ${t('soundMode')}`} value={preference[mode]}
+                onChange={(e) => patchPreference({ [mode]: e.target.value as 'windows' | 'custom' })} className={select}>
                 <option value="windows">{t('soundModeWindows')}</option>
                 <option value="custom">{t('soundModeCustom')}</option>
               </select>
-            </label>
+            </label>}
             {preference[mode] === 'custom' && preference[enabled] && (
               <SoundPicker provider={provider} kind={enabled === 'fiveHourResetNotification' ? 'fiveHour' : 'week'} path={preference[path]}
                 savedPath={providerPreference(savedSettings, provider)[path]}
@@ -758,18 +815,19 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
       <Section id={sectionId('display')} title={t('sectionDisplay')}>
         <div>
           <label className={selectRow} htmlFor={`${provider}-quota-display`}>
-            <span className="text-xs">{t('quotaDisplay')}</span>
-            <select id={`${provider}-quota-display`} className={`${select} min-w-0 max-w-52`}
-              aria-describedby={`${provider}-quota-display-hint`}
-              value={preference.quotaDisplayMode ?? 'auto'}
+            <span>{t('quotaDisplay')}</span>
+            <select id={`${provider}-quota-display`} className={select}
+              aria-describedby={autoDisplay ? `${provider}-quota-display-hint` : undefined}
+              disabled={weeklyOnly}
+              value={weeklyOnly ? 'weeklyOnly' : (preference.quotaDisplayMode ?? 'auto')}
               onChange={event => patchPreference({ quotaDisplayMode: event.target.value as ProviderPreference['quotaDisplayMode'] })}>
               {(['auto', 'both', 'fiveHourOnly', 'weeklyOnly'] as const).map(mode =>
                 <option key={mode} value={mode}>{t(`quotaDisplay_${mode}`)}</option>)}
             </select>
           </label>
-          <p id={`${provider}-quota-display-hint`} className={hint}>{t('quotaDisplayHint')}</p>
+          {autoDisplay && <p id={`${provider}-quota-display-hint`} className={hint}>{t('quotaDisplayHint')}</p>}
         </div>
-        <BurnRateOptions provider={provider} algorithm={preference.fiveHourBurnRateAlgorithm ?? 'legacy'} usage={monitors[provider]?.usage} onPatchSettings={onPatchSettings} />
+        {!weeklyOnly && <BurnRateOptions provider={provider} algorithm={preference.fiveHourBurnRateAlgorithm ?? 'legacy'} usage={monitors[provider]?.usage} onPatchSettings={onPatchSettings} />}
       </Section>
     </div>
   </section>;

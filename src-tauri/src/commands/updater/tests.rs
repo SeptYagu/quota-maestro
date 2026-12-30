@@ -148,3 +148,64 @@ async fn changing_update_channel_does_not_wait_for_network_check_or_clear_msi_wa
     assert_eq!(resolved.parent(), Some(temp.as_path()));
     std::fs::remove_dir_all(resolved).unwrap();
 }
+
+#[test]
+fn cancelled_exit_never_dispatches_or_caches_a_manual_only_download() {
+    for prepared in [true, false] {
+        let updates = UpdateService::default();
+        checked(&updates, "package", prepared);
+        let (attempt, bytes, _) = updates.lock().begin(None, false).unwrap();
+        let cancelled = updates.lock().cancelled(&attempt, bytes.or(Some(vec![3]))).unwrap();
+        assert_eq!(cancelled.ready, prepared);
+        assert!(!cancelled.installing && cancelled.error.is_none());
+        assert!(updates.handoff(&attempt, || panic!("cancelled action started")).is_err());
+        assert!(updates.lock().begin(Some(cancelled.revision), false).is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_deadlines_bound_stalls_but_allow_regular_progress() {
+    let updates = UpdateService::default();
+    checked(&updates, "package", false);
+    let offer = updates.lock().pending.clone().unwrap();
+    let start = tokio::time::Instant::now();
+    let result = updates.download(&offer, None, |tick| async move {
+        tick.notify_one();
+        std::future::pending().await
+    }).await;
+    assert!(result.unwrap_err().contains("stalled"));
+    assert_eq!(start.elapsed(), DOWNLOAD_IDLE);
+    let download = |count| updates.download(&offer, None, move |tick| async move {
+        for _ in 0..count {
+            tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+            tick.notify_one();
+        }
+        Ok(vec![42])
+    });
+    assert_eq!(download(4).await.unwrap(), vec![42]);
+    let start = tokio::time::Instant::now();
+    assert!(download(10_000).await.unwrap_err().contains("timed out"));
+    assert_eq!(start.elapsed(), DOWNLOAD_LIMIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_preferences_abort_only_the_affected_download_and_release_the_operation() {
+    for (automatic, channel_changed) in [(true, true), (false, true), (true, false), (false, false)] {
+        let updates = UpdateService::default();
+        checked(&updates, "package", false);
+        let offer = updates.lock().pending.clone().unwrap();
+        let epoch = automatic.then_some(updates.lock().cache_epoch);
+        let (result, _) = tokio::join!(async {
+            let _operation = updates.operation.lock().await;
+            updates.download(&offer, epoch, |_| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(vec![42])
+            }).await
+        }, async {
+            tokio::task::yield_now().await;
+            updates.save_preferences(channel_changed, true, || Ok(())).unwrap();
+        });
+        assert_eq!(result.is_err(), automatic || channel_changed);
+        assert!(updates.operation.try_lock().is_ok());
+    }
+}

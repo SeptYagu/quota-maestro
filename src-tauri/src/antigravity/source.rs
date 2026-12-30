@@ -91,7 +91,13 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             },
             has_credits,
             fetched_at: snapshot.captured_at,
+            weekly_only: false,
             antigravity_weekly: antigravity_weeklies(snapshot, effective_pool, &map_window),
+            captured_windows: Some(crate::codex::client::CapturedWindows {
+                five_hour: windows.five_hour,
+                weekly: if effective_pool == PoolKind::Argon { snapshot.gemini.weekly } else { windows.weekly },
+                argon: snapshot.argon.weekly,
+            }),
             quota_pool: Some(effective_pool.key()), notification_five_hour,
         },
         stale: snapshot.age(now) > shared::SNAPSHOT_FRESH_SECS,

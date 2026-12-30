@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.12.9] - 2026-12-30
+
+### Changed
+
+- Automatic low-quota pause covers eligible active Codex and DSH sessions for the current account and connection. Existing DSH switches stay enabled on upgrade and previous session selections no longer restrict coverage. The 0.1.7 companion rechecks active targets before submission.
+- Weekly-only quotas use the available window. Explicit plan names and types help distinguish an empty GPT Pro placeholder from a real five-hour reading. Settings hide inapplicable controls and keep detailed help and diagnostics available on demand.
+
+### Fixed
+
+- Prevent stale account and model data from triggering protection or sending weekly activation messages. Recheck the destination and message and retain uncertain delivery results.
+- Preserve custom provider commands, history gaps, damaged rows, pending settings and recovery backups. Improve desktop positioning, tray interactions, update cancellation and release checks.
+- See the [release notes](docs/releases/v1.12.9.md) and [per-item review outcomes](docs/reviews/v1.12.8/fix-results.md) for changes, upgrade impact and remaining device checks.
+
+## [1.12.8] - 2026-12-29
+
+### Fixed
+
+- Local Codex, DSH and Antigravity CLI now distinguish confirmed early weekly resets from a single temporary zero reading. Idle deadline changes keep the original submission record, and conflicting reads withdraw pending activation.
+- Automatic DSH reconnection preserves the weekly baseline and uses one usage history series per verified profile and account, rather than starting a new series on every Host restart. Legacy series remain separate.
+
+## [1.12.7] - 2026-12-28
+
+### Changed
+
+- Settings now group related controls with their explanations and use a compact page picker in narrow windows. Usage history aligns the two charts on wider screens and keeps wide tables independently scrollable.
+- Expanded overlays show a small remaining-quota bar beneath each percentage. The tray menu separates live status from actions.
+
+### Fixed
+
+- Quota rotation settings and the tray menu now explain why rotation paused, including when the overlay is hidden.
+
 ## [1.12.3] - 2026-12-05
 
 ### Fixed

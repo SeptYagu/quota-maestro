@@ -2,7 +2,7 @@ export const agySetup = {
   'en-US': {
     managed: '(installed by QuotaMaestro)',
     directPathHint: 'For sessions, models, or sign-in, select an official agy.exe or clear the custom path to use automatic discovery.',
-    hint: 'Download the official Google Antigravity CLI for this Windows PC into QuotaMaestro’s private tools folder. Nothing downloads until you click.',
+    hint: 'Downloads Google’s CLI to the QuotaMaestro tools folder when you click.',
     install: 'Download and install Antigravity CLI', installing: 'Installing Antigravity CLI…', retry: 'Retry Antigravity CLI installation',
     installed: 'Antigravity CLI {{version}} installed and verified.',
     signIn: 'Open official CLI sign-in', signInOpened: 'Complete sign-in in the Google CLI window. Close it to refresh your session and model lists.',
@@ -18,7 +18,7 @@ export const agySetup = {
   'zh-CN': {
     managed: '（由 QuotaMaestro 安装）',
     directPathHint: '浏览会话、读取模型或登录需要官方 agy.exe。请选择该文件，或清空自定义路径以自动查找。',
-    hint: '把适用于此 Windows 电脑的 Google 官方 Antigravity CLI 下载到 QuotaMaestro 专用工具目录。只在你点击后下载。',
+    hint: '点击后将 Google 官方 CLI 下载到 QuotaMaestro 工具目录。',
     install: '下载并安装 Antigravity CLI', installing: '正在安装 Antigravity CLI…', retry: '重试安装 Antigravity CLI',
     installed: 'Antigravity CLI {{version}} 已安装并通过校验。',
     signIn: '打开官方 CLI 登录', signInOpened: '请在 Google CLI 窗口完成登录。关闭该窗口后会刷新会话和模型列表。',
@@ -34,7 +34,7 @@ export const agySetup = {
   'zh-Hant': {
     managed: '（由 QuotaMaestro 安裝）',
     directPathHint: '瀏覽工作階段、讀取模型或登入需要官方 agy.exe。請選取該檔案，或清除自訂路徑以自動尋找。',
-    hint: '把適用於這部 Windows 電腦的 Google 官方 Antigravity CLI 下載到 QuotaMaestro 專用工具資料夾。只在你點擊後下載。',
+    hint: '按一下即可將 Google 官方 CLI 下載至 QuotaMaestro 工具資料夾。',
     install: '下載並安裝 Antigravity CLI', installing: '正在安裝 Antigravity CLI…', retry: '重試安裝 Antigravity CLI',
     installed: 'Antigravity CLI {{version}} 已安裝並通過驗證。',
     signIn: '開啟官方 CLI 登入', signInOpened: '請在 Google CLI 視窗完成登入。關閉該視窗後會更新對話與模型清單。',
@@ -50,7 +50,7 @@ export const agySetup = {
   'ru-RU': {
     managed: '(установлено QuotaMaestro)',
     directPathHint: 'Для просмотра сеансов, списка моделей и входа выберите официальный agy.exe или очистите заданный путь для автоматического поиска.',
-    hint: 'Загрузите официальный Google Antigravity CLI для Windows в папку инструментов QuotaMaestro. Загрузка начнётся только после нажатия.',
+    hint: 'После нажатия CLI от Google загрузится в папку инструментов QuotaMaestro.',
     install: 'Загрузить и установить Antigravity CLI', installing: 'Установка Antigravity CLI…', retry: 'Повторить установку Antigravity CLI',
     installed: 'Antigravity CLI {{version}} установлен и проверен.',
     signIn: 'Войти через официальный CLI', signInOpened: 'Войдите в окне Google CLI. Закройте его, чтобы обновить списки сеансов и моделей.',

@@ -96,7 +96,7 @@ describe('protection status', () => {
     expect(screen.getByText(/Guard settings are out of sync/)).toBeTruthy();
     tauri.invoke.mockResolvedValueOnce({ ...current, revision: 3, enabled: false, summary: 'off',
       guardSync: { desiredRevision: 6, appliedRevision: 6, error: null } });
-    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
     expect(tauri.invoke).toHaveBeenCalledWith('retry_guard_config', { provider });
     expect(screen.getByText('Protection off')).toBeTruthy();
   });
@@ -209,7 +209,8 @@ describe('protection status', () => {
     tauri.invoke.mockResolvedValue(snapshot({ provider: 'dsh', summary: 'needsAttention', reason: 'dshBindingRequired',
       confirmedCount: 0, acceptedRequestCount: 0, confirmedInterruptionCount: 0, targets: [], pausedThreads: [] }));
     render(<ProtectionStatusView settings={{ ...settings, provider: 'dsh' }} />);
-    await screen.findByText('Connect the DSH bridge and explicitly select the active subscription account and target sessions.');
+    const explanation = await screen.findByText(i18n.t('protectionReasons.dshBindingRequired'));
+    expect(explanation.textContent).not.toContain('target sessions');
     expect(screen.queryByText(i18n.t('protectionReasons.statusUnavailable'))).toBeNull();
   });
 

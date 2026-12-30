@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { OverlaySettings, Provider } from '../types';
 import { providerPreference } from '../providerSettings';
+import { formatReadingTime } from '../i18n';
 import { useProtectionStatus } from '../hooks/useProtectionStatus';
 import { useWindowVisible } from '../hooks/useWindowActivity';
 import { GuardSyncNotice } from './GuardSyncNotice';
@@ -104,19 +105,20 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
       {reason && <span className="block text-[11px]">{t(`protectionReasons.${reason}`, { defaultValue: t('protectionReasons.statusUnavailable') })}</span>}
     </div>
     {retrying ? <p>{t('quotaReadRetrying')}</p> : reading && <p>{t('quotaReadReading')}</p>}
-    {(retryAt != null || sampleAt != null) && (
-      <ProtectionTimes retryAt={retryAt} sampleAt={sampleAt} interval={status?.effectiveIntervalSeconds} />
-    )}
+    {retryAt != null && <ProtectionTimes retryAt={retryAt} sampleAt={sampleAt} interval={status?.effectiveIntervalSeconds} />}
     {!protectionEnabled && pending.length > 0 && <p role="status">
       {t('pendingManualChats', { count: pending.length })}
     </p>}
     <details className="text-slate-500 dark:text-slate-400">
       <summary className="cursor-pointer">{t('protectionDetails')}</summary>
       <div className="space-y-1 pt-1 break-words">
+        {retryAt == null && sampleAt != null && (
+          <ProtectionTimes retryAt={retryAt} sampleAt={sampleAt} interval={status?.effectiveIntervalSeconds} />
+        )}
         {lastFailure?.failure && <p data-quota-last-failure>{t('quotaReadLastFailure', {
           reason: t(`quotaReadFailures.${lastFailure.failure.kind}`, { defaultValue: t('quotaReadFailures.rpc') }),
           stage: t(`quotaReadStages.${lastFailure.failure.stage}`, { defaultValue: t('quotaReadStages.refresh') }),
-          time: new Date(lastFailure.startedAt * 1000).toLocaleTimeString(),
+          time: formatReadingTime(lastFailure.startedAt),
         })}</p>}
         {reader?.lastSuccess && <p>{t('quotaReadTiming', { milliseconds: reader.lastSuccess.elapsedMs, attempt: reader.lastSuccess.attempt })}</p>}
         <p>{t('protectionCooperative')}</p>

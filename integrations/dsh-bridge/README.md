@@ -2,11 +2,11 @@
 
 独立、零依赖的 DSH Host 插件：通过公开 Connection Peer/Fetch API 提供一个当前用户受限的本机 HTTP 配对入口。它不读取 OAuth token、DSH launch token、浏览器 Cookie 或 DSH 私有服务表，也不修改订阅插件。
 
-> **权限和边界**：桥拥有一个 DSH owner Peer，但只公开下列四个固定 RPC。持有配对 token 的当前用户进程可以查询账户/会话，并向合法会话提交固定的暂停文本。暂停是 `steer` 消息，**不保证立即停止、不等于取消当前运行**。本包不开放 `session/cancel`、任意 prompt、账户切换、退出登录、工具调用或通用 RPC 代理。请只把 token 交给可信的本机 overlay；同一 Windows 用户本身不属于隔离对手。
+> **权限和边界**　桥持有一个 DSH owner Peer，仅公开下表六个固定 RPC。拥有配对令牌的本机进程可以查询订阅、会话或模型，提交固定暂停消息，或在周激活专用会话发送固定问候。后者可能创建会话并消耗额度。不能调用任意提示词、强制取消、工具、账户切换或退出登录。请只把令牌交给可信的本机应用。
 
 ## Weekly activation
 
-The paired application can query `quota-maestro/weekly/models` and call `quota-maestro/weekly/activate`. Both operations check the active Codex subscription account. The bridge queues only `hi` in a dedicated conversation for that profile and account, and applies the model and effort inside that session. The application owns rollover detection and durable submission deduplication.
+应用负责换周判定、独立授权和持久化去重。两种周激活请求都校验活动订阅账户。桥按 profile 与账户保存专用会话，必要时创建并命名，只在该会话中选择模型和推理强度，排队提交固定的 `hi`。创建成功后会记录待命名状态，命名或落盘失败时不会提交。下次先核验并补完命名。已完成的旧绑定不强制改名。模型目录或代理解析超时会中止准备并释放该账户的执行锁，迟到的结果不得触发发送。提交后结果未知时，应用不得盲目重发。
 
 ## 安装前检查
 
@@ -62,6 +62,7 @@ POSIX:   $HOME/.local/state/CodexUsageOverlay/dsh-bridges/<instance UUID>.json
   origin: string;     // http://127.0.0.1:<随机端口>
   token: string;      // randomBytes(32).toString('hex')，桥专用 256-bit pairing token
   profileLabel?: string;
+  checkedSteer?: boolean; // 0.1.7 起，支持在桥内复核暂停目标
   profileId?: string;  // 公开 profile 目录规范化后的 SHA-256；跨重启稳定、不是凭据
 }
 ```
@@ -88,6 +89,8 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
 | `/api/codex-subscription/usage/accounts` | `codex-subscription/usage/accounts` | `{}` 或 `{force:boolean}` |
 | `/api/session/list` | `session/list` | `{args:{_request:{}}}` |
 | `/api/session/prompt` | `session/prompt` | 见下文，仅固定 steer 文本 |
+| `/api/quota-maestro/weekly/models` | `quota-maestro/weekly/models` | `{accountId:string}` |
+| `/api/quota-maestro/weekly/activate` | `quota-maestro/weekly/activate` | `{accountId:string,requestId:UUID,model:string,effort:string}` |
 
 订阅请求示例（token 仅在 native 内存中组装 header；不要粘贴真实值到终端）：
 
@@ -100,7 +103,7 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
 }
 ```
 
-桥逐字段验证后重造独立内部 `rpcId`、固定 method、固定 payload，并调用同路径的 `sharedFetch.fetch(Request, ownerPeer)`。外部 rpcId 只用于对应原客户端响应，不向 owner dispatch 透传。错误细节/异常文本/内部 headers 不透传，成功的 `result.value` 保留 DSH 原数据结构。
+前四项逐字段验证，重建内部 `rpcId` 和 Host 请求，调用同路径的 `sharedFetch.fetch(Request, ownerPeer)`。后两项由桥编排订阅、模型和会话操作。外部 RPC 标识仅用于对应客户端响应。错误细节、内部标头和异常文本不会透传。
 
 ```json
 {
@@ -118,6 +121,7 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
 
 ```ts
 {
+  expectedAccountId?: string; // 仅支持 checkedSteer 的桥接收，不转发给 Host
   args: {
     request: {
       requestId: string; // 标准 UUID；用于 DSH 幂等
@@ -129,7 +133,9 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
 }
 ```
 
-不要将这个类型当成自动授权。overlay 必须让用户明确启用暂停功能、从 `session/list` 选择普通会话、排除 `origin==='subagent'`、校验运行状态及当前来源，并且只消费新鲜、账户身份一致的 usage 样本。固定 `steer` 可能唤醒刚完成的冷会话；accepted 只说明消息被接受。桥不会替 overlay 判断阈值、账户切换竞态或用户选定会话。
+应用只在用户开启保护并读到新鲜、匹配的低额度后查询活动会话。只允许非空、可用、运行中、无父会话且最近使用 `openai-codex` 的普通会话，排除归档和已知账户冲突。投递前再次查询。若发现记录声明 `checkedSteer`，应用还会发送 `expectedAccountId`，桥会在 Host 内复核当前活动账户、实时会话和工作区归档记录。确定未发送时返回 `{accepted:false,skipped:true,sessionsUnavailable:boolean}`，其中最后一个字段区分服务或身份无法核实与会话已结束。旧版客户端可沿用无扩展字段的格式，此时依赖客户端自身检查。
+
+公开会话数据不一定包含当前轮次的账户证明。检查与发送之间仍有竞态，刚完成的会话可能被重新唤醒。已接收不证明中断，结果未知不应自动重发。
 
 ### 错误与生命周期
 
@@ -150,6 +156,6 @@ native 自动连接器读取记录，校验 schema/UUID/严格 loopback origin�
 - [index.js](./index.js)：纯 Node HTTP、安全 allowlist、公开 Peer/Fetch、Cordis 生命周期。
 - [file-security.js](./file-security.js)：路径祖先检查、Windows DACL/POSIX 权限、私密临时文件与原子发布、所有权清理。
 - [离线测试](./test/bridge.test.js)：伪 DSH Connection，不访问当前 DSH。
-- [已安装 DSH 接口核验报告](../../docs/handoff/2026-11-02-dsh-supported-api-audit.md)：公开 API 签名与本机源码证据。本包和 native 的真实路径严格使用上表的 simple API 路径。
+- [周激活实现](./weekly-activation.js)和[恢复测试](./test/weekly-activation.test.js)覆盖超时、命名、归档与固定消息。
 
-这只是受限 companion；离线测试通过不等于真实安装验收。首次安装后应先验证只读 status/usage/session list；实际暂停必须由用户另行明确授权和选择会话。
+离线测试不覆盖真实安装。首次安装后先验证只读状态和额度。实际暂停或周激活须分别获得授权后再验证。
