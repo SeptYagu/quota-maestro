@@ -5,7 +5,6 @@ import { DEFAULT_SETTINGS } from '/src/types.ts';
 import { mergeSettingsPatch } from '/src/providerSettings.ts';
 
 const scenario = window.scenario;
-const providers = ['codex', 'claude', 'dsh', 'antigravity'];
 const now = Math.floor(Date.now() / 1000);
 const day = 86400;
 const start = now - 120 * day;
@@ -17,6 +16,9 @@ const state = window.fixture = {
     ...scenario.settings,
   }),
 };
+// Model a fresh profile with four histories until the MiniMax scenario opts in.
+const providers = ['codex', 'claude', 'dsh', 'antigravity'];
+if (state.settings.providerPreferences.minimax.monitorEnabled) providers.push('minimax');
 const candidate = provider => ({ provider, sourceKey: provider === 'antigravity' ? 'antigravity-auto' : provider, sourceGeneration: 1 });
 const envelope = () => ({ settings: state.settings, revision: state.revision, ...candidate(state.settings.provider) });
 const display = () => ({

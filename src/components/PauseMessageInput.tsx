@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-export function PauseMessageInput({ id, label, value, defaultValue, disabled, onSave }: {
-  id: string; label: string; value: string; defaultValue: string; disabled: boolean; onSave: (text: string) => void;
+export function PauseMessageInput({ id, label, value, defaultValue, disabled, hint, onSave }: {
+  id: string; label: string; value: string; defaultValue: string; disabled: boolean; hint?: string; onSave: (text: string) => void;
 }) {
   const {t}=useTranslation();
   const [draft,setDraft]=useState(value), [invalid,setInvalid]=useState(false);
@@ -21,7 +21,7 @@ export function PauseMessageInput({ id, label, value, defaultValue, disabled, on
     <textarea id={id} rows={4} maxLength={2000} disabled={disabled} value={draft} aria-invalid={invalid}
       aria-describedby={`${id}-hint${invalid?` ${id}-error`:''}`} onBlur={save} onChange={event=>{setDraft(event.target.value);setInvalid(false);}}
       className="w-full min-w-0 resize-y select-text rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 p-2 text-xs leading-relaxed disabled:opacity-50" />
-    <p id={`${id}-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">{t('pauseMessageHint')}</p>
+    <p id={`${id}-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">{hint ?? t('pauseMessageHint')}</p>
     {invalid && <p id={`${id}-error`} role="alert" className="text-xs text-rose-600">{t('pauseMessageInvalid')}</p>}
   </div>;
 }

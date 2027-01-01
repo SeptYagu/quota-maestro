@@ -89,7 +89,7 @@ export function defaultProviderPreference(provider: Provider): ProviderPreferenc
 
 export type OrdinarySetting =
   | 'quotaCarouselEnabled' | 'quotaCarouselIntervalSeconds' | 'provider'
-  | 'autoPauseFiveHourMessage' | 'autoPauseWeeklyMessage'
+  | 'autoPauseFiveHourMessage' | 'autoPauseWeeklyMessage' | 'minimaxPauseMessage'
   | 'claudeLivePolling' | 'claudeCacheObservation'
   | 'antigravityLivePolling' | 'antigravityPool' | 'antigravityCliPath'
   | 'showProviderLogo' | 'overlayLayout' | 'theme' | 'scalePercent'
@@ -138,6 +138,7 @@ export interface OverlaySettings {
   quotaCarouselIntervalSeconds?: number;
   autoPauseFiveHourMessage?: string;
   autoPauseWeeklyMessage?: string;
+  minimaxPauseMessage?: string;
   schemaVersion?: number;
   providerPreferences: Record<Provider, ProviderPreference>;
   provider: Provider;

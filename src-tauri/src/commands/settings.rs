@@ -280,6 +280,8 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub auto_pause_weekly_message: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub minimax_pause_message: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub provider: Option<Provider>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub provider_preferences: Option<std::collections::BTreeMap<Provider, ProviderPreferencePatch>>,
@@ -345,6 +347,9 @@ impl SettingsPatch {
         }
         if let Some(v) = &self.auto_pause_five_hour_message {
             settings.auto_pause_five_hour_message = v.clone();
+        }
+        if let Some(v) = &self.minimax_pause_message {
+            settings.minimax_pause_message = v.clone();
         }
         if let Some(v) = &self.auto_pause_weekly_message {
             settings.auto_pause_weekly_message = v.clone();
@@ -452,6 +457,13 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     let parsed: SettingsPatch =
         serde_json::from_value(patch.clone()).map_err(|e| format!("Invalid settings patch: {e}"))?;
+    if parsed
+        .minimax_pause_message
+        .as_deref()
+        .is_some_and(|s| !crate::pause_message::valid_message(s))
+    {
+        return Err("Invalid settings field: minimaxPauseMessage".into());
+    }
     if parsed.auto_start.is_some() && !allow_auto_start {
         return Err("Invalid settings field: autoStart".into());
     }

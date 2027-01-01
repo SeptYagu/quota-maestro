@@ -7,13 +7,13 @@
 
 简体中文 · [English](README.en.md)
 
-一个始终置顶的 Windows 小悬浮窗，显示 AI 编程工具还剩多少额度。支持 **Codex**、**Claude Code**、**Antigravity** 和 **DSH Codex 订阅**，显示 5 小时和每周剩余额度、重置倒计时、消耗速度和用量历史，并可在额度耗尽前暂停或拦截请求。
+一个始终置顶的 Windows 小悬浮窗，显示 AI 编程工具还剩多少额度。支持 **Codex**、**Claude Code**、**Antigravity**、**MiniMax Code** 和 **DSH Codex 订阅**，显示 5 小时和每周剩余额度、重置倒计时、消耗速度和用量历史，并可在额度耗尽前暂停或拦截请求。
 
 ## 功能
 
 - **剩余额度一目了然**：按颜色区分 5 小时和每周剩余百分比，显示重置倒计时、可选的消耗速度（%/h），以及来源提供的余额。
 - **同时监控多个来源**：所有已启用的来源都在后台监控。点击来源图标切换，或让浮窗自动轮播。
-- **额度不足时保护**。开启后，Codex 和 DSH 自动向当前账号下可确认的活动会话发送协作式暂停请求。Claude Code 和 Antigravity 通过钩子拒绝新请求。各来源阈值独立设置。
+- **额度不足时保护**。开启后，Codex、MiniMax Code 和 DSH 会自动向符合条件的活动会话发送协作式暂停请求。Claude Code 和 Antigravity 通过钩子拒绝新请求。各来源阈值独立设置。
 - **重置通知**：每个额度可单独提醒，使用 Windows 提示音或自选音频文件。
 - **用量历史**：时间折线、每日消耗和历次额度窗口，只保存在本机。
 - **浮窗贴边与鼠标穿透**：可贴边收成两条细额度条，也可让点击传到下方窗口。
@@ -125,6 +125,31 @@ Claude 设置可开启**观察提示缓存**。它从已连接的 Claude Code 2.
 
 “连接 Antigravity”会安装附带的 `antigravity-usage-bridge.exe`，用于从状态栏读取额度并添加 `PreInvocation` 钩子；有了该钩子，“额度不足时拦截 Antigravity 请求”会在达到阈值时阻止新的模型请求。Antigravity 报告 AI Credits 时可一并显示。
 
+### MiniMax Code
+
+在 Windows 国区桌面端登录，打开 **设置 → MiniMax Code → 监控此来源**。首次使用和升级后，这个来源默认关闭。浮窗自动查找桌面端的数据目录，也可用 `MINIMAX_USAGE_DATA_DIR` 指定实际的 `.minimax` 目录。登录到期时，请打开 MiniMax Code 续期。
+
+浮窗沿用 5 小时、每周和余额栏。开启余额显示后，CR 表示购买积分，BCR 表示赠送积分。∞ 表示不限量，这类窗口不会触发重置提醒或暂停。积分明细读取失败时仍会更新额度。
+
+**自动暂停**单独开启。建议先在“保护”下设置阈值和消息，再打开“额度不足时请求暂停 MiniMax Code 会话”。默认在 5 小时剩余 ≤ 5% 或每周剩余 ≤ 2% 时触发，按未取整读数判断。仅 5 小时额度不足时，跳过已识别的 M4 和 DeepSeek V4.1 Flash。若还在运行旧版独立浮窗，请只在一处启用暂停。
+
+- 暂停需要 MiniMax Code 的 Diagnostic Sidecar。QuotaMaestro 只连接本机 `127.0.0.1`，默认端口 `18492`。若已连接，可直接使用。额度监控本身无需此接口。
+- 每次低额度期间，对每个符合条件的可见运行中会话至多尝试一次。发送前复核会话和登录，结果不明时请在原会话检查。消息可能消耗额度，若会话刚好结束，消息可能成为下一轮输入。
+- 默认消息请会话暂停并安排一次性继续。`{resumeAt}` 表示触发的额度窗口中最晚的重置时间加 1 分钟，使用 UTC。是否暂停和按时继续由 MiniMax Code 会话决定，浮窗不会批准权限、强行终止任务或主动重启客户端。
+
+<details>
+<summary>尚未启用本机会话接口时如何配置</summary>
+
+仅在需要暂停、且信任本机其他程序的情况下启用此诊断接口。支持该功能的客户端可在启动前设置以下 Windows 用户环境变量。更改后，在合适的时间重新打开 MiniMax Code 和 QuotaMaestro。
+
+| 变量 | 值 |
+| --- | --- |
+| `MAVIS_ELECTRON_ENABLE_DIAGNOSTIC_SIDECAR` | `1` |
+| `MAVIS_ELECTRON_DIAGNOSTIC_PORT` | `18492` 或自选本机端口 |
+| `MAVIS_ELECTRON_DIAGNOSTIC_MANIFEST` | 实际 `.minimax` 目录下 `sidecar-manifest.json` 的完整路径 |
+
+</details>
+
 ### DSH Codex 订阅
 
 开启 DSH 监控后，浮窗会寻找运行中的 DSH Desktop，通过其自带 CLI 配置随包适配层，并读取当前活动订阅账户。Windows 默认配置下无需手动安装插件或配对。v1.12.9 起，启用低额度暂停就会保护当前订阅下符合条件的活动会话，重启后重新核验。升级保留开关，旧版勾选列表不再限制保护范围。若只想查看额度，请关闭暂停。详见 [DSH 主动连接与行为边界](docs/dsh-subscription.md) 和[适配层协议](integrations/dsh-bridge/README.md)。
@@ -150,6 +175,7 @@ Claude 设置可开启**观察提示缓存**。它从已连接的 Claude Code 2.
 浮窗不发送遥测数据。以下操作可能联网。
 
 - **本机工具**。浮窗通过本机的 Codex、Antigravity CLI 和 DSH 等工具读取已启用来源的额度。工具本身可能连接各自的服务。开启周激活后，符合条件时会通过相应工具向所选会话发送配置的消息。
+- **MiniMax Code** 监控开启后，Rust 后端只读当前桌面登录，向 MiniMax 请求通用额度和可选的积分明细。浮窗不保存登录令牌，也不将其传给前端或本机会话接口。暂停去重文件 `minimax-pause-state.json` 保存登录和会话标识的摘要、额度周期及投递状态。
 - **Claude 实时读取**。此选项默认关闭。开启后，浮窗会向 Anthropic 请求用量。
 - **应用更新**。默认开启自动检查。自动或手动检查会访问本项目的 GitHub Releases。选择安装或开启自动安装后，还会下载更新包。
 - **Antigravity CLI 安装**。打开设置或切换页面不会下载 CLI。点击下载或在失败后点击重试，浮窗才会读取 Google 的官方清单，从 Google Cloud Storage 下载 CLI，并在安装前核验摘要和签名。

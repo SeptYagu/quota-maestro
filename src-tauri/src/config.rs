@@ -319,6 +319,8 @@ pub struct OverlaySettings {
     pub auto_pause_five_hour_message: String,
     #[serde(default, deserialize_with = "recover_message")]
     pub auto_pause_weekly_message: String,
+    #[serde(default, deserialize_with = "recover_message")]
+    pub minimax_pause_message: String,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default = "default_provider_preferences")]
@@ -446,6 +448,7 @@ impl Default for OverlaySettings {
             // setting, not from the OS locale at construction time.
             auto_pause_five_hour_message: String::new(),
             auto_pause_weekly_message: String::new(),
+            minimax_pause_message: String::new(),
             schema_version: CURRENT_SCHEMA_VERSION,
             provider_preferences: default_provider_preferences(),
             provider: Provider::default(),

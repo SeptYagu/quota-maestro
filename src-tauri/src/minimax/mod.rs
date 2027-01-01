@@ -1,5 +1,6 @@
 //! MiniMax Code desktop (China). Only the native reader sees the bearer token.
 mod auth;
+pub(crate) mod pause;
 mod source;
 
 use crate::codex::{
@@ -62,17 +63,22 @@ impl Error {
     }
 }
 
+fn client_builder() -> reqwest::ClientBuilder {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 fn client() -> Result<&'static Client> {
     static HTTP: OnceLock<Client> = OnceLock::new();
     if let Some(http) = HTTP.get() {
         return Ok(http);
     }
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-    let http = Client::builder()
+    let http = client_builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| Error::Network)?;

@@ -288,7 +288,9 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         _ => "success",
     }
     .into();
-    if settings.provider == Provider::Dsh {
+    if settings.provider == Provider::MiniMax {
+        state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).project(&mut status);
+    } else if settings.provider == Provider::Dsh {
         let control = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner());
         status.targets = control.targets(&settings, now);
         if !status.enabled || status.quota_health != "success" {

@@ -161,7 +161,10 @@ pub(super) async fn credits(http: &Client, token: &str) -> Result<Ledger> {
     let mut ledger = Ledger::default();
     let now = chrono::Utc::now().timestamp_millis();
     for page in 1..=50 {
-        let data=request(http.get(format!("https://agent.minimax.cn/minimax-cloud/api/v1/credit/details?page_number={page}&page_size=100")).bearer_auth(token)).await?;
+        let url = format!(
+            "https://agent.minimax.cn/minimax-cloud/api/v1/credit/details?page_number={page}&page_size=100"
+        );
+        let data = request(http.get(url).bearer_auth(token)).await?;
         if ledger.page(&data, now)? {
             return Ok(ledger);
         }

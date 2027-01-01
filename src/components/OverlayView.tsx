@@ -417,7 +417,12 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
   const raw = usage?.creditsDisplay ?? '—';
   const numeric = Number(raw);
   const formattedCredit = raw.trim() !== '' && Number.isFinite(numeric) ? numeric.toFixed(2) : raw;
-  const credit = i18n.resolvedLanguage === 'ru-RU' ? formattedCredit.replace('.', ',') : formattedCredit;
+  const russian = i18n.resolvedLanguage === 'ru-RU';
+  const credit = russian ? formattedCredit.replace('.', ',') : formattedCredit;
+  const bonus = usage?.bonusCreditsDisplay;
+  const bonusLabel = bonus == null ? null : <span className="overlay-countdown overlay-bonus" title={t('minimax.bonus')}>
+    BCR {russian ? bonus.replace('.', ',') : bonus}
+  </span>;
   return <>
     {quotas.map((quota, index) => {
       const percent = quota.percent;
@@ -447,11 +452,9 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
           <span className="overlay-label" title={t('creditsLabel')}>{layout === 'stacks' ? t('creditsLabel') : t('creditsShort')}</span>
           <span className="overlay-value">{credit}</span>
         </div>
-        {usage?.bonusCreditsDisplay != null
-          ? <div className="overlay-meta-row" title={t('minimax.bonus')}>
-            <span className="overlay-countdown">BCR {i18n.resolvedLanguage === 'ru-RU' ? usage.bonusCreditsDisplay.replace('.', ',') : usage.bonusCreditsDisplay}</span>
-          </div>
-          : layout === 'stacks' && <span className="overlay-countdown">{t('balanceLabel')}</span>}
+        {layout === 'stacks'
+          ? bonusLabel ?? <span className="overlay-countdown">{t('balanceLabel')}</span>
+          : bonusLabel && <div className="overlay-meta-row">{bonusLabel}</div>}
       </div>
     </>}
     {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}

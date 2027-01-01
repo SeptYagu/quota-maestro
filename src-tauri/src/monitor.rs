@@ -171,7 +171,8 @@ impl Registry {
             let binding_changed = (provider == Provider::Dsh && old.dsh_profile_id != next.dsh_profile_id) ||
                 crate::config::source_key_for(provider, &old)
                     != crate::config::source_key_for(provider, &next);
-            let message_changed = provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message);
+            let message_changed = (provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message))
+                || (provider == Provider::MiniMax && old.minimax_pause_message != next.minimax_pause_message);
             // Every runtime holds the full settings, so source-specific fields
             // only count for the provider that owns them.
             let claude_live_changed = provider == Provider::Claude
@@ -380,6 +381,7 @@ impl Registry {
     pub fn shutdown(&self) {
         for state in self.all() {
             state.revoked.store(true, Ordering::Release);
+            state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).cancel();
             state.monitor_enabled.store(false, Ordering::Release);
             state.source_generation.fetch_add(1, Ordering::AcqRel);
             state.codex_read_invalidated.notify_waiters();
@@ -490,6 +492,7 @@ async fn snapshot_runtime(state: &ProviderRuntime) -> Option<Snapshot> {
 }
 
 async fn revoke(state: &Arc<ProviderRuntime>) {
+    state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).cancel();
     state.pending_reset_fetches.lock().await.cancel_all();
     crate::pause_control::clear_active_periods(state);
     state

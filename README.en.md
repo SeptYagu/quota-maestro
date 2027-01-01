@@ -7,13 +7,13 @@
 
 [简体中文](README.md) · English
 
-A small always-on-top Windows overlay that shows how much of your AI coding quota is left. It shows the remaining 5-hour and weekly quota for **Codex**, **Claude Code**, **Antigravity** and **DSH Codex subscriptions**, with reset countdowns, burn rate and usage history. It can also pause or block requests before a quota runs out.
+A small always-on-top Windows overlay that shows how much of your AI coding quota is left. It shows the remaining 5-hour and weekly quota for **Codex**, **Claude Code**, **Antigravity**, **MiniMax Code** and **DSH Codex subscriptions**, with reset countdowns, burn rate and usage history. It can also pause or block requests before a quota runs out.
 
 ## Features
 
 - **Remaining quota at a glance.** The 5-hour and weekly percentages are color-coded, with reset countdowns, an optional burn rate (%/h) and, where the provider reports one, the credit balance.
 - **Several providers at once.** Every enabled provider is monitored in the background. Click the provider logo to switch, or let the overlay rotate through them.
-- **Protection when quota runs low.** Codex and DSH can automatically request a pause in eligible active sessions for the current account. Claude Code and Antigravity can block new requests through hooks. Each provider has its own thresholds.
+- **Protection when quota runs low.** Codex, MiniMax Code and DSH can automatically request a pause in eligible active sessions. Claude Code and Antigravity can block new requests through hooks. Each provider has its own thresholds.
 - **Reset notifications** for each quota, with the Windows sound or your own audio file.
 - **Usage history.** A timeline, daily consumption and past quota windows, kept on your computer.
 - **Edge docking and click-through.** Collapse the overlay into two slim bars at a screen edge or let clicks reach the window underneath.
@@ -127,6 +127,31 @@ By default the overlay reads limits live from the Antigravity CLI (`agy /usage`)
 
 **Connect Antigravity** installs the bundled `antigravity-usage-bridge.exe`, which captures quota from the statusline and adds a `PreInvocation` hook. With that hook, **Block Antigravity requests when quota runs low** stops new model requests at the threshold. AI Credits can be shown when Antigravity reports them.
 
+### MiniMax Code
+
+Sign in to the Windows desktop client for China and turn on **Settings → MiniMax Code → Monitor this provider**. Monitoring defaults to off on new installs and upgrades. QuotaMaestro finds the desktop data folder automatically. To override it, set `MINIMAX_USAGE_DATA_DIR` to the actual `.minimax` folder. Open MiniMax Code to renew an expired login.
+
+The overlay uses the existing 5-hour, weekly and credit columns. With credits visible, CR shows purchased credits and BCR shows bonus credits. ∞ marks an unlimited window, which never triggers a reset notification or pause. If the credit lookup fails, quota still updates.
+
+**Automatic pause** is a separate switch. Set thresholds and edit the message under Protection before turning on **Request a pause in MiniMax Code when quota is low**. The defaults are 5% remaining for 5 hours and 2% for the week. Either threshold can trigger a request, using unrounded values. If only the 5-hour quota is low, recognized M4 and DeepSeek V4.1 Flash sessions are skipped. If the older standalone overlay is running, enable pause in only one app.
+
+- Pause requires the MiniMax Code Diagnostic Sidecar on `127.0.0.1`, port `18492` by default. An existing connection works as is. Monitoring alone does not require the sidecar.
+- Each eligible, visible, running chat gets at most one attempt per low-quota period. The app rechecks the session and login before delivery. Check the original chat if delivery is uncertain. Messages may consume quota and can start a follow-up turn if a chat finishes during delivery.
+- The default message asks the chat to pause and schedule one continuation. `{resumeAt}` expands to one minute after the latest triggered reset in UTC. The chat decides whether to pause and resume. QuotaMaestro never approves prompts, forcibly stops work or restarts the client.
+
+<details>
+<summary>Setting up a local sidecar if needed</summary>
+
+Only enable this diagnostic interface if you need pause and trust other programs on the computer. For compatible clients, set the following Windows user environment variables before startup. Reopen MiniMax Code and QuotaMaestro when convenient.
+
+| Variable | Value |
+| --- | --- |
+| `MAVIS_ELECTRON_ENABLE_DIAGNOSTIC_SIDECAR` | `1` |
+| `MAVIS_ELECTRON_DIAGNOSTIC_PORT` | `18492` or a custom local port |
+| `MAVIS_ELECTRON_DIAGNOSTIC_MANIFEST` | Absolute path to `sidecar-manifest.json` in the actual `.minimax` folder |
+
+</details>
+
 ### DSH Codex subscription
 
 With DSH monitoring on, the overlay finds a running DSH Desktop and sets up its bundled companion through Desktop's own CLI. It then reads the active subscription account. No manual plugin install or pairing is needed on the default Windows profile. From v1.12.9, enabling low-quota pause covers eligible active sessions on the current subscription. The app checks them again after a restart. Upgrades keep the switch and retire the previous selection list. Turn pause off for read-only monitoring. See the [DSH setup and limits](docs/dsh-subscription.md) and the [companion protocol](integrations/dsh-bridge/README.md).
@@ -152,6 +177,7 @@ All settings and state live in `%LOCALAPPDATA%\CodexUsageOverlay\`. Usage histor
 The overlay sends no telemetry. These features may use the network.
 
 - **Local tools.** The overlay uses local tools such as Codex, the Antigravity CLI and DSH to read quota for enabled providers. Those tools may contact their own services. If you enable weekly activation, the corresponding tool sends the configured message to the selected session when the rule matches.
+- **MiniMax Code.** When monitoring is on, the Rust backend reads the active desktop login to request quota and optional credit details from MiniMax. The overlay never saves the login token or passes it to the webview or sidecar. The delivery ledger `minimax-pause-state.json` stores hashed login and session identifiers, quota cycles and delivery status.
 - **Claude live reading.** This is off by default. When enabled, the overlay requests usage data from Anthropic.
 - **App updates.** Automatic checks are on by default. Both automatic and manual checks contact this project's GitHub Releases. Choosing to install an update or enabling automatic installation also downloads the update package.
 - **Antigravity CLI installation.** Opening settings or switching pages does not download the CLI. Only clicking the download button or retrying a failed installation requests Google's official manifest and downloads the CLI from Google Cloud Storage. The overlay verifies the digest and signature before installing it.

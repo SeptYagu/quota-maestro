@@ -102,7 +102,7 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
     <div role="status" aria-label={t('protectionStatus')}
       className={summary === 'needsAttention' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}>
       {label}
-      {reason && <span className="block text-[11px]">{t(`protectionReasons.${reason}`, { defaultValue: t('protectionReasons.statusUnavailable') })}</span>}
+      {reason && <span className="block text-[11px]">{t(reason.startsWith('minimax') ? `minimax.${reason}` : `protectionReasons.${reason}`, { defaultValue: t('protectionReasons.statusUnavailable') })}</span>}
     </div>
     {retrying ? <p>{t('quotaReadRetrying')}</p> : reading && <p>{t('quotaReadReading')}</p>}
     {retryAt != null && <ProtectionTimes retryAt={retryAt} sampleAt={sampleAt} interval={status?.effectiveIntervalSeconds} />}

@@ -85,6 +85,27 @@ it('asks the user to enable MiniMax desktop reads separately', async () => {
   expect(view.onPatchSettings).toHaveBeenCalledWith({ providerPreferences: { minimax: { monitorEnabled: true } } }, false);
 });
 
+it('allows MiniMax thresholds and messages to be set before opting into pause', async () => {
+  const view = await mount({ providerPreferences: {
+    ...DEFAULT_SETTINGS.providerPreferences,
+    minimax: { ...DEFAULT_SETTINGS.providerPreferences.minimax, monitorEnabled: true, protectionEnabled: false },
+  } });
+  const panel = view.panel('minimax');
+  expect(panel.getByText(i18n.t('minimax.sidecar'))).toBeTruthy();
+  const box = panel.getByLabelText(i18n.t('minimax.message')) as HTMLTextAreaElement;
+  expect(box.disabled).toBe(false);
+  expect((panel.getByRole('checkbox', { name: i18n.t('minimax.pause') }) as HTMLInputElement).checked).toBe(false);
+  const slider = panel.getByRole('slider', { name: i18n.t('autoPauseFiveHourThreshold') }) as HTMLInputElement;
+  expect(slider.disabled).toBe(false);
+  fireEvent.change(slider, { target: { value: '8' } });
+  expect(view.onPatchSettings).toHaveBeenLastCalledWith({ providerPreferences: { minimax: { fiveHourThresholdPercent: 8 } } }, true);
+  expect(box.value).toContain('{resumeAt}');
+  fireEvent.change(box, { target: { value: 'Pause until {resumeAt}' } });
+  fireEvent.blur(box);
+  expect(view.onPatchSettings).toHaveBeenLastCalledWith({ minimaxPauseMessage: 'Pause until {resumeAt}' }, false);
+  expect(panel.queryByText(i18n.t('weeklyActivation.title'))).toBeNull();
+});
+
 it('confirms disabling active protection and does not write on cancellation', async () => {
   const { panel, onPatchSettings } = await mount({ providerPreferences: {
     ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true },

@@ -24,6 +24,7 @@ html, body, #root {
   --overlay-border: #d7dde6;
   /* RGB channels shared by opaque dividers and translucent pill tracks. */
   --overlay-rule: 203, 210, 221;
+  --overlay-unlimited: #087e91;
   --overlay-healthy: #16703a;
   --overlay-warning: #875400;
   --overlay-low: #bf3030;
@@ -51,6 +52,7 @@ html, body, #root {
     --overlay-secondary: #c6d1e1;
     --overlay-border: #454b58;
     --overlay-rule: 76, 83, 98;
+    --overlay-unlimited: #65d7e8;
     --overlay-healthy: #75d98e;
     --overlay-warning: #ffc857;
     --overlay-low: #ff7373;
@@ -76,7 +78,8 @@ html, body, #root {
 .overlay-meter.overlay-unknown { background: repeating-linear-gradient(90deg, currentColor 0 3px, transparent 3px 6px); }
 .overlay-label { color: var(--overlay-secondary); font-size: 11px; font-weight: 600; letter-spacing: .035em; }
 .overlay-value { font-size: 21px; font-weight: 650; line-height: 1.15; }
-.overlay-unlimited { color: light-dark(#087e91, #65d7e8); }
+.overlay-bonus { font-size: 11px; }
+.overlay-unlimited { color: var(--overlay-unlimited); }
 .overlay-pill-fill.overlay-unlimited { background: currentColor; }
 .overlay-healthy { color: var(--overlay-healthy); }
 .overlay-warning { color: var(--overlay-warning); }
@@ -248,6 +251,7 @@ html, body, #root {
   .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider {
     forced-color-adjust: none;
     color: CanvasText;
+    --overlay-unlimited: CanvasText;
     --overlay-healthy: CanvasText;
     --overlay-warning: CanvasText;
     --overlay-low: CanvasText;
