@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "QuotaMaestro",
   "mainBinaryName": "QuotaMaestro",
-  "version": "1.12.9",
+  "version": "1.13.0",
   "identifier": "com.codex.usage.overlay",
   "build": {
     "frontendDist": "../dist",

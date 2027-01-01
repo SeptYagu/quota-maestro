@@ -1,5 +1,10 @@
 # Status
 
+## v1.13.0 stable source — 2027-01-01
+
+- [MiniMax Code](docs/releases/v1.13.0.md) adds opt-in quota monitoring and cooperative pause for the Windows desktop client in China. Purchased and bonus credits share one column in both layouts.
+- Desktop readings and sidecar discovery were checked read-only. Message delivery was tested with simulated sessions. Live pause, scheduled continuation and native installation, upgrade and recovery checks remain pending.
+
 ## v1.12.9 stable source — 2026-12-30
 
 - The [release notes](docs/releases/v1.12.9.md) cover active-session pause, weekly-only GPT Pro detection and the simplified settings view. The [implementation report](docs/reviews/v1.12.8/fix-results.md) maps the changes and remaining checks to all 79 items from the v1.12.8 review.

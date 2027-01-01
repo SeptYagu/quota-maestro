@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2027-01-01
+
+### Added
+
+- MiniMax Code for Windows in China is an optional provider. The native reader supports 5-hour and weekly quotas, unlimited windows, purchased and bonus credits, history, burn rate, rotation and reset notifications.
+- MiniMax can request a pause in eligible running chats through its local Diagnostic Sidecar. Thresholds and messages are editable before activation. Delivery records survive restarts. See the [release notes](docs/releases/v1.13.0.md) for setup and verification limits.
+
 ## [1.12.9] - 2026-12-30
 
 ### Changed
