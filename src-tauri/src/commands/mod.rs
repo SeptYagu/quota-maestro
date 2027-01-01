@@ -156,6 +156,7 @@ impl ProviderRuntime {
         let usage = &cache.published.as_ref()?.usage;
         (usage.five_hour_remaining_percent.is_some()
             || usage.week_remaining_percent.is_some()
+            || usage.minimax.five_hour_unlimited || usage.minimax.week_unlimited
             || (usage.has_credits && usage.credits_balance.is_some()))
         .then_some(usage.fetched_at)
     }

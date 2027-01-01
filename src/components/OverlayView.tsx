@@ -65,10 +65,10 @@ function quotaReadings(settings: OverlaySettings, provider: Provider, usage: Cod
   const layout = isWeeklyOnly(provider, usage) ? 'weeklyOnly' : mode === 'auto' ? usage?.autoQuotaLayout ?? 'both' : mode;
   const readings = [
     { key: 'five', name: t('fiveHourLabel'), label: stacked ? t('fiveHourLabel') : t('fiveHourShort'),
-      percent: usage?.fiveHourRemainingPercent, reset: usage?.fiveHourResetsAt,
+      unlimited: usage?.fiveHourUnlimited, percent: usage?.fiveHourRemainingPercent, reset: usage?.fiveHourResetsAt,
       burn: formatBurnRate(usage?.fiveHourBurnRatePerHour) },
     { key: 'week', name: t('weeklyLabel'), label: stacked ? t('weeklyLabel') : t('weeklyShort'),
-      percent: usage?.weekRemainingPercent, reset: usage?.weekResetsAt,
+      unlimited: usage?.weekUnlimited, percent: usage?.weekRemainingPercent, reset: usage?.weekResetsAt,
       burn: formatBurnRate(usage?.weekBurnRatePerHour) },
   ];
   return readings.filter(q => q.key === 'five' ? layout !== 'weeklyOnly' : layout !== 'fiveHourOnly');
@@ -76,13 +76,14 @@ function quotaReadings(settings: OverlaySettings, provider: Provider, usage: Cod
 
 function availabilityHint(quotas: ReturnType<typeof quotaReadings>, usage: CodexUsage | null, t: TFunction) {
   if (!usage) return '';
-  const missing = quotas.filter(q => q.percent == null);
+  const missing = quotas.filter(q => !q.unlimited && q.percent == null);
   if (!missing.length) return '';
   const hints = missing.map(q => t('quotaUnavailable', { quota: q.name }));
   if (quotas.length === 1) {
     const five = quotas[0].key === 'week';
     const other = five ? usage.fiveHourRemainingPercent : usage.weekRemainingPercent;
-    if (other != null) hints.push(`${t(five ? 'fiveHourShort' : 'weeklyShort')} ${other}%`);
+    if (five ? usage.fiveHourUnlimited : usage.weekUnlimited) hints.push(`${t(five ? 'fiveHourShort' : 'weeklyShort')} ∞`);
+    else if (other != null) hints.push(`${t(five ? 'fiveHourShort' : 'weeklyShort')} ${other}%`);
   }
   return hints.join(' · ');
 }
@@ -95,18 +96,20 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ monitors = {}, provide
     candidate => Boolean(monitors[candidate]?.available && monitors[candidate]?.monitorEnabled));
   const alert = monitors[activeProvider]?.signIn;
   return <OverlayCapsule {...props} activeProvider={activeProvider} nextProvider={nextProvider}
+    miniMaxError={activeProvider === 'minimax' ? monitors[activeProvider]?.error : undefined}
     signInKind={alert?.kind} expiresAt={alert?.expiresAt} />;
 };
 
 type CapsuleProps = Omit<OverlayViewProps, 'monitors' | 'provider'> & {
   activeProvider: Provider;
   nextProvider?: Provider;
+  miniMaxError?: string | null;
   signInKind?: SignInAlert['kind'];
   expiresAt?: number | null;
 };
 
 const OverlayCapsule = React.memo(function OverlayCapsule({
-  settings, activeProvider, nextProvider, usage, isLoading, dockState, onCycleProvider, signInKind, expiresAt,
+  settings, activeProvider, nextProvider, usage, isLoading, dockState, onCycleProvider, signInKind, expiresAt, miniMaxError,
 }: CapsuleProps) {
   const { t } = useTranslation();
   const [, refreshTimezone] = useState(0);
@@ -131,18 +134,18 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     : t('singleProviderHint', { current: providerLabel(activeProvider) });
   // An expired Claude Code login keeps the last reading on screen, dimmed and
   // badged, so it is not mistaken for a current one.
-  const signInExpired = signInKind === 'expired';
+  const signInExpired = signInKind === 'expired' || Boolean(miniMaxError);
   const readingTime = formatReadingTime(usage?.fetchedAt);
   const quotas = quotaReadings(settings, activeProvider, usage, t);
   const hint = availabilityHint(quotas, usage, t);
-  const statusTitle = signInExpired
+  const statusTitle = miniMaxError ? t('minimax.' + miniMaxError, { defaultValue: t('minimax.minimaxResponse') }) : signInExpired
     ? `${providerLabel(activeProvider)} · ${t('signInExpiredTooltip', { time: readingTime })}`
     : `${providerLabel(activeProvider)} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
       + (signInKind === 'expiring' && expiresAt
         ? ` ${t('signInExpiringTooltip', { time: formatReadingTime(expiresAt, true) })}` : '');
   const surfaceTitle = hint ? `${statusTitle}\n${hint}` : statusTitle;
   const attentionBadge = signInExpired
-    ? <span role="img" aria-label={t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
+    ? <span role="img" aria-label={miniMaxError ? statusTitle : t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
 
   const interaction=(reason:'hover'|'focus',active:boolean)=>{void invoke('set_display_interaction',{reason,active}).catch(()=>{});};
   useEffect(()=>{
@@ -288,23 +291,23 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
         >
           <div key={activeProvider} className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
             {quotas.map((quota) => {
-              const percent = quota.percent === null || quota.percent === undefined
+              const percent = quota.unlimited ? 100 : quota.percent === null || quota.percent === undefined
                 ? null : Math.max(0, Math.min(100, quota.percent));
               return (
                 <div
                   key={quota.key}
                   className="overlay-pill-track"
-                  data-quota-state={percent === null ? 'unknown' : percent === 0 ? 'exhausted' : undefined}
+                  data-quota-state={quota.unlimited ? 'unlimited' : percent === null ? 'unknown' : percent === 0 ? 'exhausted' : undefined}
                   role="progressbar"
                   aria-label={quota.name}
                   aria-valuemin={0}
                   aria-valuemax={100}
-                  aria-valuenow={percent ?? undefined}
-                  aria-valuetext={percent === null ? t('unknown') : `${percent}%`}
+                  aria-valuenow={quota.unlimited ? undefined : percent ?? undefined}
+                  aria-valuetext={quota.unlimited ? t('minimax.unlimited') : percent === null ? t('unknown') : `${percent}%`}
                 >
                   {percent !== null && (
                     <span
-                      className={`overlay-pill-fill overlay-${usageTone(percent)}`}
+                      className={`overlay-pill-fill overlay-${quota.unlimited ? 'unlimited' : usageTone(percent)}`}
                       style={{ height: `${percent}%` }}
                     />
                   )}
@@ -418,20 +421,20 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
   return <>
     {quotas.map((quota, index) => {
       const percent = quota.percent;
-      const tone = usageTone(percent);
+      const tone = quota.unlimited ? 'unlimited' : usageTone(percent);
       return <React.Fragment key={quota.key}>
         {index > 0 && layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
         <div className="overlay-quota" role="group" aria-label={quota.name}>
           <div className="overlay-reading">
             <span className="overlay-label" title={quota.name}>{quota.label}</span>
-            <span className={`overlay-value overlay-${tone}`}>{percent == null ? '--%' : `${percent}%`}</span>
+            <span className={`overlay-value overlay-${tone}`}>{quota.unlimited ? '∞' : percent == null ? '--%' : `${percent}%`}</span>
             <span aria-hidden="true" className={`overlay-meter overlay-${tone}`}>
-              {percent != null && <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />}
+              {quota.unlimited ? <span style={{ width: '100%' }} /> : percent != null && <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />}
             </span>
           </div>
           <div className="overlay-meta-row">
-            <span className="overlay-countdown">{labels[index]}</span>
-            {settings.showBurnRate && quota.burn && <span className="overlay-burn-rate"
+            <span className="overlay-countdown">{quota.unlimited ? t('minimax.unlimited') : labels[index]}</span>
+            {!quota.unlimited && settings.showBurnRate && quota.burn && <span className="overlay-burn-rate"
               title={quota.key === 'five' ? burnRatePresentation(usage, t) : undefined}>{quota.burn}</span>}
           </div>
         </div>
@@ -444,7 +447,11 @@ function CapsuleReadings({ settings, quotas, showCredits, usage, isLoading, hidd
           <span className="overlay-label" title={t('creditsLabel')}>{layout === 'stacks' ? t('creditsLabel') : t('creditsShort')}</span>
           <span className="overlay-value">{credit}</span>
         </div>
-        {layout === 'stacks' && <span className="overlay-countdown">{t('balanceLabel')}</span>}
+        {usage?.bonusCreditsDisplay != null
+          ? <div className="overlay-meta-row" title={t('minimax.bonus')}>
+            <span className="overlay-countdown">BCR {i18n.resolvedLanguage === 'ru-RU' ? usage.bonusCreditsDisplay.replace('.', ',') : usage.bonusCreditsDisplay}</span>
+          </div>
+          : layout === 'stacks' && <span className="overlay-countdown">{t('balanceLabel')}</span>}
       </div>
     </>}
     {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}

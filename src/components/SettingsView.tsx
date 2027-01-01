@@ -261,7 +261,7 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
       <div ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`}
         tabIndex={0} className="settings-content">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' || page.provider === 'minimax' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
           : <div className="settings-page" data-app-settings={page.id}>
             <h2>{t(page.label)}</h2>
             {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
@@ -668,7 +668,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         {([
           ['monitoring', 'sourceOverview'], ['protection', 'sectionProtection'],
           ['reset-notifications', 'notificationSection'], ['display', 'sourceMore'],
-        ] as const).map(([key, title]) => (
+        ] as const).filter(([key]) => provider !== 'minimax' || key !== 'protection').map(([key, title]) => (
           <button key={key} type="button" aria-controls={sectionId(key)}
             onClick={() => {
               const heading = document.getElementById(sectionId(key));
@@ -703,6 +703,12 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
             <button type="button" className="rounded bg-red-700 text-white px-3 py-1" onClick={stopBoth}>{t('stopMonitorBoth')}</button>
           </div>}
         </div>}
+        {provider === 'minimax' && <div className={hint}>
+          <p>{t('minimax.connection')}</p>
+          {preference.monitorEnabled && monitor?.error && <p role="status" className="text-amber-700 dark:text-amber-300">
+            {t('minimax.' + monitor.error, { defaultValue: t('minimax.minimaxResponse') })}
+          </p>}
+        </div>}
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} login={claudeLogin} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
         {dsh && <DshConnectionView settings={settings} onCatalogBinding={setDshBinding} />}
@@ -735,7 +741,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         )}
         {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
         {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
-        {provider !== 'claude' && weeklyEditor && <details ref={weeklyDetails} className="settings-disclosure">
+        {provider !== 'claude' && provider !== 'minimax' && weeklyEditor && <details ref={weeklyDetails} className="settings-disclosure">
           <summary>{t('weeklyActivation.title')}
             {weeklyEditor.pending && !weeklyEditor.writeError && <span className="ml-2 text-xs">{t('weeklyActivation.saving')}</span>}
             {(weeklyEditor.writeError || weeklyEditor.readError) && <span className="ml-2 text-amber-700 dark:text-amber-300">!</span>}
@@ -749,7 +755,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
 
       {/* Smart pause: asks the running Codex session to pause when the quota runs low,
           or, for Claude, lets the Claude Code hooks refuse new requests */}
-      <Section id={sectionId('protection')} title={t('sectionProtection')}>
+      {provider !== 'minimax' && <Section id={sectionId('protection')} title={t('sectionProtection')}>
         <label className={toggleRow}>
           <span className="setting-copy">
             <span>{guardLabel}</span>
@@ -782,7 +788,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
           <summary>{t('codexOptions')}</summary>
           <CodexOptions settings={settings} weeklyOnly={weeklyOnly} disabled={autoPauseDisabled} onPatchSettings={onPatchSettings} />
         </details>}
-      </Section>
+      </Section>}
 
       <Section id={sectionId('reset-notifications')} title={t('notificationSection')}>
         {([

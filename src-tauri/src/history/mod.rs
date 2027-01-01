@@ -158,6 +158,7 @@ pub fn series_key(provider: Provider, settings: &OverlaySettings) -> String {
     match provider {
         Provider::Codex => "codex".into(),
         Provider::Claude => "claude".into(),
+        Provider::MiniMax => "minimax".into(),
         Provider::Antigravity => "antigravity".into(),
         Provider::Dsh => match crate::config::dsh_history_identity(settings) {
             Some((profile, account)) => format!("dsh-profile-{}", account_key(&format!("{profile}:{account}"))),
@@ -171,6 +172,7 @@ pub fn provider_of(series: &str) -> Option<Provider> {
     match series {
         "codex" => Some(Provider::Codex),
         "claude" => Some(Provider::Claude),
+        "minimax" => Some(Provider::MiniMax),
         "antigravity" => Some(Provider::Antigravity),
         s if s.starts_with("dsh-") => Some(Provider::Dsh),
         _ => None,
@@ -278,6 +280,7 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             notification_five_hour: None, captured_windows: None,

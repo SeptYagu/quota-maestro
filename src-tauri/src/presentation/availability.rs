@@ -69,8 +69,8 @@ impl Availability {
         if !fresh || self.last_at.is_some_and(|at| usage.fetched_at < at) {
             return;
         }
-        let five = usage.five_hour_remaining_percent.is_some_and(|p| p <= 100);
-        let week = usage.week_remaining_percent.is_some_and(|p| p <= 100);
+        let five = usage.minimax.five_hour_unlimited || usage.five_hour_remaining_percent.is_some_and(|p| p <= 100);
+        let week = usage.minimax.week_unlimited || usage.week_remaining_percent.is_some_and(|p| p <= 100);
         if !five && !week {
             return;
         }

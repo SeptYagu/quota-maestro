@@ -18,6 +18,7 @@ fn owner() -> (Arc<AppState>, std::path::PathBuf) {
     ));
     let config = ConfigManager::with_runtime_dir(dir.clone());
     let mut settings = OverlaySettings::default();
+    settings.preference_mut(Provider::MiniMax).monitor_enabled = true;
     settings.migrate();
     config.save_settings_checked(&settings).unwrap();
     let owner = Arc::new(AppState::new(config, settings.clone()));
@@ -68,6 +69,7 @@ fn sample(provider: Provider) -> RawCodexUsage {
         credits_balance: Some("1.00".into()),
         has_credits: provider != Provider::Claude,
         fetched_at: crate::codex::reader::unix_now(),
+        minimax: Default::default(),
         weekly_only: false,
         antigravity_weekly: None,
         quota_pool: None, notification_five_hour: None, captured_windows: None,
@@ -87,22 +89,24 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
     let registry = &owner.monitors;
     let source = Source::default();
     let runtimes = registry.all();
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, c, d, e) = tokio::join!(
         refresh_usage(&source, &runtimes[0]),
         refresh_usage(&source, &runtimes[1]),
         refresh_usage(&source, &runtimes[2]),
-        refresh_usage(&source, &runtimes[3])
+        refresh_usage(&source, &runtimes[3]),
+        refresh_usage(&source, &runtimes[4])
     );
     assert_eq!(
         [
             a.unwrap().five_hour_remaining_percent,
             b.unwrap().five_hour_remaining_percent,
             c.unwrap().five_hour_remaining_percent,
-            d.unwrap().five_hour_remaining_percent
+            d.unwrap().five_hour_remaining_percent,
+            e.unwrap().five_hour_remaining_percent
         ],
-        [Some(90), Some(70), Some(50), Some(30)]
+        [Some(90), Some(70), Some(50), Some(30), Some(10)]
     );
-    assert_eq!(source.reads.load(Ordering::SeqCst), 4);
+    assert_eq!(source.reads.load(Ordering::SeqCst), Provider::ALL.len());
     assert_eq!(
         source.frames.lock().unwrap().len(),
         1,
@@ -112,7 +116,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
         .iter()
         .map(|r| r.config_manager.burn_rate_state_path())
         .collect();
-    assert_eq!(paths.len(), 4);
+    assert_eq!(paths.len(), Provider::ALL.len());
     assert!(paths.iter().all(|p| p.is_file()));
     assert_eq!(registry.next(Provider::Codex), Some(Provider::Claude));
     let before: Vec<_> = runtimes
@@ -131,7 +135,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
             "antigravity": {"quotaDisplayMode":"both"}
         }
     }), false).await.unwrap();
-    for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex] {
+    for provider in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::MiniMax, Provider::Codex] {
         let previous_frames = source.frames.lock().unwrap().len();
         crate::commands::apply_settings_patch(
             &source,
@@ -148,6 +152,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
             Provider::Claude => "65%",
             Provider::Dsh => "50%",
             Provider::Antigravity => "30%",
+            Provider::MiniMax => "10%",
         }));
         let remaining = 90.0 - provider.index() as f64 * 20.0;
         assert_eq!(
@@ -176,7 +181,7 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
     }
     assert_eq!(
         source.reads.load(Ordering::SeqCst),
-        4,
+        Provider::ALL.len(),
         "display selection must not fetch"
     );
     let (one, two, three, four) = tokio::join!(
@@ -212,9 +217,9 @@ async fn background_reads_have_separate_caches_files_and_do_not_repaint_the_sele
             three.unwrap().settings.provider,
             four.unwrap().settings.provider
         ],
-        [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex]
+        [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::MiniMax]
     );
-    assert_eq!(source.reads.load(Ordering::SeqCst), 4);
+    assert_eq!(source.reads.load(Ordering::SeqCst), Provider::ALL.len());
     registry.shutdown();
     drop(runtimes);
     drop(owner);
@@ -376,7 +381,7 @@ async fn account_rebinding_replaces_only_its_source_and_keeps_control_status_rev
             tokio::time::timeout(std::time::Duration::from_secs(2), registry.snapshots())
                 .await
                 .expect("a pending DSH action must not block other providers' snapshots");
-        assert_eq!(snapshots.len(), 4);
+        assert_eq!(snapshots.len(), Provider::ALL.len());
     }
     old.dsh_control.lock().unwrap().accepted = 9;
     let before = crate::pause_control::status::snapshot(&old).await;
@@ -733,14 +738,14 @@ async fn carousel_ticks_publish_effective_cache_selection_without_writes_reads_o
     let saved=std::fs::read(owner.config_manager.runtime_dir().join("settings.json")).unwrap();
     let baseline:Vec<_>=registry.all().into_iter().map(|s|(s.settings_revision.load(Ordering::Acquire),s.source_generation.load(Ordering::Acquire),std::fs::read(s.config_manager.burn_rate_state_path()).unwrap())).collect();
     let now=std::time::Instant::now();let revision=owner.settings_revision.load(Ordering::Acquire);
-    for (offset,provider) in [(9,Provider::Claude),(18,Provider::Dsh),(27,Provider::Antigravity),(36,Provider::Codex)] {
+    for (offset,provider) in [(9,Provider::Claude),(18,Provider::Dsh),(27,Provider::Antigravity),(36,Provider::MiniMax),(45,Provider::Codex)] {
         let snapshot=crate::display::tick(&source,&owner,now+std::time::Duration::from_secs(offset),false).await;
         assert_eq!(snapshot.effective_provider,provider);assert_eq!(crate::display::effective(&owner),provider);
-        assert_eq!(snapshot.manual_provider,Provider::Codex);assert_eq!(snapshot.candidates.len(),4);
+        assert_eq!(snapshot.manual_provider,Provider::Codex);assert_eq!(snapshot.candidates.len(),Provider::ALL.len());
         assert!(registry.get(provider).is_displayed());
-        assert!(source.frames.lock().unwrap().last().unwrap().tooltip.contains(match provider{Provider::Claude=>"Claude",Provider::Dsh=>"DSH",Provider::Antigravity=>"Antigravity",_=>"Codex"}));
+        assert!(source.frames.lock().unwrap().last().unwrap().tooltip.contains(match provider{Provider::Claude=>"Claude",Provider::Dsh=>"DSH",Provider::Antigravity=>"Antigravity",Provider::MiniMax=>"MiniMax",_=>"Codex"}));
     }
-    assert_eq!(owner.settings_revision.load(Ordering::Acquire),revision);assert_eq!(source.reads.load(Ordering::Acquire),4);
+    assert_eq!(owner.settings_revision.load(Ordering::Acquire),revision);assert_eq!(source.reads.load(Ordering::Acquire),Provider::ALL.len());
     assert_eq!(std::fs::read(owner.config_manager.runtime_dir().join("settings.json")).unwrap(),saved);
     for (s,before) in registry.all().iter().zip(baseline){assert_eq!(s.settings_revision.load(Ordering::Acquire),before.0);assert_eq!(s.source_generation.load(Ordering::Acquire),before.1);assert_eq!(std::fs::read(s.config_manager.burn_rate_state_path()).unwrap(),before.2);}
     assert_eq!(source.display_events.lock().unwrap().last().unwrap().effective_provider,Provider::Codex);
@@ -751,7 +756,7 @@ async fn carousel_ticks_publish_effective_cache_selection_without_writes_reads_o
 async fn carousel_filters_selected_fresh_identity_bound_sources_and_retains_transient_cached_readings() {
     let (owner,dir)=owner();let source=Source::default();let registry=&owner.monitors;
     for state in registry.all(){refresh_usage(&source,&state).await.unwrap();}
-    crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"quotaCarouselEnabled":true,"providerPreferences":{"dsh":{"carouselIncluded":false},"antigravity":{"carouselIncluded":false}}}),false).await.unwrap();
+    crate::commands::apply_settings_patch(&source,&owner,serde_json::json!({"quotaCarouselEnabled":true,"providerPreferences":{"dsh":{"carouselIncluded":false},"antigravity":{"carouselIncluded":false},"minimax":{"carouselIncluded":false}}}),false).await.unwrap();
     let claude=registry.get(Provider::Claude);claude.reader.lock().unwrap().failure=Some(crate::codex::reader::ReadFailure::timeout(crate::codex::reader::ReadStage::Quota));
     let now=std::time::Instant::now();let snapshot=crate::display::tick(&source,&owner,now,false).await;assert_eq!(snapshot.candidates.len(),2);
     claude.reader.lock().unwrap().failure=Some(crate::codex::reader::ReadFailure::new(crate::codex::reader::ReadStage::Quota,crate::codex::reader::FailureKind::Authentication));
@@ -760,7 +765,7 @@ async fn carousel_filters_selected_fresh_identity_bound_sources_and_retains_tran
     assert_eq!(crate::display::tick(&source,&owner,now,false).await.candidates.len(),1);
     let codex=registry.get(Provider::Codex);codex.presentation.lock().unwrap().published.as_mut().unwrap().usage.fetched_at-=121;
     let snapshot=crate::display::tick(&source,&owner,now,false).await;assert!(snapshot.candidates.is_empty());assert_eq!(snapshot.effective_provider,Provider::Codex);assert_eq!(snapshot.status,"waiting");
-    assert_eq!(source.reads.load(Ordering::Acquire),4);let _=std::fs::remove_dir_all(dir);
+    assert_eq!(source.reads.load(Ordering::Acquire),Provider::ALL.len());let _=std::fs::remove_dir_all(dir);
 }
 #[tokio::test]
 async fn manual_next_starts_from_effective_page_and_disabling_freezes_it_in_one_save() {

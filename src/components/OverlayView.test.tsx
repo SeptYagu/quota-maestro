@@ -65,6 +65,21 @@ afterEach(() => {
   else Reflect.deleteProperty(document, 'fonts');
 });
 
+it.each(['grouped', 'stacks'] as const)('keeps MiniMax unlimited and bonus credits in the existing %s columns', overlayLayout => {
+  const sample = { ...usage, weekUnlimited: true, weekRemainingPercent: null, weekResetsAt: null, bonusCreditsDisplay: '800.00' };
+  const settings = { ...DEFAULT_SETTINGS, overlayLayout };
+  const { container, rerender } = render(<OverlayView provider="codex" settings={settings} usage={usage} isLoading={false} />);
+  const dividerCount = container.querySelectorAll('.overlay-divider').length;
+  rerender(<OverlayView provider="minimax" settings={settings} usage={sample} isLoading={false} />);
+  expect(screen.getByText('∞')).toBeTruthy();
+  expect(screen.queryByText('--%')).toBeNull();
+  const credit = within(screen.getByRole('group', { name: 'CREDITS' }));
+  expect(credit.getByText('12.50')).toBeTruthy();
+  expect(credit.getByText('BCR 800.00')).toBeTruthy();
+  expect(container.querySelectorAll('.overlay-credit')).toHaveLength(1);
+  expect(container.querySelectorAll('.overlay-divider')).toHaveLength(dividerCount);
+});
+
 it('uses Russian quota abbreviations and a decimal comma in the compact overlay', async () => {
   await i18n.changeLanguage('ru-RU');
   const view = render(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showCredits: true }} usage={usage} isLoading={false} />);

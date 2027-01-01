@@ -241,6 +241,7 @@ fn parse_usage(
     }
     Ok((RawCodexUsage {
         account_id: Some(account_id.into()),
+        minimax: Default::default(),
         weekly_only: five_hour.is_none() && weekly.is_some(),
         five_hour: five_hour.unwrap_or_default(),
         weekly: weekly.unwrap_or_default(),

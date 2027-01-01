@@ -1,5 +1,6 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import { minimax } from './locales/minimax';
 import russian from './locales/ru-RU.json';
 import weeklyActivation from './locales/weekly-activation';
 import workspaceSessions from './locales/workspace-sessions';
@@ -7,10 +8,10 @@ import { agySetup } from './locales/agy-setup';
 import { claudeLogin } from './locales/claude-login';
 
 const resources = {
-  'ru-RU': { translation: { ...russian, weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'], claudeLogin: claudeLogin['ru-RU'] } },
+  'ru-RU': { translation: { ...russian, minimax: minimax['ru-RU'], weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'], claudeLogin: claudeLogin['ru-RU'] } },
   'en-US': {
     translation: {
-      weeklyActivation: weeklyActivation['en-US'],
+      minimax: minimax['en-US'], weeklyActivation: weeklyActivation['en-US'],
       overlayManuallyHidden: "Overlay is hidden by the tray toggle.",
       overlayShown: "Overlay is shown.",
       showHiddenOverlay: "Show overlay",
@@ -473,7 +474,7 @@ const resources = {
   },
   'zh-CN': {
     translation: {
-      weeklyActivation: weeklyActivation['zh-CN'],
+      minimax: minimax['zh-CN'], weeklyActivation: weeklyActivation['zh-CN'],
       overlayManuallyHidden: "悬浮窗已手动隐藏。",
       overlayShown: "悬浮窗已显示。",
       showHiddenOverlay: "显示悬浮窗",
@@ -934,7 +935,7 @@ const resources = {
   },
   'zh-Hant': {
     translation: {
-      weeklyActivation: weeklyActivation['zh-Hant'],
+      minimax: minimax['zh-Hant'], weeklyActivation: weeklyActivation['zh-Hant'],
       overlayManuallyHidden: "浮動視窗已手動隱藏。",
       overlayShown: "浮動視窗已顯示。",
       showHiddenOverlay: "顯示浮動視窗",

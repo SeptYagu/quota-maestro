@@ -284,7 +284,8 @@ pub async fn process_usage_success<S: TrayPresentationSink>(sink: &S, state: &Ar
     let settings = {
         let settings = state.settings.lock().await;
         let mut status = state.tray_read_status.lock().await;
-        if usage.five_hour_remaining_percent.is_some() || usage.week_remaining_percent.is_some() || usage.has_credits {
+        if usage.five_hour_remaining_percent.is_some() || usage.week_remaining_percent.is_some()
+            || usage.minimax.five_hour_unlimited || usage.minimax.week_unlimited || usage.has_credits {
             state.has_reading.store(true, std::sync::atomic::Ordering::Release);
         }
         *status = TrayReadStatus::Success;
@@ -321,7 +322,7 @@ async fn maybe_notify_cycles(
     let max_age = match state.provider {
         Provider::Claude => agent_bridge::SNAPSHOT_FRESH_SECS,
         Provider::Dsh => 300,
-        Provider::Codex | Provider::Antigravity => 30,
+        Provider::Codex | Provider::Antigravity | Provider::MiniMax => 30,
     };
     let five = advance_five_hour(&mut next.five_hour, raw, now, max_age, display_only);
     let week = advance_weekly(&mut next.weekly, raw, now, max_age, display_only);
@@ -412,6 +413,7 @@ fn show_quota_reset(
     let (base_title, body) = notification_copy(kind, language);
     let provider = match state.provider {
         Provider::Claude => "Claude",
+        Provider::MiniMax => "MiniMax Code",
         Provider::Dsh => "DSH",
         Provider::Antigravity => "Antigravity",
         Provider::Codex => "Codex",
@@ -784,7 +786,7 @@ mod tests {
             five_hour: QuotaSnapshot { used_percent: used, resets_at: boundary, window_duration_mins: Some(300) },
             weekly: QuotaSnapshot::default(),
             credits_display: "—".into(), credits_balance: None, has_credits: false,
-            fetched_at: at, weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None,
+            fetched_at: at, minimax: Default::default(), weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
     }
 

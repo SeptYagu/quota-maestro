@@ -274,13 +274,13 @@ struct ConfigurationIntent {
 
 struct ServiceState {
     saved: Option<Saved>,
-    configuration: [Option<ConfigurationIntent>; 4],
+    configuration: [Option<ConfigurationIntent>; Provider::ALL.len()],
 }
 
 pub(crate) struct Service {
     path: PathBuf,
     state: Mutex<ServiceState>,
-    gates: [tokio::sync::Mutex<()>; 4],
+    gates: [tokio::sync::Mutex<()>; Provider::ALL.len()],
 }
 
 fn competing_rule(provider: Provider) -> Option<Provider> {
@@ -716,7 +716,7 @@ impl Delivery {
 fn supported(provider: Provider) -> Result<(), String> {
     match provider {
         Provider::Codex | Provider::Antigravity | Provider::Dsh => Ok(()),
-        Provider::Claude => Err("sourceUnsupported".into()),
+        Provider::Claude | Provider::MiniMax => Err("sourceUnsupported".into()),
     }
 }
 
@@ -741,7 +741,7 @@ pub(crate) async fn weekly_activation_models(
         Provider::Codex => codex::models().await,
         Provider::Dsh => dsh::models(&monitor, None).await,
         Provider::Antigravity => return antigravity::models(&monitor).await,
-        Provider::Claude => unreachable!(),
+        Provider::Claude | Provider::MiniMax => unreachable!(),
     };
     models
         .map(|models| {
@@ -1030,7 +1030,7 @@ async fn run(
         Provider::Antigravity => antigravity::prepare(source, &window, &rule)
             .await
             .map(Prepared::Antigravity),
-        Provider::Claude => return Err("unavailable".into()),
+        Provider::Claude | Provider::MiniMax => return Err("unavailable".into()),
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,

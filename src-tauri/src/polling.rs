@@ -204,6 +204,7 @@ mod tests {
             five_hour_resets_at: None,
             week_resets_at: None,
             fetched_at: 1,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity: Default::default(),
         }

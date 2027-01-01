@@ -42,6 +42,8 @@ pub struct RawCodexUsage {
     /// temporarily unreadable five-hour row does not qualify.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weekly_only: bool,
+    #[serde(flatten, default)]
+    pub minimax: crate::minimax::Extras,
     pub five_hour: QuotaSnapshot,
     pub weekly: QuotaSnapshot,
     pub credits_display: String,
@@ -102,6 +104,8 @@ pub struct AntigravityReadings {
 pub struct CodexUsage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weekly_only: bool,
+    #[serde(flatten, default)]
+    pub minimax: crate::minimax::Extras,
     pub five_hour_remaining_percent: Option<u32>,
     pub five_hour_burn_rate_per_hour: Option<f64>,
     pub week_remaining_percent: Option<u32>,
@@ -138,6 +142,7 @@ impl RawCodexUsage {
         week_burn_rate_per_hour: Option<f64>,
     ) -> CodexUsage {
         CodexUsage {
+            minimax: self.minimax.clone(),
             weekly_only: self.weekly_only(),
             five_hour_remaining_percent: remaining_percent(self.five_hour.used_percent),
             five_hour_burn_rate_per_hour,
@@ -873,6 +878,7 @@ fn parse_usage_result(result: &Value) -> Result<RawCodexUsage> {
 
     Ok(RawCodexUsage {
         account_id: extract_account_id(result, bucket)?,
+        minimax: Default::default(),
         weekly_only: weekly_only_response(result, bucket, &weekly),
         five_hour,
         weekly,

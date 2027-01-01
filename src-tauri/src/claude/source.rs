@@ -61,6 +61,7 @@ pub fn sample(snapshot: &shared::Snapshot, now: i64) -> ClaudeSample {
             credits_balance: None,
             has_credits: false,
             fetched_at: snapshot.captured_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             captured_windows: Some(crate::codex::client::CapturedWindows {

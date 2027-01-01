@@ -664,6 +664,7 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at: at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             quota_pool: None,

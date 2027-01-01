@@ -12,6 +12,7 @@ mod exit;
 mod geometry;
 mod history;
 mod live_poll;
+mod minimax;
 mod notify;
 mod pause_control;
 mod pause_message;

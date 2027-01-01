@@ -53,6 +53,7 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
     fireEvent.click(view.getByRole('tab', { name: i18n.t(
       provider === 'codex' ? 'providerCodex'
         : provider === 'claude' ? 'providerClaude'
+          : provider === 'minimax' ? 'minimax.name'
           : provider === 'antigravity' ? 'providerAntigravity'
             : 'providerDsh',
     ) }));
@@ -65,7 +66,7 @@ async function mount(overrides: Partial<OverlaySettings> = {}) {
 it('shares a single page between compact selection and keyboard tabs', async () => {
   const view = await mount();
   const picker = view.getByRole('combobox', { name: i18n.t('windowSettings') }) as HTMLSelectElement;
-  expect(picker.options).toHaveLength(8);
+  expect(picker.options).toHaveLength(9);
   fireEvent.change(picker, { target: { value: 'overlay' } });
   expect(view.getByRole('tab', { name: 'Overlay' }).getAttribute('aria-selected')).toBe('true');
   expect(view.container.querySelectorAll('#app-theme')).toHaveLength(1);
@@ -73,6 +74,15 @@ it('shares a single page between compact selection and keyboard tabs', async () 
   expect(picker.value).toBe('general');
   expect(view.container.querySelector('#app-theme')).toBeNull();
   expect(view.onPatchSettings).not.toHaveBeenCalled();
+});
+
+it('asks the user to enable MiniMax desktop reads separately', async () => {
+  const view = await mount();
+  const panel = view.panel('minimax');
+  const toggle = panel.getByRole('checkbox', { name: i18n.t('monitorProvider') }) as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  fireEvent.click(toggle);
+  expect(view.onPatchSettings).toHaveBeenCalledWith({ providerPreferences: { minimax: { monitorEnabled: true } } }, false);
 });
 
 it('confirms disabling active protection and does not write on cancellation', async () => {
@@ -401,7 +411,7 @@ describe('settings tabs', () => {
   it('shows one settings page at a time with unique control ids', async () => {
     const view = await mount();
     const tabs = view.getAllByRole('tab');
-    expect(tabs.map(tab => tab.textContent)).toEqual(['General', 'Overlay', 'Quota rotation', 'Usage history', 'Local Codex', 'Claude', 'DSH Codex subscription', 'Antigravity']);
+    expect(tabs.map(tab => tab.textContent)).toEqual(['General', 'Overlay', 'Quota rotation', 'Usage history', 'Local Codex', 'Claude', 'DSH Codex subscription', 'Antigravity', 'MiniMax Code']);
     expect(view.getByRole('tablist').getAttribute('aria-orientation')).toBe('vertical');
     expect(view.container.querySelectorAll('[data-provider-settings]')).toHaveLength(0);
     expect(view.container.querySelectorAll('[data-app-settings="general"]')).toHaveLength(1);
@@ -439,8 +449,11 @@ describe('settings tabs', () => {
     expect(document.activeElement).toBe(view.getByRole('tab', { name: 'Overlay' }));
     for (const name of ['Appearance', 'Show on overlay', 'Behavior']) expect(view.getByRole('heading', { name })).toBeTruthy();
     fireEvent.keyDown(document.activeElement!, { key: 'End' });
+    expect(view.getByRole('tab', { name: 'MiniMax Code' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
     expect(view.getByRole('tab', { name: 'Antigravity' }).getAttribute('aria-selected')).toBe('true');
     for (const name of ['Monitoring', 'Protection', 'Display', 'Notifications']) expect(view.getByRole('heading', { name })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: 'End' });
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
     expect(view.getByRole('tab', { name: 'General' }).getAttribute('aria-selected')).toBe('true');
   });
@@ -452,7 +465,7 @@ describe('settings tabs', () => {
   });
   it('edits only the provider whose quota display dropdown changed', async () => {
     const { panel, onPatchSettings } = await mount({ provider: 'dsh' });
-    for (const provider of ['codex', 'claude', 'dsh', 'antigravity'] as const) {
+    for (const provider of ['codex', 'claude', 'dsh', 'antigravity', 'minimax'] as const) {
       const control = panel(provider).getByRole('combobox', { name: 'Quota display' }) as HTMLSelectElement;
       expect(control.value).toBe('auto');
       expect(Array.from(control.options, o => o.value)).toEqual(['auto', 'both', 'fiveHourOnly', 'weeklyOnly']);

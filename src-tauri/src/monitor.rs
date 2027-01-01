@@ -201,7 +201,8 @@ impl Registry {
             }
             let dsh_sessions_changed =
                 provider == Provider::Dsh && old.dsh_session_ids != next.dsh_session_ids;
-            let urgent = message_changed || dsh_sessions_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
+            let urgent = (provider == Provider::MiniMax && next.show_credits && !old.show_credits)
+                || message_changed || dsh_sessions_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
                 || previous.monitor_enabled.load(Ordering::Acquire) != enabled
                 || claude_live_changed
                 || antigravity_live_changed
@@ -474,7 +475,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         monitor_enabled: enabled,
         available,
         health: health.into(),
-        error: error.or(last_error),
+        error: if state.provider == Provider::MiniMax { last_error } else { error.or(last_error) },
         usage,
         sign_in,
         weekly_window_evidence: enabled.then(|| {

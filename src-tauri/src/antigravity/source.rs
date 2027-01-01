@@ -91,6 +91,7 @@ pub fn sample(snapshot: &shared::Snapshot, pool: PoolKind, now: i64) -> Antigrav
             },
             has_credits,
             fetched_at: snapshot.captured_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: antigravity_weeklies(snapshot, effective_pool, &map_window),
             captured_windows: Some(crate::codex::client::CapturedWindows {

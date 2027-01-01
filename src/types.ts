@@ -1,5 +1,8 @@
 export type FiveHourBurnRateAlgorithm = 'legacy' | 'weighted' | 'personalized';
 export interface CodexUsage {
+  fiveHourUnlimited?: boolean;
+  weekUnlimited?: boolean;
+  bonusCreditsDisplay?: string;
   /** The source supplied just a weekly limit, independent of the display mode. */
   weeklyOnly?: boolean;
   autoQuotaLayout?: QuotaLayout;
@@ -31,7 +34,7 @@ export interface CodexUsage {
 }
 
 export type AntigravityPool = 'auto' | 'gemini' | 'argon' | '3p';
-export type Provider = 'codex' | 'dsh' | 'claude' | 'antigravity';
+export type Provider = 'codex' | 'dsh' | 'claude' | 'antigravity' | 'minimax';
 export type HistoryRetention = '3m' | '6m' | '1y' | 'all';
 export interface HistoryStorageInfo {
   asOf: number;
@@ -67,7 +70,7 @@ export interface ProviderPreference {
 
 export function defaultProviderPreference(provider: Provider): ProviderPreference {
   return {
-    monitorEnabled: true,
+    monitorEnabled: provider !== 'minimax',
     carouselIncluded: true,
     quotaDisplayMode: 'auto',
     fiveHourBurnRateAlgorithm: 'legacy',
@@ -202,6 +205,7 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
     claude: defaultProviderPreference('claude'),
     dsh: defaultProviderPreference('dsh'),
     antigravity: defaultProviderPreference('antigravity'),
+    minimax: defaultProviderPreference('minimax'),
   },
   quotaCarouselEnabled: false, quotaCarouselIntervalSeconds: 8,
   provider: 'codex',
