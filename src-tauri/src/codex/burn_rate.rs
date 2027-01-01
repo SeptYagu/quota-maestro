@@ -390,6 +390,15 @@ impl BurnRateTracker {
 
         changed |= self.state.five_hour_shadow.normalize(&self.state.five_hour);
         changed |= self.accept_account(usage.account_id.as_deref());
+        if usage.minimax.five_hour_unlimited && self.state.five_hour.last_observed_at.is_some() {
+            self.state.five_hour = QuotaRateState::default();
+            self.state.five_hour_shadow = FiveHourShadowState::default();
+            changed = true;
+        }
+        if usage.minimax.week_unlimited && self.state.weekly.last_observed_at.is_some() {
+            self.state.weekly = QuotaRateState::default();
+            changed = true;
+        }
 
         let before = self.state.five_hour.clone();
         self.observation_gap = before.last_observed_at.is_some_and(|at| usage.fetched_at.saturating_sub(at) > FEEDBACK_MAX_GAP_SECS);
@@ -733,6 +742,21 @@ mod tests {
             antigravity_weekly: None,
             quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
+    }
+
+    #[test]
+    fn minimax_restarts_just_the_newly_unlimited_baseline() {
+        let mut tracker = BurnRateTracker::from_state(BurnRateStateFile::default());
+        tracker.accept_usage(&usage(1000, 10.0, 10.0));
+        let mut second = usage(1060, 12.4, 10.2);
+        second.weekly = QuotaSnapshot::default();
+        second.minimax.week_unlimited = true;
+        let estimate = tracker.accept_usage(&second);
+        assert_eq!(tracker.state.five_hour.last_observed_at, Some(1060));
+        assert_eq!(tracker.state.weekly.last_observed_at, None);
+        assert_eq!(estimate.weekly_per_hour, None);
+        let next = tracker.accept_usage(&usage(1120, 13.1, 88.5));
+        assert_eq!(next.weekly_per_hour, None);
     }
 
     #[test]

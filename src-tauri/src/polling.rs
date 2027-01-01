@@ -61,13 +61,13 @@ impl PollState {
                     v <= week_threshold
                         .saturating_add(5)
                 });
-                let recovered = (usage.weekly_only() || usage.five_hour_remaining_percent.is_some_and(|v| {
+                let recovered = (usage.weekly_only() || usage.minimax.five_hour_unlimited || usage.five_hour_remaining_percent.is_some_and(|v| {
                     v > five_threshold
                         .saturating_add(7)
-                })) && usage.week_remaining_percent.is_some_and(|v| {
+                })) && (usage.minimax.week_unlimited || usage.week_remaining_percent.is_some_and(|v| {
                     v > week_threshold
                         .saturating_add(7)
-                });
+                }));
                 if near {
                     self.fast = true;
                     self.first_recovery_at = None;
@@ -223,6 +223,24 @@ mod tests {
         assert_eq!(seconds_until_stale(1121, 1000, 60, 60), None);
         assert_eq!(seconds_until_stale(1000, 1000, 300, 300), Some(601));
     }
+    #[test]
+    fn minimax_unlimited_week_does_not_pin_fast_polling() {
+        let mut poll = PollState::default();
+        let mut pref = pref(crate::config::Provider::MiniMax);
+        pref.monitor_enabled = true;
+        let now = Instant::now();
+        let mut sample = usage(Some(2), None);
+        sample.minimax.week_unlimited = true;
+        poll.completed(&pref, Some(&sample), now);
+        assert!(poll.fast);
+        sample.five_hour_remaining_percent = Some(90);
+        for at in [2, 3] {
+            sample.fetched_at = at;
+            poll.completed(&pref, Some(&sample), now);
+        }
+        assert!(!poll.fast);
+    }
+
     #[test]
     fn near_boundaries_and_two_sample_recovery_control_cadence() {
         let now = Instant::now();

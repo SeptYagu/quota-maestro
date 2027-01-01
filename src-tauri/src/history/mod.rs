@@ -410,6 +410,22 @@ mod tests {
     }
 
     #[test]
+    fn minimax_records_only_finite_windows_and_separates_logins() {
+        let mut usage = raw(NOW, 12.345, 0.0);
+        usage.weekly = QuotaSnapshot::default();
+        usage.minimax.week_unlimited = true;
+        let a = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_eq!(a.fh.unwrap().u, 12.35);
+        assert_eq!(a.wk, None);
+        usage.account_id = Some("new-login".into());
+        let b = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_ne!(a.acct, b.acct);
+        usage.five_hour = QuotaSnapshot::default();
+        usage.minimax.five_hour_unlimited = true;
+        assert!(record_for(Provider::MiniMax, &usage, NOW).is_none());
+    }
+
+    #[test]
     fn series_keys_are_safe_file_tokens() {
         let settings = OverlaySettings::default();
         for provider in Provider::ALL {
