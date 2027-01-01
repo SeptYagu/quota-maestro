@@ -306,8 +306,11 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
                   aria-valuetext={quota.unlimited ? t('minimax.unlimited') : percent === null ? t('unknown') : `${percent}%`}
                 >
                   {percent !== null && (
+                    // Coloured by position on the track (five 20% bands, see index.css),
+                    // not by the remaining level like the expanded overlay's numbers.
+                    // An unlimited quota has no level and keeps its own solid colour.
                     <span
-                      className={`overlay-pill-fill overlay-${quota.unlimited ? 'unlimited' : usageTone(percent)}`}
+                      className={quota.unlimited ? 'overlay-pill-fill overlay-unlimited' : 'overlay-pill-fill'}
                       style={{ height: `${percent}%` }}
                     />
                   )}
