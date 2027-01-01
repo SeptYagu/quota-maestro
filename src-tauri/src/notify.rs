@@ -14,7 +14,7 @@ use crate::tray::{TrayPresentationSink, TrayReadStatus};
 
 const POST_RESET_GRACE_SECS: i64 = 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QuotaKind {
     FiveHour,
@@ -26,6 +26,10 @@ pub enum QuotaKind {
 pub struct QuotaCycleState {
     pub last_seen_resets_at: Option<i64>,
     pub last_handled_boundary: Option<i64>,
+    /// A sudden early shift may be a single zero-usage glitch. Keep the
+    /// original timer until a second independent sample agrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_week: Option<crate::weekly_window::EarlyWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_observed_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,6 +165,15 @@ fn verified_identity<'a>(
     Some((account, changed))
 }
 
+// Explicit unlimited is an observation, unlike an absent or malformed row.
+// A finite limit returning later must establish a new baseline first.
+fn retire_unlimited(cycle: &mut QuotaCycleState, account: &str, at: i64) -> CycleTransition {
+    *cycle = QuotaCycleState {
+        account_id: Some(account.into()), last_observed_at: Some(at), ..Default::default()
+    };
+    CycleTransition { changed: true, cancel_timer: true, notify_boundary: None }
+}
+
 fn advance_weekly(
     cycle: &mut QuotaCycleState,
     raw: &RawCodexUsage,
@@ -171,6 +184,9 @@ fn advance_weekly(
     let Some((account, changed)) = verified_identity(cycle, raw, now, max_age, display_only) else {
         return CycleTransition::default();
     };
+    if raw.minimax.week_unlimited {
+        return retire_unlimited(cycle, account, raw.fetched_at);
+    }
     let boundary = raw.weekly.resets_at.filter(|at| *at > 0);
     if changed {
         // A verified switch retires the old timer even if the new account
@@ -182,7 +198,23 @@ fn advance_weekly(
     cycle.account_id = Some(account.into());
     cycle.quota_pool = raw.quota_pool.map(str::to_owned);
     cycle.last_observed_at = Some(raw.fetched_at);
-    let transition = advance_cycle(cycle, boundary, now.min(raw.fetched_at));
+    let at = now.min(raw.fetched_at);
+    let previous = cycle.pending_week.take();
+    let used = raw.weekly.used_percent;
+    if let (Some(old), Some(new), Some(used)) = (cycle.last_seen_resets_at, boundary, used) {
+        if cycle.had_usage != Some(false) {
+            cycle.pending_week = crate::weekly_window::EarlyWindow::pending_reminder(previous, old, new, used, at);
+            if cycle.pending_week.is_some() {
+                return CycleTransition { changed: true, ..Default::default() };
+            }
+        }
+    }
+    let transition = advance_cycle(cycle, boundary, at);
+    if transition.changed {
+        cycle.had_usage = used.map(|v| v > 0.0);
+    } else if boundary == cycle.last_seen_resets_at && used.is_some_and(|v| v > 0.0) {
+        cycle.had_usage = Some(true);
+    }
     CycleTransition {
         changed: true, // Persist the observation time even within the same week.
         notify_boundary: transition.notify_boundary,
@@ -201,6 +233,9 @@ fn advance_five_hour(
     let Some((account, identity_changed)) = verified_identity(cycle, raw, now, max_age, display_only) else {
         return skipped;
     };
+    if raw.minimax.five_hour_unlimited {
+        return retire_unlimited(cycle, account, raw.fetched_at);
+    }
     let window = raw.notification_five_hour.as_ref().unwrap_or(&raw.five_hour);
     let at = raw.fetched_at;
     if window.resets_at.is_some_and(|boundary| boundary <= 0) {
@@ -264,7 +299,8 @@ pub async fn process_usage_success<S: TrayPresentationSink>(sink: &S, state: &Ar
     let settings = {
         let settings = state.settings.lock().await;
         let mut status = state.tray_read_status.lock().await;
-        if usage.five_hour_remaining_percent.is_some() || usage.week_remaining_percent.is_some() || usage.has_credits {
+        if usage.five_hour_remaining_percent.is_some() || usage.week_remaining_percent.is_some()
+            || usage.minimax.five_hour_unlimited || usage.minimax.week_unlimited || usage.has_credits {
             state.has_reading.store(true, std::sync::atomic::Ordering::Release);
         }
         *status = TrayReadStatus::Success;
@@ -301,7 +337,7 @@ async fn maybe_notify_cycles(
     let max_age = match state.provider {
         Provider::Claude => agent_bridge::SNAPSHOT_FRESH_SECS,
         Provider::Dsh => 300,
-        Provider::Codex | Provider::Antigravity => 30,
+        Provider::Codex | Provider::Antigravity | Provider::MiniMax => 30,
     };
     let five = advance_five_hour(&mut next.five_hour, raw, now, max_age, display_only);
     let week = advance_weekly(&mut next.weekly, raw, now, max_age, display_only);
@@ -392,6 +428,7 @@ fn show_quota_reset(
     let (base_title, body) = notification_copy(kind, language);
     let provider = match state.provider {
         Provider::Claude => "Claude",
+        Provider::MiniMax => "MiniMax Code",
         Provider::Dsh => "DSH",
         Provider::Antigravity => "Antigravity",
         Provider::Codex => "Codex",
@@ -758,13 +795,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimax_unlimited_retires_finite_timers_without_false_recovery() {
+        let mut raw = five_hour_sample(100, Some(45.), Some(110), "active");
+        raw.weekly = raw.five_hour.clone();
+        let mut state = ResetStateFile::default();
+        advance_five_hour(&mut state.five_hour, &raw, 100, 30, false);
+        advance_weekly(&mut state.weekly, &raw, 100, 30, false);
+        let mut unlimited = raw.clone();
+        unlimited.fetched_at = 101;
+        unlimited.five_hour = QuotaSnapshot::default();
+        unlimited.weekly = QuotaSnapshot::default();
+        unlimited.minimax.five_hour_unlimited = true;
+        unlimited.minimax.week_unlimited = true;
+        assert!(!advance_weekly(&mut state.weekly, &unlimited, 140, 30, false).changed);
+        assert_eq!(state.weekly.last_seen_resets_at, Some(110));
+        assert!(advance_five_hour(&mut state.five_hour, &unlimited, 101, 30, false).cancel_timer);
+        assert!(advance_weekly(&mut state.weekly, &unlimited, 101, 30, false).cancel_timer);
+        assert_eq!(state.five_hour.last_seen_resets_at, None);
+        assert_eq!(state.weekly.last_seen_resets_at, None);
+        raw.fetched_at = 120;
+        raw.five_hour.resets_at = Some(200);
+        raw.weekly.resets_at = Some(200);
+        assert_eq!(advance_five_hour(&mut state.five_hour, &raw, 120, 30, false).notify_boundary, None);
+        assert_eq!(advance_weekly(&mut state.weekly, &raw, 120, 30, false).notify_boundary, None);
+    }
+
     fn five_hour_sample(at: i64, used: Option<f64>, boundary: Option<i64>, account: &str) -> RawCodexUsage {
         RawCodexUsage {
             account_id: Some(account.into()),
             five_hour: QuotaSnapshot { used_percent: used, resets_at: boundary, window_duration_mins: Some(300) },
             weekly: QuotaSnapshot::default(),
             credits_display: "—".into(), credits_balance: None, has_credits: false,
-            fetched_at: at, antigravity_weekly: None, quota_pool: None, notification_five_hour: None,
+            fetched_at: at, minimax: Default::default(), weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
     }
 
@@ -1104,6 +1167,47 @@ mod tests {
         raw.notification_five_hour = Some(QuotaSnapshot::default());
         raw.weekly.resets_at = boundary;
         raw
+    }
+
+    #[test]
+    fn weekly_flash_does_not_replace_the_timer_or_swallow_the_actual_reset() {
+        let end = 1_800_000_000;
+        let week = 604_800;
+        let mut cycle = QuotaCycleState::default();
+        for (at, used, reported, expected) in [
+            (end - 300, 87.0, end, None),
+            (end - 240, 0.0, end - 240 + week, None),
+            (end - 180, 87.0, end, None),
+            (end + 30, 0.0, end + week, Some(end)),
+            (end + 60, 0.0, end + week, None),
+        ] {
+            let mut fresh = week_sample(at, "a", Some(reported));
+            fresh.weekly.used_percent = Some(used);
+            let action = advance_weekly(&mut cycle, &fresh, at, 30, false);
+            assert_eq!(action.notify_boundary, expected);
+            if at < end {
+                assert_eq!(cycle.last_seen_resets_at, Some(end));
+                assert!(!action.cancel_timer);
+            }
+            cycle = serde_json::from_slice(&serde_json::to_vec(&cycle).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn weekly_confirmed_early_change_replaces_the_timer_without_replaying_the_old_boundary() {
+        let end = 1_800_000_000;
+        let mut cycle = QuotaCycleState::default();
+        for (at, used, reported) in [
+            (end - 300, 80.0, end),
+            (end - 240, 0.0, end - 240 + 604_800),
+            (end - 180, 0.0, end - 180 + 604_800),
+            (end + 30, 0.0, end + 30 + 604_800),
+        ] {
+            let mut fresh = week_sample(at, "a", Some(reported));
+            fresh.weekly.used_percent = Some(used);
+            assert_eq!(advance_weekly(&mut cycle, &fresh, at, 30, false).notify_boundary, None);
+            if at == end - 180 { assert_eq!(cycle.last_seen_resets_at, Some(reported)); }
+        }
     }
 
     #[test]

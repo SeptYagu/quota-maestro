@@ -1,4 +1,4 @@
-import type { Provider } from './types';
+import type { CodexUsage, Provider } from './types';
 
 // Keep this order aligned with config::Provider::ALL. Rust chooses the actual
 // destination. The overlay uses this order only for the next-provider hint.
@@ -7,12 +7,20 @@ export const PROVIDER_LABEL_KEY = Object.freeze({
   claude: 'providerClaude',
   dsh: 'providerDsh',
   antigravity: 'providerAntigravity',
+  minimax: 'minimax.name',
 } as const satisfies Record<Provider, string>);
 
 export const PROVIDER_ORDER = Object.freeze(Object.keys(PROVIDER_LABEL_KEY) as Provider[]);
 
 export function isProvider(value: unknown): value is Provider {
   return PROVIDER_ORDER.some(provider => provider === value);
+}
+
+/** Subscription capability comes from the reading, independently of the saved display mode. */
+export function isWeeklyOnly(provider: Provider, usage?: CodexUsage | null) {
+  return (provider === 'codex' || provider === 'dsh') && usage?.weeklyOnly === true
+    && usage.fiveHourRemainingPercent == null && usage.fiveHourResetsAt == null
+    && usage.weekRemainingPercent != null;
 }
 
 export function nextAvailableProvider(current: Provider, available: (provider: Provider) => boolean) {

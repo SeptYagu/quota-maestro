@@ -168,6 +168,7 @@ describe('usage history window', () => {
     expect(view.getByRole('tab', { name: 'Local Codex' }).getAttribute('aria-selected')).toBe('true');
     expect(tauri.invoke).toHaveBeenCalledWith('get_usage_history', { series: 'codex', rangeSeconds: 7 * 24 * H });
     expect(tauri.setTitle).toHaveBeenCalledWith('Usage history');
+    expect(view.getByText(/Earliest reading in the last 90 days/)).toBeTruthy();
 
     // Timeline: one line per window kind, broken at the segment change.
     const fiveHour = view.container.querySelector('[data-series="fiveHour"]')!;
@@ -276,11 +277,11 @@ describe('usage history window', () => {
     await refreshHistory();
     expect(view.getByRole('tab', { name: 'Local Codex' })).toBeTruthy();
     view.rerender(<HistoryView settings={{ ...DEFAULT_SETTINGS, provider: 'claude' }} />);
-    expect(await view.findByText(/No usage history yet/)).toBeTruthy();
+    expect(await view.findByText(/No readings in the last 90 days/)).toBeTruthy();
     await act(async () => { initial.resolve(SERIES); detail.resolve(viewFor('codex')); });
     expect(view.queryByRole('tab')).toBeNull();
     expect(view.container.querySelector('tr[data-window]')).toBeNull();
-    expect(view.getByText(/No usage history yet/)).toBeTruthy();
+    expect(view.getByText(/No readings in the last 90 days/)).toBeTruthy();
   });
 
   it.each(['series', 'range', 'refresh'])('preserves a valid filter and clears it when absent after a %s change', async change => {
@@ -360,7 +361,7 @@ describe('usage history window', () => {
     fireEvent.keyDown(chart, { key: 'End' });
     expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '100%' : '0%');
     expect(view.getByRole('tooltip').textContent).toContain(showUsed ? '95.1%' : '4.9%');
-    expect(view.getByText(/DSH compares the unrounded/)).toBeTruthy();
+    expect(view.getByText(/DSH uses the exact balance/)).toBeTruthy();
     view.rerender(<HistoryView settings={{ ...DEFAULT_SETTINGS, provider: 'dsh' }} />);
     expect(view.container.querySelector('[data-threshold]')).toBeNull();
   });
@@ -369,7 +370,7 @@ describe('usage history window', () => {
     mockHistory();
     const prefs = { ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true } };
     const view = await mount({ providerPreferences: prefs });
-    expect(view.getByText(/rounded to the nearest whole percent/)).toBeTruthy();
+    expect(view.getByText(/rounding to a whole percent/)).toBeTruthy();
     expect(view.container.querySelector('[data-threshold="fiveHour"] line')!.getAttribute('y1')).toBe('221'); // 5% remaining
     expect(view.container.querySelector('[data-threshold="weekly"] line')!.getAttribute('y1')).toBe('227.6'); // 2% remaining
     const axis = view.getByRole('img', { name: 'Remaining quota over time' });
@@ -403,6 +404,29 @@ describe('usage history window', () => {
     expect(used.getByRole('tooltip').textContent).toContain('10%');
   });
 
+  it('selects a series from the compact picker and keeps both navigation modes in sync', async () => {
+    mockHistory();
+    const view = await mount({ provider: 'codex' });
+    const picker = view.getByRole('combobox', { name: 'Providers' }) as HTMLSelectElement;
+    await act(async () => { fireEvent.change(picker, { target: { value: 'claude' } }); });
+    expect(tauri.invoke).toHaveBeenLastCalledWith('get_usage_history', { series: 'claude', rangeSeconds: 7 * 24 * H });
+    expect(view.getByRole('tab', { name: 'Claude' }).getAttribute('aria-selected')).toBe('true');
+    await act(async () => { fireEvent.click(view.getByRole('tab', { name: 'Local Codex' })); });
+    expect(picker.value).toBe('codex');
+  });
+
+  it('labels the latest historical sample without substituting older or rounded values', () => {
+    const data = viewFor('codex');
+    data.points[3] = { ...data.points[3], fiveHour: 99.6, weekly: null };
+    const chart = (showUsed: boolean) => <TimelineChart view={data} kinds={['fiveHour', 'weekly']} thresholds={{}} showUsed={showUsed} />;
+    const view = render(chart(false));
+    const readings = () => [...view.container.querySelectorAll('.viz-legend strong')].map(el => el.textContent);
+    expect(view.getByText(/Latest reading/)).toBeTruthy();
+    expect(readings()).toEqual(['0.4%', '—']);
+    view.rerender(chart(true));
+    expect(readings()).toEqual(['99.6%', '—']);
+  });
+
   it('has no mode switch without a way to save it', async () => {
     mockHistory();
     const view = await mount();
@@ -424,6 +448,28 @@ describe('usage history window', () => {
     expect(view.getByRole('tooltip').textContent).toContain('—');
   });
 
+  it.each([false, true])('only breaks the reset window and shows both isolated readings (used %s)', showUsed => {
+    const data = viewFor('codex');
+    data.points = [
+      { t: DAY0, seg: 0, fiveHour: 90, weekly: 20, argon: null },
+      { t: DAY0 + 60, seg: 0, fiveHour: 1, weekly: 20, argon: null, breakBefore: ['fiveHour'] },
+    ];
+    data.resets = [{ kind: 'fiveHour', t: DAY0 + 30 }];
+    data.gaps = [];
+    const { container } = render(<TimelineChart view={data} kinds={['fiveHour', 'weekly']} thresholds={{}} showUsed={showUsed} />);
+    expect(container.querySelector('[data-series="fiveHour"]')!.getAttribute('d')!.match(/[ML]/g)).toEqual(['M', 'M']);
+    expect(container.querySelectorAll('[data-isolated="fiveHour"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-reset="fiveHour"]')).toHaveLength(1);
+    expect(container.querySelector('[data-series="weekly"]')!.getAttribute('d')!.match(/[ML]/g)).toEqual(['M', 'L']);
+    expect(container.querySelectorAll('[data-isolated="weekly"]')).toHaveLength(0);
+  });
+
+  it('does not round a window close to its limit up to 100%', () => {
+    const row = { ...viewFor('codex').windows[2], peak: 99.99, unusedAtReset: 0.01, hitLimit: false, limitAt: null, timeToLimitSecs: null };
+    const view = render(<WindowTable windows={[row]} filter="all" onFilterChange={() => {}} />);
+    for (const text of ['99.99%', '0.01%', 'No']) expect(view.getByText(text)).toBeTruthy();
+  });
+
   it('offers the daily numbers as a table', async () => {
     mockHistory();
     const view = await mount();
@@ -434,7 +480,7 @@ describe('usage history window', () => {
   it('explains an empty history and a disabled recorder', async () => {
     mockHistory([]);
     const view = await mount({ recordUsageHistory: false });
-    expect(view.getByText(/No usage history yet/)).toBeTruthy();
+    expect(view.getByText(/No readings in the last 90 days/)).toBeTruthy();
     expect(view.getByText(/Recording is off/)).toBeTruthy();
     expect(tauri.invoke).not.toHaveBeenCalledWith('get_usage_history', expect.anything());
   });
@@ -471,7 +517,7 @@ describe('usage history window', () => {
       oldDetail.resolve(viewFor('codex'));
       cleared.resolve([]);
     });
-    expect(view.getByText(/No usage history yet/)).toBeTruthy();
+    expect(view.getByText(/No readings in the last 90 days/)).toBeTruthy();
     await act(async () => { events.emit('usage_history_changed', 1); });
     expect(view.queryByRole('tab')).toBeNull();
     await refreshHistory();
@@ -501,6 +547,7 @@ describe('usage history window', () => {
     expect(view.getByRole('alert').textContent).toContain('Some usage history could not be read.');
     expect(view.container.querySelectorAll('tr[data-window]')).toHaveLength(3);
     await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Retry' })); });
+    expect(tauri.invoke).toHaveBeenCalledWith('get_usage_history_series', { retry: true });
     expect(view.queryByRole('alert')).toBeNull();
   });
 

@@ -37,6 +37,9 @@ pub const EXPIRY_WARNING_SECS: i64 = 3 * 24 * 60 * 60;
 pub struct LiveState {
     poll: crate::live_poll::LiveState<Snapshot>,
     last_renewal: Option<Instant>,
+    /// None means this runtime has yet to observe the account, including an
+    /// anonymous first reading. The same identity scopes failures and alerts.
+    account: Option<Option<String>>,
     /// The terminal login needs the person, as of the last live read.
     pub sign_in: Option<SignInAlert>,
 }
@@ -146,6 +149,24 @@ impl std::ops::DerefMut for LiveState {
 }
 
 impl LiveState {
+    pub fn clear_results(&mut self) {
+        self.poll.answer = None;
+        self.poll.failure = None;
+        self.sign_in = None;
+    }
+
+    /// Return whether a previously observed identity changed, including a
+    /// transition to or from unavailable metadata. Keep both cooldowns.
+    pub fn bind_account(&mut self, account: Option<&str>) -> bool {
+        let changed = self.account.as_ref().is_some_and(|id| id.as_deref() != account)
+            || self.poll.answer.as_ref().is_some_and(|(_, s)| !s.matches_account(account));
+        if changed {
+            self.clear_results();
+        }
+        self.account = Some(account.map(str::to_owned));
+        changed
+    }
+
     /// Takes the renewal slot when an expired or refused login may be renewed.
     pub fn take_renewal(&mut self, now: Instant, failure: &ReadFailure) -> bool {
         let due = failure.kind == FailureKind::Authentication
@@ -157,11 +178,11 @@ impl LiveState {
     }
 
     /// Forgets the throttled answer or failure so the next poll asks the
-    /// endpoint at once, after a sign-in window closed. The sign-in alert
+    /// endpoint after a sign-in window closes, subject to Retry-After. The alert
     /// stays until that read decides it, so closing the window without
     /// signing in announces nothing new.
     pub fn retry_now(&mut self) {
-        self.poll = Default::default();
+        self.poll.retry_after_login();
     }
 }
 
@@ -195,7 +216,8 @@ pub async fn renew_login(current: impl Fn() -> bool) -> bool {
     // bridge also closes the job and reaps any CLI descendants, including the
     // ones a .cmd shim can leave behind after its direct child has exited.
     let Some(bridge) = super::install::bridge_path().filter(|path| path.is_file()) else { return false };
-    renew_with(&credentials, current, |args| {
+    let account = shared::account_identity();
+    renew_with(&credentials, || current() && shared::account_identity() == account, |args| {
         let mut command = tokio::process::Command::new(&bridge);
         command
             .arg("renew")
@@ -258,11 +280,7 @@ pub fn signed_in(now: i64) -> bool {
 
 /// Claude Code's credentials file, honoring `CLAUDE_CONFIG_DIR`.
 pub fn credentials_path() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-        .map(|dir| dir.join(".credentials.json"))
+    shared::profile::settings_path().map(|path| path.with_file_name(".credentials.json"))
 }
 
 fn sign_in_required(stage: ReadStage) -> ReadFailure {
@@ -297,7 +315,7 @@ pub fn parse_usage(body: &Value, now: i64) -> Option<Snapshot> {
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)?
             .min(100.0);
-        let resets_at = window.get("resets_at").and_then(shared::parse_timestamp);
+        let resets_at = shared::reset_time(window)?;
         Some(WindowSnapshot { used_percent, resets_at })
     };
     let five_hour = window("five_hour");
@@ -320,13 +338,15 @@ fn status_failure(status: u16, retry_after: Option<u64>) -> ReadFailure {
     };
     failure.http_status = Some(status);
     if status == 429 {
-        failure.retry_after_seconds = Some(retry_after.unwrap_or(DEFAULT_RETRY_AFTER_SECS).max(MIN_INTERVAL.as_secs()));
+        // Treat an unrepresentable server delay like a missing header, both
+        // here and in the provider-wide scheduler that receives this failure.
+        let wait = retry_after.filter(|&seconds| Instant::now().checked_add(Duration::from_secs(seconds)).is_some());
+        failure.retry_after_seconds = Some(wait.unwrap_or(DEFAULT_RETRY_AFTER_SECS).max(MIN_INTERVAL.as_secs()));
     }
     failure
 }
 
 pub async fn fetch(now: i64) -> Result<Snapshot, ReadFailure> {
-    let account_before = shared::account_identity();
     let path = credentials_path().ok_or_else(|| sign_in_required(ReadStage::Discovery))?;
     let token = access_token(&path, now)?;
     let client = crate::update_channel::http_client(TIMEOUT)
@@ -354,10 +374,9 @@ pub async fn fetch(now: i64) -> Result<Snapshot, ReadFailure> {
         .json()
         .await
         .map_err(|_| ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse))?;
-    let mut snapshot = parse_usage(&body, now).ok_or_else(|| ReadFailure::new(ReadStage::Parse, FailureKind::InvalidQuota))?;
-    let account_after = shared::account_identity();
-    if account_before == account_after { snapshot.account_id = account_after; }
-    Ok(snapshot)
+    // The caller verifies the identity around every await, including HTTP
+    // failures and CLI renewal, before binding and publishing this snapshot.
+    parse_usage(&body, now).ok_or_else(|| ReadFailure::new(ReadStage::Parse, FailureKind::InvalidQuota))
 }
 
 #[cfg(test)]
@@ -392,6 +411,16 @@ mod tests {
     }
 
     #[test]
+    fn malformed_live_reset_does_not_imply_an_idle_window() {
+        let sample = parse_usage(&serde_json::json!({
+            "five_hour":{"utilization":0,"resets_at":"invalid"},
+            "seven_day":{"utilization":20}
+        }), 1_800_000_000).unwrap();
+        assert!(sample.five_hour.is_none());
+        assert_eq!(sample.seven_day.unwrap().used_percent, 20.0);
+    }
+
+    #[test]
     fn the_usage_response_maps_onto_a_snapshot() {
         let body = json!({
             "five_hour": { "utilization": 8.0, "resets_at": "2026-11-01T12:00:00.123456+00:00" },
@@ -419,6 +448,7 @@ mod tests {
         assert_eq!(limited.retry_after_seconds, Some(60));
         assert_eq!(status_failure(429, Some(600)).retry_after_seconds, Some(600));
         assert_eq!(status_failure(429, None).retry_after_seconds, Some(120));
+        assert_eq!(status_failure(429, Some(u64::MAX)).retry_after_seconds, Some(120));
         let server = status_failure(503, None);
         assert!(server.transient() && server.retry_after_seconds.is_none());
     }
@@ -464,6 +494,31 @@ mod tests {
         for path in [ended, blank, renewed] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn mode_and_account_changes_clear_results_but_preserve_both_cooldowns() {
+        let start = Instant::now();
+        let mut state = LiveState::default();
+        let refused = status_failure(401, None);
+        assert!(!state.bind_account(Some("a")));
+        assert!(state.take_renewal(start, &refused));
+        state.record(start, &Err(refused.clone()));
+        state.sign_in = Some(SignInAlert { kind: SignInKind::Expired, expires_at: None });
+        assert!(state.bind_account(Some("b")));
+        assert!(state.failure.is_none() && state.sign_in.is_none());
+        for _ in 0..2 {
+            state.clear_results();
+            assert!(matches!(state.step(start + Duration::from_secs(59)), LiveStep::Failure(_)));
+            assert!(!state.take_renewal(start + Duration::from_secs(599), &refused));
+        }
+        assert_eq!(state.step(start + MIN_INTERVAL), LiveStep::Request);
+        assert!(state.take_renewal(start + RENEW_INTERVAL, &refused));
+        state.record(start, &Err(status_failure(429, Some(300))));
+        state.clear_results();
+        state.retry_now();
+        assert!(matches!(state.step(start + Duration::from_secs(299)), LiveStep::Failure(_)));
+        assert_eq!(state.step(start + Duration::from_secs(300)), LiveStep::Request);
     }
 
     #[test]

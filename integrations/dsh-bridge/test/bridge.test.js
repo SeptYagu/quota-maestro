@@ -420,3 +420,43 @@ test('Cordis registers async cleanup before startup and handles immediate unload
   assert.throws(() => apply(ctx, { discoveryDirectory: 'unsafe' }), /Invalid bridge configuration/);
   assert.throws(() => apply(ctx, { profileLabel: 'bad\nlabel' }), /Invalid bridge profile label/);
 });
+
+test('checked steer refuses a finished, archived, wrongly owned or switched session inside the Host', async t => {
+  let archived = [], account = 'a';
+  const { record, connection } = await fixture(t, { getArchivedSessionIds: () => archived });
+  const id = 'session-' + randomUUID();
+  const row = { sessionId: id, running: true, agentAvailable: true, blank: false,
+    projections: { values: { modelSelection: { lastUsed: { provider: 'openai-codex' } } } } };
+  let sent = 0;
+  connection.state.handler = (_, body) => {
+    let value;
+    if (body.method === methodFor(statusPath)) value = { authenticated: true, provider: 'openai-codex', accounts: [{ id: account, active: true }] };
+    else if (body.method === methodFor(listPath)) value = { items: [row] };
+    else {
+      assert.equal(body.method, methodFor(promptPath));
+      assert.equal(body.payload.expectedAccountId, undefined);
+      sent++;
+      value = { accepted: true };
+    }
+    return Response.json({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value } });
+  };
+  const send = async () => (await call(record, promptPath, envelope(promptPath, { ...prompt('Pause', id), expectedAccountId: 'a' }))).value.result;
+  assert.equal(record.checkedSteer, true);
+  for (const change of [
+    () => { row.running = false; },
+    () => { row.running = true; archived = [id]; },
+    () => { archived = []; row.accountId = 'b'; },
+    () => { delete row.accountId; account = 'b'; },
+  ]) {
+    change();
+    assert.equal((await send()).value.accepted, false);
+    assert.equal(sent, 0);
+  }
+  account = 'a';
+  archived = undefined;
+  assert.deepEqual((await send()).value, { accepted: false, skipped: true, sessionsUnavailable: true });
+  assert.equal(sent, 0);
+  archived = [];
+  assert.equal((await send()).value.accepted, true);
+  assert.equal(sent, 1);
+});

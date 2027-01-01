@@ -8,9 +8,10 @@ node scripts/display-controls-qa/multi-provider.cjs
 node scripts/display-controls-qa/carousel.cjs
 node scripts/display-controls-qa/percentage-grid.cjs
 node scripts/display-controls-qa/settings-navigation.cjs
+node scripts/display-controls-qa/tray-viewport.cjs
 ```
 
-All five entries accept an external Playwright module directory and `--smoke`. Smoke keeps the first value of each sampled dimension, preserving mandatory fixtures. Each run fails on page errors, failed script loads, zero cases or a failed assertion. Reports under ignored `output/` describe the most recent run of each entry.
+All entries accept an external Playwright module directory and `--smoke`. Smoke keeps the first value of each sampled dimension, preserving mandatory fixtures. Each run fails on page errors, failed script loads, zero cases or a failed assertion. Reports under ignored `output/` describe the most recent run of each entry.
 
 ```powershell
 node scripts/display-controls-qa/check.cjs C:\path\to\node_modules\playwright --smoke
@@ -23,8 +24,9 @@ node scripts/display-controls-qa/check.cjs C:\path\to\node_modules\playwright --
 | carousel | 672 | 26 | 512 capsules with rotation on/off, 128 edge bars with provider logos and 32 interval sliders including range, translated accessible name and reachability | carousel-qa |
 | settings-navigation | 192 | 8 | Provider navigation, focus below sticky header, sidebar text, monitoring and 23% transparency | settings-navigation |
 | percentage-grid | 1152 | 6 | Four edges, light/dark, 100%/175%/250%, one/two quotas, grid on/off and partial/full/7%/1%/zero/unknown readings and the hollow 0% marker | percentage-grid |
+| tray-viewport | 6 | 2 | Light/dark at 100%/150%/175%; menu contracts before the window resizes, and its last row remains reachable in a short viewport | tray-viewport |
 
-The navigation suite uses 1, 1.75 and 2.5 at 760×500 and 960×700. The other full runs use device scale factors 1 and 1.75. Settings include 760×500 and all four locales (en-US, zh-CN, zh-Hant, ru-RU). Protection checks cover armed, low, accepted but unconfirmed, bridge failure, retry, quota failure and stale states with details open and closed.
+The navigation suite uses 1, 1.75 and 2.5 at 760×500 and 960×700. Settings include 760×500 and all four locales (en-US, zh-CN, zh-Hant, ru-RU). Protection checks cover armed, low, accepted but unconfirmed, bridge failure, retry, quota failure and stale states with details open and closed.
 
 ## Overlay size reference
 

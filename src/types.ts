@@ -1,5 +1,10 @@
 export type FiveHourBurnRateAlgorithm = 'legacy' | 'weighted' | 'personalized';
 export interface CodexUsage {
+  fiveHourUnlimited?: boolean;
+  weekUnlimited?: boolean;
+  bonusCreditsDisplay?: string;
+  /** The source supplied just a weekly limit, independent of the display mode. */
+  weeklyOnly?: boolean;
   autoQuotaLayout?: QuotaLayout;
   presentationRevision?: number;
   settingsRevision?: number;
@@ -29,7 +34,7 @@ export interface CodexUsage {
 }
 
 export type AntigravityPool = 'auto' | 'gemini' | 'argon' | '3p';
-export type Provider = 'codex' | 'dsh' | 'claude' | 'antigravity';
+export type Provider = 'codex' | 'dsh' | 'claude' | 'antigravity' | 'minimax';
 export type HistoryRetention = '3m' | '6m' | '1y' | 'all';
 export interface HistoryStorageInfo {
   asOf: number;
@@ -39,7 +44,8 @@ export interface HistoryStorageInfo {
   deleteBytesEstimate: number;
   deleteRecords: number;
   deleteBefore: number | null;
-  cleanupError: string | null;
+  damagedLines?: number;
+  cleanupError: 'invalidData' | 'locked' | 'storageFull' | 'io' | null;
 }
 
 export type QuotaLayout = 'both' | 'fiveHourOnly' | 'weeklyOnly';
@@ -64,7 +70,7 @@ export interface ProviderPreference {
 
 export function defaultProviderPreference(provider: Provider): ProviderPreference {
   return {
-    monitorEnabled: true,
+    monitorEnabled: provider !== 'minimax',
     carouselIncluded: true,
     quotaDisplayMode: 'auto',
     fiveHourBurnRateAlgorithm: 'legacy',
@@ -113,6 +119,7 @@ export interface MonitorSnapshot {
   signIn?: SignInAlert | null;
   weeklyWindowEvidence?: {
     pool: Exclude<AntigravityPool, 'auto'> | 'codex';
+    early?: boolean;
     priorEndedAt: number;
     newEndsAt: number;
     observedAt: number;
@@ -169,6 +176,7 @@ export interface OverlaySettings {
 
 export interface SettingsEnvelope {
   effects?: {
+    displayRecovered?: boolean;
     rolledBack: ('autoEdgeHide' | 'mousePassthrough')[];
     rollbackPersistenceFailed: boolean;
     historyCleanupIncomplete: boolean;
@@ -197,6 +205,7 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
     claude: defaultProviderPreference('claude'),
     dsh: defaultProviderPreference('dsh'),
     antigravity: defaultProviderPreference('antigravity'),
+    minimax: defaultProviderPreference('minimax'),
   },
   quotaCarouselEnabled: false, quotaCarouselIntervalSeconds: 8,
   provider: 'codex',

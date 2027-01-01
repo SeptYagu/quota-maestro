@@ -1,0 +1,18 @@
+[
+  { "tag_name": "v1.12.5", "assets": [
+    { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.5/SHA256SUMS.txt" },
+    { "name": "latest.json", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.5/latest.json" }
+  ] },
+  { "tag_name": "v1.12.6-preview.10", "prerelease": true, "assets": [
+    { "name": "latest.json", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.6-preview.10/latest.json" }
+  ] },
+  { "tag_name": "v1.12.6-preview.2", "prerelease": true, "assets": [
+    { "name": "latest.json", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/v1.12.6-preview.2/latest.json" }
+  ] },
+  { "tag_name": "v2.0.0", "draft": true, "assets": [
+    { "name": "latest.json", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/v2.0.0/latest.json" }
+  ] },
+  { "tag_name": "nightly", "assets": [
+    { "name": "latest.json", "browser_download_url": "https://github.com/SeptYagu/quota-maestro/releases/download/nightly/latest.json" }
+  ] }
+]

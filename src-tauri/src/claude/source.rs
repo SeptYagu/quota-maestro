@@ -19,18 +19,19 @@ pub struct ClaudeSample {
 /// notifications, tray and dock handle Claude like Codex. The sample time is
 /// the capture time, so an unchanged file never looks like a new observation.
 pub fn read_usage(dir: &Path, now: i64) -> Result<ClaudeSample, ReadFailure> {
+    read_usage_for(dir, now, shared::account_identity)
+}
+
+fn read_usage_for(dir: &Path, now: i64, identity: impl FnOnce() -> Option<String>) -> Result<ClaudeSample, ReadFailure> {
     if !dir.join(shared::SNAPSHOT_FILE).is_file() {
         return Err(ReadFailure::new(ReadStage::Discovery, FailureKind::NotConnected));
     }
     let snapshot = shared::read_snapshot(dir)
         .ok_or_else(|| ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse))?;
-    let identity = shared::account_identity();
-    if snapshot.account_id.is_some() && identity.is_some() && snapshot.account_id != identity {
+    if !snapshot.matches_account(identity().as_deref()) {
         return Err(ReadFailure::new(ReadStage::Parse, FailureKind::InvalidResponse));
     }
-    let mut result = sample(&snapshot, now);
-    if identity.is_none() { result.usage.account_id = None; }
-    Ok(result)
+    Ok(sample(&snapshot, now))
 }
 
 /// The status text for a failed Claude read. `ReadFailure`'s own text names
@@ -60,7 +61,12 @@ pub fn sample(snapshot: &shared::Snapshot, now: i64) -> ClaudeSample {
             credits_balance: None,
             has_credits: false,
             fetched_at: snapshot.captured_at,
+            minimax: Default::default(),
+            weekly_only: false,
             antigravity_weekly: None,
+            captured_windows: Some(crate::codex::client::CapturedWindows {
+                five_hour: snapshot.five_hour, weekly: snapshot.seven_day, argon: None,
+            }),
             quota_pool: None, notification_five_hour: Some(snapshot.five_hour.map_or_else(QuotaSnapshot::default, |w| QuotaSnapshot {
                 used_percent: Some(w.used_percent),
                 resets_at: w.resets_at,
@@ -110,7 +116,8 @@ mod tests {
         let snapshot = shared::parse_statusline(&input, now).unwrap();
         shared::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &snapshot).unwrap();
 
-        let sample = read_usage(&dir, now + 10).unwrap();
+        assert_eq!(read_usage_for(&dir, now, || Some("new".into())).err().unwrap().kind, FailureKind::InvalidResponse);
+        let sample = read_usage_for(&dir, now + 10, || None).unwrap();
         assert!(!sample.stale);
         assert_eq!(sample.usage.fetched_at, now);
         assert_eq!(sample.usage.five_hour, QuotaSnapshot { used_percent: Some(40.5), resets_at: Some(now + 100), window_duration_mins: Some(300) });
@@ -120,7 +127,7 @@ mod tests {
 
         // After the 5-hour reset the window is reported as rolled over, and the
         // old capture is display-only.
-        let later = read_usage(&dir, now + shared::SNAPSHOT_FRESH_SECS + 1).unwrap();
+        let later = read_usage_for(&dir, now + shared::SNAPSHOT_FRESH_SECS + 1, || None).unwrap();
         assert!(later.stale);
         assert_eq!(later.usage.five_hour.used_percent, Some(0.0));
         assert_eq!(later.usage.five_hour.resets_at, None);

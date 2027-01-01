@@ -159,6 +159,15 @@ impl Controller {
             self.resume_until = None;
         }
     }
+    fn tray_visibility(&mut self, visible: bool, now: Instant) {
+        if visible {
+            self.interactions.insert("interaction".into());
+        } else if self.interactions.remove("interaction") {
+            // A quick open and close can coalesce into a single wakeup.
+            self.restart(now);
+            self.resume_until = self.deadline;
+        }
+    }
     fn reconcile_native(
         &mut self,
         hovered: Option<bool>,
@@ -278,6 +287,13 @@ impl Controller {
         .into();
     }
 }
+pub(crate) fn tray_menu_changed(app: &tauri::AppHandle, visible: bool) {
+    if let Some(owner) = app.try_state::<Arc<AppState>>() {
+        owner.display.lock().unwrap_or_else(|p| p.into_inner()).tray_visibility(visible, Instant::now());
+        owner.display_wake.notify_one();
+    }
+}
+
 pub fn effective(state: &AppState) -> Provider {
     Provider::ALL[state.displayed_provider.load(Ordering::Acquire) as usize]
 }
@@ -328,7 +344,7 @@ fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Ca
     result
 }
 // Keep unknown distinct from hidden: failed native reads must not clear DOM interaction tokens.
-fn native_visibility(visible: Option<bool>, minimized: Option<bool>) -> Option<bool> {
+pub(crate) fn native_visibility(visible: Option<bool>, minimized: Option<bool>) -> Option<bool> {
     match (visible, minimized) {
         (Some(false), _) | (_, Some(true)) => Some(false),
         (Some(true), Some(false)) => Some(true),
@@ -423,7 +439,8 @@ async fn update_locked<S: TrayPresentationSink>(
             .store(display.snapshot.carousel_enabled, Ordering::Release);
         (display.snapshot.clone(), changed, selection_changed)
     };
-    if selection_changed {
+    // A settings commit repaints once after reprojecting all updated caches.
+    if selection_changed && commit.is_none() {
         crate::tray::repaint_tray(sink, owner).await;
     }
     if changed {
@@ -598,7 +615,7 @@ mod tests {
             let seconds = Duration::from_secs(interval as u64);
             advance(&mut c, now + seconds - Duration::from_millis(1));
             assert_eq!(c.snapshot.effective_provider, Provider::Codex);
-            for (i, p) in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex]
+            for (i, p) in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::MiniMax, Provider::Codex]
                 .into_iter()
                 .enumerate()
             {
@@ -678,6 +695,28 @@ mod tests {
         advance(&mut c, now + Duration::from_secs(30));
         assert_eq!(c.snapshot.effective_provider, Provider::Antigravity);
     }
+    #[test]
+    fn tray_menu_holds_selection_and_restarts_a_full_interval_even_between_ticks() {
+        let (mut c, start) = controller(3);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        c.tray_visibility(true, at(2));
+        advance(&mut c, at(8));
+        assert_eq!(c.snapshot.effective_provider, Provider::Codex);
+        assert!(c.snapshot.pause_reasons.contains("interaction"));
+        c.tray_visibility(false, at(9));
+        advance(&mut c, at(9));
+        advance(&mut c, at(11));
+        assert_eq!(c.snapshot.effective_provider, Provider::Codex);
+        advance(&mut c, at(12));
+        assert_eq!(c.snapshot.effective_provider, Provider::Claude);
+        c.tray_visibility(true, at(13));
+        c.tray_visibility(false, at(14));
+        advance(&mut c, at(15));
+        assert_eq!(c.snapshot.effective_provider, Provider::Claude);
+        advance(&mut c, at(17));
+        assert_eq!(c.snapshot.effective_provider, Provider::Dsh);
+    }
+
     #[test]
     fn overlapping_pause_reasons_and_resume_restart_the_full_interval() {
         let (mut c, now) = controller(8);

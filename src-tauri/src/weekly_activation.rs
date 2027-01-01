@@ -83,6 +83,10 @@ struct Attempt {
     ends_at: i64,
     #[serde(default)]
     recorded_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detected_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_hint: Option<String>,
     status: ResultState,
     model: String,
     effort: String,
@@ -99,6 +103,27 @@ struct RetryProof {
 }
 
 impl Rule {
+    fn message_key(&self) -> Option<String> {
+        let target = self.preferences.target.as_ref()?;
+        let data = serde_json::to_vec(&(&target.session, &target.message)).ok()?;
+        Some(format!("{:x}", Sha256::digest(data)))
+    }
+
+    fn account_tag(&self) -> Option<String> {
+        self.target_account.as_deref()?.get(..8).map(str::to_owned)
+    }
+
+    fn target_hint(&self) -> Option<String> {
+        let session = &self.preferences.target.as_ref()?.session;
+        let tail: String = session.chars().skip(session.chars().count().saturating_sub(8)).collect();
+        Some(format!("#{} · …{tail}", self.account_tag()?))
+    }
+
+    fn auto_eligible(&self, provider: Provider, window: &ActivationWindow) -> bool {
+        provider != Provider::Antigravity || window.message_key.as_ref()
+            .is_some_and(|key| self.message_key().as_ref() == Some(key))
+    }
+
     fn retry_digest(&self) -> Result<String, &'static str> {
         let payload = serde_json::to_vec(&(
             &self.preferences,
@@ -135,6 +160,7 @@ pub(crate) struct View {
     session: Option<String>,
     last: Option<Attempt>,
     retry_matches: bool,
+    account_tag: Option<String>,
     verified_target: Option<VerifiedTarget>,
 }
 
@@ -185,7 +211,11 @@ fn choose_model(
     let model = if preference.is_empty() {
         models
             .iter()
-            .min_by_key(|model| model.cost_rank.unwrap_or(u32::MAX))
+            .min_by_key(|model| match model.cost_rank {
+                Some(rank) => (0, rank),
+                None if matches!(model.id.as_str(), "gpt-6-luna" | "gpt-5.6-luna") => (1, 0),
+                None => (2, 0),
+            })
     } else {
         models.iter().find(|model| model.id == preference)
     }
@@ -244,13 +274,13 @@ struct ConfigurationIntent {
 
 struct ServiceState {
     saved: Option<Saved>,
-    configuration: [Option<ConfigurationIntent>; 4],
+    configuration: [Option<ConfigurationIntent>; Provider::ALL.len()],
 }
 
 pub(crate) struct Service {
     path: PathBuf,
     state: Mutex<ServiceState>,
-    gates: [tokio::sync::Mutex<()>; 4],
+    gates: [tokio::sync::Mutex<()>; Provider::ALL.len()],
 }
 
 fn competing_rule(provider: Provider) -> Option<Provider> {
@@ -353,6 +383,7 @@ impl Service {
                 .rules
                 .get(key)
                 .and_then(|rule| rule.verified_target.clone()),
+            account_tag: saved.rules.get(key).and_then(Rule::account_tag),
             retry_matches: provider == Provider::Antigravity
                 && saved
                     .last
@@ -373,6 +404,51 @@ impl Service {
         self.inspect(|saved| saved.rules.get(provider.key()).cloned())
             .ok()
             .flatten()
+    }
+
+    pub(crate) fn antigravity_message_key(&self) -> Option<String> {
+        self.rule(Provider::Antigravity).filter(|rule| rule.preferences.enabled)?.message_key()
+    }
+
+    /// Both paths run under the source commit gate. A confirmed switch cannot
+    /// be undone by returning to the old source, even before the next poll.
+    pub(crate) fn reconcile_antigravity(&self, account: &str, pool: &str) {
+        self.invalidate_antigravity_if(|rule| {
+            rule.target_account.as_deref() != Some(account_key(account).as_str())
+                || rule.verified_target.as_ref().is_none_or(|target| target.pool.key() != pool)
+        });
+    }
+
+    pub(crate) fn antigravity_source_changed(&self, selection: PoolKind, cli_changed: bool) {
+        self.invalidate_antigravity_if(|rule| {
+            cli_changed || rule.verified_target.as_ref().is_some_and(|target| match selection {
+                // Resolve Auto and possibly shared Argon from the next trusted sample.
+                PoolKind::Auto => false,
+                PoolKind::Argon => target.pool == PoolKind::ThirdParty,
+                pool => target.pool != pool,
+            })
+        });
+    }
+
+    fn invalidate_antigravity_if(&self, changed: impl FnOnce(&Rule) -> bool) {
+        let provider = Provider::Antigravity;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(saved) = state.saved.as_mut() else { return };
+        let Some(rule) = saved.rules.get_mut(provider.key()) else { return };
+        if !rule.preferences.enabled || !changed(rule) {
+            return;
+        }
+        rule.preferences.enabled = false;
+        if let Some(target) = rule.preferences.target.as_mut() {
+            target.session.clear();
+        }
+        rule.target_account = None;
+        rule.verified_target = None;
+        if agent_bridge::write_json_atomic(&self.path, &*saved).is_err() {
+            // Keep the in-memory rule disabled even when storage is unavailable.
+            eprintln!("Could not persist the invalidated Antigravity binding");
+        }
+        state.configuration[provider.index() as usize] = None;
     }
 
     fn antigravity_probe_rule(&self) -> Option<(Rule, Option<ConfigurationIntent>)> {
@@ -489,7 +565,9 @@ impl Service {
             let key = provider.key();
             let scope = scope_key(provider, window);
             let previous = saved.attempts.get(&scope);
-            if saved.rules.get(key) != Some(rule) || !can_claim(previous, window.ends_at, repeat) {
+            if saved.rules.get(key) != Some(rule) || !can_claim(previous, window.cycle_id, repeat)
+                || (repeat.is_none() && !rule.auto_eligible(provider, window))
+            {
                 return Ok(None);
             }
             let retry_proof = if provider == Provider::Antigravity {
@@ -502,27 +580,39 @@ impl Service {
             };
             if repeat.is_some()
                 && !previous.is_some_and(|prior| {
-                    retry_proof.is_some()
-                        && prior.retry_proof == retry_proof
-                        && prior.model == selection.model
-                        && prior.effort == selection.effort
+                    prior.matches_rule(rule) &&
+                        (prior.status.definitely_not_submitted() || (retry_proof.is_some()
+                            && prior.retry_proof == retry_proof
+                            && prior.model == selection.model
+                            && prior.effort == selection.effort))
                 })
             {
                 return Err("retryChanged");
             }
-            let request_id = Uuid::new_v4();
+            // The DSH bridge correlates pre-submission retries by cycle.
+            let request_id = previous.filter(|prior| provider == Provider::Dsh
+                && prior.ends_at == window.cycle_id && prior.status.definitely_not_submitted())
+                .map_or_else(Uuid::new_v4, |prior| prior.request_id);
             let attempt = Attempt {
+                detected_at: Some(window.detected_at),
+                target_hint: rule.target_hint(),
                 request_id,
-                ends_at: window.ends_at,
+                // Legacy receipts use endsAt as the cycle key, not the moving
+                // deadline from the latest zero-usage poll.
+                ends_at: window.cycle_id,
                 recorded_at: unix_now(),
                 status: ResultState::Submitted,
                 model: selection.model.clone(),
                 effort: selection.effort.clone(),
                 retry_proof,
             };
+            // An idle window's key can be older than its current deadline. A
+            // claim on a different source must not evict that live receipt.
+            let cutoff = unix_now().saturating_sub(KEEP_SECONDS);
+            let prefix = format!("{key}:");
             saved
                 .attempts
-                .retain(|_, attempt| attempt.ends_at >= unix_now().saturating_sub(KEEP_SECONDS));
+                .retain(|scope, attempt| !scope.starts_with(&prefix) || attempt.ends_at >= cutoff);
             saved.attempts.insert(scope, attempt.clone());
             saved.last.insert(key.into(), attempt);
             Ok(Some(request_id))
@@ -545,14 +635,9 @@ impl Service {
             else {
                 return Ok(None);
             };
-            let retryable = delivery.status.definitely_not_submitted();
             attempt.status = delivery.status;
             attempt.recorded_at = unix_now();
             saved.last.insert(key.into(), attempt.clone());
-            if retryable {
-                // Only outcomes known to precede prompt submission permit another try.
-                saved.attempts.remove(scope);
-            }
             if let Some((host, session)) = delivery.binding {
                 saved.bindings.insert(
                     key.into(),
@@ -579,23 +664,33 @@ impl Service {
             let key = provider.key();
             if saved.rules.get(key) != Some(rule)
                 || saved.last.get(key).is_some_and(|attempt| {
-                    attempt.status == status && attempt.ends_at == window.ends_at
+                    attempt.status == status && attempt.ends_at == window.cycle_id
                 })
             {
                 return Ok(None);
             }
-            saved.last.insert(
-                key.into(),
-                Attempt {
-                    request_id: Uuid::nil(),
-                    ends_at: window.ends_at,
-                    recorded_at: unix_now(),
-                    status,
-                    model: rule.preferences.model.clone(),
-                    effort: String::new(),
-                    retry_proof: None,
-                },
-            );
+            let retryable = provider == Provider::Antigravity && status.definitely_not_submitted();
+            let attempt = Attempt {
+                request_id: Uuid::new_v4(),
+                ends_at: window.cycle_id,
+                detected_at: Some(window.detected_at),
+                target_hint: rule.target_hint(),
+                recorded_at: unix_now(),
+                status,
+                model: rule.preferences.model.clone(),
+                effort: String::new(),
+                retry_proof: if retryable {
+                    Some(RetryProof { rule_digest: rule.retry_digest()?, variant: String::new() })
+                } else { None },
+            };
+            if retryable {
+                let scope = scope_key(provider, window);
+                if !can_claim(saved.attempts.get(&scope), window.cycle_id, None) {
+                    return Ok(None);
+                }
+                saved.attempts.insert(scope, attempt.clone());
+            }
+            saved.last.insert(key.into(), attempt);
             Ok(Some(()))
         });
         if result.is_err() {
@@ -621,7 +716,7 @@ impl Delivery {
 fn supported(provider: Provider) -> Result<(), String> {
     match provider {
         Provider::Codex | Provider::Antigravity | Provider::Dsh => Ok(()),
-        Provider::Claude => Err("sourceUnsupported".into()),
+        Provider::Claude | Provider::MiniMax => Err("sourceUnsupported".into()),
     }
 }
 
@@ -646,7 +741,7 @@ pub(crate) async fn weekly_activation_models(
         Provider::Codex => codex::models().await,
         Provider::Dsh => dsh::models(&monitor, None).await,
         Provider::Antigravity => return antigravity::models(&monitor).await,
-        Provider::Claude => unreachable!(),
+        Provider::Claude | Provider::MiniMax => unreachable!(),
     };
     models
         .map(|models| {
@@ -801,18 +896,10 @@ pub(crate) fn observe_antigravity_target(
     let app = app.clone();
     let target = target.clone();
     tauri::async_runtime::spawn(async move {
-        let Some((at, reading)) = antigravity::observe_target(&current, &target, pool).await else {
+        let Some((at, mut reading)) = antigravity::observe_target(&current, &target, pool).await else {
             return;
         };
-        let (account, actual_pool) = reading.account_and_pool();
-        if rule.target_account.as_deref() != Some(account_key(account).as_str())
-            || rule
-                .verified_target
-                .as_ref()
-                .is_none_or(|verified| verified.pool.key() != actual_pool)
-        {
-            return;
-        }
+        reading.message_key = rule.message_key();
         let _commit = current.source_commit.lock().await;
         let settings = current.settings.lock().await;
         if current.is_current()
@@ -859,10 +946,8 @@ fn can_claim(previous: Option<&Attempt>, ends_at: i64, repeat: Option<Uuid>) -> 
         Some(request) => previous.is_some_and(|attempt| {
             attempt.ends_at == ends_at
                 && attempt.request_id == request
-                && matches!(
-                    attempt.status,
-                    ResultState::Unknown | ResultState::Submitted
-                )
+                && (attempt.status.definitely_not_submitted()
+                    || matches!(attempt.status, ResultState::Unknown | ResultState::Submitted))
         }),
     }
 }
@@ -899,6 +984,9 @@ async fn run(
     else {
         return Err("unavailable".into());
     };
+    if repeat.is_none() && !rule.auto_eligible(provider, &window) {
+        return Err("retryChanged".into());
+    }
     let may_submit = || {
         source.is_current()
             && source.source_generation.load(Ordering::Acquire) == generation
@@ -919,13 +1007,15 @@ async fn run(
         let binding = saved
             .bindings
             .get(provider.key())
-            .filter(|value| value.scope == scope)
+            .filter(|value| provider == Provider::Codex && value.scope == scope)
             .cloned();
         (binding, saved.attempts.get(&scope).cloned())
     })?;
-    if !can_claim(previous.as_ref(), window.ends_at, repeat) {
+    if !can_claim(previous.as_ref(), window.cycle_id, repeat) {
         return Err("unavailable".into());
     }
+    let uncertain_retry = repeat.is_some() && previous.as_ref()
+        .is_some_and(|attempt| !attempt.status.definitely_not_submitted());
     if repeat.is_some() && !previous.is_some_and(|attempt| attempt.matches_rule(&rule)) {
         return Err("retryChanged".into());
     }
@@ -934,13 +1024,13 @@ async fn run(
         Provider::Codex => codex::prepare(&source.weekly_window, &window, &rule, binding.as_ref())
             .await
             .map(Prepared::Codex),
-        Provider::Dsh => dsh::prepare(source, &window.account, &rule, binding.as_ref())
+        Provider::Dsh => dsh::prepare(source, &window.account, &rule)
             .await
             .map(Prepared::Dsh),
         Provider::Antigravity => antigravity::prepare(source, &window, &rule)
             .await
             .map(Prepared::Antigravity),
-        Provider::Claude => return Err("unavailable".into()),
+        Provider::Claude | Provider::MiniMax => return Err("unavailable".into()),
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -967,7 +1057,7 @@ async fn run(
         Prepared::Dsh(value) => value.deliver(source, request_id, &may_submit).await,
         Prepared::Antigravity(value) => value.deliver(&may_submit).await,
     };
-    if repeat.is_some() && delivery.status.definitely_not_submitted() {
+    if uncertain_retry && delivery.status.definitely_not_submitted() {
         // A failed manual retry cannot erase uncertainty about the first submission.
         delivery.status = ResultState::Unknown;
     }
@@ -988,13 +1078,86 @@ enum Prepared {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("quota-maestro-activation-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Called only by the in-process DSH loopback fixture. Exercise the actual
+    /// preparation, claim, RPC and receipt paths without a desktop or account.
+    pub(crate) async fn exercise_dsh_rollover(source: &ProviderRuntime) {
+        use crate::weekly_window::Reading;
+        let provider = Provider::Dsh;
+        let service = &source.services.weekly_activation;
+        let generation = source.source_generation.load(Ordering::Acquire);
+        let settings = source.settings.lock().await.clone();
+        let raw = source
+            .dsh
+            .read_bound_usage(
+                &settings.dsh_account_id,
+                &settings.dsh_instance_id,
+                &settings.dsh_base_url,
+            )
+            .await
+            .unwrap();
+        let now = unix_now();
+        let poll = |at, end, used| {
+            let mut sample = raw.clone();
+            sample.fetched_at = at;
+            sample.weekly.used_percent = Some(used);
+            sample.weekly.resets_at = Some(end);
+            source
+                .weekly_window
+                .lock()
+                .unwrap()
+                .record(
+                    &source.config_manager,
+                    provider,
+                    Reading::codex(&sample),
+                    at,
+                    at,
+                )
+                .unwrap()
+        };
+        service
+            .set_rule(
+                provider,
+                Preferences {
+                    enabled: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        service
+            .update(|saved| {
+                saved.rules.get_mut(provider.key()).unwrap().enabled_at = now - 900;
+                Ok(Some(()))
+            })
+            .unwrap();
+        assert!(poll(now - 600, now + 3600, 90.0).is_none());
+        assert!(poll(now - 180, now - 180 + 604800, 0.0).is_none());
+        let confirmed = poll(now - 5, now - 5 + 604800, 0.0).unwrap();
+        source.settings.lock().await.dsh_profile_id = "b".repeat(64);
+        assert!(run(source, generation, confirmed.clone(), None)
+            .await
+            .is_err());
+        assert_eq!(
+            service.view(provider).unwrap().last.unwrap().status,
+            ResultState::Unavailable
+        );
+        source.settings.lock().await.dsh_profile_id = settings.dsh_profile_id;
+        run(source, generation, confirmed, None).await.unwrap();
+        assert_eq!(
+            service.view(provider).unwrap().last.unwrap().status,
+            ResultState::Sent
+        );
+        let drifted = poll(now, now + 604800, 0.0).unwrap();
+        assert!(run(source, generation, drifted, None).await.is_err());
     }
 
     #[tokio::test]
@@ -1057,15 +1220,18 @@ mod tests {
 
         let dir = temp();
         let window = ActivationWindow {
+            detected_at: unix_now(),
+            message_key: None,
             account: "fixture-account".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86_400,
             ends_at: unix_now() + 86_400,
             prior_observed_at: unix_now() - 1,
         };
         let scope = scope_key(Provider::Codex, &window);
         let request_id = "e914d91b-aa31-45bc-ae9d-a9ba1c199a1e";
         let legacy_receipt = json!({
-            "requestId": request_id, "endsAt": window.ends_at, "status": "submitted",
+            "requestId": request_id, "endsAt": window.cycle_id, "status": "submitted",
             "recordedAt": window.prior_observed_at, "model": "before", "effort": "low"
         });
         // v1.12.4 on-disk field names, seeded independently of the current serializer.
@@ -1206,9 +1372,12 @@ mod tests {
         let service = Service::new(&dir);
         service.set_rule(Provider::Codex, enabled, None).unwrap();
         let rule = service.rule(Provider::Codex).unwrap();
-        let window = ActivationWindow {
+        let mut window = ActivationWindow {
+            detected_at: unix_now(),
+            message_key: None,
             account: "acct".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now(),
         };
@@ -1220,6 +1389,7 @@ mod tests {
         drop(service);
 
         let service = Service::new(&dir);
+        window.ends_at += 3600;
         assert_eq!(
             service.view(Provider::Codex).unwrap().last.unwrap().status,
             ResultState::Unknown
@@ -1279,12 +1449,85 @@ mod tests {
     }
 
     #[test]
+    fn weekly_other_provider_cannot_expire_a_still_floating_receipt() {
+        let dir = temp();
+        let service = Service::new(&dir);
+        let now = unix_now();
+        let mut window = ActivationWindow {
+            detected_at: unix_now(),
+            message_key: None,
+            account: "acct".into(),
+            pool: "codex".into(),
+            cycle_id: now - KEEP_SECONDS - 1,
+            ends_at: now + 604800,
+            prior_observed_at: now - KEEP_SECONDS - 604801,
+        };
+        let selection = Selection {
+            model: "fixture".into(),
+            effort: "low".into(),
+        };
+        let enabled = Preferences {
+            enabled: true,
+            ..Default::default()
+        };
+        service
+            .set_rule(Provider::Codex, enabled.clone(), None)
+            .unwrap();
+        let rule = service.rule(Provider::Codex).unwrap();
+        assert!(service
+            .claim(Provider::Codex, &window, &rule, &selection, None, None)
+            .unwrap()
+            .is_some());
+        let original = window.clone();
+        window.pool = "gemini".into();
+        window.cycle_id = window.ends_at;
+        let target = Target {
+            workspace: dir.clone(),
+            session: "confirmed-session".into(),
+            message: "test".into(),
+            effort: selection.effort.clone(),
+        };
+        let binding = VerifiedTarget { pool: PoolKind::Gemini, selection: selection.clone() };
+        service.set_rule(
+            Provider::Antigravity,
+            Preferences { target: Some(target), ..enabled },
+            Some((account_key(&window.account), binding)),
+        ).unwrap();
+        let other = service.rule(Provider::Antigravity).unwrap();
+        // Legacy events carry no authorization to auto-send a newly edited message.
+        assert!(service.claim(Provider::Antigravity, &window, &other, &selection, Some("fixture"), None)
+            .unwrap().is_none());
+        window.message_key = other.message_key();
+        assert!(service
+            .claim(
+                Provider::Antigravity,
+                &window,
+                &other,
+                &selection,
+                Some("fixture"),
+                None
+            )
+            .unwrap()
+            .is_some());
+        let restored = Service::new(&dir);
+        assert!(restored
+            .claim(Provider::Codex, &original, &rule, &selection, None, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_dsh_timeout_after_submission_blocks_automatic_retry_across_restart() {
         let dir = temp();
         let provider = Provider::Dsh;
         let window = ActivationWindow {
+            detected_at: unix_now(),
+            message_key: None,
             account: "account-a".into(),
             pool: "codex".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now(),
         };
@@ -1326,9 +1569,12 @@ mod tests {
     fn manual_retry_requires_the_original_target_message_and_resolved_variant_after_restart() {
         let dir = temp();
         let provider = Provider::Antigravity;
-        let window = ActivationWindow {
+        let mut window = ActivationWindow {
+            detected_at: unix_now(),
+            message_key: None,
             account: "account-a".into(),
             pool: "gemini".into(),
+            cycle_id: unix_now() + 86400,
             ends_at: unix_now() + 86400,
             prior_observed_at: unix_now() + 1,
         };
@@ -1360,6 +1606,7 @@ mod tests {
             .set_rule(provider, original.clone(), binding.clone())
             .unwrap();
         let rule = service.rule(provider).unwrap();
+        window.message_key = rule.message_key();
         let id = service
             .claim(provider, &window, &rule, &selection, variant, None)
             .unwrap()
@@ -1369,6 +1616,7 @@ mod tests {
             .unwrap();
         drop(service);
         let service = Service::new(&dir);
+        window.ends_at += 3600;
         let view = service.view(provider).unwrap();
         assert!(view.retry_matches);
         let receipt = serde_json::to_string(&view.last).unwrap();
@@ -1460,6 +1708,100 @@ mod tests {
             legacy.claim(provider, &window, &rule, &selection, variant, None),
             Ok(None)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dsh_reuses_the_request_id_only_for_definite_non_submission_in_the_same_cycle() {
+        let dir = temp();
+        let provider = Provider::Dsh;
+        let service = Service::new(&dir);
+        service.set_rule(provider, Preferences { enabled: true, ..Default::default() }, None).unwrap();
+        let rule = service.rule(provider).unwrap();
+        let mut window = ActivationWindow {
+            detected_at: unix_now(), message_key: None,
+            account: "fixture".into(), pool: "codex".into(),
+            cycle_id: unix_now() + 86400, ends_at: unix_now() + 86400, prior_observed_at: unix_now(),
+        };
+        let selection = Selection { model: "model".into(), effort: "low".into() };
+        let first = service.claim(provider, &window, &rule, &selection, None, None).unwrap().unwrap();
+        let scope = scope_key(provider, &window);
+        service.finish(provider, &scope, first, Delivery::new(ResultState::Unavailable)).unwrap();
+        let restarted = Service::new(&dir);
+        let next = restarted.claim(provider, &window, &rule, &selection, None, None).unwrap().unwrap();
+        assert_eq!(first, next);
+        restarted.finish(provider, &scope, next, Delivery::new(ResultState::Unknown)).unwrap();
+        assert!(restarted.claim(provider, &window, &rule, &selection, None, None).unwrap().is_none());
+        window.cycle_id += 604800;
+        window.ends_at = window.cycle_id;
+        assert_ne!(restarted.claim(provider, &window, &rule, &selection, None, None).unwrap(), Some(first));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_message_cannot_claim_a_confirmed_event_and_pool_changes_disarm() {
+        let dir = temp();
+        let provider = Provider::Antigravity;
+        let service = Service::new(&dir);
+        let mut prefs = Preferences { enabled: true, model: "gemini".into(),
+            target: Some(Target { workspace: "D:/work".into(), session: "session-12345678".into(),
+                message: "original".into(), effort: "low".into() }) };
+        let selection = Selection { model: "gemini".into(), effort: "low".into() };
+        let binding = Some((account_key("account-a"), VerifiedTarget { pool: PoolKind::Gemini, selection: selection.clone() }));
+        service.set_rule(provider, prefs.clone(), binding.clone()).unwrap();
+        let rule = service.rule(provider).unwrap();
+        let mut window = ActivationWindow {
+            detected_at: unix_now(), message_key: rule.message_key(),
+            account: "account-a".into(), pool: "gemini".into(),
+            cycle_id: unix_now() + 86400, ends_at: unix_now() + 86400, prior_observed_at: unix_now(),
+        };
+        service.report(provider, &window, &rule, ResultState::ModelUnavailable);
+        let before = service.view(provider).unwrap();
+        assert!(before.retry_matches);
+        let old = before.last.unwrap();
+        assert!(old.target_hint.as_deref().unwrap().ends_with("12345678"));
+        assert_eq!(old.detected_at, Some(window.detected_at));
+        assert!(!serde_json::to_string(&old).unwrap().contains("original"));
+        prefs.target.as_mut().unwrap().message = "changed".into();
+        service.set_rule(provider, prefs.clone(), binding.clone()).unwrap();
+        let restarted = Service::new(&dir);
+        let changed = restarted.rule(provider).unwrap();
+        assert!(!restarted.view(provider).unwrap().retry_matches);
+        assert_eq!(restarted.claim(provider, &window, &changed, &selection, Some("v"), None), Ok(None));
+        assert_eq!(restarted.claim(provider, &window, &changed, &selection, Some("v"), Some(old.request_id)), Err("retryChanged".into()));
+        window.cycle_id += 604800;
+        window.ends_at = window.cycle_id;
+        window.message_key = changed.message_key();
+        restarted.report(provider, &window, &changed, ResultState::Unavailable);
+        let retry = restarted.view(provider).unwrap().last.unwrap().request_id;
+        let accepted = restarted.claim(provider, &window, &changed, &selection, Some("v"), Some(retry)).unwrap().unwrap();
+        assert_eq!(restarted.claim(provider, &window, &changed, &selection, Some("v"), Some(retry)), Ok(None));
+        restarted.finish(provider, &scope_key(provider, &window), accepted, Delivery::new(ResultState::Sent)).unwrap();
+        assert_eq!(restarted.claim(provider, &window, &changed, &selection, Some("v"), None), Ok(None));
+        restarted.reconcile_antigravity("account-a", "gemini");
+        assert!(restarted.view(provider).unwrap().preferences.enabled);
+        restarted.reconcile_antigravity("account-a", "3p");
+        restarted.reconcile_antigravity("account-a", "gemini");
+        let restored = Service::new(&dir);
+        let view = restored.view(provider).unwrap();
+        assert!(!view.preferences.enabled);
+        let draft = view.preferences.target.unwrap();
+        assert_eq!(draft.message, "changed");
+        assert!(draft.session.is_empty());
+        restored.set_rule(provider, prefs.clone(), binding.clone()).unwrap();
+        for pool in [PoolKind::Auto, PoolKind::Argon, PoolKind::Gemini] {
+            restored.antigravity_source_changed(pool, false);
+            assert!(restored.view(provider).unwrap().preferences.enabled);
+        }
+        restored.antigravity_source_changed(PoolKind::ThirdParty, false);
+        restored.antigravity_source_changed(PoolKind::Gemini, false);
+        assert!(!Service::new(&dir).view(provider).unwrap().preferences.enabled);
+        restored.set_rule(provider, prefs.clone(), binding.clone()).unwrap();
+        restored.antigravity_source_changed(PoolKind::Gemini, true);
+        assert!(!restored.view(provider).unwrap().preferences.enabled);
+        restored.set_rule(provider, prefs, binding).unwrap();
+        restored.reconcile_antigravity("account-b", "gemini");
+        assert!(!restored.view(provider).unwrap().preferences.enabled);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

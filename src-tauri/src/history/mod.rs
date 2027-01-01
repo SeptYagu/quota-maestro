@@ -151,16 +151,19 @@ impl WindowKind {
     }
 }
 
-/// The history series a provider runtime writes to. DSH follows the verified
-/// instance and account (like the burn-rate history), so a reconnect with a
-/// new address keeps one series. Antigravity keeps one series for every pool
-/// and tags each line with the pool instead.
+/// History is not a transport binding. DSH Host UUIDs rotate on restart, so
+/// group verified subscriptions by profile and account. Legacy files lack a
+/// profile: leave them readable but never guess which profile they belong to.
 pub fn series_key(provider: Provider, settings: &OverlaySettings) -> String {
     match provider {
         Provider::Codex => "codex".into(),
         Provider::Claude => "claude".into(),
+        Provider::MiniMax => "minimax".into(),
         Provider::Antigravity => "antigravity".into(),
-        Provider::Dsh => crate::config::estimator_source_key_for(Provider::Dsh, settings),
+        Provider::Dsh => match crate::config::dsh_history_identity(settings) {
+            Some((profile, account)) => format!("dsh-profile-{}", account_key(&format!("{profile}:{account}"))),
+            None => crate::config::estimator_source_key_for(provider, settings),
+        },
     }
 }
 
@@ -169,6 +172,7 @@ pub fn provider_of(series: &str) -> Option<Provider> {
     match series {
         "codex" => Some(Provider::Codex),
         "claude" => Some(Provider::Claude),
+        "minimax" => Some(Provider::MiniMax),
         "antigravity" => Some(Provider::Antigravity),
         s if s.starts_with("dsh-") => Some(Provider::Dsh),
         _ => None,
@@ -191,15 +195,10 @@ fn account_key(account_id: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn window_reading(snapshot: Option<&QuotaSnapshot>) -> Option<WindowReading> {
-    let snapshot = snapshot?;
-    let used = snapshot.used_percent?;
-    if !used.is_finite() {
-        return None;
-    }
-    Some(WindowReading {
+fn window_reading(used: f64, reset: Option<i64>) -> Option<WindowReading> {
+    used.is_finite().then(|| WindowReading {
         u: (used.clamp(0.0, 100.0) * 100.0).round() / 100.0,
-        r: snapshot.resets_at,
+        r: reset,
     })
 }
 
@@ -210,26 +209,28 @@ pub fn record_for(provider: Provider, raw: &RawCodexUsage, now: i64) -> Option<R
         || now.saturating_sub(raw.fetched_at) > MAX_READING_AGE_SECS {
         return None;
     }
-    // Claude's five-hour window is projected to 0% once its reset passes; the
-    // captured window is the real observation.
-    let five_hour = match provider {
-        Provider::Claude => raw.notification_five_hour.as_ref().or(Some(&raw.five_hour)),
-        _ => Some(&raw.five_hour),
-    };
-    // Antigravity's `weekly` is the projected pool's own window. When that is
-    // Argon, the WK reading is Gemini's, carried alongside.
-    let (weekly, argon) = match raw.antigravity_weekly.as_ref() {
-        Some(extra) if extra.weekly_is_argon => (extra.gemini.as_ref(), Some(&raw.weekly)),
-        Some(extra) => (Some(&raw.weekly), extra.argon.as_ref()),
-        None => (Some(&raw.weekly), None),
+    // Projected bridge windows can be zero even though the sample predates the reset.
+    let (fh, wk, ar) = if let Some(captured) = raw.captured_windows {
+        let read = |w: agent_bridge::WindowSnapshot| window_reading(w.used_percent, w.resets_at);
+        (captured.five_hour.and_then(read), captured.weekly.and_then(read), captured.argon.and_then(read))
+    } else {
+        let read = |w: &QuotaSnapshot| window_reading(w.used_percent?, w.resets_at);
+        let five = match provider {
+            Provider::Claude => raw.notification_five_hour.as_ref().unwrap_or(&raw.five_hour),
+            _ => &raw.five_hour,
+        };
+        let (weekly, argon) = match raw.antigravity_weekly.as_ref() {
+            Some(extra) if extra.weekly_is_argon => (extra.gemini.as_ref(), Some(&raw.weekly)),
+            Some(extra) => (Some(&raw.weekly), extra.argon.as_ref()),
+            None => (Some(&raw.weekly), None),
+        };
+        (read(five), weekly.and_then(read), argon.and_then(read))
     };
     let mut record = Record {
         t: raw.fetched_at,
         acct: raw.account_id.as_deref().filter(|id| !id.is_empty()).map(account_key),
         pool: raw.quota_pool.map(str::to_string),
-        fh: window_reading(five_hour),
-        wk: window_reading(weekly),
-        ar: window_reading(argon),
+        fh, wk, ar,
     };
     record.normalize(provider);
     (record.fh.is_some() || record.wk.is_some() || record.ar.is_some()).then_some(record)
@@ -279,8 +280,10 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at,
+            minimax: Default::default(),
+            weekly_only: false,
             antigravity_weekly: None,
-            notification_five_hour: None,
+            notification_five_hour: None, captured_windows: None,
             quota_pool: None,
         }
     }
@@ -381,6 +384,48 @@ mod tests {
     }
 
     #[test]
+    fn dsh_history_follows_the_verified_profile_and_account_not_the_host_process() {
+        let provider = Provider::Dsh;
+        let mut settings = OverlaySettings {
+            dsh_profile_id: "a".repeat(64), dsh_account_id: "subscription-1".into(),
+            dsh_instance_id: "host-1".into(), ..Default::default()
+        };
+        let original = series_key(provider, &settings);
+        assert!(valid_series(&original) && !original.contains("subscription"));
+        let old_transport = crate::config::source_key_for(provider, &settings);
+        settings.dsh_instance_id = "host-2".into();
+        settings.dsh_base_url = "http://127.0.0.1:4321".into();
+        assert_ne!(old_transport, crate::config::source_key_for(provider, &settings));
+        assert_eq!(original, series_key(provider, &settings));
+        settings.dsh_account_id = "subscription-2".into();
+        assert_ne!(original, series_key(provider, &settings));
+        settings.dsh_account_id = "subscription-1".into();
+        settings.dsh_profile_id = "b".repeat(64);
+        assert_ne!(original, series_key(provider, &settings));
+        settings.dsh_profile_id.clear();
+        let manual = series_key(provider, &settings);
+        assert_ne!(original, manual);
+        settings.dsh_instance_id = "host-3".into();
+        assert_ne!(manual, series_key(provider, &settings));
+    }
+
+    #[test]
+    fn minimax_records_only_finite_windows_and_separates_logins() {
+        let mut usage = raw(NOW, 12.345, 0.0);
+        usage.weekly = QuotaSnapshot::default();
+        usage.minimax.week_unlimited = true;
+        let a = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_eq!(a.fh.unwrap().u, 12.35);
+        assert_eq!(a.wk, None);
+        usage.account_id = Some("new-login".into());
+        let b = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_ne!(a.acct, b.acct);
+        usage.five_hour = QuotaSnapshot::default();
+        usage.minimax.five_hour_unlimited = true;
+        assert!(record_for(Provider::MiniMax, &usage, NOW).is_none());
+    }
+
+    #[test]
     fn series_keys_are_safe_file_tokens() {
         let settings = OverlaySettings::default();
         for provider in Provider::ALL {
@@ -391,5 +436,40 @@ mod tests {
         assert!(!valid_series("../codex"));
         assert!(!valid_series("codex.jsonl"));
         assert!(!valid_series("unknown"));
+    }
+
+    #[test]
+    fn cached_bridge_history_uses_capture_time_windows_even_without_notification_authority() {
+        use crate::antigravity::{self, shared::PoolKind};
+        use crate::claude;
+        let source = serde_json::json!({"rate_limits": {
+            "gemini-5h": {"used_percentage": 20.0, "resets_at": NOW + 5},
+            "gemini-weekly": {"used_percentage": 45.0, "resets_at": NOW + 5},
+            "gemini-argon-wtu-weekly": {"used_percentage": 80.0, "resets_at": NOW + 5}
+        }});
+        let snapshot = antigravity::shared::parse_statusline(&source, NOW).unwrap();
+        for pool in [PoolKind::Gemini, PoolKind::Argon] {
+            let usage = antigravity::source::sample(&snapshot, pool, NOW + 6).usage;
+            assert_eq!(usage.five_hour.used_percent, Some(0.0));
+            assert_eq!(usage.weekly.used_percent, Some(0.0));
+            assert!(usage.notification_five_hour.is_none());
+            let record = record_for(Provider::Antigravity, &usage, NOW + 6).unwrap();
+            assert_eq!(record.t, NOW);
+            assert_eq!(record.fh, Some(WindowReading { u: 20.0, r: Some(NOW + 5) }));
+            assert_eq!(record.wk.unwrap().u, 45.0);
+            assert_eq!(record.ar.unwrap().u, 80.0);
+            assert!(!should_record(Some(&record), &record));
+            assert!(record_for(Provider::Antigravity, &usage, NOW + MAX_READING_AGE_SECS + 1).is_none());
+        }
+
+        let source = serde_json::json!({"rate_limits": {
+            "seven_day": {"used_percentage": 57.5, "resets_at": NOW + 20}
+        }});
+        let snapshot = claude::shared::parse_statusline(&source, NOW).unwrap();
+        let usage = claude::source::sample(&snapshot, NOW + 21).usage;
+        assert_eq!(usage.weekly.used_percent, Some(0.0));
+        let record = record_for(Provider::Claude, &usage, NOW + 21).unwrap();
+        assert_eq!(record.wk, Some(WindowReading { u: 57.5, r: Some(NOW + 20) }));
+        assert!(record.fh.is_none());
     }
 }

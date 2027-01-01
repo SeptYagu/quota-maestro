@@ -15,6 +15,8 @@
 
 ## 前后端审查与重构
 
+- [v1.12.8 分模块代码审查与修复方案](reviews/v1.12.8/README.md)，含九个模块的需求对照、缺陷证据、精简建议、处理顺序与[离线验证记录](reviews/v1.12.8/verification.md)。
+- [v1.12.9 修复方案](reviews/v1.12.8/fix-plan.md)、[三项新要求与原 79 项的处理结果](reviews/v1.12.8/fix-results.md)、[发布说明及升级影响](releases/v1.12.9.md)。
 - [逐项交付与复审记录](reviews/v1.12.5-preview.1-execution.md)，跟踪实施、独立复审、双架构验证和仍需实测的范围。
 - [性能实测与原始数据](reviews/v1.12.5-preview.1-measurements.md)，比较历史预览、采样等待、指针更新和隐藏附窗的开销。
 - [v1.12.5-preview.1 前后端审查与优化建议](reviews/v1.12.5-preview.1-full-stack-review.md)，按监控、保护、周激活、设置、历史、桌面体验和发布列出证据、影响与验收方法。

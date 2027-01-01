@@ -12,6 +12,7 @@ mod exit;
 mod geometry;
 mod history;
 mod live_poll;
+mod minimax;
 mod notify;
 mod pause_control;
 mod pause_message;
@@ -85,6 +86,9 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview_recovery::page_started(webview.label());
+                if webview.label() == tray::TRAY_MENU_WINDOW_LABEL {
+                    tray::tray_page_started();
+                }
                 if webview.label() == "settings" {
                     webview.state::<SettingsCloseDelegation>().0.store(false, Ordering::Release);
                 }
@@ -165,11 +169,13 @@ pub fn run() {
             commands::retry_history_cleanup,
             commands::is_installed_version,
             commands::get_tray_menu_generation,
+            commands::dismiss_tray_menu,
             tray::release_idle_tray,
             commands::layout_tray_menu,
             notify::get_notification_status,
             commands::pick_sound_file,
             commands::preview_sound,
+            commands::notification_sound_error,
             commands::stop_preview_sound,
             commands::set_autostart,
             commands::start_dragging,
@@ -179,6 +185,7 @@ pub fn run() {
             commands::dock_window_resized,
             commands::exit_app,
             exit::settings_exit_ack,
+            exit::close_saved_history,
             commands::show_overlay_menu,
             commands::toggle_overlay_window,
             commands::show_overlay_window,
@@ -308,6 +315,7 @@ pub fn run() {
                         pause_control::status::publish(&status_handle, &runtime).await;
                     }
                     status_state.monitors.publish(&status_handle).await;
+                    commands::maintain_usage_history(&status_handle, &status_state);
                     tokio::select! {
                         _ = status_state.services.status_wake.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(fallback)) => {}
@@ -438,14 +446,10 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 window.is_minimized().unwrap_or(false),
             );
         }
-        tauri::WindowEvent::Focused(focused)
+        tauri::WindowEvent::Focused(false)
             if window.label() == tray::TRAY_MENU_WINDOW_LABEL =>
         {
-            if handle_tray_menu_focus_event(*focused, || {
-                tray::on_tray_menu_blur(window.app_handle())
-            }) {
-                tray::hide_tray_menu_window(window.app_handle());
-            }
+            tray::on_tray_menu_blur(window);
         }
         tauri::WindowEvent::ScaleFactorChanged { .. }
             if matches!(window.label(), "settings" | tray::HISTORY_WINDOW_LABEL) =>
@@ -657,20 +661,6 @@ fn persist_settings_geometry(
         }
     }
 }
-
-/// Pure decision for tray menu focus events: hides only when the window has lost focus
-/// AND the blur evaluator (the focus grace period arbiter) determines it should hide.
-pub fn handle_tray_menu_focus_event(
-    is_focused: bool,
-    blur_evaluator: impl FnOnce() -> bool,
-) -> bool {
-    if !is_focused {
-        blur_evaluator()
-    } else {
-        false
-    }
-}
-
 
 pub(crate) async fn fetch_usage_background(handle: &AppHandle, state: &Arc<AppState>) {
     let provider = state.settings.lock().await.provider;

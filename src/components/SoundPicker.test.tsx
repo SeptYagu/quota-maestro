@@ -26,8 +26,8 @@ it('selects a custom sound, stops its preview by ID, and clears the path', async
   expect(view.getByText(path)).toBeTruthy();
 
   await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Preview' })); });
-  expect(api.invoke).toHaveBeenLastCalledWith('preview_sound', { kind: 'week', provider: 'codex', expectedPath: path, playbackId: expect.any(String) });
-  const playbackId = api.invoke.mock.lastCall![1].playbackId;
+  expect(api.invoke).toHaveBeenCalledWith('preview_sound', { kind: 'week', provider: 'codex', expectedPath: path, playbackId: expect.any(String) });
+  const playbackId = api.invoke.mock.calls.find(([cmd]) => cmd === 'preview_sound')![1].playbackId;
   await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Stop preview' })); });
   expect(api.invoke).toHaveBeenLastCalledWith('stop_preview_sound', { playbackId });
   expect(view.getByRole('button', { name: 'Preview' })).toBeTruthy();
@@ -57,7 +57,7 @@ it('stops only the active preview on clear, path replacement, provider change an
   const view = render(picker('a.wav'));
   const play = async () => {
     await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Preview' })); });
-    return api.invoke.mock.lastCall![1].playbackId;
+    return api.invoke.mock.calls.filter(([cmd]) => cmd === 'preview_sound').at(-1)![1].playbackId;
   };
   const first = await play();
   fireEvent.click(view.getByRole('button', { name: 'Clear' }));
@@ -116,7 +116,7 @@ it('repeats the ID-scoped stop if playback starts after the picker was removed',
   api.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { started = resolve; }));
   const view = render(<SoundPicker kind="week" path="old.wav" onChangePath={vi.fn()} />);
   fireEvent.click(view.getByRole('button', { name: 'Preview' }));
-  const playbackId = api.invoke.mock.lastCall![1].playbackId;
+  const playbackId = api.invoke.mock.calls.find(([cmd]) => cmd === 'preview_sound')![1].playbackId;
   view.unmount();
   expect(api.invoke).toHaveBeenLastCalledWith('stop_preview_sound', { playbackId });
   api.invoke.mockClear();
@@ -132,8 +132,32 @@ it('routes preview completion to its own provider component and playback ID', as
   const claude = within(view.getByTestId('claude')), dsh = within(view.getByTestId('dsh'));
   await act(async () => { fireEvent.click(claude.getByRole('button', {name:'Preview'})); });
   await act(async () => { fireEvent.click(dsh.getByRole('button', {name:'Preview'})); });
-  const id = api.invoke.mock.calls.find(([,args]) => args?.provider === 'claude')![1].playbackId;
+  const id = api.invoke.mock.calls.find(([cmd,args]) => cmd === 'preview_sound' && args?.provider === 'claude')![1].playbackId;
   await act(async () => { events.emit('sound_preview_finished', { provider: 'claude', playbackId: id }); });
   expect(claude.getByRole('button', {name:'Preview'})).toBeTruthy();
   expect(dsh.getByRole('button', {name:'Stop preview'})).toBeTruthy();
+});
+
+it('restores a notification failure for the matching file and filters live changes', async () => {
+  let failure: string | null = 'sound_path_missing';
+  api.invoke.mockImplementation(async (cmd, args) =>
+    cmd === 'notification_sound_error' && args.expectedPath === 'alert.wav' ? failure : null);
+  const picker = (path: string) => <SoundPicker provider="dsh" kind="week" path={path} onChangePath={vi.fn()} />;
+  const view = render(picker('alert.wav'));
+  expect((await view.findByRole('alert')).textContent).toContain('Sound file is missing');
+  failure = null;
+  await act(async () => {
+    events.emit('notification_sound_changed', { provider: 'codex', kind: 'week' });
+    events.emit('notification_sound_changed', { provider: 'dsh', kind: 'fiveHour' });
+  });
+  expect(view.getByRole('alert')).toBeTruthy();
+  await act(async () => { events.emit('notification_sound_changed', { provider: 'dsh', kind: 'week' }); });
+  expect(view.queryByRole('alert')).toBeNull();
+  failure = 'sound_device_unavailable';
+  await act(async () => { events.emit('notification_sound_changed', { provider: 'dsh', kind: 'week' }); });
+  expect(view.getByRole('alert').textContent).toContain('No audio output');
+  view.rerender(picker('replacement.wav'));
+  await waitFor(() => expect(view.queryByRole('alert')).toBeNull());
+  view.unmount();
+  await waitFor(() => expect(events.count('notification_sound_changed')).toBe(0));
 });

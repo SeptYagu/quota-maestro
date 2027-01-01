@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,53 @@ use crate::config::Provider;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PlaybackContext { pub provider: Provider, pub playback_id: String }
+pub struct PlaybackContext {
+    pub provider: Provider,
+    /// Only previews are cancellable and have an ID.
+    pub playback_id: Option<String>,
+}
+
+type NotificationErrorMap = HashMap<(Provider, QuotaKind), (PathBuf, &'static str)>;
+
+#[derive(Clone, Default)]
+struct NotificationErrors(Arc<Mutex<NotificationErrorMap>>);
+
+impl NotificationErrors {
+    fn get(&self, provider: Provider, kind: QuotaKind, path: &Path) -> Option<&'static str> {
+        let errors = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        errors.get(&(provider, kind)).filter(|(file, _)| file == path).map(|(_, key)| *key)
+    }
+
+    fn clear_changed_paths(&self, settings: &crate::config::OverlaySettings) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(provider, kind), (path, _)| {
+            let pref = settings.preference(*provider);
+            let saved = match kind {
+                QuotaKind::FiveHour => pref.five_hour_sound_path,
+                QuotaKind::Week => pref.weekly_sound_path,
+            };
+            saved.as_deref().map(Path::new) == Some(path.as_path())
+        });
+    }
+
+    fn record(&self, job: &AudioJob, error: Option<&AudioError>) -> bool {
+        if job.preview() { return false; }
+        let key = (job.context.provider, job.kind);
+        let mut errors = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match error {
+            Some(error) => { errors.insert(key, (job.path.clone(), error.key())); true }
+            None => errors.remove(&key).is_some(),
+        }
+    }
+
+    fn publish(&self, app: &AppHandle, job: &AudioJob, error: Option<&AudioError>) {
+        if self.record(job, error) {
+            // Never broadcast local file names or decoder messages.
+            let _ = app.emit("notification_sound_changed", serde_json::json!({
+                "provider": job.context.provider, "kind": job.kind
+            }));
+        }
+    }
+}
 
 
 const MAX_PLAYBACK: Duration = Duration::from_secs(10);
@@ -123,6 +169,7 @@ enum AudioCommand {
 }
 
 struct WorkerShared {
+    errors: NotificationErrors,
     sender: mpsc::Sender<AudioCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -131,6 +178,14 @@ struct WorkerShared {
 pub struct AudioHandle(Arc<WorkerShared>);
 
 impl AudioHandle {
+    pub fn notification_error(&self, provider: Provider, kind: QuotaKind, path: &Path) -> Option<&'static str> {
+        self.0.errors.get(provider, kind, path)
+    }
+
+    pub fn clear_changed_paths(&self, settings: &crate::config::OverlaySettings) {
+        self.0.errors.clear_changed_paths(settings);
+    }
+
     pub fn enqueue_notification(&self, path: PathBuf, kind: QuotaKind, provider: Provider) {
         let _ = self
             .0
@@ -172,9 +227,12 @@ impl AudioHandle {
 #[derive(Clone)]
 struct AudioJob {
     path: PathBuf,
-    kind: Option<QuotaKind>,
-    preview: bool,
-    context: Option<PlaybackContext>,
+    kind: QuotaKind,
+    context: PlaybackContext,
+}
+
+impl AudioJob {
+    fn preview(&self) -> bool { self.context.playback_id.is_some() }
 }
 
 #[derive(Default)]
@@ -184,20 +242,18 @@ struct PlaybackQueue {
 }
 
 impl PlaybackQueue {
-    fn push_notification(&mut self, path: PathBuf, kind: QuotaKind) {
+    fn push_notification(&mut self, path: PathBuf, kind: QuotaKind, provider: Provider) {
         self.notifications.push_back(AudioJob {
             path,
-            kind: Some(kind),
-            preview: false,
-            context: None,
+            kind,
+            context: PlaybackContext { provider, playback_id: None },
         });
     }
 
-    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind, context: Option<PlaybackContext>) {
+    fn push_preview(&mut self, path: PathBuf, kind: QuotaKind, context: PlaybackContext) {
         self.previews.push_back(AudioJob {
             path,
-            kind: Some(kind),
-            preview: true,
+            kind,
             context,
         });
     }
@@ -208,7 +264,7 @@ impl PlaybackQueue {
         kind: QuotaKind,
         context: PlaybackContext,
         reply: mpsc::SyncSender<Result<(), AudioError>>,
-        on_stopped: impl FnMut(&Option<PlaybackContext>),
+        on_stopped: impl FnMut(&PlaybackContext),
     ) -> bool {
         // Probing the file or opening the device may outlast the caller. Leave
         // both queued and playing previews untouched if nobody accepts this one.
@@ -216,7 +272,7 @@ impl PlaybackQueue {
             return false;
         }
         self.stop_previews(None, on_stopped);
-        self.push_preview(path, kind, Some(context));
+        self.push_preview(path, kind, context);
         true
     }
 
@@ -226,10 +282,10 @@ impl PlaybackQueue {
             .or_else(|| self.previews.pop_front())
     }
 
-    fn stop_previews(&mut self, id: Option<&str>, mut on_stopped: impl FnMut(&Option<PlaybackContext>)) {
+    fn stop_previews(&mut self, id: Option<&str>, mut on_stopped: impl FnMut(&PlaybackContext)) {
         self.previews.retain(|job| {
             let matches = id.is_none_or(|id| {
-                job.context.as_ref().is_some_and(|context| context.playback_id == id)
+                job.context.playback_id.as_deref() == Some(id)
             });
             if matches {
                 on_stopped(&job.context);
@@ -247,20 +303,23 @@ struct CurrentPlayback {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlaybackErrorEvent {
-    kind: Option<QuotaKind>,
+    kind: QuotaKind,
     error: String,
     #[serde(flatten)]
-    context: Option<PlaybackContext>,
+    context: PlaybackContext,
 }
 
 pub fn spawn_worker(app: AppHandle) -> Result<AudioHandle, String> {
     let (sender, receiver) = mpsc::channel();
+    let errors = NotificationErrors::default();
+    let worker_errors = errors.clone();
     let worker = thread::Builder::new()
         .name("codex-usage-audio".into())
-        .spawn(move || run_worker(app, receiver))
+        .spawn(move || run_worker(app, receiver, worker_errors))
         .map_err(|error| error.to_string())?;
     Ok(AudioHandle(Arc::new(WorkerShared {
         sender,
+        errors,
         worker: Mutex::new(Some(worker)),
     })))
 }
@@ -289,7 +348,7 @@ fn wait_idle<T>(
     receiver.recv().map_err(Into::into)
 }
 
-fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
+fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>, errors: NotificationErrors) {
     let mut queue = PlaybackQueue::default();
     let mut sink = None;
     let mut current: Option<CurrentPlayback> = None;
@@ -301,8 +360,10 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
             .is_some_and(|playing| playing.player.empty())
         {
             let ended = current.take().expect("current playback was checked above");
-            if ended.job.preview {
+            if ended.job.preview() {
                 let _ = app.emit("sound_preview_finished", &ended.job.context);
+            } else {
+                errors.publish(&app, &ended.job, None);
             }
         }
 
@@ -311,7 +372,7 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 let source = match load_limited_source(&job.path) {
                     Ok(source) => source,
                     Err(error) => {
-                        report_playback_error(&app, &job, error);
+                        report_playback_error(&app, &errors, &job, error);
                         continue;
                     }
                 };
@@ -319,7 +380,7 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                     match open_device() {
                         Ok(device) => sink = Some(device),
                         Err(error) => {
-                            report_playback_error(&app, &job, error);
+                            report_playback_error(&app, &errors, &job, error);
                             continue;
                         }
                     }
@@ -339,8 +400,7 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
         };
         match command {
             Ok(AudioCommand::EnqueueNotification { path, kind, provider }) => {
-                queue.push_notification(path, kind);
-                if let Some(job) = queue.notifications.back_mut() { job.context = Some(PlaybackContext { provider, playback_id: String::new() }); }
+                queue.push_notification(path, kind, provider);
             }
             Ok(AudioCommand::Preview { path, kind, context, reply }) => {
                 let validation = probe_audio(&path).and_then(|_| {
@@ -356,7 +416,7 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                         }) {
                             continue;
                         }
-                        if current.as_ref().is_some_and(|p| p.job.preview) {
+                        if current.as_ref().is_some_and(|p| p.job.preview()) {
                             if let Some(old) = current.take() { old.player.stop(); let _ = app.emit("sound_preview_finished", &old.job.context); }
                         }
                     }
@@ -369,7 +429,7 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
                 queue.stop_previews(id.as_deref(), |context| {
                     let _ = app.emit("sound_preview_finished", context);
                 });
-                if current.as_ref().is_some_and(|p| p.job.preview && id.as_ref().is_none_or(|id| p.job.context.as_ref().is_some_and(|c| &c.playback_id == id))) {
+                if current.as_ref().is_some_and(|p| p.job.preview() && id.as_ref().is_none_or(|id| p.job.context.playback_id.as_ref() == Some(id))) {
                     if let Some(old) = current.take() { old.player.stop(); let _ = app.emit("sound_preview_finished", &old.job.context); }
                 }
             }
@@ -388,7 +448,11 @@ fn run_worker(app: AppHandle, receiver: mpsc::Receiver<AudioCommand>) {
     drop(sink);
 }
 
-fn report_playback_error(app: &AppHandle, job: &AudioJob, error: AudioError) {
+fn report_playback_error(app: &AppHandle, errors: &NotificationErrors, job: &AudioJob, error: AudioError) {
+    if !job.preview() {
+        errors.publish(app, job, Some(&error));
+        return;
+    }
     let _ = app.emit(
         "sound_playback_error",
         PlaybackErrorEvent {
@@ -444,7 +508,7 @@ mod tests {
         tx.send(AudioCommand::Preview {
             path: "sample.wav".into(),
             kind: QuotaKind::Week,
-            context: PlaybackContext { provider: Provider::Codex, playback_id: "test".into() },
+            context: PlaybackContext { provider: Provider::Codex, playback_id: Some("test".into()) },
             reply,
         }).unwrap();
         worker.join().unwrap();
@@ -466,31 +530,51 @@ mod tests {
     }
 
     #[test]
+    fn notification_errors_are_scoped_by_provider_kind_and_file() {
+        let errors = NotificationErrors::default();
+        let mut queue = PlaybackQueue::default();
+        queue.push_notification("missing.wav".into(), QuotaKind::Week, Provider::Codex);
+        let mut job = queue.pop_next().unwrap();
+        assert!(errors.record(&job, Some(&AudioError::PathMissing)));
+        let get = || errors.get(Provider::Codex, QuotaKind::Week, Path::new("missing.wav"));
+        assert_eq!(get(), Some("sound_path_missing"));
+        assert_eq!(errors.get(Provider::Dsh, job.kind, &job.path), None);
+        assert_eq!(errors.get(Provider::Codex, QuotaKind::FiveHour, &job.path), None);
+        assert_eq!(errors.get(Provider::Codex, job.kind, Path::new("other.wav")), None);
+        job.context.playback_id = Some("preview".into());
+        assert!(!errors.record(&job, None));
+        assert_eq!(get(), Some("sound_path_missing"));
+        job.context.playback_id = None;
+        assert!(errors.record(&job, None));
+        assert_eq!(get(), None);
+    }
+
+    #[test]
     fn notification_jobs_run_before_previews() {
         let mut queue = PlaybackQueue::default();
-        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour, None);
-        queue.push_notification("first.wav".into(), QuotaKind::FiveHour);
-        queue.push_notification("second.wav".into(), QuotaKind::Week);
+        queue.push_preview("preview.wav".into(), QuotaKind::FiveHour, PlaybackContext { provider: Provider::Codex, playback_id: Some("test".into()) });
+        queue.push_notification("first.wav".into(), QuotaKind::FiveHour, Provider::Codex);
+        queue.push_notification("second.wav".into(), QuotaKind::Week, Provider::Codex);
         assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("first.wav"));
         assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("second.wav"));
-        assert!(queue.pop_next().unwrap().preview);
+        assert!(queue.pop_next().unwrap().preview());
     }
 
     #[test]
     fn stopping_previews_does_not_remove_notification_jobs() {
         for id in [Some("first"), None] {
             let mut queue = PlaybackQueue::default();
-            queue.push_notification("alert.wav".into(), QuotaKind::Week);
+            queue.push_notification("alert.wav".into(), QuotaKind::Week, Provider::Codex);
             for (id, file) in [("first", "first.wav"), ("second", "second.wav")] {
-                queue.push_preview(file.into(), QuotaKind::FiveHour, Some(PlaybackContext {
+                queue.push_preview(file.into(), QuotaKind::FiveHour, PlaybackContext {
                     provider: Provider::Codex,
-                    playback_id: id.into(),
-                }));
+                    playback_id: Some(id.into()),
+                });
             }
 
             let mut stopped = Vec::new();
             queue.stop_previews(id, |context| {
-                stopped.push(context.as_ref().unwrap().playback_id.clone());
+                stopped.push(context.playback_id.clone().unwrap());
             });
             assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
             if id.is_some() {
@@ -506,9 +590,9 @@ mod tests {
     #[test]
     fn expired_preview_cannot_replace_an_accepted_preview_or_interrupt_notifications() {
         let mut queue = PlaybackQueue::default();
-        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
-        queue.push_notification("alert.wav".into(), QuotaKind::Week);
-        queue.push_preview("accepted.wav".into(), QuotaKind::Week, Some(context("accepted")));
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: Some(id.into()) };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week, Provider::Codex);
+        queue.push_preview("accepted.wav".into(), QuotaKind::Week, context("accepted"));
         let (tx, rx) = mpsc::sync_channel(0);
         assert_eq!(rx.recv_timeout(Duration::ZERO), Err(mpsc::RecvTimeoutError::Timeout));
         drop(rx);
@@ -526,20 +610,20 @@ mod tests {
     #[test]
     fn acknowledged_preview_replaces_only_the_previous_preview() {
         let mut queue = PlaybackQueue::default();
-        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: id.into() };
-        queue.push_notification("alert.wav".into(), QuotaKind::Week);
-        queue.push_preview("old.wav".into(), QuotaKind::Week, Some(context("old")));
+        let context = |id: &str| PlaybackContext { provider: Provider::Codex, playback_id: Some(id.into()) };
+        queue.push_notification("alert.wav".into(), QuotaKind::Week, Provider::Codex);
+        queue.push_preview("old.wav".into(), QuotaKind::Week, context("old"));
         let (tx, rx) = mpsc::sync_channel(0);
         let caller = std::thread::spawn(move || rx.recv());
         let mut stopped = Vec::new();
         assert!(queue.accept_preview(
             "new.wav".into(), QuotaKind::Week, context("new"), tx,
-            |old| stopped.push(old.as_ref().unwrap().playback_id.clone()),
+            |old| stopped.push(old.playback_id.clone().unwrap()),
         ));
         assert_eq!(caller.join().unwrap().unwrap(), Ok(()));
         assert_eq!(stopped, ["old"]);
         assert_eq!(queue.pop_next().unwrap().path, PathBuf::from("alert.wav"));
-        assert_eq!(queue.pop_next().unwrap().context.unwrap().playback_id, "new");
+        assert_eq!(queue.pop_next().unwrap().context.playback_id.as_deref(), Some("new"));
         assert!(queue.pop_next().is_none());
     }
 }
@@ -549,7 +633,7 @@ mod event_contract_tests {
     use super::*;
     #[test]
     fn error_wire_contains_one_kind_and_scoped_playback_identity() {
-        let event=PlaybackErrorEvent{kind:Some(QuotaKind::Week),error:"error".into(),context:Some(PlaybackContext{provider:Provider::Claude,playback_id:"request-one".into()})};
+        let event=PlaybackErrorEvent{kind:QuotaKind::Week,error:"error".into(),context:PlaybackContext{provider:Provider::Claude,playback_id:Some("request-one".into())}};
         let encoded=serde_json::to_string(&event).unwrap();assert_eq!(encoded.matches("\"kind\"").count(),1);
         let wire:serde_json::Value=serde_json::from_str(&encoded).unwrap();
         assert_eq!(wire["provider"],"claude");assert_eq!(wire["playbackId"],"request-one");

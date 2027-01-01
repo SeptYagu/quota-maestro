@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use super::shared::{self, BridgeConfig, GuardConfig, GuardState};
 use crate::config::OverlaySettings;
 
-pub const BRIDGE_EXE: &str = "claude-usage-bridge.exe";
-const BACKUP_SUFFIX: &str = "codex-overlay.bak";
+pub use shared::BRIDGE_EXE;
+use shared::profile::{BridgeProfile, BACKUP_SUFFIX};
+pub use shared::profile::settings_path as claude_settings_path;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -31,22 +32,13 @@ pub struct ClaudeConnectionStatus {
     pub sign_in: Option<super::live::SignInAlert>,
 }
 
-/// Claude Code's user settings file, honoring `CLAUDE_CONFIG_DIR`.
-pub fn claude_settings_path() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-        .map(|dir| dir.join("settings.json"))
-}
-
 /// The helper ships next to the overlay executable, in the installed and the
 /// portable layout alike.
 pub fn bridge_path() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|dir| dir.join(BRIDGE_EXE))
 }
 
-use agent_bridge::{backup_once, read_bridge_config, read_json_doc};
+use agent_bridge::{backup_once, read_json_doc};
 
 fn read_settings(path: &Path) -> Result<Value, String> {
     read_json_doc(path, "Claude Code settings")
@@ -58,7 +50,12 @@ pub fn status(settings_path: Option<&Path>, runtime_dir: &Path, bridge: Option<&
         Some(Err(error)) => (Default::default(), Some(error)),
         None => (Default::default(), Some("Could not locate the Claude Code settings folder".into())),
     };
-    let snapshot = shared::read_snapshot(runtime_dir);
+    let error = error.or_else(|| {
+        let path = settings_path.filter(|_| connection.status_line)?;
+        BridgeProfile::new(path, runtime_dir).and_then(|profile| profile.load()).err()
+    });
+    let snapshot = shared::read_snapshot(runtime_dir)
+        .filter(|s| s.matches_account(shared::account_identity().as_deref()));
     let guard: GuardState = agent_bridge::read_json(&runtime_dir.join(shared::GUARD_STATE_FILE)).unwrap_or_default();
     ClaudeConnectionStatus {
         status_line: connection.status_line,
@@ -85,12 +82,19 @@ pub fn connect(settings_path: &Path, runtime_dir: &Path, bridge: &Path) -> Resul
         return Err(format!("{BRIDGE_EXE} is missing next to the overlay executable"));
     }
     let mut settings = read_settings(settings_path)?;
-    backup_once(settings_path, BACKUP_SUFFIX)?;
+    let connected = shared::connection(&settings).status_line;
     let previous = shared::connect(&mut settings, bridge)?;
-    if previous.is_some() {
-        let config = BridgeConfig { chained_status_line: previous };
-        shared::write_json_atomic(&runtime_dir.join(shared::BRIDGE_FILE), &config).map_err(|e| e.to_string())?;
+    if let Some(dir) = settings_path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let profile = BridgeProfile::new(settings_path, runtime_dir)?;
+    let config = if connected {
+        profile.load()?
+    } else {
+        backup_once(settings_path, BACKUP_SUFFIX)?;
+        BridgeConfig { chained_status_line: previous }
+    };
+    profile.save(&config)?;
     shared::write_json_atomic(settings_path, &settings).map_err(|error| format!("Could not write {}: {error}", settings_path.display()))
 }
 
@@ -101,13 +105,15 @@ pub fn disconnect(settings_path: &Path, runtime_dir: &Path) -> Result<(), String
     if settings.is_null() {
         return Ok(());
     }
-    let config = read_bridge_config(runtime_dir, shared::BRIDGE_FILE);
-    shared::disconnect(&mut settings, config.chained_status_line);
+    let profile = BridgeProfile::new(settings_path, runtime_dir)?;
+    let previous = if shared::connection(&settings).status_line {
+        profile.load()?.chained_status_line
+    } else {
+        None
+    };
+    shared::disconnect(&mut settings, previous);
     shared::write_json_atomic(settings_path, &settings).map_err(|error| format!("Could not write {}: {error}", settings_path.display()))?;
-    match fs::remove_file(runtime_dir.join(shared::BRIDGE_FILE)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
-        _ => Ok(()),
-    }
+    profile.remove()
 }
 
 /// Mirrors the Claude guard switch and thresholds for the hook.
@@ -120,7 +126,9 @@ pub fn write_guard_config(runtime_dir: &Path, settings: &OverlaySettings) -> Res
         weekly_threshold_percent: claude.weekly_threshold_percent,
         locale: crate::commands::resolve_locale(&settings.language).to_string(),
     };
-    shared::write_json_atomic(&runtime_dir.join(shared::GUARD_FILE), &config).map_err(|e| e.to_string())
+    agent_bridge::write_json_if_changed(&runtime_dir.join(shared::GUARD_FILE), &config)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -152,21 +160,77 @@ mod tests {
         connect(&settings_path, &runtime, &bridge).unwrap();
         let current = status(Some(&settings_path), &runtime, Some(&bridge));
         assert!(current.status_line && current.hooks && current.bridge_available && current.error.is_none());
-        assert_eq!(read_bridge_config(&runtime, shared::BRIDGE_FILE).chained_command(), Some("bash ~/.claude/line.sh"));
+        assert_eq!(BridgeProfile::new(&settings_path, &runtime).unwrap().load().unwrap().chained_command(), Some("bash ~/.claude/line.sh"));
         let backup = settings_path.with_extension("json.codex-overlay.bak");
         assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&backup).unwrap()).unwrap(), original);
 
         // A second connect keeps the chained statusline instead of chaining the helper.
         connect(&settings_path, &runtime, &bridge).unwrap();
-        assert_eq!(read_bridge_config(&runtime, shared::BRIDGE_FILE).chained_command(), Some("bash ~/.claude/line.sh"));
+        assert_eq!(BridgeProfile::new(&settings_path, &runtime).unwrap().load().unwrap().chained_command(), Some("bash ~/.claude/line.sh"));
 
         disconnect(&settings_path, &runtime).unwrap();
         let restored: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(restored, original);
         // Key order of the user's file survives the round trip.
         assert!(fs::read_to_string(&settings_path).unwrap().find("permissions") < fs::read_to_string(&settings_path).unwrap().find("statusLine"));
-        assert!(!runtime.join(shared::BRIDGE_FILE).exists());
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
         let _ = fs::remove_dir_all(settings_path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn independent_profiles_chain_their_own_command_and_restore_in_reverse_order() {
+        let (first, runtime, bridge) = dirs("profiles");
+        let second = first.parent().unwrap().join("alt").join("settings.json");
+        let settings = |command| json!({"statusLine":{"type":"command","command":command},"other":1});
+        let cases = [(&first, "echo first"), (&second, "echo second")];
+        for (path, command) in cases {
+            shared::write_json_atomic(path, &settings(command)).unwrap();
+            connect(path, &runtime, &bridge).unwrap();
+        }
+        for (path, command) in cases {
+            let alias = path.parent().unwrap().join(".").join("settings.json");
+            connect(&alias, &runtime, &bridge).unwrap();
+            let profile = BridgeProfile::new(path, &runtime).unwrap();
+            assert_eq!(profile.load().unwrap().chained_command(), Some(command));
+            assert_eq!(read_settings(&path.with_extension("json.codex-overlay.bak")).unwrap(), settings(command));
+        }
+        for (path, command) in cases.into_iter().rev() {
+            disconnect(path, &runtime).unwrap();
+            assert_eq!(read_settings(path).unwrap(), settings(command));
+        }
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+        fs::remove_dir_all(runtime.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn damaged_or_unverified_statusline_records_do_not_remove_the_registered_helper() {
+        let (path, runtime, bridge) = dirs("legacy");
+        let original = json!({"statusLine":{"type":"command","command":"echo here"}});
+        shared::write_json_atomic(&path, &original).unwrap();
+        connect(&path, &runtime, &bridge).unwrap();
+        let connected = fs::read(&path).unwrap();
+        let record = fs::read_dir(&runtime).unwrap().next().unwrap().unwrap().path();
+        for invalid in ["{", "{}", r#"{"settingsDir":"wrong","chainedStatusLine":null}"#] {
+            fs::write(&record, invalid).unwrap();
+            assert!(disconnect(&path, &runtime).is_err());
+            assert!(connect(&path, &runtime, &bridge).is_err());
+            assert_eq!(fs::read(&path).unwrap(), connected);
+            assert_eq!(fs::read_to_string(&record).unwrap(), invalid);
+        }
+        fs::remove_file(&record).unwrap();
+        let legacy = runtime.join(shared::BRIDGE_FILE);
+        shared::write_json_atomic(&legacy, &json!({"chainedStatusLine":{"command":"echo elsewhere"}})).unwrap();
+        assert!(status(Some(&path), &runtime, Some(&bridge)).error.is_some());
+        assert!(disconnect(&path, &runtime).is_err());
+        assert_eq!(fs::read(&path).unwrap(), connected);
+
+        shared::write_json_atomic(&legacy, &json!({"chainedStatusLine":original["statusLine"]})).unwrap();
+        connect(&path, &runtime, &bridge).unwrap();
+        assert!(record.is_file());
+        fs::remove_file(&legacy).unwrap();
+        disconnect(&path, &runtime).unwrap();
+        assert_eq!(read_settings(&path).unwrap(), original);
+        fs::remove_dir_all(runtime.parent().unwrap()).unwrap();
     }
 
     #[test]

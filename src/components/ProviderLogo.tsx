@@ -55,7 +55,10 @@ export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, size = 18 
       focusable="false"
       data-provider={provider}
     >
-      {provider === 'dsh'
+      {provider === 'minimax'
+        ? <><rect width="24" height="24" rx="6" fill="#e93654" />
+          <path d="M4 15v-5m4 8V6l4 9 4-9v12m4-8v5" stroke="white" strokeWidth="2.1" strokeLinejoin="round" strokeLinecap="round" fill="none" /></>
+        : provider === 'dsh'
         ? <><rect x="0.5" y="3" width="23" height="18" rx="4" fill="currentColor" fillOpacity="0.12" />
           <text x="12" y="15.5" textAnchor="middle" fill="currentColor" fontSize="8" fontFamily="system-ui, sans-serif" fontWeight="800">DSH</text></>
         : provider === 'claude'

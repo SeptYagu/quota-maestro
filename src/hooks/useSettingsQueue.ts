@@ -10,10 +10,10 @@ const read = () => invoke<SettingsEnvelope>('get_settings');
 export function useSettingsQueue() {
   const mounted = useRef(false);
   const [queue] = useState<SettingsQueue>(() => new SettingsQueue(
-    patch => invoke<SettingsEnvelope>('patch_settings', { patch }),
+    (patch, retryBase) => invoke<SettingsEnvelope>('patch_settings', { patch, retryBase }),
     read,
     (): void => { if (mounted.current) setView(queue.view()); },
-    enable => invoke<void>('set_autostart', { enable }),
+    (enable, retryBase) => invoke<void>('set_autostart', { enable, retryBase }),
   ));
   const [view, setView] = useState(() => queue.view());
   const [readFailed, setReadFailed] = useState(false);

@@ -1,11 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
-import { DEFAULT_SETTINGS } from '../types';
+import { DEFAULT_SETTINGS, DisplayState } from '../types';
 import { APP_VERSION } from '../version';
 import { TrayMenuView, trayMenuWidthForText } from './TrayMenuView';
 
-const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Map<string, (event: { payload: unknown }) => void>(), rejectUpdates: false }));
+const tauri = vi.hoisted(() => ({
+  invoke: vi.fn(), listeners: new Map<string, (event: { payload: unknown }) => void>(), rejectUpdates: false,
+  scaleFactor: vi.fn(async () => 1), onScaleChanged: vi.fn(async (_callback: () => void) => () => {}),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
   if (name === 'update_snapshot' && tauri.rejectUpdates) throw new Error('listener unavailable');
@@ -14,8 +17,8 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, callback:
 } }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
-    scaleFactor: async () => 1,
-    onScaleChanged: async () => () => {},
+    scaleFactor: tauri.scaleFactor,
+    onScaleChanged: tauri.onScaleChanged,
     hide: async () => {},
   }),
 }));
@@ -32,10 +35,12 @@ let originalRangeRect: PropertyDescriptor | undefined;
 beforeEach(async () => {
   await i18n.changeLanguage('en-US');
   tauri.invoke.mockReset();
+  tauri.scaleFactor.mockReset().mockResolvedValue(1);
+  tauri.onScaleChanged.mockClear();
   tauri.rejectUpdates = false;
   tauri.listeners.clear();
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     return null;
   });
@@ -56,6 +61,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
@@ -72,6 +78,30 @@ const laidOutWidth = (call: number) => {
   expect(layouts.length).toBeGreaterThan(call - 1);
   return (layouts[call - 1][1] as { widthLogical: number }).widthLogical;
 };
+
+it('shows the provider and the reason rotation paused as one measurable tray label', async () => {
+  const display: DisplayState = {
+    revision: 1, settingsRevision: 1, effectiveProvider: 'claude', manualProvider: 'codex',
+    sourceKey: 'claude', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
+    candidates: [], status: 'paused', pauseReasons: [],
+  };
+  const menu = (pauseReasons: string[], status: DisplayState['status'] = 'paused') =>
+    <TrayMenuView settings={DEFAULT_SETTINGS} display={{ ...display, status, pauseReasons }} onPatchSettings={vi.fn()} />;
+  const view = render(menu(['hidden']));
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', expect.anything()));
+  const label = screen.getByText('Claude · Rotation paused (overlay hidden)');
+  expect(label.childNodes).toHaveLength(1);
+  view.rerender(menu(['hover']));
+  expect(label.textContent).toBe('Claude · Rotation paused (pointer over overlay)');
+  view.rerender(menu(['focus']));
+  expect(label.textContent).toBe('Claude · Rotation paused (overlay control focused)');
+  view.rerender(menu(['hover', 'interaction']));
+  expect(label.textContent).toBe('Claude · Rotation paused (dragging or menu open)');
+  view.rerender(menu(['unknown']));
+  expect(label.textContent).toBe('Claude · Rotation paused');
+  view.rerender(menu([], 'manualHold'));
+  expect(label.textContent).toBe('Claude · Manual selection · 30-second hold');
+});
 
 it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {
   const ready = vi.fn(() => true);
@@ -132,10 +162,26 @@ it('measures a recovery menu, keeps normal actions unavailable, and retries once
   expect(retry).toHaveBeenCalledTimes(2);
 });
 
+it('uses the new page on reload and keeps the newest opening while the handshake is pending', async () => {
+  let finish!: (value: { generation: number, page: number }) => void;
+  const handshake = new Promise<{ generation: number, page: number }>(resolve => { finish = resolve; });
+  tauri.invoke.mockImplementation(async (command: string) => command === 'get_tray_menu_generation' ? handshake : null);
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} />);
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_tray_menu_generation'));
+  act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
+  expect(tauri.invoke).not.toHaveBeenCalledWith('layout_tray_menu', expect.anything());
+  await act(async () => finish({ generation: 3, page: 9 }));
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu',
+    expect.objectContaining({ generation: 4, page: 9, revision: 1 })));
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(tauri.invoke).toHaveBeenCalledWith('dismiss_tray_menu', { generation: 4, page: 9 });
+});
+
 it('remeasures tray content when the language list opens and closes', async () => {
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
     generation: 3,
+    page: 8,
     revision: 1,
     heightLogical: 120,
     widthLogical: 300,
@@ -144,6 +190,7 @@ it('remeasures tray content when the language list opens and closes', async () =
   expect(screen.getByRole('menuitemradio', { name: 'Русский' })).toBeTruthy();
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
     generation: 3,
+    page: 8,
     revision: 2,
     heightLogical: 270,
     widthLogical: 300,
@@ -151,6 +198,7 @@ it('remeasures tray content when the language list opens and closes', async () =
   fireEvent.click(screen.getByRole('menuitem', { name: /Language \/ 语言/ }));
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
     generation: 3,
+    page: 8,
     revision: 3,
     heightLogical: 120,
     widthLogical: 300,
@@ -164,6 +212,7 @@ it('widens the tray popup to the measured net text width', async () => {
   await waitFor(() => expect(laidOutWidth(1)).toBe(380));
   expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
     generation: 3,
+    page: 8,
     revision: 1,
     heightLogical: 120,
     widthLogical: 380,
@@ -241,7 +290,7 @@ it('uses the status line as the install action and allows retry after a failed i
   const update = { version: '1.2.1', currentVersion: '1.2.0', notes: null };
   let installAttempts = 0;
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_available_update') return update;
     if (command === 'install_update' && ++installAttempts === 1) throw new Error('installer unavailable');
@@ -258,7 +307,7 @@ it('uses the status line as the install action and allows retry after a failed i
 it('shows a prepared update in the status line with an immediate install action', async () => {
   const update = { version: '1.2.1', currentVersion: '1.2.0', notes: null };
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_available_update') return update;
     if (command === 'get_update_ready') return true;
@@ -271,7 +320,7 @@ it('shows a prepared update in the status line with an immediate install action'
 
 it('explains an MSI block during manual checking without offering an unsafe retry', async () => {
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'check_for_updates') throw 'update-msi-detected';
     return null;
@@ -287,7 +336,7 @@ it('does not replace a manual MSI warning with an older startup snapshot', async
   let releaseSnapshot!: (value: null) => void;
   const snapshot = new Promise<null>((resolve) => { releaseSnapshot = resolve; });
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_error') return snapshot;
     if (command === 'check_for_updates') throw 'update-msi-detected';
@@ -334,7 +383,7 @@ it('does not replace an MSI warning with an older manual check result', async ()
   let releaseCheck!: (value: { version: string; currentVersion: string }) => void;
   const check = new Promise<{ version: string; currentVersion: string }>((resolve) => { releaseCheck = resolve; });
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'check_for_updates') return check;
     return null;
@@ -350,7 +399,7 @@ it('does not replace an MSI warning with an older manual check result', async ()
 
 it('restores an MSI warning instead of offering a stale prepared update', async () => {
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_available_update') return { version: '1.2.1', currentVersion: '1.2.0' };
     if (command === 'get_update_error') return 'update-msi-detected';
@@ -367,7 +416,7 @@ it('drops an update offer and in-flight results when the channel changes', async
   let completeCheck!: (value: typeof update) => void;
   const oldCheck = new Promise<typeof update>((resolve) => { completeCheck = resolve; });
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_available_update') return update;
     if (command === 'check_for_updates') return oldCheck;
@@ -403,11 +452,51 @@ const updateSnapshot = {
   error: null,
 };
 
+it('keeps a verified package visible after a failed manual check and reopening the tray', async () => {
+  const offline = { ...updateSnapshot, revision: 6, checked: false, error: 'offline' };
+  let reads = 0;
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'get_update_snapshot') return ++reads === 1 ? updateSnapshot : offline;
+    if (command === 'check_for_updates') throw new Error('offline');
+    return null;
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<TrayMenuView settings={{...DEFAULT_SETTINGS, autoInstallUpdates: true}} onPatchSettings={() => {}} />);
+  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Check for Updates (v' + APP_VERSION + ')' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('offline');
+  expect(screen.getByRole('menuitem', { name: /ready — install now/ })).toBeTruthy();
+  act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
+  await waitFor(() => expect(reads).toBe(3));
+  expect(screen.getByText(i18n.t('autoInstallUpdatesHint'))).toBeTruthy();
+  fireEvent.click(screen.getByRole('menuitem', { name: /ready — install now/ }));
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('install_update', { expectedRevision: 6 }));
+});
+
+it('restores the ready button after a cancelled exit when the snapshot listener is unavailable', async () => {
+  tauri.rejectUpdates = true;
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  let reads = 0;
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
+    if (command === 'layout_tray_menu') return 300;
+    if (command === 'get_update_snapshot') return { ...updateSnapshot, revision: ++reads + 4 };
+    return null;
+  });
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  fireEvent.click(await screen.findByRole('menuitem', { name: /ready — install now/ }));
+  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  expect(reads).toBe(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
 it('loads the initial revision even if the snapshot listener fails to register', async () => {
   tauri.rejectUpdates = true;
   vi.spyOn(console, 'error').mockImplementation(() => {});
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_snapshot') return updateSnapshot;
     return null;
@@ -439,7 +528,7 @@ it('reloads a single update snapshot on reopen after automatic installation was 
   const cleared = { ...updateSnapshot, revision: 6, ready: false };
   let reads = 0;
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_snapshot') return ++reads === 1 ? updateSnapshot : cleared;
     if (command === 'check_for_updates') throw new Error('offline');
@@ -466,7 +555,7 @@ it('a newer snapshot clears an offer and takes priority over delayed loading, re
   let release!: (snapshot: typeof updateSnapshot) => void;
   const initial = new Promise<typeof updateSnapshot>(resolve => { release = resolve; });
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_snapshot') return initial;
     return null;
@@ -488,7 +577,7 @@ it('a newer snapshot clears an offer and takes priority over delayed loading, re
 it('refreshes a stale ready click after a missed invalidation instead of offering a stale retry', async () => {
   let reads = 0;
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_snapshot') return ++reads === 1 ? updateSnapshot :
       { ...updateSnapshot, revision: 7, available: null, checked: false, ready: false };
@@ -507,7 +596,7 @@ it('does not revive an older offer after manual checking when a newer empty snap
   let release!: (value: typeof updateSnapshot.available) => void;
   const check = new Promise<typeof updateSnapshot.available>(resolve => { release = resolve; });
   tauri.invoke.mockImplementation(async (command: string) => {
-    if (command === 'get_tray_menu_generation') return 3;
+    if (command === 'get_tray_menu_generation') return { generation: 3, page: 8 };
     if (command === 'layout_tray_menu') return 300;
     if (command === 'get_update_snapshot') return updateSnapshot;
     if (command === 'check_for_updates') return check;
@@ -522,4 +611,45 @@ it('does not revive an older offer after manual checking when a newer empty snap
   await act(async () => { release(updateSnapshot.available); await check; });
   expect(screen.queryByRole('menuitem', { name: /click to install|install now/ })).toBeNull();
   expect(tauri.invoke).not.toHaveBeenCalledWith('get_update_ready');
+});
+
+it('keeps Home and arrow navigation in the menu while leaving notice buttons accessible', async () => {
+  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()}
+    notices={<button>Retry saving</button>} />);
+  await act(async () => {});
+  const notice = screen.getByRole('button', { name: 'Retry saving' });
+  const items = screen.getAllByRole('menuitem');
+  fireEvent.keyDown(window, { key: 'Home' });
+  expect(document.activeElement).toBe(items[0]);
+  fireEvent.keyDown(window, { key: 'ArrowUp' });
+  expect(document.activeElement).toBe(items[items.length - 1]);
+  notice.focus();
+  fireEvent.keyDown(notice, { key: 'ArrowDown' });
+  expect(document.activeElement).toBe(notice);
+});
+
+it('remeasures when WebView2 updates its pixel ratio after the native scale event', async () => {
+  const listeners = new Set<() => void>();
+  vi.stubGlobal('matchMedia', () => ({
+    addEventListener: (_: string, fn: () => void) => { listeners.add(fn); },
+    removeEventListener: (_: string, fn: () => void) => { listeners.delete(fn); },
+  }));
+  vi.stubGlobal('devicePixelRatio', 1);
+  const view = render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()} />);
+  await act(async () => {});
+  expect(laidOutWidth(1)).toBe(300);
+  const nativeScaleChanged = tauri.onScaleChanged.mock.calls[0][0];
+  tauri.scaleFactor.mockResolvedValue(1.5);
+  await act(async () => { nativeScaleChanged(); });
+  expect(laidOutWidth(2)).toBe(200);
+  let resolveOld!: (scale: number) => void;
+  tauri.scaleFactor.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
+  nativeScaleChanged();
+  vi.stubGlobal('devicePixelRatio', 1.5);
+  await act(async () => { [...listeners].forEach(fn => fn()); });
+  expect(laidOutWidth(3)).toBe(300);
+  await act(async () => resolveOld(1));
+  expect(tauri.invoke.mock.calls.filter(([command]) => command === 'layout_tray_menu')).toHaveLength(3);
+  view.unmount();
+  expect(listeners.size).toBe(0);
 });

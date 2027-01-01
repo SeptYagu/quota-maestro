@@ -48,8 +48,30 @@ fn list_series(store: &Store, now: i64) -> Result<Vec<query::SeriesInfo>, String
 }
 
 #[tauri::command]
-pub async fn get_usage_history_series(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Vec<query::SeriesInfo>, String> {
-    track_history_changes(Some(&app), &state.history, || list_series(&state.history, unix_now()))
+pub async fn get_usage_history_series(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    retry: Option<bool>,
+) -> Result<Vec<query::SeriesInfo>, String> {
+    track_history_changes(Some(&app), &state.history, || {
+        if retry == Some(true) { state.history.retry_damaged(); }
+        list_series(&state.history, unix_now())
+    })
+}
+
+pub(crate) fn maintain_usage_history(app: &AppHandle, state: &Arc<AppState>) {
+    if !state.history.maintenance_due(unix_now()) { return; }
+    // Coalesce wakeups while the blocking pool is busy. Leave a concurrent
+    // retention change to the settings transaction and try again next tick.
+    static PENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(permit) = PENDING.try_lock() else { return };
+    let owner = state.clone();
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(_patch) = owner.settings_patch.try_lock() else { return };
+        track_history_changes(Some(&app), &owner.history, || owner.history.maintain(unix_now()));
+    });
 }
 
 #[tauri::command]

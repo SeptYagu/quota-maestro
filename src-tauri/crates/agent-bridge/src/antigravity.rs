@@ -16,7 +16,7 @@ pub const GUARD_FILE: &str = "antigravity-guard.json";
 pub const GUARD_STATE_FILE: &str = "antigravity-guard-state.json";
 pub const BRIDGE_FILE: &str = "antigravity-bridge.json";
 pub const BRIDGE_SHIM_FILE: &str = "antigravity-usage-bridge.cmd";
-pub const BRIDGE_MARKER: &str = "antigravity-usage-bridge";
+pub const BRIDGE_EXE: &str = "antigravity-usage-bridge.exe";
 pub const HOOK_NAME: &str = "codex-usage-overlay";
 
 /// Which Antigravity quota pool to project and guard against.
@@ -232,29 +232,16 @@ impl Snapshot {
 
     pub fn apply_hook_model(&mut self, input: &Value) -> bool {
         let (id, name) = parse_hook_model(input);
-        let mut changed = false;
-        if let Some(id) = id {
-            if self.active_model_id.as_deref() != Some(id.as_str()) {
-                self.active_model_id = Some(id);
-                changed = true;
-            }
-            if let Some(name) = name {
-                if self.active_model_name.as_deref() != Some(name.as_str()) {
-                    self.active_model_name = Some(name);
-                    changed = true;
-                }
-            }
-        } else if let Some(name) = name {
-            if self.active_model_name.as_deref() != Some(name.as_str()) || self.active_model_id.is_some() {
-                self.active_model_id = None;
-                self.active_model_name = Some(name);
-                changed = true;
-            }
+        // An absent name only inherits the previous name for the same ID.
+        if (id.is_none() && name.is_none())
+            || (self.active_model_id == id && (name.is_none() || self.active_model_name == name))
+        {
+            return false;
         }
-        if changed {
-            self.active_model_from_sample = false;
-        }
-        changed
+        self.active_model_id = id;
+        self.active_model_name = name;
+        self.active_model_from_sample = false;
+        true
     }
 }
 
@@ -648,18 +635,24 @@ fn parse_window(value: &Value, now: i64) -> Option<WindowSnapshot> {
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .map(|rem| ((1.0 - rem) * 100.0).clamp(0.0, 100.0))
         })?;
-    let resets_at = ["resets_at", "resetsAt", "reset_at", "resetAt", "reset_time", "resetTime"]
+    const ABSOLUTE: [&str; 6] = ["resets_at", "resetsAt", "reset_at", "resetAt", "reset_time", "resetTime"];
+    const RELATIVE: [&str; 2] = ["reset_in_seconds", "resetInSeconds"];
+    let resets_at = ABSOLUTE
         .iter()
         .filter_map(|key| value.get(*key))
         .find_map(parse_timestamp)
         .or_else(|| {
-            ["reset_in_seconds", "resetInSeconds"]
+            RELATIVE
                 .iter()
                 .filter_map(|key| value.get(*key))
                 .find_map(Value::as_f64)
                 .filter(|v| v.is_finite() && (0.0..1e10).contains(v))
                 .map(|secs| now.saturating_add(secs.round() as i64))
         });
+    if resets_at.is_none() && ABSOLUTE.iter().chain(RELATIVE.iter())
+        .any(|key| value.get(*key).is_some_and(|v| !v.is_null())) {
+        return None;
+    }
     Some(WindowSnapshot { used_percent, resets_at })
 }
 
@@ -768,7 +761,7 @@ pub fn resolve_execution_path(path: &Path) -> PathBuf {
 
 pub fn is_unquoted_safe(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    !text.chars().any(char::is_whitespace) && !text.contains('"')
+    !text.chars().any(char::is_whitespace) && !text.contains(['"', '\'', '&', '|', ';', '<', '>', '`'])
 }
 
 pub fn bridge_command(bridge: &Path, args: &str) -> String {
@@ -781,55 +774,52 @@ pub fn bridge_command(bridge: &Path, args: &str) -> String {
     }
 }
 
-fn split_command(command: &str) -> Option<(&str, &str)> {
-    let trimmed = command.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let (exe, tail) = rest.split_once('"')?;
-        Some((exe, tail.trim()))
-    } else {
-        let (exe, tail) = trimmed.split_once(char::is_whitespace)?;
-        Some((exe, tail.trim()))
-    }
-}
-
-fn is_ours(command: Option<&Value>) -> bool {
-    let Some(cmd) = command.and_then(Value::as_str) else {
+fn is_ours(command: Option<&Value>, args: &str) -> bool {
+    let Some(exe) = crate::bridge_executable(command, args) else {
         return false;
     };
-    if cmd.to_ascii_lowercase().contains(BRIDGE_MARKER) {
+    let matches = |name: &str| {
+        name.eq_ignore_ascii_case(BRIDGE_EXE) || name.eq_ignore_ascii_case(BRIDGE_SHIM_FILE)
+    };
+    // Settings can contain Windows separators even on a non-Windows test host.
+    let mut parts = exe.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or_default();
+    if matches(name) {
         return true;
     }
-    let Some((exe, args)) = split_command(cmd) else {
-        return false;
-    };
-    if args != "statusline" && args != "hook invocation" {
+    if !name.contains('~') {
         return false;
     }
     #[cfg(windows)]
     if let Some(expanded) = win32::long_path(Path::new(exe)) {
-        if expanded.to_string_lossy().to_ascii_lowercase().contains(BRIDGE_MARKER) {
-            return true;
-        }
+        return expanded.file_name().and_then(|n| n.to_str()).is_some_and(matches);
     }
-    Path::new(exe)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.starts_with("antigr") && lower.contains('~') && lower.ends_with(".exe")
-        })
+    // A legacy installation can be gone after an upgrade. Only recognize
+    // this known 8.3 form under an overlay folder, not arbitrary ANTIGR* files.
+    let name = name.to_ascii_lowercase();
+    let parent = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let short_suffix = |s: &str| s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9');
+    name.strip_prefix("antigr~").and_then(|s| s.strip_suffix(".exe")).is_some_and(short_suffix)
+        && (matches!(parent.as_str(), "codex-usage-overlay" | "codex usage overlay" | "quotamaestro")
+            || ["codex-~", "codexu~", "quotam~"].iter()
+                .any(|prefix| parent.strip_prefix(prefix).is_some_and(short_suffix)))
+}
+
+fn our_hook(handler: &Value) -> bool {
+    is_ours(handler.get("command"), "hook invocation")
 }
 
 pub fn needs_repair(settings: &Value, hooks_doc: &Value, bridge: &Path) -> bool {
-    let statusline_broken = is_ours(settings.pointer("/statusLine/command"))
-        && settings.pointer("/statusLine/command").and_then(Value::as_str)
-            != Some(bridge_command(bridge, "statusline").as_str());
-    let hook_cmd = hooks_doc
-        .pointer(&format!("/{HOOK_NAME}/PreInvocation/0/command"))
-        .and_then(Value::as_str);
-    let hooks_broken = hooks_doc.get(HOOK_NAME).is_some()
-        && is_ours(hooks_doc.pointer(&format!("/{HOOK_NAME}/PreInvocation/0/command")))
-        && hook_cmd != Some(bridge_command(bridge, "hook invocation").as_str());
+    let status = settings.pointer("/statusLine/command");
+    let statusline_broken = is_ours(status, "statusline")
+        && status.and_then(Value::as_str) != Some(bridge_command(bridge, "statusline").as_str());
+    let expected = bridge_command(bridge, "hook invocation");
+    let hooks_broken = hooks_doc.get(HOOK_NAME)
+        .and_then(|group| group.get("PreInvocation"))
+        .and_then(Value::as_array)
+        .is_some_and(|handlers| handlers.iter().any(|handler| {
+            our_hook(handler) && handler["command"] != expected
+        }));
     statusline_broken || hooks_broken
 }
 
@@ -840,10 +830,10 @@ pub fn connection(settings: &Value, hooks_doc: &Value) -> Connection {
         .filter(|entry| entry.get("enabled").and_then(Value::as_bool) != Some(false))
         .and_then(|entry| entry.get("PreInvocation"))
         .and_then(Value::as_array)
-        .is_some_and(|handlers| handlers.iter().any(|handler| is_ours(handler.get("command"))));
+        .is_some_and(|handlers| handlers.iter().any(our_hook));
 
     Connection {
-        status_line: is_ours(settings.pointer("/statusLine/command")),
+        status_line: is_ours(settings.pointer("/statusLine/command"), "statusline"),
         hooks: pre_invocation_connected,
     }
 }
@@ -858,7 +848,7 @@ pub fn connect_settings(settings: &mut Value, bridge: &Path, preserve_chained: b
     let previous = root
         .get("statusLine")
         .cloned()
-        .filter(|line| !is_ours(line.get("command")));
+        .filter(|line| !is_ours(line.get("command"), "statusline"));
     let has_chained = previous.is_some() || preserve_chained;
     let entry = if has_chained {
         json!({ "type": "command", "command": bridge_command(bridge, "statusline"), "padding": 0 })
@@ -876,34 +866,68 @@ pub fn connect_settings(settings: &mut Value, bridge: &Path, preserve_chained: b
 
 pub fn disconnect_settings(settings: &mut Value, chained: Option<Value>) {
     let Some(root) = settings.as_object_mut() else { return };
-    disconnect_status_line(root, chained, is_ours);
+    disconnect_status_line(root, chained, |command| is_ours(command, "statusline"));
+}
+
+/// Validate before creating backups or changing the command shim. Enabling
+/// a disabled mixed group would also enable someone else's commands.
+pub fn validate_hooks(hooks_doc: &Value) -> Result<(), String> {
+    if !hooks_doc.is_null() && !hooks_doc.is_object() {
+        return Err("Antigravity hooks configuration is not a JSON object".into());
+    }
+    let Some(group) = hooks_doc.get(HOOK_NAME) else { return Ok(()) };
+    let conflict = || format!("Antigravity hook group {HOOK_NAME} already contains unrelated hooks");
+    let handlers = group.get("PreInvocation").and_then(Value::as_array).ok_or_else(conflict)?;
+    let disabled = group.get("enabled").and_then(Value::as_bool) == Some(false);
+    let mixed = group.as_object().is_some_and(|fields| {
+        fields.keys().any(|name| name != "PreInvocation" && name != "enabled")
+    }) || !handlers.iter().all(our_hook);
+    if !handlers.iter().any(our_hook) || (disabled && mixed) {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 pub fn connect_hooks(hooks_doc: &mut Value, bridge: &Path) -> Result<(), String> {
+    validate_hooks(hooks_doc)?;
     if hooks_doc.is_null() {
         *hooks_doc = Value::Object(Map::new());
     }
     let root = hooks_doc
         .as_object_mut()
         .ok_or("Antigravity hooks configuration is not a JSON object")?;
-    root.insert(
-        HOOK_NAME.into(),
-        json!({
-            "PreInvocation": [
-                {
-                    "type": "command",
-                    "command": bridge_command(bridge, "hook invocation"),
-                    "timeout": 10
-                }
-            ]
-        }),
-    );
+    let command = bridge_command(bridge, "hook invocation");
+    if let Some(group) = root.get_mut(HOOK_NAME) {
+        let disabled = group.get("enabled").and_then(Value::as_bool) == Some(false);
+        let handlers = group["PreInvocation"].as_array_mut().expect("validated hook group");
+        for handler in handlers.iter_mut().filter(|h| our_hook(h)) {
+            handler["command"] = json!(command);
+        }
+        if disabled {
+            group["enabled"] = json!(true);
+        }
+    } else {
+        root.insert(HOOK_NAME.into(), json!({
+            "PreInvocation": [{ "type": "command", "command": command, "timeout": 10 }]
+        }));
+    }
     Ok(())
 }
 
 pub fn disconnect_hooks(hooks_doc: &mut Value) {
     let Some(root) = hooks_doc.as_object_mut() else { return };
-    root.remove(HOOK_NAME);
+    let Some(group) = root.get_mut(HOOK_NAME).and_then(Value::as_object_mut) else { return };
+    let Some(handlers) = group.get_mut("PreInvocation").and_then(Value::as_array_mut) else { return };
+    if !handlers.iter().any(our_hook) {
+        return;
+    }
+    handlers.retain(|handler| !our_hook(handler));
+    if handlers.is_empty() {
+        group.remove("PreInvocation");
+        if group.keys().all(|k| k == "enabled") {
+            root.remove(HOOK_NAME);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -943,6 +967,16 @@ mod tests {
         let mut same = fresh.clone();
         same.credits_captured_at = None;
         assert!(should_write(Some(&same), &fresh));
+    }
+
+    #[test]
+    fn invalid_absolute_or_relative_reset_times_do_not_signal_idle() {
+        for field in ["resetsAt", "reset_in_seconds"] {
+            for value in [json!("invalid"), json!(-42), json!(1e35)] {
+                assert!(parse_window(&json!({"used_percentage":0, (field):value}), NOW).is_none());
+            }
+            assert_eq!(parse_window(&json!({"used_percentage":0, (field):null}), NOW).unwrap().resets_at, None);
+        }
     }
 
     #[test]
@@ -1182,12 +1216,88 @@ mod tests {
 
     #[test]
     fn recognizes_unquoted_windows_short_path_and_quoted_legacy_commands() {
-        assert!(is_ours(Some(&json!(r"C:\PROGRA~1\CODEX-~1\ANTIGR~1.EXE hook invocation"))));
-        assert!(is_ours(Some(&json!(r"C:\PROGRA~1\CODEX-~1\ANTIGR~1.EXE statusline"))));
-        assert!(is_ours(Some(&json!(r#""C:/Program Files/codex-usage-overlay/antigravity-usage-bridge.exe" hook invocation"#))));
-        assert!(!is_ours(Some(&json!("python custom_hook.py"))));
+        assert!(is_ours(Some(&json!(r"C:\PROGRA~1\CODEX-~1\ANTIGR~1.EXE hook invocation")), "hook invocation"));
+        assert!(is_ours(Some(&json!(r"C:\PROGRA~1\CODEX-~1\ANTIGR~1.EXE statusline")), "statusline"));
+        assert!(is_ours(Some(&json!(r#""C:/Program Files/codex-usage-overlay/antigravity-usage-bridge.exe" hook invocation"#)), "hook invocation"));
+        assert!(!is_ours(Some(&json!("python custom_hook.py")), "hook invocation"));
         let no_spaces = Path::new(r"C:\overlay\antigravity-usage-bridge.exe");
         assert_eq!(bridge_command(no_spaces, "hook invocation"), r"C:\overlay\antigravity-usage-bridge.exe hook invocation");
+    }
+
+    #[test]
+    fn auto_guard_uses_the_new_model_even_if_only_its_id_arrives() {
+        let mut snap = parse_statusline(&sample_input(), NOW).unwrap();
+        let config = GuardConfig {
+            enabled: true,
+            pool: PoolKind::Auto,
+            five_hour_threshold_percent: 5,
+            weekly_threshold_percent: 10,
+            locale: "en-US".into(),
+        };
+        assert!(snap.apply_hook_model(&json!({"modelId":"sonnet-4","modelName":"Claude Sonnet"})));
+        assert!(matches!(guard_decision(Some(&config), Some(&snap), NOW), GuardDecision::Block(_)));
+        assert!(!snap.apply_hook_model(&json!({"modelId":"sonnet-4"})));
+        assert!(!snap.apply_hook_model(&json!({"modelId":"auto","modelName":"auto"})));
+        assert_eq!(snap.active_model_name.as_deref(), Some("Claude Sonnet"));
+        assert!(snap.apply_hook_model(&json!({"modelId":"gemini-3.1-pro"})));
+        assert_eq!(snap.active_model_name, None);
+        assert!(!snap.active_model_from_sample);
+        assert_eq!(snap.resolve_pool(PoolKind::Auto), PoolKind::Gemini);
+        assert_eq!(guard_decision(Some(&config), Some(&snap), NOW), GuardDecision::Allow);
+        assert!(snap.apply_hook_model(&json!({"modelName":"Argon"})));
+        assert_eq!(snap.active_model_id, None);
+        assert_eq!(snap.resolve_pool(PoolKind::Auto), PoolKind::Argon);
+        snap.argon = PoolWindows::default();
+        assert_eq!(snap.resolve_pool(PoolKind::Auto), PoolKind::Gemini);
+        assert!(snap.apply_hook_model(&json!({"modelId":"gpt-5"})));
+        assert!(matches!(guard_decision(Some(&config), Some(&snap), NOW), GuardDecision::Block(_)));
+    }
+
+    #[test]
+    fn foreign_commands_and_colliding_groups_survive_repeated_changes() {
+        let bridge = Path::new(BRIDGE_EXE);
+        for command in [
+            "node custom.js --style antigravity-usage-bridge-alt",
+            "node my-antigravity-usage-bridge-stats.js",
+            "antigravity-usage-bridge.exe statusline --custom",
+            "C:/antigravity-usage-bridge.exe/custom.exe statusline",
+            r"C:\Unrelated\ANTIGR~1.EXE statusline",
+            r"C:\PROGRA~1\CODEX-~1\ANTIGR~X.EXE statusline",
+        ] {
+            let original = json!({"statusLine":{"command":command}});
+            let mut settings = original.clone();
+            let previous = connect_settings(&mut settings, bridge, false).unwrap();
+            assert_eq!(previous.as_ref(), Some(&original["statusLine"]));
+            assert_eq!(connect_settings(&mut settings, bridge, true).unwrap(), None);
+            disconnect_settings(&mut settings, previous);
+            disconnect_settings(&mut settings, None);
+            assert_eq!(settings, original);
+        }
+
+        let foreign = json!({(HOOK_NAME): {"PreInvocation": [
+            {"command":"node my-antigravity-usage-bridge-stats.js"}
+        ],"PostToolUse":[{"command":"mine"}]}});
+        let mut hooks = foreign.clone();
+        assert!(connect_hooks(&mut hooks, bridge).is_err());
+        disconnect_hooks(&mut hooks);
+        assert_eq!(hooks, foreign);
+
+        hooks[HOOK_NAME]["PreInvocation"].as_array_mut().unwrap().push(json!({
+            "type":"command","command":"C:/old/antigravity-usage-bridge.cmd hook invocation"
+        }));
+        assert!(needs_repair(&Value::Null, &hooks, bridge));
+        let mut disabled = hooks.clone();
+        disabled[HOOK_NAME]["enabled"] = json!(false);
+        assert!(connect_hooks(&mut disabled, bridge).is_err());
+        assert_eq!(disabled[HOOK_NAME]["enabled"], false);
+        for _ in 0..2 {
+            connect_hooks(&mut hooks, bridge).unwrap();
+            assert!(!needs_repair(&Value::Null, &hooks, bridge));
+            assert!(connection(&Value::Null, &hooks).hooks);
+        }
+        disconnect_hooks(&mut hooks);
+        disconnect_hooks(&mut hooks);
+        assert_eq!(hooks, foreign);
     }
 
     #[test]

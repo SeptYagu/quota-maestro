@@ -142,12 +142,17 @@ struct DeliveryKey {
 struct ThreadPeriod {
     period_id: String,
     host_id: Option<String>,
+    /// A later sample can lose its reset timestamp. Retain uncertain writes
+    /// through the original cycle, or this activity if no reset was known.
+    uncertain_until: Option<i64>,
 }
 
 /// The original route for a session whose cooperative pause request was accepted.
 pub(crate) struct ResumeTarget {
     pub thread: ActiveThread,
     pub bridge: BridgeCandidate,
+    pub account_id: String,
+    pub requires_five_hour: bool,
     pub dispatch: tokio::sync::Mutex<()>,
 }
 
@@ -258,18 +263,28 @@ impl AutoPauseController {
             .collect()
     }
 
-    fn record_paused_thread(&mut self, thread: &ActiveThread, bridge: &BridgeCandidate) {
+    fn record_paused_thread(
+        &mut self,
+        thread: &ActiveThread,
+        bridge: &BridgeCandidate,
+        account: &str,
+        mut requires_five_hour: bool,
+    ) {
         if thread.id.is_empty() {
             return;
         }
         self.paused_threads.retain(|target| {
-            target.thread.id != thread.id
+            let different = target.thread.id != thread.id
                 || target.thread.host_id != thread.host_id
-                || !target.bridge.pipe.eq_ignore_ascii_case(&bridge.pipe)
+                || !target.bridge.pipe.eq_ignore_ascii_case(&bridge.pipe);
+            if !different { requires_five_hour |= target.requires_five_hour; }
+            different
         });
         self.paused_threads.push(Arc::new(ResumeTarget {
             thread: thread.clone(),
             bridge: bridge.clone(),
+            account_id: account.to_owned(),
+            requires_five_hour,
             dispatch: tokio::sync::Mutex::new(()),
         }));
         while self.paused_threads.len() > MAX_COLLECTION_ENTRIES {
@@ -288,6 +303,7 @@ impl AutoPauseController {
 
     pub(crate) fn resume_target_is_current(&self, target: &Arc<ResumeTarget>) -> bool {
         self.telemetry.account_known
+            && self.current_account.as_deref() == Some(target.account_id.as_str())
             && self.resume_target(Some(&target.thread.id))
                 .is_some_and(|pending| Arc::ptr_eq(pending, target))
     }
@@ -352,6 +368,8 @@ impl AutoPauseController {
     fn prune(&mut self, account: &str, observed_at: i64) {
         if self.current_account.as_deref() != Some(account) {
             self.telemetry.targets.clear();
+            self.telemetry.target_conflict = false;
+            self.telemetry.already_requested = false;
             self.sent.clear();
             self.pending.clear();
             self.periods.clear();
@@ -366,10 +384,15 @@ impl AutoPauseController {
         self.cycle_attempts.retain(still_relevant);
         self.sent.retain(still_relevant);
         self.pending.retain(still_relevant);
+        for period in self.periods.values_mut() {
+            period.uncertain_until = period.uncertain_until.filter(|end| *end > observed_at);
+        }
     }
 
     fn clear_active_periods(&mut self) {
         self.periods.clear();
+        self.telemetry.target_conflict = false;
+        self.telemetry.already_requested = false;
         self.invalidate_pending();
     }
 
@@ -382,7 +405,7 @@ impl AutoPauseController {
         let active: HashSet<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
         self.periods.retain(|id, _| active.contains(id.as_str()));
 
-        for thread in transport::session_targets(threads) {
+        for thread in threads {
             if self
                 .periods
                 .get(&thread.id)
@@ -394,6 +417,7 @@ impl AutoPauseController {
                     ThreadPeriod {
                         period_id,
                         host_id: thread.host_id.clone(),
+                        uncertain_until: None,
                     },
                 );
             } else if let Some(turn) = thread
@@ -404,6 +428,9 @@ impl AutoPauseController {
             {
                 let period_id = format!("{}#t{}", period_stem(thread), turn);
                 if let Some(period) = self.periods.get_mut(&thread.id) {
+                    if period.period_id != period_id {
+                        period.uncertain_until = None;
+                    }
                     period.period_id = period_id;
                 }
             }
@@ -493,6 +520,11 @@ impl AutoPauseController {
         period: &str,
         triggers: &[Trigger],
     ) -> Reservation {
+        if self.periods.get(thread).is_some_and(|p| {
+            p.period_id == period && p.uncertain_until.is_some()
+        }) {
+            return Reservation::Nothing;
+        }
         let keys = Self::cycle_keys(account, thread, triggers);
         let every_trigger_has_a_cycle = keys.len() == triggers.len();
         if every_trigger_has_a_cycle && keys.iter().all(|k| self.cycle_attempts.contains(k)) {
@@ -503,7 +535,7 @@ impl AutoPauseController {
                 .iter()
                 .filter(|k| !self.cycle_attempts.contains(k))
                 .count()
-            > 512
+            > MAX_COLLECTION_ENTRIES
         {
             return Reservation::Capacity;
         }
@@ -671,29 +703,31 @@ pub fn probe_bridge_status(state: &Arc<ProviderRuntime>) {
 }
 
 pub(crate) async fn probe_bridge(state: &Arc<ProviderRuntime>) {
+    let generation = lock_controller(state).generation;
     let result = tokio::time::timeout(DELIVERY_DEADLINE, probe_bridge_inner(state)).await;
     {
         let mut controller = lock_controller(state);
         controller.telemetry.probe_running = false;
-        controller.telemetry.last_probe_at = Some(unix_now());
-        if result.is_err() {
-            controller.connection = BridgeConnection::Unavailable;
-        }
-        if controller.connection == BridgeConnection::Unavailable {
-            controller.telemetry.probe_failures =
-                controller.telemetry.probe_failures.saturating_add(1);
-        } else {
-            controller.telemetry.probe_failures = 0;
+        // A slow probe must not overwrite a newer delivery handshake or
+        // change activity periods used for deduplication.
+        if controller.generation == generation && !controller.running {
+            controller.telemetry.last_probe_at = Some(unix_now());
+            controller.connection = result.unwrap_or(BridgeConnection::Unavailable);
+            controller.telemetry.probe_failures = if controller.connection == BridgeConnection::Unavailable {
+                controller.telemetry.probe_failures.saturating_add(1)
+            } else {
+                0
+            };
         }
     }
     state.status_wake.notify_one();
 }
 
-async fn probe_bridge_inner(state: &Arc<ProviderRuntime>) {
-    let generation = lock_controller(state).generation;
-    let (transport, override_discovery) = {
+async fn probe_bridge_inner(state: &Arc<ProviderRuntime>) -> BridgeConnection {
+    let (account, transport, override_discovery) = {
         let controller = lock_controller(state);
         (
+            controller.current_account.clone(),
             controller.transport.clone(),
             controller.discovery_override.clone(),
         )
@@ -703,33 +737,12 @@ async fn probe_bridge_inner(state: &Arc<ProviderRuntime>) {
         None => transport::discover_bridge().await,
     };
     let candidates = AutoPauseController::candidates(&discovery);
-    let mut answered = false;
-    let mut threads: Option<Vec<ActiveThread>> = None;
     for candidate in candidates {
-        match transport::handshake(transport.as_ref(), &candidate).await {
-            Err(_) => continue,
-            Ok(transport::Handshake::NoActiveSession) => {
-                answered = true;
-                break;
-            }
-            Ok(transport::Handshake::Targets(listed)) => {
-                answered = true;
-                threads = Some(listed);
-                break;
-            }
+        if transport::handshake(transport.as_ref(), &candidate, account.as_deref()).await.is_ok() {
+            return BridgeConnection::Available;
         }
     }
-    let mut controller = lock_controller(state);
-    controller.connection = if answered {
-        BridgeConnection::Available
-    } else {
-        BridgeConnection::Unavailable
-    };
-    if controller.generation == generation {
-        if let Some(threads) = threads {
-            controller.refresh_periods(&threads);
-        }
-    }
+    BridgeConnection::Unavailable
 }
 
 /// Consumes the queued samples until the queue is empty.
@@ -801,7 +814,8 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
     }
 
     let mut answered = false;
-    let mut reported: Option<(BridgeCandidate, Vec<ActiveThread>)> = None;
+    let mut reported = None;
+    let account = Some(sample.account_id.as_str());
     let mut exhausted_pipes: HashSet<String> = HashSet::new();
     for candidate in candidates {
         if !delivery_is_current(state, sample).await {
@@ -810,16 +824,15 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
         if exhausted_pipes.contains(&candidate.pipe.to_ascii_lowercase()) {
             continue;
         }
-        match transport::handshake(transport.as_ref(), &candidate).await {
+        match transport::handshake(transport.as_ref(), &candidate, account).await {
             Err(_) => continue,
-            Ok(transport::Handshake::NoActiveSession) => {
+            Ok(listing) if listing.targets.is_empty() && listing.conflicts.is_empty() => {
                 answered = true;
                 exhausted_pipes.insert(candidate.pipe.to_ascii_lowercase());
                 continue;
             }
-            Ok(transport::Handshake::Targets(threads)) => {
-                answered = true;
-                reported = Some((candidate, threads));
+            Ok(listing) => {
+                reported = Some((candidate, listing));
                 break;
             }
         }
@@ -828,7 +841,7 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
     if !delivery_is_current(state, sample).await {
         return;
     }
-    let Some((candidate, threads)) = reported else {
+    let Some((candidate, listing)) = reported else {
         let mut controller = lock_controller(state);
         controller.telemetry.last_probe_at = Some(unix_now());
         controller.connection = if answered {
@@ -838,21 +851,26 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
         };
         if answered {
             controller.refresh_periods(&[]);
+            controller.telemetry.target_conflict = false;
+            controller.telemetry.already_requested = false;
         }
         return;
     };
 
+    let targets = listing.targets;
     {
         let mut controller = lock_controller(state);
         controller.connection = BridgeConnection::Available;
         controller.telemetry.last_probe_at = Some(unix_now());
-        controller.refresh_periods(&threads);
+        controller.telemetry.target_conflict = !listing.conflicts.is_empty();
+        controller.telemetry.already_requested = false;
+        controller.refresh_periods(&targets);
     }
-    let targets = transport::session_targets(&threads);
+    if targets.is_empty() { return; }
     let start = lock_controller(state).delivery_cursor % targets.len();
     for offset in 0..targets.len() {
         let index = (start + offset) % targets.len();
-        let thread = targets[index];
+        let thread = &targets[index];
         lock_controller(state).delivery_cursor = (index + 1) % targets.len();
         if !delivery_is_current(state, sample).await {
             return;
@@ -876,7 +894,10 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
             )
         };
         let keys = match reservation {
-            Reservation::Nothing | Reservation::Backfilled => continue,
+            Reservation::Nothing | Reservation::Backfilled => {
+                lock_controller(state).telemetry.already_requested = true;
+                continue;
+            }
             Reservation::Capacity => {
                 lock_controller(state).telemetry.record(
                     thread,
@@ -891,6 +912,25 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
 
         let mut guard = ReservationGuard::new(state.clone(), keys.clone());
         guard.cycles = AutoPauseController::cycle_keys(&sample.account_id, &thread.id, &triggers);
+        // A prior send may have waited on a busy pipe. Only write to the same
+        // still-active session, host and (when supplied) turn on this bridge.
+        let recheck = transport::handshake(transport.as_ref(), &candidate, account).await;
+        if !delivery_is_current(state, sample).await { return; }
+        let Ok(latest) = recheck else {
+            lock_controller(state).connection = BridgeConnection::Unavailable;
+            return;
+        };
+        if !latest.targets.contains(thread) {
+            let mut controller = lock_controller(state);
+            controller.periods.remove(&thread.id);
+            if latest.conflicts.contains(&thread.id)
+                || latest.targets.iter().any(|t| t.id == thread.id && t.host_id != thread.host_id)
+            {
+                controller.telemetry.target_conflict = true;
+            }
+            continue;
+        }
+        if triggers.iter().any(|t| !t.active_at(unix_now())) { continue; }
         let language = &sample.settings.language;
         let prompt = if triggers.iter().any(|t| t.quota == QuotaKind::Weekly) {
             crate::pause_message::effective_message(
@@ -967,7 +1007,9 @@ async fn deliver_batch(state: &Arc<ProviderRuntime>, sample: &PendingSample) {
                     Some("stoppingUnconfirmed"),
                 );
                 if controller.resume_generation == sample.resume_generation {
-                    controller.record_paused_thread(thread, &candidate);
+                    controller.record_paused_thread(
+                        thread, &candidate, &sample.account_id, !sample.usage.weekly_only(),
+                    );
                 }
             }
         } else if lock_controller(state).generation == sample.generation {
@@ -1029,8 +1071,19 @@ impl Drop for ReservationGuard {
         }
         if !self.confirmed {
             if self.started.load(Ordering::Acquire) {
-                for target in controller.telemetry.targets.values_mut() {
-                    if self.keys.iter().any(|key| key.thread_id == target.period_id) {
+                // A missing reset has no cycle key. Keep the uncertain attempt
+                // on the matching activity without counting it as accepted.
+                for key in &self.keys {
+                    if controller.current_account.as_deref() != Some(key.account.as_str()) {
+                        continue;
+                    }
+                    if let Some(period) = controller.periods.values_mut()
+                        .find(|p| p.period_id == key.thread_id)
+                    {
+                        let end = key.resets_at.unwrap_or(i64::MAX);
+                        period.uncertain_until = period.uncertain_until.max(Some(end));
+                    }
+                    if let Some(target) = controller.telemetry.targets.get_mut(&key.thread_id) {
                         target.phase = "unknown".into();
                         target.reason = Some("submissionUnknown".into());
                     }
@@ -1127,6 +1180,10 @@ pub(crate) mod testing {
             let gate = Arc::new(tokio::sync::Notify::new());
             self.inner.lock().unwrap().handshake_gate = Some(gate.clone());
             gate
+        }
+
+        pub(crate) fn release_handshakes(&self) {
+            self.inner.lock().unwrap().handshake_gate = None;
         }
 
         pub(crate) fn hold_sends(&self) -> Arc<tokio::sync::Notify> {
@@ -1246,6 +1303,8 @@ mod tests {
             five_hour_resets_at,
             week_resets_at,
             fetched_at,
+            minimax: Default::default(),
+            weekly_only: false,
             antigravity: Default::default(),
         }
     }
@@ -1564,7 +1623,8 @@ mod tests {
         let bridge = BridgeCandidate {
             pipe: "fixture-pipe".into(), caller_thread_id: "fixture-caller".into(),
         };
-        controller.record_paused_thread(&thread, &bridge);
+        controller.current_account = Some("acct-1".into());
+        controller.record_paused_thread(&thread, &bridge, "acct-1", true);
     }
 
     #[test]

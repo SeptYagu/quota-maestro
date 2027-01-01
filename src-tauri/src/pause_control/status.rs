@@ -23,6 +23,8 @@ pub struct TargetStatus {
 pub(super) struct Telemetry {
     pub targets: BTreeMap<String, TargetStatus>,
     pub account_known: bool,
+    pub target_conflict: bool,
+    pub already_requested: bool,
     pub last_probe_at: Option<i64>,
     pub probe_running: bool,
     pub probe_failures: u32,
@@ -237,12 +239,14 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     let read = *state.tray_read_status.lock().await;
     let usage = state.last_usage();
     let pref = settings.preference(settings.provider);
-    let (mut status, running, account_known) = {
+    let (mut status, running, account_known, target_conflict, already_requested) = {
         let controller = state.auto_pause.lock().unwrap_or_else(|p| p.into_inner());
         (
             controller.status(pref.monitor_enabled && pref.protection_enabled),
             controller.running,
             controller.telemetry.account_known,
+            controller.telemetry.target_conflict,
+            controller.telemetry.already_requested,
         )
     };
     let now = unix_now();
@@ -272,6 +276,7 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     status.reader = Some(reader_snapshot);
     let stale = display_only || usage.as_ref().is_some_and(|u| {
         u.fetched_at > now.saturating_add(5)
+            || (u.weekly_only() && u.week_resets_at.is_some_and(|end| end <= now))
             || now.saturating_sub(u.fetched_at)
                 > (healthy_interval.saturating_mul(2).max(60) as i64)
     });
@@ -285,7 +290,7 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
     .into();
     if settings.provider == Provider::Dsh {
         let control = state.dsh_control.lock().unwrap_or_else(|p| p.into_inner());
-        status.targets = control.targets(now);
+        status.targets = control.targets(&settings, now);
         if !status.enabled || status.quota_health != "success" {
             for target in &mut status.targets { target.active = false; }
         }
@@ -298,11 +303,15 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
         status.last_confirmed_at = control.last_accepted_at;
         status.last_probe_at = None;
         status.reason = None;
-        let bound = !settings.dsh_instance_id.is_empty() && !settings.dsh_base_url.is_empty()
-            && !settings.dsh_account_id.is_empty() && !settings.dsh_session_ids.is_empty();
+        let connection = state.dsh.cached_status();
+        let bound = connection.permits_pause(&settings);
+        if !bound {
+            for target in &mut status.targets { target.active = false; }
+        }
         status.connection = if bound && status.quota_health == "success" { BridgeConnection::Available }
             else if bound { BridgeConnection::Unknown } else { BridgeConnection::Unavailable };
         status.summary = if !status.enabled { "off" }
+            else if connection.read_only { status.reason = Some("dshUpgradeFailed".into()); "needsAttention" }
             else if !bound { status.reason = Some("dshBindingRequired".into()); "needsAttention" }
             else if status.quota_health == "error" { status.reason = Some("quotaReadFailed".into()); "needsAttention" }
             else if status.quota_health == "stale" { status.reason = Some("quotaStale".into()); "needsAttention" }
@@ -311,13 +320,22 @@ pub async fn snapshot(state: &ProviderRuntime) -> AutoPauseStatus {
             else if status.targets.iter().any(|t| t.active && t.phase == "unknown") {
                 status.reason = Some("submissionUnknown".into()); "needsAttention"
             }
+            else if control.sessions_error { status.reason = Some("dshSessionsUnavailable".into()); "needsAttention" }
             else if status.targets.iter().any(|t| t.active && t.phase == "failed") {
                 status.reason = Some("deliveryFailed".into()); "needsAttention"
             }
             else if status.targets.iter().any(|t| t.active && t.phase == "accepted") { "pauseRequested" }
             else if control.running { "checking" } else { "armed" }.into();
     } else {
-        derive_summary(&mut status, &settings, usage.as_ref(), running, account_known);
+        derive_summary(
+            &mut status,
+            &settings,
+            usage.as_ref(),
+            running,
+            account_known,
+            target_conflict,
+            already_requested,
+        );
     }
     let mut cache = state
         .protection_status
@@ -346,6 +364,8 @@ fn derive_summary(
     usage: Option<&crate::codex::CodexUsage>,
     running: bool,
     account_known: bool,
+    target_conflict: bool,
+    already_requested: bool,
 ) {
     if !status.enabled {
         status.summary = "off".into();
@@ -376,7 +396,8 @@ fn derive_summary(
     } else if usage.is_some() && !account_known {
         Some("accountUnknown")
     } else if usage.is_some_and(|u| {
-        u.five_hour_remaining_percent.is_none() || u.week_remaining_percent.is_none()
+        u.week_remaining_percent.is_none()
+            || (u.five_hour_remaining_percent.is_none() && !u.weekly_only())
     }) {
         Some("quotaUnavailable")
     } else if status.connection == BridgeConnection::Unavailable {
@@ -401,15 +422,31 @@ fn derive_summary(
                 .any(|t| t.active && matches!(t.phase.as_str(), "failed" | "unknown"))
             {
                 status.summary = "needsAttention".into();
-                status.reason = Some(if status.targets.iter().any(|t|t.active && t.phase=="unknown"){"submissionUnknown"}else if status.targets.iter().any(|t|t.active && t.reason.as_deref()==Some("ledgerFull")){"ledgerFull"}else{"deliveryFailed"}.into());
-            } else if running
-                || status
-                    .targets
-                    .iter()
-                    .any(|t| t.active && (t.phase == "accepted" || t.phase == "requested"))
+                let reason = if status.targets.iter().any(|t| t.active && t.phase == "unknown") {
+                    "submissionUnknown"
+                } else if status.targets.iter().any(|t| {
+                    t.active && t.reason.as_deref() == Some("ledgerFull")
+                }) {
+                    "ledgerFull"
+                } else {
+                    "deliveryFailed"
+                };
+                status.reason = Some(reason.into());
+            } else if target_conflict {
+                status.summary = "needsAttention".into();
+                status.reason = Some("targetConflict".into());
+            } else if status
+                .targets
+                .iter()
+                .any(|t| t.active && (t.phase == "accepted" || t.phase == "requested"))
             {
                 status.summary = "pauseRequested".into();
                 status.reason = Some("stoppingUnconfirmed".into());
+            } else if running {
+                status.summary = "checking".into();
+            } else if already_requested {
+                status.summary = "pauseRequested".into();
+                status.reason = Some("alreadyRequested".into());
             } else {
                 status.summary = "quotaLow".into();
             }
@@ -477,6 +514,8 @@ mod tests {
             five_hour_resets_at: Some(unix_now() + 3600),
             week_resets_at: None,
             fetched_at: unix_now(),
+            minimax: Default::default(),
+            weekly_only: false,
             antigravity: Default::default(),
         }
     }
@@ -555,6 +594,51 @@ mod tests {
         assert_eq!(snapshot(&state).await.summary, "off");
         let _ = std::fs::remove_dir(dir);
     }
+    #[tokio::test]
+    async fn verified_weekly_only_does_not_hide_a_real_health_or_delivery_problem() {
+        let (_owner, state, dir) = state("weekly-only-health");
+        state.settings.lock().await.preference_mut(Provider::Codex).protection_enabled = true;
+        *state.tray_read_status.lock().await = TrayReadStatus::Success;
+        let mut week = usage(None);
+        week.five_hour_resets_at = None;
+        week.weekly_only = true;
+        week.week_resets_at = Some(unix_now() + 3600);
+        state.seed_usage(week.clone());
+        {
+            let mut controller = state.auto_pause.lock().unwrap();
+            controller.connection = BridgeConnection::Available;
+            controller.telemetry.account_known = true;
+        }
+        assert_eq!(snapshot(&state).await.summary, "armed");
+        let mut expired = week.clone();
+        expired.fetched_at = unix_now() - 3;
+        expired.week_resets_at = Some(expired.fetched_at + 1);
+        state.seed_usage(expired);
+        assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaStale"));
+        state.seed_usage(week.clone());
+        state.auto_pause.lock().unwrap().connection = BridgeConnection::Unavailable;
+        assert_eq!(snapshot(&state).await.reason.as_deref(), Some("bridgeUnavailable"));
+        state.auto_pause.lock().unwrap().connection = BridgeConnection::Available;
+        state.auto_pause.lock().unwrap().telemetry.account_known = false;
+        assert_eq!(snapshot(&state).await.reason.as_deref(), Some("accountUnknown"));
+        state.auto_pause.lock().unwrap().telemetry.account_known = true;
+        week.week_remaining_percent = Some(0);
+        state.seed_usage(week.clone());
+        assert_eq!(snapshot(&state).await.summary, "quotaLow");
+        {
+            let mut controller = state.auto_pause.lock().unwrap();
+            let thread = super::super::ActiveThread { id: "chat".into(), host_id: None, turn_id: None };
+            controller.refresh_periods(std::slice::from_ref(&thread));
+            let period = controller.period_id("chat").unwrap();
+            controller.telemetry.record(&thread, &period, "unknown", Some("submissionUnknown"));
+        }
+        assert_eq!(snapshot(&state).await.reason.as_deref(), Some("submissionUnknown"));
+        week.week_remaining_percent = None;
+        state.seed_usage(week);
+        assert_eq!(snapshot(&state).await.reason.as_deref(), Some("quotaUnavailable"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn missing_stale_or_failed_quota_cannot_display_armed() {
         let (_owner, state, dir) = state("health");

@@ -5,6 +5,49 @@ import { DEFAULT_SETTINGS, type SettingsEnvelope, type SettingsPatch } from './t
 const base = { revision: 0, settings: DEFAULT_SETTINGS };
 
 describe('settings queue', () => {
+  it.each([true, false])('requires an explicit choice on conflict (broadcast arrives before failure: %s)', async early => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const newer = { revision: 2, settings: { ...DEFAULT_SETTINGS, language: 'ru-RU' } };
+    const save = vi.fn(async (patch: SettingsPatch) => ({ revision: 3, settings: {
+      ...newer.settings, language: patch.language ?? newer.settings.language, theme: patch.theme ?? 'dark' as const,
+    } }));
+    const queue = new SettingsQueue(save, async () => base, vi.fn());
+    save.mockImplementationOnce(async () => {
+      if (early) queue.receive(newer);
+      throw new Error('busy');
+    });
+    queue.receive(base);
+    queue.edit({ language: 'zh-CN', theme: 'dark' });
+    expect(await queue.drain()).toBe(false);
+    if (!early) queue.receive(newer);
+    queue.receive(base);
+    expect(await queue.drain(true)).toBe(false);
+    expect(save).toHaveBeenLastCalledWith({ theme: 'dark' }, { theme: 'system' });
+    expect(queue.view().settings.language).toBe('ru-RU');
+    expect(queue.view().failures).toMatchObject([{ path: 'language', conflict: { current: 'ru-RU' } }]);
+    queue.retry('language');
+    expect(await queue.drain()).toBe(true);
+    expect(save).toHaveBeenLastCalledWith({ language: 'zh-CN' }, { language: 'ru-RU' });
+    log.mockRestore();
+  });
+
+  it('resolves failed nested edits and autostart when a newer snapshot already contains them', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fail = vi.fn(async () => { throw new Error('busy'); });
+    const queue = new SettingsQueue(fail, async () => base, vi.fn(), fail);
+    queue.receive(base);
+    queue.setAutostart(false);
+    queue.edit({ providerPreferences: { dsh: { weeklyThresholdPercent: 4 } } });
+    expect(await queue.drain()).toBe(false);
+    queue.receive({ revision: 1, settings: { ...DEFAULT_SETTINGS, autoStart: false, providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences, dsh: { ...DEFAULT_SETTINGS.providerPreferences.dsh, weeklyThresholdPercent: 4 },
+    } } });
+    expect(await queue.drain(true)).toBe(true);
+    expect(queue.canRelease()).toBe(true);
+    expect(fail).toHaveBeenCalledTimes(2);
+    log.mockRestore();
+  });
+
   it('isolates rapid quota edits and discards a failed provider save without reverting others', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const save = vi.fn(async (_patch: SettingsPatch) => ({ revision: 1, settings: {
@@ -60,7 +103,8 @@ describe('settings queue', () => {
     expect(queue.view().failures.map(item => item.path)).toEqual(['dsh.monitorEnabled', 'claude.weeklyThresholdPercent']);
     queue.discard('dsh.monitorEnabled');
     expect(await queue.drain(true)).toBe(true);
-    expect(save).toHaveBeenLastCalledWith({ providerPreferences: { claude: { weeklyThresholdPercent: 5 } } });
+    expect(save).toHaveBeenLastCalledWith({ providerPreferences: { claude: { weeklyThresholdPercent: 5 } } },
+      { 'claude.weeklyThresholdPercent': 2 });
     log.mockRestore();
   });
 
@@ -83,7 +127,7 @@ describe('settings queue', () => {
     expect(queue.view().failures).toMatchObject([{ path: 'autoEdgeHide', reason: 'persistence' }]);
     queue.retry();
     await queue.drain();
-    expect(save).toHaveBeenLastCalledWith({ autoEdgeHide: false });
+    expect(save).toHaveBeenLastCalledWith({ autoEdgeHide: false }, { autoEdgeHide: true });
   });
 
   it('does not mistake a completed save with cleanup pending for a failed settings write', async () => {

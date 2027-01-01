@@ -107,39 +107,48 @@ pub fn monitor_work_area(monitor: &tauri::Monitor) -> MonitorWorkArea {
     }
 }
 
-/// Picks the host monitor for a released window by intersecting it with every work
-/// area, preferring `fallback_index` on exact ties and smallest `(x, y)` otherwise.
+/// Physical bounds describe adjacency, including space occupied by an AppBar.
+/// The work area governs window placement and snap distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Screen {
+    pub bounds: PhysicalRect,
+    pub work: PhysicalRect,
+    pub scale: f64,
+}
+
+impl From<&tauri::Monitor> for Screen {
+    fn from(monitor: &tauri::Monitor) -> Self {
+        let (work, scale) = monitor_bounds(monitor);
+        let bounds = PhysicalRect {
+            x: monitor.position().x,
+            y: monitor.position().y,
+            width: monitor.size().width,
+            height: monitor.size().height,
+        };
+        Self { bounds, work, scale }
+    }
+}
+
+/// Largest intersection wins. On ties prefer the host, then smallest origin.
+/// A completely off-screen window falls back to the host or the first screen.
 pub fn select_monitor_by_overlap(
     win: PhysicalRect,
-    monitors: &[(PhysicalRect, f64)],
+    monitors: &[Screen],
     fallback_index: usize,
-) -> Option<(PhysicalRect, f64)> {
-    if monitors.is_empty() {
-        return None;
+) -> Option<Screen> {
+    let mut best = None;
+    let mut best_key = None;
+    for (index, &monitor) in monitors.iter().enumerate() {
+        let work = monitor.work;
+        let area = win.intersection_area(&work);
+        if area == 0 { continue; }
+        let key = (area, index == fallback_index, std::cmp::Reverse((work.x, work.y)));
+        if best_key.is_none_or(|previous| key > previous) {
+            best = Some(monitor);
+            best_key = Some(key);
+        }
     }
-    let host = if fallback_index < monitors.len() { fallback_index } else { 0 };
-    let mut best_area = 0i64;
-    for (work, _) in monitors {
-        best_area = best_area.max(win.intersection_area(work));
-    }
-    if best_area == 0 {
-        return monitors.get(host).copied();
-    }
-    let tied: Vec<usize> = monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, (work, _))| win.intersection_area(work) == best_area)
-        .map(|(index, _)| index)
-        .collect();
-    let index = if tied.contains(&fallback_index) {
-        fallback_index
-    } else {
-        *tied
-            .iter()
-            .min_by_key(|&&index| (monitors[index].0.x, monitors[index].0.y))
-            .unwrap_or(&tied[0])
-    };
-    Some(monitors[index])
+    best.or_else(|| monitors.get(fallback_index).or_else(|| monitors.first()).copied())
 }
 
 /// Picks the work area that contains `point`, falling back to `fallback` and then

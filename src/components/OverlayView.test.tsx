@@ -67,6 +67,21 @@ afterEach(() => {
   else Reflect.deleteProperty(document, 'fonts');
 });
 
+it.each(['grouped', 'stacks'] as const)('keeps MiniMax unlimited and bonus credits in the existing %s columns', overlayLayout => {
+  const sample = { ...usage, weekUnlimited: true, weekRemainingPercent: null, weekResetsAt: null, bonusCreditsDisplay: '800.00' };
+  const settings = { ...DEFAULT_SETTINGS, overlayLayout };
+  const { container, rerender } = render(<OverlayView provider="codex" settings={settings} usage={usage} isLoading={false} />);
+  const dividerCount = container.querySelectorAll('.overlay-divider').length;
+  rerender(<OverlayView provider="minimax" settings={settings} usage={sample} isLoading={false} />);
+  expect(screen.getByText('∞')).toBeTruthy();
+  expect(screen.queryByText('--%')).toBeNull();
+  const credit = within(screen.getByRole('group', { name: 'CREDITS' }));
+  expect(credit.getByText('12.50')).toBeTruthy();
+  expect(credit.getByText('BCR 800.00')).toBeTruthy();
+  expect(container.querySelectorAll('.overlay-credit')).toHaveLength(1);
+  expect(container.querySelectorAll('.overlay-divider')).toHaveLength(dividerCount);
+});
+
 it('uses Russian quota abbreviations and a decimal comma in the compact overlay', async () => {
   await i18n.changeLanguage('ru-RU');
   const view = render(<OverlayView settings={{ ...DEFAULT_SETTINGS, overlayLayout: 'grouped', showCredits: true }} usage={usage} isLoading={false} />);
@@ -93,6 +108,19 @@ describe.each(['grouped', 'stacks'] as const)('%s layout', (overlayLayout) => {
     expect(within(screen.getByRole('group', { name: 'CREDITS' })).queryByText(/%\/h$/)).toBeNull();
     expect(container.querySelectorAll('.overlay-divider').length).toBe(overlayLayout === 'grouped' ? 2 : 0);
     expect(screen.queryByText('Balance') !== null).toBe(overlayLayout === 'stacks');
+  });
+
+  it('keeps meters passive and distinguishes missing and exhausted quotas', () => {
+    const view = render(<OverlayView settings={settings} usage={usage} isLoading={false} />);
+    const meters = () => Array.from(view.container.querySelectorAll<HTMLElement>('.overlay-meter'));
+    expect(meters().map(node => node.querySelector('span')?.style.width)).toEqual(['69%', '62%']);
+    expect(meters().every(node => node.getAttribute('aria-hidden') === 'true')).toBe(true);
+    view.rerender(<OverlayView settings={settings}
+      usage={{ ...usage, fiveHourRemainingPercent: null, weekRemainingPercent: 0 }} isLoading={false} />);
+    expect(meters()[0].classList.contains('overlay-unknown')).toBe(true);
+    expect(meters()[0].childElementCount).toBe(0);
+    expect(meters()[1].querySelector('span')?.style.width).toBe('0%');
+    expect(screen.queryByRole('progressbar')).toBeNull();
   });
 
   it('shows only the projected Antigravity weekly quota, including legacy Argon snapshots', () => {
@@ -301,12 +329,28 @@ it('shows separate quota bars and expands a collapsed pill on hover', async () =
     expect(fill?.className).toBe('overlay-pill-fill');
     expect(screen.getAllByRole('progressbar')[1].getAttribute('aria-valuenow')).toBeNull();
   }
+
+  // An unlimited quota has no level: a full bar in its own solid colour, not the bands.
+  rerender(
+    <OverlayView
+      settings={DEFAULT_SETTINGS}
+      usage={{ ...sample, fiveHourRemainingPercent: 40, weekUnlimited: true, weekRemainingPercent: null }}
+      isLoading={false}
+      dockState={{ ...dockState, edge: 'right' }}
+    />,
+  );
+  const weeklyBar = screen.getAllByRole('progressbar')[1];
+  expect(weeklyBar.getAttribute('data-quota-state')).toBe('unlimited');
+  const unlimitedFill = weeklyBar.querySelector<HTMLElement>('.overlay-pill-fill');
+  expect(unlimitedFill?.className).toBe('overlay-pill-fill overlay-unlimited');
+  expect(unlimitedFill?.style.height).toBe('100%');
+  expect(screen.getAllByRole('progressbar')[0].querySelector('.overlay-pill-fill')?.className).toBe('overlay-pill-fill');
 });
 
 it('paints pill fills in five fixed 20% colour bands, red at the bottom, in both themes', () => {
   const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-  const bands = (block: string | undefined) => [1, 2, 3, 4, 5]
-    .map((band) => block?.match(new RegExp(`--overlay-band-${band}:\\s*(#[0-9a-f]{6});`, 'i'))?.[1]);
+  const bands = (block: string | undefined, value = '#[0-9a-f]{6}') => [1, 2, 3, 4, 5]
+    .map((band) => block?.match(new RegExp(`--overlay-band-${band}:\\s*(${value});`, 'i'))?.[1]);
   const light = css.match(/^\.overlay-surface \{([^}]*)\}/m)?.[1];
   const dark = css.match(/@media \(prefers-color-scheme: dark\) \{\s*\.overlay-surface \{([^}]*)\}/)?.[1];
   expect(bands(light)).toEqual(['#c6001a', '#d36d00', '#dfb100', '#6aaf00', '#00773b']);
@@ -322,9 +366,15 @@ it('paints pill fills in five fixed 20% colour bands, red at the bottom, in both
       + 'left bottom / 100% var(--pill-track-length) no-repeat',
   );
   expect(css).toMatch(/^\.overlay-pill-bars \{[^}]*--pill-track-length: 72px;[^}]*height: var\(--pill-track-length\);/m);
-  expect(css).not.toMatch(/\.overlay-pill-fill\.overlay-/);
+  // No level colours on the pill fill; only an unlimited quota's own colour overrides the bands.
+  expect(css).not.toMatch(/\.overlay-pill-fill\.overlay-(healthy|warning|low)\b/);
   // An exhausted bar's hollow endpoint takes the colour of the band it sits in.
   expect(css).toMatch(/\[data-quota-state="exhausted"\]::after \{[^}]*border: 1px solid var\(--overlay-band-1\);/);
+  // Windows high contrast draws the data marks in its own palette, so the bands become one solid mark.
+  const forced = css.match(
+    /@media \(forced-colors: active\) \{\s*(?:\/\*[\s\S]*?\*\/\s*)?\.overlay-pill-track[^{]*\{([^}]*)\}/,
+  )?.[1];
+  expect(bands(forced, 'CanvasText')).toEqual(Array(5).fill('CanvasText'));
 });
 
 it.each(['left', 'right', 'top', 'bottom'] as const)('keeps the %s edge logo passive and respects rotation and logo preferences', edge => {
@@ -673,6 +723,17 @@ describe('Claude Code sign-in', () => {
     expect(view.getByText('69%')).toBeTruthy();
   });
 
+  it('keeps the alternate quota and uses the chosen language for cached times after expiry', async () => {
+    await i18n.changeLanguage('ru-RU');
+    const sample = { ...usage, fiveHourRemainingPercent: null };
+    const view = render(<OverlayView settings={modeSettings('fiveHourOnly', 'claude')} provider="claude"
+      usage={sample} isLoading={false} monitors={claudeMonitor({ kind: 'expired', expiresAt: null })} />);
+    const title = view.container.querySelector('.overlay-capsule')!.getAttribute('title');
+    expect(title).toContain(new Date(now * 1000).toLocaleTimeString('ru-RU'));
+    expect(title).toContain('Нед. 62%');
+    expect(title).toContain('/login');
+  });
+
   it('badges the docked pill too', async () => {
     const view = render(<OverlayView settings={settings} usage={usage} isLoading={false} dockState={{ docked: true, expanded: false, edge: 'left', hidden: false }}
       monitors={claudeMonitor({ kind: 'expired', expiresAt: now - 60 })} />);
@@ -771,4 +832,23 @@ it.each(['weeklyOnly', 'fiveHourOnly'] as const)('preserves manual %s when the o
     dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
   expect(screen.getByRole('progressbar').getAttribute('data-quota-state')).toBe('unknown');
   expect(screen.getByRole('group').getAttribute('title')).toContain(weekly ? '5H 69%' : 'WK 62%');
+});
+
+it.each(['codex', 'dsh'] as const)('keeps %s weekly-only subscriptions readable without five-hour warnings', provider => {
+  const reading = { ...usage, weeklyOnly: true, fiveHourRemainingPercent: null, fiveHourResetsAt: null, weekRemainingPercent: 0 };
+  for (const mode of ['auto', 'both', 'fiveHourOnly', 'weeklyOnly'] as const) {
+    const settings = modeSettings(mode, provider);
+    const view = render(<OverlayView settings={settings} provider={provider} usage={reading} isLoading={false} />);
+    expect(screen.queryByText('--%')).toBeNull();
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(view.container.querySelector('.overlay-capsule')?.getAttribute('title')).not.toContain('unavailable');
+    view.rerender(<OverlayView settings={settings} provider={provider} usage={reading} isLoading={false}
+      dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
+    expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+    expect(screen.getByRole('progressbar').getAttribute('aria-label')).toContain('WEEKLY');
+    view.rerender(<OverlayView settings={settings} provider={provider} usage={usage} isLoading={false} />);
+    expect(!!screen.queryByText('69%')).toBe(mode !== 'weeklyOnly');
+    expect(!!screen.queryByText('62%')).toBe(mode !== 'fiveHourOnly');
+    view.unmount();
+  }
 });

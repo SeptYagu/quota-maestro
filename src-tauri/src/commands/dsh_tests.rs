@@ -56,8 +56,10 @@ fn sample() -> RawCodexUsage {
         credits_balance: None,
         has_credits: false,
         fetched_at: now,
+        minimax: Default::default(),
+        weekly_only: false,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
     }
 }
 

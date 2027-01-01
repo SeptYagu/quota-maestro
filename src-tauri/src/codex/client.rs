@@ -26,10 +26,24 @@ pub struct QuotaSnapshot {
     pub window_duration_mins: Option<u32>,
 }
 
+/// Original bridge observations, independent of display expiry and notification eligibility.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapturedWindows {
+    pub five_hour: Option<agent_bridge::WindowSnapshot>,
+    pub weekly: Option<agent_bridge::WindowSnapshot>,
+    pub argon: Option<agent_bridge::WindowSnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RawCodexUsage {
     pub account_id: Option<String>,
+    /// The source returned exactly one weekly window. A malformed or
+    /// temporarily unreadable five-hour row does not qualify.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weekly_only: bool,
+    #[serde(flatten, default)]
+    pub minimax: crate::minimax::Extras,
     pub five_hour: QuotaSnapshot,
     pub weekly: QuotaSnapshot,
     pub credits_display: String,
@@ -39,6 +53,8 @@ pub struct RawCodexUsage {
     /// Antigravity's extra weekly windows. Other providers leave it empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_weekly: Option<AntigravityWeeklies>,
+    #[serde(skip)]
+    pub captured_windows: Option<CapturedWindows>,
     /// Claude and Antigravity's original 5h observation before display expiry.
     /// For Antigravity, None also excludes both notifications (unverified
     /// account/pool). Some(default) means verified, but no 5h reading.
@@ -86,6 +102,10 @@ pub struct AntigravityReadings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexUsage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weekly_only: bool,
+    #[serde(flatten, default)]
+    pub minimax: crate::minimax::Extras,
     pub five_hour_remaining_percent: Option<u32>,
     pub five_hour_burn_rate_per_hour: Option<f64>,
     pub week_remaining_percent: Option<u32>,
@@ -100,13 +120,30 @@ pub struct CodexUsage {
     pub antigravity: AntigravityReadings,
 }
 
+impl CodexUsage {
+    pub fn weekly_only(&self) -> bool {
+        self.weekly_only && self.five_hour_remaining_percent.is_none()
+            && self.five_hour_resets_at.is_none()
+            && self.week_remaining_percent.is_some_and(|p| p <= 100)
+            && self.week_resets_at.is_none_or(|end| end > self.fetched_at)
+    }
+}
+
 impl RawCodexUsage {
+    pub fn weekly_only(&self) -> bool {
+        self.weekly_only && self.five_hour.used_percent.is_none() && self.five_hour.resets_at.is_none()
+            && self.weekly.used_percent.is_some_and(|p| (0.0..=100.0).contains(&p))
+            && self.weekly.resets_at.is_none_or(|end| end > self.fetched_at)
+    }
+
     pub fn to_ui(
         &self,
         five_hour_burn_rate_per_hour: Option<f64>,
         week_burn_rate_per_hour: Option<f64>,
     ) -> CodexUsage {
         CodexUsage {
+            minimax: self.minimax.clone(),
+            weekly_only: self.weekly_only(),
             five_hour_remaining_percent: remaining_percent(self.five_hour.used_percent),
             five_hour_burn_rate_per_hour,
             week_remaining_percent: remaining_percent(self.weekly.used_percent),
@@ -709,7 +746,15 @@ fn parse_quota(value: Option<&Value>) -> QuotaSnapshot {
         .get("usedPercent")
         .and_then(Value::as_f64)
         .filter(|used| used.is_finite() && (0.0..=100.0).contains(used));
-    let resets_at = value.get("resetsAt").and_then(Value::as_i64);
+    // Missing/null means no active deadline. Do not convert a malformed
+    // deadline into an idle recovery or a pause without a cycle key.
+    let resets_at = match value.get("resetsAt") {
+        None | Some(Value::Null) => None,
+        Some(field) => match field.as_i64().filter(|s| (1..100_000_000_000).contains(s)) {
+            Some(seconds) => Some(seconds),
+            None => return QuotaSnapshot::default(),
+        },
+    };
     let window_duration_mins = value
         .get("windowDurationMins")
         .and_then(Value::as_u64)
@@ -721,27 +766,65 @@ fn parse_quota(value: Option<&Value>) -> QuotaSnapshot {
     }
 }
 
-fn extract_account_id(result: &Value, bucket: &Value) -> Option<String> {
-    [
-        result.get("accountId").and_then(Value::as_str),
-        result
-            .get("account")
-            .and_then(|a| a.get("id"))
-            .and_then(Value::as_str),
-        result
-            .get("account")
-            .and_then(|a| a.get("accountId"))
-            .and_then(Value::as_str),
-        bucket.get("accountId").and_then(Value::as_str),
-        bucket
-            .get("account")
-            .and_then(|a| a.get("id"))
-            .and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|value| !value.trim().is_empty())
-    .map(ToOwned::to_owned)
+fn extract_account_id(result: &Value, bucket: &Value) -> Result<Option<String>> {
+    // account.id is a legacy fallback. Some hosts use it for a user rather
+    // than a subscription, so never compare it to an explicit accountId.
+    for fields in [&["/accountId", "/account/accountId"][..], &["/account/id"][..]] {
+        let mut ids = [result, bucket].into_iter().flat_map(|scope| {
+            fields.iter().filter_map(move |field| scope.pointer(field)?.as_str())
+        }).map(str::trim).filter(|id| !id.is_empty());
+        if let Some(first) = ids.next() {
+            if ids.any(|id| id != first) {
+                return Err(anyhow!("Conflicting Codex quota account identifiers"));
+            }
+            return Ok(Some(first.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+// Only use explicit plan fields. A limit name, nickname or layout is not
+// subscription data. None lets a verified account supply missing metadata.
+pub(crate) fn pro_plan(scopes: &[&Value]) -> Option<bool> {
+    let fields = [
+        "planType", "plan_type", "planName", "plan_name",
+        "planDisplayName", "plan_display_name", "plan",
+    ];
+    let mut found = None;
+    for scope in scopes {
+        let direct = fields.iter().filter_map(|key| scope.get(*key)?.as_str());
+        let nested = ["name", "displayName", "display_name", "type"].into_iter()
+            .filter_map(|key| scope.get("plan")?.get(key)?.as_str());
+        for value in direct.chain(nested).map(str::trim).filter(|name| !name.is_empty()) {
+            let name = value.to_ascii_lowercase().replace([' ', '_', '-'], "");
+            let plan = name.strip_prefix("chatgpt")
+                .or_else(|| name.strip_prefix("gpt"))
+                .unwrap_or(&name);
+            if matches!(plan, "pro" | "pro5x" | "pro20x" | "pro(5x)" | "pro(20x)") {
+                return Some(true);
+            }
+            found = Some(false);
+        }
+    }
+    found
+}
+
+fn weekly_only_response(result: &Value, bucket: &Value, weekly: &QuotaSnapshot) -> bool {
+    if weekly.used_percent.is_none() {
+        return false;
+    }
+    let five_slot = if bucket["primary"]["windowDurationMins"].as_u64() == Some(10080) {
+        &bucket["secondary"]
+    } else {
+        &bucket["primary"]
+    };
+    // Some Pro responses retain a placeholder for the inactive short window.
+    // A real reading or a malformed non-null value still needs normal handling.
+    five_slot.is_null() || (five_slot.is_object()
+        && pro_plan(&[bucket, &bucket["account"], result, &result["account"]]) == Some(true)
+        && five_slot["usedPercent"].is_null() && five_slot["remainingPercent"].is_null()
+        && five_slot["resetsAt"].is_null()
+        && (five_slot["windowDurationMins"].is_null() || five_slot["windowDurationMins"] == 300))
 }
 
 fn parse_usage_result(result: &Value) -> Result<RawCodexUsage> {
@@ -758,6 +841,9 @@ fn parse_usage_result(result: &Value) -> Result<RawCodexUsage> {
             })
         });
     let bucket = bucket.ok_or_else(|| anyhow!("未在返回结果中找到 rateLimits 数据"))?;
+    if bucket.get("limitId").is_some_and(|id| !id.is_null() && id != "codex") {
+        return Err(anyhow!("Conflicting Codex quota pool identifier"));
+    }
     let five_hour = quota_for_window(bucket, 300, "primary");
     let weekly = quota_for_window(bucket, 10080, "secondary");
 
@@ -791,7 +877,9 @@ fn parse_usage_result(result: &Value) -> Result<RawCodexUsage> {
         .as_secs() as i64;
 
     Ok(RawCodexUsage {
-        account_id: extract_account_id(result, bucket),
+        account_id: extract_account_id(result, bucket)?,
+        minimax: Default::default(),
+        weekly_only: weekly_only_response(result, bucket, &weekly),
         five_hour,
         weekly,
         credits_display,
@@ -799,7 +887,7 @@ fn parse_usage_result(result: &Value) -> Result<RawCodexUsage> {
         has_credits,
         fetched_at,
         antigravity_weekly: None,
-        quota_pool: None, notification_five_hour: None,
+        quota_pool: None, notification_five_hour: None, captured_windows: None,
     })
 }
 
@@ -944,6 +1032,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_reset_cannot_look_like_a_recovered_idle_window() {
+        for bad in [json!("bad"), json!(0), json!(1e35), json!(true)] {
+            let sample = parse_usage_result(&json!({"rateLimits":{
+                "primary":{"usedPercent":0, "resetsAt":bad}, "secondary":{"usedPercent":70}
+            }})).unwrap();
+            assert!(sample.five_hour.used_percent.is_none());
+            assert_eq!(sample.weekly.used_percent, Some(70.0));
+            assert!(!sample.weekly_only());
+        }
+        assert_eq!(parse_quota(Some(&json!({"usedPercent":0, "resetsAt":null}))).used_percent, Some(0.0));
+    }
+
+    #[test]
     fn missing_quota_and_account_fields_are_safe() {
         let parsed = parse_usage_result(&json!({
             "rateLimits": {
@@ -1016,6 +1117,79 @@ mod tests {
             assert_eq!(parsed.weekly.used_percent, Some(98.0));
             assert_eq!(parsed.credits_display, "12.50");
         }
+    }
+
+    #[test]
+    fn only_a_single_valid_weekly_window_suppresses_the_five_hour_warning() {
+        let week = json!({"usedPercent": 20, "windowDurationMins": 10080});
+        for bucket in [
+            json!({"primary": week, "secondary": null, "planType": "pro"}),
+            json!({"primary": null, "secondary": week}),
+            json!({"secondary": {"usedPercent": 20}}),
+        ] {
+            let raw = parse_usage_result(&json!({"accountId":"acct", "rateLimits":bucket})).unwrap();
+            let ui = raw.to_ui(None, None);
+            assert!(raw.weekly_only() && ui.weekly_only(), "{bucket}");
+            assert_eq!(ui.week_remaining_percent, Some(80));
+            assert!(ui.five_hour_remaining_percent.is_none());
+            assert_eq!(serde_json::to_value(&ui).unwrap()["weeklyOnly"], true);
+        }
+        for primary in [json!({"usedPercent": "bad"}), json!({"remainingPercent": 0}), json!({"resetsAt": 2000000000}), json!({"usedPercent": -1}),
+            json!({"usedPercent": 0, "windowDurationMins":300}), json!({"windowDurationMins":15})] {
+            let raw = parse_usage_result(&json!({"rateLimits": {
+                "planType":"pro", "primary":primary, "secondary":week
+            }})).unwrap();
+            assert!(!raw.to_ui(None, None).weekly_only(), "{primary}");
+        }
+        let raw = parse_usage_result(&json!({"rateLimits":{"secondary":{
+            "usedPercent": 10, "resetsAt": 1, "windowDurationMins":10080
+        }}})).unwrap();
+        assert!(!raw.weekly_only());
+    }
+
+    #[test]
+    fn explicit_pro_plan_recognizes_an_empty_short_window_placeholder() {
+        let mut response = json!({
+            "account":{"id":"acct", "planName":"ChatGPT Pro"},
+            "rateLimits":{"primary":{"windowDurationMins":300, "usedPercent":null, "resetsAt":null},
+                          "secondary":{"usedPercent":22, "windowDurationMins":10080}}
+        });
+        let weekly = |response: &Value| parse_usage_result(response).unwrap().to_ui(None, None).weekly_only();
+        for name in ["ChatGPT Pro", "GPT PRO", "pro", "ChatGPT Pro 20x", "ChatGPT Pro (5x)"] {
+            response["account"]["planName"] = json!(name);
+            assert!(weekly(&response), "{name}");
+        }
+        for name in ["Product", "Plus", "Professional", "unknown"] {
+            response["account"]["planName"] = json!(name);
+            assert!(!weekly(&response), "{name}");
+        }
+        response["account"]["label"] = json!("GPT Pro");
+        response["rateLimits"]["limitName"] = json!("GPT Pro");
+        assert!(!weekly(&response));
+        response["account"]["plan"] = json!({"displayName":"ChatGPT Pro 5x"});
+        assert!(weekly(&response));
+        response["account"]["plan"] = Value::Null;
+        response["rateLimits"]["planType"] = json!("pro");
+        assert!(weekly(&response));
+        response["rateLimits"]["primary"]["usedPercent"] = json!(99);
+        assert!(!weekly(&response));
+        response["rateLimits"]["primary"]["usedPercent"] = json!(null);
+        response["rateLimits"]["secondary"]["usedPercent"] = json!(null);
+        assert!(!weekly(&response));
+    }
+
+    #[test]
+    fn account_and_bucket_conflicts_cannot_supply_an_actionable_quota() {
+        let mut response = json!({"accountId":"A", "account":{"id":"user"},
+            "rateLimitsByLimitId":{"codex":{"accountId":"A", "limitId":"codex"}},
+            "rateLimits":{"accountId":"other", "limitId":"other"}
+        });
+        assert_eq!(parse_usage_result(&response).unwrap().account_id.as_deref(), Some("A"));
+        response["rateLimitsByLimitId"]["codex"]["accountId"] = json!("B");
+        assert!(parse_usage_result(&response).is_err());
+        response["rateLimitsByLimitId"]["codex"]["accountId"] = json!("A");
+        response["rateLimitsByLimitId"]["codex"]["limitId"] = json!("unrelated");
+        assert!(parse_usage_result(&response).is_err());
     }
 
     #[test]

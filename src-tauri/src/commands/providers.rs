@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use serde::Serialize;
-use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::codex::CodexUsage;
@@ -17,39 +16,30 @@ pub struct DshBridgeInstance { pub id: String, pub label: String, pub origin: St
 
 #[tauri::command]
 pub async fn dsh_discover(state: State<'_, Arc<AppState>>) -> Result<Vec<DshBridgeInstance>, String> {
-    let root = state.config_manager.runtime_dir().join("dsh-bridges");
-    if !root.exists() { return Ok(Vec::new()); }
-    let canonical = std::fs::canonicalize(&root).map_err(|_| "Could not read DSH bridge discovery")?;
-    let entries = std::fs::read_dir(&root).map_err(|_| "Could not read DSH bridge discovery")?;
-    let mut instances = Vec::new();
-    for entry in entries.take(64).flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue; };
-        if !crate::pause_control::looks_like_thread_id(id) { continue; }
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-            || !std::fs::canonicalize(&path).is_ok_and(|p| p.parent() == Some(canonical.as_path())) { continue; }
-        let Ok(metadata) = std::fs::metadata(&path) else { continue; };
-        if !metadata.is_file() || metadata.len() > 16384 { continue; }
-        let Ok(bytes) = std::fs::read(&path) else { continue; };
-        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else { continue; };
-        if record["schemaVersion"] != 1 || record["instanceId"].as_str() != Some(id) { continue; }
-        let Some(origin) = record["origin"].as_str() else { continue; };
-        let Ok(url) = reqwest::Url::parse(origin) else { continue; };
-        if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.port().is_none()
-            || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" { continue; }
-        let label = record["profileLabel"].as_str().filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)).unwrap_or("DSH companion");
-        instances.push(DshBridgeInstance { id: id.into(), label: label.into(), origin: url.origin().ascii_serialization() });
-    }
-    instances.sort_by(|a,b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
-    Ok(instances)
+    if !dsh_monitor_enabled(&*state.settings.lock().await) { return Ok(Vec::new()); }
+    crate::dsh::auto::available_instances(&state.config_manager.runtime_dir().join("dsh-bridges")).await
 }
 
 #[tauri::command]
 pub async fn dsh_connection_status(
+    refresh: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::dsh::ConnectionStatus, String> {
-    Ok(state.dsh_auto.status(&state.dsh))
+    // Ordinary UI polling reads a cache. Explicit refresh of a manually paired
+    // Host performs an account check without resuming automatic discovery.
+    if refresh == Some(true) && state.dsh_auto.manual_connection() {
+        let current = state.dsh.cached_status();
+        if current.connected && dsh_monitor_enabled(&*state.settings.lock().await) {
+            let next = state.dsh.status().await;
+            if current.connection_revision != next.connection_revision || !state.dsh_auto.manual_connection() {
+                return Err("DSH connection changed during refresh".into());
+            }
+        }
+    }
+    let mut status = state.dsh_auto.status(&state.dsh);
+    status.sessions_error = state.monitors.get(Provider::Dsh).dsh_control.lock()
+        .unwrap_or_else(|p| p.into_inner()).sessions_error;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -126,19 +116,9 @@ pub(crate) async fn bind_dsh_targets<S: TrayPresentationSink>(
                 .accounts
                 .iter()
                 .any(|a| a.active && a.id == account_id))
-        || (account_id.is_empty() && !session_ids.is_empty())
-        || session_ids.iter().any(|id| {
-            !status
-                .sessions
-                .iter()
-                .any(|s| s.id == *id && s.provider == "openai-codex")
-        })
+        || !session_ids.is_empty()
     {
-        return Err("Select the current DSH account and existing Codex sessions".into());
-    }
-    let unique: std::collections::HashSet<_> = session_ids.iter().collect();
-    if unique.len() != session_ids.len() {
-        return Err("Duplicate DSH target binding".into());
+        return Err("Select only the current DSH subscription account".into());
     }
     let mut next = settings.clone();
     changes.apply_to(&mut next);
@@ -168,6 +148,7 @@ pub(crate) async fn bind_dsh_targets<S: TrayPresentationSink>(
 #[tauri::command]
 pub async fn dsh_connect(
     bridge_id: Option<String>,
+    expected_origin: Option<String>,
     connection_url: Option<String>,
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
@@ -176,18 +157,20 @@ pub async fn dsh_connect(
         return Err("Select exactly one DSH connection method".into());
     }
     if bridge_id.as_deref().is_some_and(|id| !crate::pause_control::looks_like_thread_id(id)) { return Err("Invalid DSH bridge identity".into()); }
-    let epoch = state.dsh_auto.suspend(&state.dsh);
+    // Let any submitted prompt record its receipt before revoking the old
+    // connection. Pairing itself must not hold either commit gate over I/O.
     let runtime = state.monitors.get(Provider::Dsh);
-    runtime
-        .dsh_control
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .invalidate();
-    let generation = runtime.source_generation.load(Ordering::Acquire);
-    let prepared = if let Some(id) = bridge_id {
-        if !crate::pause_control::looks_like_thread_id(&id) {
-            return Err("Invalid DSH bridge identity".into());
+    let (epoch, generation) = {
+        let _patch = state.settings_patch.lock().await;
+        let _source = runtime.source_commit.lock().await;
+        if !runtime.is_current() || !dsh_monitor_enabled(&*state.settings.lock().await) {
+            return Err("Enable DSH monitoring before connecting".into());
         }
+        let epoch = state.dsh_auto.suspend(&state.dsh);
+        runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).invalidate();
+        (epoch, runtime.source_generation.load(Ordering::Acquire))
+    };
+    let prepared = if let Some(id) = bridge_id {
         let directory = state.config_manager.runtime_dir().join("dsh-bridges");
         state
             .dsh
@@ -204,11 +187,17 @@ pub async fn dsh_connect(
     let mut settings = state.settings.lock().await;
     let mut installation = state.dsh.installation().await;
     let status = prepared.status().clone();
+    if !dsh_monitor_enabled(&settings)
+        || expected_origin.as_ref().is_some_and(|origin| status.origin.as_ref() != Some(origin))
+        || status.error.is_some() || status.active_account_id.is_none()
+    {
+        return Err("The selected DSH connection could not be verified".into());
+    }
     let mut next = settings.clone();
     next.dsh_base_url = status.origin.clone().unwrap_or_default();
     next.dsh_instance_id = status.instance_id.clone().unwrap_or_default();
-    next.dsh_profile_id.clear();
-    next.dsh_account_id.clear();
+    next.dsh_profile_id = prepared.profile_id().unwrap_or_default().to_string();
+    next.dsh_account_id = status.active_account_id.clone().unwrap_or_default();
     next.dsh_session_ids.clear();
     state.dsh_auto.with_operation(epoch, || {
         if runtime.source_generation.load(Ordering::Acquire) != generation || !runtime.is_current()
@@ -224,10 +213,9 @@ pub async fn dsh_connect(
     })?;
     drop(installation);
     drop(settings);
-    runtime.dsh_control.lock().unwrap_or_else(|p| p.into_inner()).reset();
     drop(source_commit);
     publish_dsh_binding(&app, &state, next).await;
-    state.dsh_auto.manual_phase(epoch, "connected-unbound");
+    state.dsh_auto.manual_phase(epoch, "ready");
     Ok(state.dsh_auto.status(&state.dsh))
 }
 
@@ -269,8 +257,8 @@ pub(crate) async fn disconnect_dsh<S: TrayPresentationSink>(sink: &S, state: &Ar
     Ok(state.dsh_auto.status(&state.dsh))
 }
 
-// Caller has durably saved settings and holds settings_patch. Only explicit
-// re-pair clears the at-most-once ledger, never automatic retries/disconnect.
+// Caller has durably saved settings and holds settings_patch. The per-profile
+// ledger survives connection replacement and account changes.
 async fn publish_dsh_binding<S: TrayPresentationSink>(
     sink: &S,
     state: &Arc<AppState>,
@@ -374,7 +362,11 @@ async fn resume_codex_chat(
         (usage, settings.clone(), state.settings_revision.load(Ordering::Acquire),
             reader.observation.filter(|o| reader.failure.is_none() && o.action_eligible()))
     };
-    resume_quota_gate(&settings, &usage, observation.is_some(), crate::codex::reader::unix_now())?;
+    let quota_gate = |fresh| resume_quota_gate(
+        &settings, &usage, target.requires_five_hour, fresh, crate::codex::reader::unix_now(),
+    );
+    quota_gate(observation.is_some())?;
+    crate::pause_control::transport::confirm_resume_target(transport.as_ref(), &target).await?;
     let prompt = crate::pause_control::resume_message_for_language(&settings.language);
     let outcome = crate::pause_control::send_resume_to_thread(
         transport.as_ref(),
@@ -393,7 +385,7 @@ async fn resume_codex_chat(
                 && state.monitor_enabled.load(Ordering::Acquire)
                 && state.source_generation.load(Ordering::Acquire) == source_generation
                 && state.settings_revision.load(Ordering::Acquire) == settings_revision
-                && resume_quota_gate(&settings, &usage, true, crate::codex::reader::unix_now()).is_ok()
+                && quota_gate(true).is_ok()
                 && target_is_current()
         },
     )
@@ -411,17 +403,28 @@ async fn resume_codex_chat(
     outcome
 }
 
-fn resume_quota_gate(settings: &OverlaySettings, usage: &CodexUsage, fresh: bool, now: i64) -> Result<(), String> {
+fn resume_quota_gate(
+    settings: &OverlaySettings,
+    usage: &CodexUsage,
+    requires_five_hour: bool,
+    fresh: bool,
+    now: i64,
+) -> Result<(), String> {
     if settings.provider != Provider::Codex { return Err("Resume is only supported for the local Codex source".into()); }
-    let (Some(five), Some(week)) = (usage.five_hour_remaining_percent, usage.week_remaining_percent) else { return Err("quotaStale".into()); };
+    let Some(week) = usage.week_remaining_percent else { return Err("quotaStale".into()); };
     let codex = settings.preference(Provider::Codex);
     if !fresh || !codex.monitor_enabled
+        || (usage.five_hour_remaining_percent.is_none() && (requires_five_hour || !usage.weekly_only()))
         || usage.five_hour_resets_at.is_some_and(|end| end <= now)
         || usage.week_resets_at.is_some_and(|end| end <= now)
     {
         return Err("quotaStale".into());
     }
-    if five <= codex.five_hour_threshold_percent || week <= codex.weekly_threshold_percent { return Err("quotaStillLow".into()); }
+    if usage.five_hour_remaining_percent.is_some_and(|five| five <= codex.five_hour_threshold_percent)
+        || week <= codex.weekly_threshold_percent
+    {
+        return Err("quotaStillLow".into());
+    }
     Ok(())
 }
 
@@ -501,15 +504,11 @@ const CLAUDE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10)
 #[cfg(windows)]
 async fn refresh_claude_connection(state: &AppState) {
     let runtime = state.monitors.get(Provider::Claude);
-    let live_polling = runtime.settings.lock().await.claude_live_polling;
-    runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner()).retry_now();
-    runtime.polling.lock().unwrap_or_else(|p| p.into_inner()).request_now(std::time::Instant::now());
-    runtime.poll_wake.notify_one();
-    // Without live reading or monitoring nothing records a live read.
-    if !live_polling || !runtime.monitor_enabled.load(Ordering::Acquire) { return; }
+    let Some(generation) = super::usage::request_claude_login_refresh(&runtime).await else { return };
     let deadline = std::time::Instant::now() + CLAUDE_READ_WAIT;
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if runtime.source_generation.load(Ordering::Acquire) != generation { return; }
         let live = runtime.claude_live.lock().unwrap_or_else(|p| p.into_inner());
         if live.answer.is_some() || live.failure.is_some() { return; }
     }
@@ -774,8 +773,10 @@ mod auto_pause_tests {
             credits_balance: None,
             has_credits: false,
             fetched_at,
+            minimax: Default::default(),
+            weekly_only: false,
             antigravity_weekly: None,
-            quota_pool: None, notification_five_hour: None,
+            quota_pool: None, notification_five_hour: None, captured_windows: None,
         }
     }
 
@@ -1278,7 +1279,7 @@ mod auto_pause_tests {
         refresh_usage(&sink, &state)
             .await
             .expect("the first refresh must succeed");
-        wait_for_handshakes(&transport, 1).await;
+        wait_for_pause_worker(&state).await;
         let status = state.auto_pause.lock().unwrap().status(true);
         assert_eq!(status.connection, BridgeConnection::Available);
 
@@ -1290,7 +1291,7 @@ mod auto_pause_tests {
         refresh_usage(&sink, &state)
             .await
             .expect("the second refresh must succeed");
-        wait_for_handshakes(&transport, 2).await;
+        wait_for_pause_worker(&state).await;
 
         let status = state.auto_pause.lock().unwrap().status(true);
         assert_eq!(
@@ -1390,6 +1391,136 @@ mod auto_pause_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn unknown_pause_without_a_reset_never_replays_in_the_same_activity() {
+        for (initial_reset, both) in [(false, false), (false, true), (true, false)] {
+            let (state, transport, dir) = armed_state("uncertain-no-reset").await;
+            let mut sample = low_quota_usage(Some("acct-1"));
+            if both {
+                sample.weekly.used_percent = Some(99.0);
+            }
+            transport.set_send_error("lost after submission");
+            for with_reset in [initial_reset, false] {
+                if !with_reset {
+                    sample.five_hour.resets_at = None;
+                }
+                let sink = OfflineSink::with_usage(sample.clone());
+                refresh_usage(&sink, &state).await.unwrap();
+                wait_for_pause_worker(&state).await;
+            }
+            let status = crate::pause_control::status::snapshot(&state).await;
+            assert_eq!(transport.sent_prompts().len(), 1);
+            assert_eq!(status.reason.as_deref(), Some("submissionUnknown"));
+            assert!(status.paused_threads.is_empty());
+            assert_eq!(status.accepted_request_count, 0);
+            if !initial_reset {
+                let sink = OfflineSink::with_usage(sample);
+                transport.set_list_threads(listing(serde_json::json!([])));
+                refresh_usage(&sink, &state).await.unwrap();
+                wait_for_pause_worker(&state).await;
+                transport.set_list_threads(listing(serde_json::json!([
+                    {"id":"session-1","hostId":"host-1","kind":"codex","status":"active"}
+                ])));
+                refresh_usage(&sink, &state).await.unwrap();
+                wait_for_pause_worker(&state).await;
+                assert_eq!(transport.sent_prompts().len(), 2);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn listing(threads: serde_json::Value) -> crate::pause_control::ToolCallOutcome {
+        crate::pause_control::ToolCallOutcome {
+            success: true,
+            text: Some(serde_json::json!({ "threads": threads }).to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_current_unambiguous_active_chats_are_requested() {
+        let (state, transport, dir) = armed_state("active-targets").await;
+        let sink = OfflineSink::with_usage(low_quota_usage(Some("acct-1")));
+        for hosts in [["h1", "h2"], ["h2", "h1"]] {
+            transport.set_list_threads(listing(serde_json::json!([
+                {"kind":"codex","id":"conflict","status":"active","hostId":hosts[0]},
+                {"kind":"codex","id":"conflict","status":"active","hostId":hosts[1]},
+                {"kind":"codex","id":"other","status":"active","accountId":"acct-2"},
+                {"kind":"codex","id":"archived","status":"active","isArchived":true},
+                {"kind":"codex","id":"idle","status":"idle"},
+                {"kind":"chatgpt","id":"chat","status":"active"},
+                {"kind":"codex","id":"active","status":"active","accountId":"acct-1"}
+            ])));
+            refresh_usage(&sink, &state).await.unwrap();
+            wait_for_pause_worker(&state).await;
+            let status = crate::pause_control::status::snapshot(&state).await;
+            assert_eq!(status.reason.as_deref(), Some("targetConflict"));
+        }
+        let calls = transport.calls();
+        let sends: Vec<_> = calls.iter().filter(|c| c.tool_name == "send_message_to_thread").collect();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].arguments["threadId"], "active");
+        assert!(sends[0].arguments.get("hostId").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn newly_active_chats_join_without_resending_to_an_existing_target() {
+        let (state, transport, dir) = armed_state("active-expansion").await;
+        let sink = OfflineSink::with_usage(low_quota_usage(Some("acct-1")));
+        let first = serde_json::json!({"kind":"codex","id":"first","status":"active","hostId":"h1"});
+        let mut duplicate = first.clone();
+        duplicate["hostId"] = serde_json::json!("wrong");
+        transport.set_list_threads(listing(serde_json::json!([first, duplicate])));
+        refresh_usage(&sink, &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert!(transport.sent_prompts().is_empty());
+        assert_eq!(
+            crate::pause_control::status::snapshot(&state).await.reason.as_deref(),
+            Some("targetConflict")
+        );
+
+        let mut rows = vec![first; 50];
+        transport.set_list_threads(listing(serde_json::json!(rows)));
+        refresh_usage(&sink, &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        rows[1] = serde_json::json!({"kind":"codex","id":"second","status":"active"});
+        transport.set_list_threads(listing(serde_json::json!(rows)));
+        refresh_usage(&sink, &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        let calls = transport.calls();
+        let ids: Vec<_> = calls.iter()
+            .filter(|c| c.tool_name == "send_message_to_thread")
+            .map(|c| c.arguments["threadId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_idle_transition_before_submission_does_not_consume_the_pause() {
+        let (state, transport, dir) = armed_state("recheck-activity").await;
+        let sink = OfflineSink::with_usage(low_quota_usage(Some("acct-1")));
+        let gate = transport.hold_handshakes();
+        refresh_usage(&sink, &state).await.unwrap();
+        wait_for_handshakes(&transport, 1).await;
+        transport.set_list_threads(listing(serde_json::json!([
+            {"id":"session-1","hostId":"host-1","kind":"codex","status":"idle"}
+        ])));
+        transport.release_handshakes();
+        gate.notify_one();
+        wait_for_pause_worker(&state).await;
+        assert!(transport.sent_prompts().is_empty());
+        assert_eq!(state.auto_pause.lock().unwrap().pending_len(), 0);
+        transport.set_list_threads(listing(serde_json::json!([
+            {"id":"session-1","hostId":"host-1","kind":"codex","status":"active"}
+        ])));
+        refresh_usage(&sink, &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        assert_eq!(transport.sent_prompts().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A session that leaves the active list and comes back starts a new
     /// active period; confirmed quota-cycle messages must nevertheless stay deduplicated.
     #[tokio::test]
@@ -1444,6 +1575,8 @@ mod auto_pause_tests {
             1,
             "a new active period must not duplicate a confirmed quota-cycle message"
         );
+        let status = crate::pause_control::status::snapshot(&state).await;
+        assert_eq!(status.reason.as_deref(), Some("alreadyRequested"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1951,7 +2084,7 @@ mod auto_pause_tests {
         assert!(!state.auto_pause.lock().unwrap().running_flag());
         assert_eq!(crate::pause_control::status::snapshot(&state).await.quota_health, "stale");
         assert_eq!(state.polling.lock().unwrap().effective_interval_seconds, 15);
-        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, false, reader::unix_now()), Err("quotaStale".into()));
+        assert_eq!(resume_quota_gate(&OverlaySettings::default(), &sample, true, false, reader::unix_now()), Err("quotaStale".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2230,6 +2363,64 @@ mod auto_pause_tests {
         assert_eq!(sends[1].arguments["hostId"], "host-1");
         assert!(state.auto_pause.lock().unwrap().paused_threads().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn weekly_only_can_pause_and_resume_but_cannot_clear_a_five_hour_pause() {
+        for weekly_only in [true, false] {
+            let (state, transport, dir) = armed_state("weekly-only-resume").await;
+            let mut low = low_quota_usage(Some("acct-1"));
+            if weekly_only {
+                low.weekly_only = true;
+                low.five_hour = QuotaSnapshot::default();
+                low.weekly.used_percent = Some(98.);
+            }
+            refresh_usage(&OfflineSink::with_usage(low), &state).await.unwrap();
+            wait_for_pause_worker(&state).await;
+            let status = crate::pause_control::status::snapshot(&state).await;
+            assert_eq!(status.summary, "pauseRequested");
+            assert_eq!(status.accepted_request_count, 1);
+            assert_eq!(status.confirmed_interruption_count, 0);
+            let now = tokio::time::Instant::now();
+            state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+                quota_started: now, received: now,
+            });
+            let mut high = comfortable_quota_usage(Some("acct-1"));
+            high.weekly_only = true;
+            high.five_hour = QuotaSnapshot::default();
+            let result = resume_codex_chat(&OfflineSink::with_usage(high), &state, Some("session-1")).await;
+            if weekly_only {
+                assert_eq!(result, Ok(crate::pause_control::RESUME_MESSAGE_ZH_CN.into()));
+                assert_eq!(transport.sent_prompts().len(), 2);
+            } else {
+                assert_eq!(result, Err("quotaStale".into()));
+                assert_eq!(transport.sent_prompts().len(), 1);
+                assert_eq!(state.auto_pause.lock().unwrap().paused_threads(), vec!["session-1"]);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_resume_rechecks_ownership_including_idle_rows() {
+        let (state, transport, dir) = armed_state("resume-conflict").await;
+        refresh_usage(&OfflineSink::with_usage(low_quota_usage(Some("acct-1"))), &state).await.unwrap();
+        wait_for_pause_worker(&state).await;
+        let now = tokio::time::Instant::now();
+        state.reader.lock().unwrap().observation = Some(reader::ObservationTiming {
+            quota_started: now, received: now,
+        });
+        let sink = OfflineSink::with_usage(comfortable_quota_usage(Some("acct-1")));
+        let idle = serde_json::json!({"id":"session-1","hostId":"host-1","kind":"codex","status":"idle"});
+        transport.set_list_threads(listing(serde_json::json!([
+            idle, {"id":"session-1","hostId":"host-2","kind":"codex","status":"active"}
+        ])));
+        assert_eq!(resume_codex_chat(&sink, &state, Some("session-1")).await, Err("noResumePlanAvailable".into()));
+        assert_eq!(transport.sent_prompts().len(), 1);
+        transport.set_list_threads(listing(serde_json::json!([idle])));
+        assert!(resume_codex_chat(&sink, &state, Some("session-1")).await.is_ok());
+        assert_eq!(transport.sent_prompts().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 pub mod cache;
+pub mod profile;
 
 pub use crate::{
     disconnect_status_line, evaluate_guard_windows, parse_timestamp, runtime_dir, safe_version,
@@ -17,8 +18,7 @@ pub const SNAPSHOT_FILE: &str = "claude-rate-limits.json";
 pub const GUARD_FILE: &str = "claude-guard.json";
 pub const GUARD_STATE_FILE: &str = "claude-guard-state.json";
 pub const BRIDGE_FILE: &str = "claude-bridge.json";
-/// Every command written into Claude Code's settings contains this marker.
-pub const BRIDGE_MARKER: &str = "claude-usage-bridge";
+pub const BRIDGE_EXE: &str = "claude-usage-bridge.exe";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +34,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Anonymous readouts can be displayed only while both identities are
+    /// unknown. A guard action additionally requires a verified identity.
+    pub fn matches_account(&self, account: Option<&str>) -> bool {
+        self.account_id.as_deref() == account
+    }
+
     pub fn age(&self, now: i64) -> i64 {
         now.saturating_sub(self.captured_at).max(0)
     }
@@ -80,10 +86,12 @@ pub fn account_identity() -> Option<String> {
 fn account_identity_from_config(config: &Value) -> Option<String> {
     let account = &config["oauthAccount"];
     let id = account["accountUuid"].as_str().filter(|s| valid_uuid(s))?;
-    let organization = account["organizationUuid"]
-        .as_str()
-        .filter(|s| valid_uuid(s));
-    Some(format!("{id}:{}", organization.unwrap_or("")))
+    let organization = match &account["organizationUuid"] {
+        Value::Null => "",
+        Value::String(org) if valid_uuid(org) => org,
+        _ => return None,
+    };
+    Some(format!("{id}:{organization}"))
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -97,12 +105,21 @@ fn valid_uuid(value: &str) -> bool {
         })
 }
 
+/// Only a missing or null timestamp can be an idle window. Reject malformed
+/// values separately so a zero reading cannot trigger a recovery notification.
+pub fn reset_time(value: &Value) -> Option<Option<i64>> {
+    match value.get("resets_at") {
+        None | Some(Value::Null) => Some(None),
+        Some(raw) => parse_timestamp(raw).filter(|at| *at > 0).map(Some),
+    }
+}
+
 fn parse_window(value: &Value) -> Option<WindowSnapshot> {
     let used_percent = value
         .get("used_percentage")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))?;
-    let resets_at = value.get("resets_at").and_then(parse_timestamp);
+    let resets_at = reset_time(value)?;
     Some(WindowSnapshot {
         used_percent,
         resets_at,
@@ -114,6 +131,52 @@ pub fn read_snapshot(dir: &Path) -> Option<Snapshot> {
     serde_json::from_str::<Snapshot>(&raw)
         .ok()
         .filter(|s| s.schema_version == SCHEMA_VERSION)
+}
+
+/// The statusline runs in another process. Serialize its compare-and-replace
+/// with live publication so a slower HTTP response cannot erase a newer sample.
+/// Return the winning sample for the in-memory cache as well.
+pub fn publish_snapshot(
+    dir: &Path,
+    next: &Snapshot,
+    live: bool,
+    identity: impl FnOnce() -> Option<String>,
+) -> std::io::Result<Option<Snapshot>> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new().create(true).write(true).truncate(false)
+        .open(dir.join("claude-rate-limits.lock"))?;
+    // Bound contention with another writer. If unavailable, the caller can
+    // still display its own reading without overwriting the shared file.
+    let started = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_millis(300) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let previous = read_snapshot(dir);
+    if !next.matches_account(identity().as_deref()) {
+        return Ok(None);
+    }
+    let mut stored = next.clone();
+    if let Some(previous) = previous.as_ref() {
+        if previous.captured_at > next.captured_at && previous.captured_at <= crate::unix_now() {
+            return Ok((previous.account_id == next.account_id).then(|| previous.clone()));
+        }
+        if live && previous.account_id == next.account_id {
+            if previous.captured_at == next.captured_at {
+                return Ok(Some(previous.clone()));
+            }
+            stored.claude_version.clone_from(&previous.claude_version);
+        }
+    }
+    if live || should_write(previous.as_ref(), next) {
+        write_json_atomic(&dir.join(SNAPSHOT_FILE), &stored)?;
+    }
+    Ok(Some(next.clone()))
 }
 
 pub fn should_write(previous: Option<&Snapshot>, next: &Snapshot) -> bool {
@@ -158,10 +221,10 @@ pub fn bridge_command(bridge: &Path, args: &str) -> String {
     format!("\"{}\" {args}", bridge.to_string_lossy().replace('\\', "/"))
 }
 
-fn is_ours(command: Option<&Value>) -> bool {
-    command
-        .and_then(Value::as_str)
-        .is_some_and(|c| c.contains(BRIDGE_MARKER))
+fn is_ours(command: Option<&Value>, args: &str) -> bool {
+    crate::bridge_executable(command, args)
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .is_some_and(|name| name.eq_ignore_ascii_case(BRIDGE_EXE))
 }
 
 const HOOK_EVENTS: [(&str, &str, Option<&str>); 2] = [
@@ -171,21 +234,21 @@ const HOOK_EVENTS: [(&str, &str, Option<&str>); 2] = [
 
 pub fn connection(settings: &Value) -> Connection {
     Connection {
-        status_line: is_ours(settings.pointer("/statusLine/command")),
-        hooks: HOOK_EVENTS.iter().all(|(event, _, _)| {
+        status_line: is_ours(settings.pointer("/statusLine/command"), "statusline"),
+        hooks: HOOK_EVENTS.iter().all(|(event, args, _)| {
             settings
                 .pointer(&format!("/hooks/{event}"))
                 .and_then(Value::as_array)
-                .is_some_and(|groups| groups.iter().any(group_has_ours))
+                .is_some_and(|groups| groups.iter().any(|group| group_has_ours(group, args)))
         }),
     }
 }
 
-fn group_has_ours(group: &Value) -> bool {
+fn group_has_ours(group: &Value, args: &str) -> bool {
     group
         .get("hooks")
         .and_then(Value::as_array)
-        .is_some_and(|hooks| hooks.iter().any(|hook| is_ours(hook.get("command"))))
+        .is_some_and(|hooks| hooks.iter().any(|hook| is_ours(hook.get("command"), args)))
 }
 
 pub fn connect(settings: &mut Value, bridge: &Path) -> Result<Option<Value>, String> {
@@ -198,7 +261,7 @@ pub fn connect(settings: &mut Value, bridge: &Path) -> Result<Option<Value>, Str
     let previous = root
         .get("statusLine")
         .cloned()
-        .filter(|line| !is_ours(line.get("command")));
+        .filter(|line| !is_ours(line.get("command"), "statusline"));
     root.insert(
         "statusLine".into(),
         json!({ "type": "command", "command": bridge_command(bridge, "statusline"), "padding": 0 }),
@@ -212,7 +275,7 @@ pub fn connect(settings: &mut Value, bridge: &Path) -> Result<Option<Value>, Str
         let groups = groups
             .as_array_mut()
             .ok_or_else(|| format!("Claude Code {event} hooks are not a list"))?;
-        remove_ours(groups);
+        remove_ours(groups, args);
         let mut group = json!({
             "hooks": [{ "type": "command", "command": bridge_command(bridge, args), "timeout": 10 }]
         });
@@ -226,15 +289,15 @@ pub fn connect(settings: &mut Value, bridge: &Path) -> Result<Option<Value>, Str
 
 pub fn disconnect(settings: &mut Value, chained: Option<Value>) {
     let Some(root) = settings.as_object_mut() else { return };
-    disconnect_status_line(root, chained, is_ours);
+    disconnect_status_line(root, chained, |command| is_ours(command, "statusline"));
     let mut hooks_empty = false;
     if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
-        for (event, _, _) in HOOK_EVENTS {
+        for (event, args, _) in HOOK_EVENTS {
             let now_empty = hooks
                 .get_mut(event)
                 .and_then(Value::as_array_mut)
                 .is_some_and(|groups| {
-                    remove_ours(groups);
+                    remove_ours(groups, args);
                     groups.is_empty()
                 });
             if now_empty {
@@ -248,17 +311,14 @@ pub fn disconnect(settings: &mut Value, chained: Option<Value>) {
     }
 }
 
-fn remove_ours(groups: &mut Vec<Value>) {
-    for group in groups.iter_mut() {
-        if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            hooks.retain(|hook| !is_ours(hook.get("command")));
-        }
-    }
-    groups.retain(|group| {
-        group
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|hooks| !hooks.is_empty())
+fn remove_ours(groups: &mut Vec<Value>, args: &str) {
+    groups.retain_mut(|group| {
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let was_empty = hooks.is_empty();
+        hooks.retain(|hook| !is_ours(hook.get("command"), args));
+        was_empty || !hooks.is_empty()
     });
 }
 
@@ -304,6 +364,17 @@ mod tests {
     }
 
     #[test]
+    fn malformed_reset_is_not_an_idle_window() {
+        for bad in [json!("broken"), json!(0), json!(1e35), json!(true)] {
+            let sample = parse_statusline(&input(0.0, bad, 64.0, json!(NOW + 300)), NOW).unwrap();
+            assert!(sample.five_hour.is_none());
+            assert_eq!(sample.seven_day.unwrap().used_percent, 64.0);
+        }
+        assert_eq!(reset_time(&json!({"resets_at":null})), Some(None));
+        assert_eq!(reset_time(&json!({})), Some(None));
+    }
+
+    #[test]
     fn statusline_input_without_usable_limits_is_ignored() {
         assert_eq!(parse_statusline(&json!({ "model": {} }), NOW), None);
         assert_eq!(parse_statusline(&json!({ "rate_limits": {} }), NOW), None);
@@ -325,6 +396,9 @@ mod tests {
             account_identity_from_config(&config).as_deref(),
             Some("12345678-1234-1234-1234-123456789abc:abcdefab-cdef-abcd-efab-cdefabcdefab")
         );
+        let mut invalid_org = config.clone();
+        invalid_org["oauthAccount"]["organizationUuid"] = json!("invalid");
+        assert_eq!(account_identity_from_config(&invalid_org), None);
         assert_eq!(account_identity_from_config(&json!({"oauthAccount":{"accountUuid":"invalid"}})), None);
         assert_eq!(account_identity_from_config(&json!({"oauthAccount":{"organizationUuid":"abcdefab-cdef-abcd-efab-cdefabcdefab"}})), None);
     }
@@ -362,6 +436,23 @@ mod tests {
         assert_eq!(read_snapshot(&dir), None);
         fs::remove_file(dir.join(SNAPSHOT_FILE)).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn publishing_rechecks_the_account_and_preserves_the_newest_capture() {
+        let dir = std::env::temp_dir().join(format!("claude-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let account = || Some("a".into());
+        let mut first = parse_statusline(&input(10.0, Value::Null, 5.0, Value::Null), 10).unwrap();
+        first.account_id = account();
+        assert_eq!(publish_snapshot(&dir, &first, true, || Some("b".into())).unwrap(), None);
+        assert!(read_snapshot(&dir).is_none());
+        let mut latest = first.clone();
+        latest.captured_at = 20;
+        assert_eq!(publish_snapshot(&dir, &latest, false, account).unwrap(), Some(latest.clone()));
+        assert_eq!(publish_snapshot(&dir, &first, true, account).unwrap(), Some(latest.clone()));
+        assert_eq!(read_snapshot(&dir), Some(latest));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -425,6 +516,35 @@ mod tests {
 
         disconnect(&mut settings, previous);
         assert_eq!(settings, original);
+    }
+
+    #[test]
+    fn commands_that_only_mention_the_bridge_are_preserved() {
+        for cmd in [
+            "node custom.js --style claude-usage-bridge-alt",
+            "claude-usage-bridge.exe statusline --custom",
+            "C:/claude-usage-bridge.exe/custom.cmd statusline",
+            "node C:/claude-usage-bridge.exe statusline",
+            r#""C:/claude-usage-bridge.exe"statusline"#,
+            "claude-usage-bridge.exe hook prompt",
+        ] {
+            let original = json!({
+                "statusLine":{"type":"command","command":cmd},
+                "hooks":{"UserPromptSubmit":[{"hooks":[
+                    {"command":"node my-claude-usage-bridge-stats.js"},
+                    {"command":"claude-usage-bridge.exe hook tool"}
+                ]},{"hooks":[]}]}
+            });
+            let mut settings = original.clone();
+            let bridge = Path::new(BRIDGE_EXE);
+            assert_eq!(connection(&settings), Connection::default());
+            let previous = connect(&mut settings, bridge).unwrap();
+            assert_eq!(previous.as_ref(), Some(&original["statusLine"]));
+            assert_eq!(connect(&mut settings, bridge).unwrap(), None);
+            disconnect(&mut settings, previous);
+            disconnect(&mut settings, None);
+            assert_eq!(settings, original, "{cmd}");
+        }
     }
 
     #[test]

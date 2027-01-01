@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Rol
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Behavior {
     Good,
+    ProStatus,
     SwitchAccount,
     Cached,
     BadRpcId,
@@ -35,7 +36,15 @@ struct Fixture {
     hold_status: AtomicBool,
     status_started: Notify,
     status_release: Notify,
-    sessions_read: Notify,
+    status_read: Notify,
+    quota_http_status: AtomicUsize,
+    fail_status: AtomicBool,
+    fail_list: AtomicBool,
+    hang_list: AtomicBool,
+    list_started: Notify,
+    list_count: AtomicUsize,
+    idle_on_list: AtomicUsize,
+    switch_on_list: AtomicBool,
     second_available: AtomicBool,
     prompt_reply: StdMutex<Value>,
     hang_prompt: AtomicBool,
@@ -68,7 +77,15 @@ impl Server {
             hold_status: AtomicBool::new(false),
             status_started: Notify::new(),
             status_release: Notify::new(),
-            sessions_read: Notify::new(),
+            status_read: Notify::new(),
+            quota_http_status: AtomicUsize::new(0),
+            fail_status: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            hang_list: AtomicBool::new(false),
+            list_started: Notify::new(),
+            list_count: AtomicUsize::new(0),
+            idle_on_list: AtomicUsize::new(0),
+            switch_on_list: AtomicBool::new(false),
             second_available: AtomicBool::new(false),
             prompt_reply: StdMutex::new(json!({"accepted":true})),
             hang_prompt: AtomicBool::new(false),
@@ -241,9 +258,18 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
             } else {
                 ("a", "b")
             };
-            json!({"authenticated":true,"provider":"openai-codex","accounts":[{"id":a,"label":"A","active":!active_b},{"id":b,"label":"B","active":active_b}]})
+            let mut status = json!({"authenticated":true,"provider":"openai-codex","accounts":[{"id":a,"label":"A","active":!active_b},{"id":b,"label":"B","active":active_b}]});
+            if state.behavior == Behavior::ProStatus {
+                status["accounts"][0]["planDisplayName"] = json!("ChatGPT Pro");
+            }
+            status
         }
         "codex-subscription/usage/accounts" => {
+            let status = state.quota_http_status.load(Ordering::Acquire);
+            if status != 0 {
+                respond(&mut stream, &format!("{status} Fixture"), "", "").await;
+                return;
+            }
             assert_eq!(body["payload"], json!({"force":true}));
             let fetched = now_ms()
                 - if state.behavior == Behavior::Cached {
@@ -259,11 +285,26 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
             } else {
                 ("a", "b")
             };
-            json!({"accounts":[{"id":a,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":90,"remainingPercent":10,"resetsAt":fetched/1000+10000},{"windowSeconds":604800,"usedPercent":60,"remainingPercent":40,"resetsAt":fetched/1000+600000}]}]}},{"id":b,"error":"Fixture account not signed in"}]})
+            let mut usage = json!({"accounts":[{"id":a,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":90,"remainingPercent":10,"resetsAt":fetched/1000+10000},{"windowSeconds":604800,"usedPercent":60,"remainingPercent":40,"resetsAt":fetched/1000+600000}]}]}},{"id":b,"error":"Fixture account not signed in"}]});
+            if state.behavior == Behavior::ProStatus {
+                usage["accounts"][0]["usage"]["rateLimits"][0]["windows"][0] = json!({"windowSeconds":18000});
+            }
+            usage
         }
         "session/list" => {
             assert_eq!(body["payload"], json!({"args":{"_request":{}}}));
+            if state.hang_list.swap(false, Ordering::AcqRel) {
+                state.list_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let ordinal = state.list_count.fetch_add(1, Ordering::AcqRel) + 1;
+            if state.switch_on_list.swap(false, Ordering::AcqRel) {
+                state.active_b.store(true, Ordering::Release);
+            }
             let mut items = vec![json!({"sessionId":AUTO_SESSION,"agentAvailable":true,"running":true,"blank":false,"formatStatus":"current","projections":{"kind":"cached","asOfSeq":1,"values":{"title":"Fixture session","modelSelection":{"lastUsed":{"provider":"openai-codex"},"next":{"provider":"other"}}}}})];
+            if state.idle_on_list.load(Ordering::Acquire) == ordinal {
+                items[0]["running"] = json!(false);
+            }
             if state.second_available.load(Ordering::Acquire) {
                 let mut second = items[0].clone();
                 second["sessionId"] = json!(SECOND_SESSION);
@@ -286,11 +327,13 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
         }
         WEEKLY_MODELS | WEEKLY_ACTIVATE => {
             state.weekly_started.notify_one();
-            state.weekly_release.notified().await;
+            if state.behavior != Behavior::AutoBridge {
+                state.weekly_release.notified().await;
+            }
             if method == WEEKLY_ACTIVATE {
                 json!({"status":"sent","sessionId":AUTO_SESSION,"profileId":"a".repeat(64)})
             } else {
-                json!({"models":[],"profileId":"a".repeat(64)})
+                json!({"models":[{"id":"fixture","efforts":["high","low"]}],"profileId":"a".repeat(64)})
             }
         }
         _ => panic!("Unexpected fixture method"),
@@ -300,11 +343,11 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
     } else {
         body["rpcId"].clone()
     };
-    let response =
-        json!({"type":"server-response","rpcId":rpc_id,"result":{"ok":true,"value":value}})
-            .to_string();
-    if method == "session/list" {
-        state.sessions_read.notify_one();
+    let failed = (method == "codex-subscription/status" && state.fail_status.swap(false, Ordering::AcqRel))
+        || (method == "session/list" && state.fail_list.swap(false, Ordering::AcqRel));
+    let response = json!({"type":"server-response","rpcId":rpc_id,"result":{"ok":!failed,"value":value}}).to_string();
+    if method == "codex-subscription/status" {
+        state.status_read.notify_one();
     }
     state.requests.lock().await.push(body);
     respond(
@@ -323,7 +366,8 @@ async fn pairing_owns_websocket_and_sends_exact_namespaced_http_envelopes() {
     let status = manager.connect(&server.link()).await.unwrap();
     assert!(status.connected);
     assert!(status.error.is_none(), "{:?}", status.error);
-    assert_eq!(status.sessions.len(), 1);
+    assert!(status.sessions.is_empty());
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 0);
     assert_eq!(
         manager.origin().await.as_deref(),
         Some(server.origin.as_str())
@@ -361,6 +405,17 @@ async fn pairing_owns_websocket_and_sends_exact_namespaced_http_envelopes() {
     manager.disconnect().await;
 }
 #[tokio::test]
+async fn account_plan_visible_only_on_status_can_explain_an_empty_short_window() {
+    let server = Server::start(Behavior::ProStatus).await;
+    let manager = Manager::default();
+    manager.connect(&server.link()).await.unwrap();
+    let reading = manager.read_usage("a").await.unwrap();
+    assert!(reading.weekly_only());
+    assert_eq!(reading.weekly.used_percent, Some(60.0));
+    manager.disconnect().await;
+}
+
+#[tokio::test]
 async fn switched_account_and_earlier_flight_never_become_fresh_usage() {
     for behavior in [
         Behavior::SwitchAccount,
@@ -394,7 +449,7 @@ async fn invalid_targets_are_not_prompted_and_partial_results_are_explicit() {
     assert!(!result.stopped);
     assert!(!result.sessions[0].accepted);
     assert!(result.sessions[1].accepted);
-    assert_eq!(result.sessions[0].outcome, PauseOutcome::NotSent);
+    assert_eq!(result.sessions[0].outcome, PauseOutcome::Skipped);
     assert_eq!(result.sessions[1].outcome, PauseOutcome::Accepted);
     assert!(result.sessions[0].request_id.is_none());
     assert!(result.sessions[1].request_id.is_some());
@@ -619,7 +674,7 @@ async fn a_timeout_after_submission_does_not_consume_the_remaining_targets() {
     tokio::time::resume();
     assert_eq!(result.sessions[0].outcome, PauseOutcome::Unknown);
     assert!(result.sessions[0].request_id.is_some());
-    assert_eq!(result.sessions[1].outcome, PauseOutcome::NotSent);
+    assert_eq!(result.sessions[1].outcome, PauseOutcome::Skipped);
     assert!(result.sessions[1].request_id.is_none());
     assert_eq!(prompted(&server).await, [AUTO_SESSION]);
 }
@@ -670,12 +725,13 @@ async fn observe_pause(
 }
 
 #[tokio::test]
-async fn partial_success_only_requeues_the_unsent_session_and_recovery_retires_activity() {
+async fn new_activity_is_discovered_and_each_session_only_receives_one_prompt_per_cycle() {
     let server = Server::start(Behavior::Good).await;
-    let (runtime, mut sample) = pause_fixture(&server, &[AUTO_SESSION, SECOND_SESSION]).await;
+    let (runtime, mut sample) = pause_fixture(&server, &[]).await;
     let partial = observe_pause(&runtime, &sample).await;
     assert_eq!(partial.accepted_request_count, 1);
-    assert_eq!(partial.reason.as_deref(), Some("deliveryFailed"));
+    assert_eq!(partial.summary, "pauseRequested");
+    assert_eq!(partial.targets.len(), 1);
     assert_eq!(prompted(&server).await, [AUTO_SESSION]);
     server.fixture.second_available.store(true, Ordering::Release);
     let complete = observe_pause(&runtime, &sample).await;
@@ -713,6 +769,10 @@ async fn refused_and_unconfirmed_submissions_are_never_replayed_or_reported_afte
             assert_eq!(status.reason.as_deref(), Some(reason));
             assert_eq!(status.targets[0].phase, phase);
             assert_eq!(status.accepted_request_count, 0);
+            crate::commands::process_usage_error(&NoWindow, &runtime).await;
+            let error = crate::pause_control::status::snapshot(&runtime).await;
+            assert_eq!(error.summary, "needsAttention");
+            assert!(!error.targets[0].active);
         }
         assert_eq!(prompted(&server).await, [AUTO_SESSION]);
         sample.five_hour.used_percent = Some(90.0);
@@ -765,16 +825,20 @@ impl Drop for AutoRuntime {
 }
 impl AutoRuntime {
     async fn new(server: &Server) -> Self {
+        Self::configured(server, false).await
+    }
+    async fn configured(server: &Server, protection_enabled: bool) -> Self {
         let directory =
             std::env::temp_dir().join(format!("overlay-auto-fixture-{}", Uuid::new_v4()));
         std::fs::create_dir_all(directory.join("dsh-bridges")).unwrap();
         let manager = crate::config::ConfigManager::with_runtime_dir(directory.clone());
         let mut settings = crate::config::OverlaySettings {
             provider: crate::config::Provider::Dsh,
+            language: "zh-CN".into(),
             ..Default::default()
         };
         let dsh_pref = settings.preference_mut(crate::config::Provider::Dsh);
-        dsh_pref.protection_enabled = true;
+        dsh_pref.protection_enabled = protection_enabled;
         dsh_pref.five_hour_threshold_percent = 100;
         dsh_pref.weekly_threshold_percent = 100;
         manager.save_settings_checked(&settings).unwrap();
@@ -842,16 +906,16 @@ async fn automatic_dsh_connects_and_binds_in_background_without_resetting_other_
     assert!(dsh.config_manager.burn_rate_state_path().is_file());
     let status = runtime.state.dsh.cached_status();
     crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
+        vec![], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
     assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 2);
     crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
+        vec![], status.instance_id.clone().unwrap(), status.connection_revision).await.unwrap();
     assert_eq!(dsh.polling.lock().unwrap().immediate_requests, 3);
     let generation = registry.get(Provider::Dsh).source_generation.load(Ordering::Acquire);
     crate::commands::apply_settings_patch(&NoWindow, &runtime.state, json!({"provider":"claude"}), false).await.unwrap();
     auto::reconcile(&NoWindow, &runtime.state, false).await;
     assert_eq!(runtime.state.settings.lock().await.provider, Provider::Claude);
-    assert_eq!(runtime.state.settings.lock().await.dsh_session_ids, [AUTO_SESSION]);
+    assert!(runtime.state.settings.lock().await.dsh_session_ids.is_empty());
     assert_eq!(runtime.state.dsh.cached_status().connection_revision, status.connection_revision);
     assert_eq!(registry.get(Provider::Dsh).source_generation.load(Ordering::Acquire), generation);
     crate::commands::apply_settings_patch(&NoWindow, &runtime.state,
@@ -904,7 +968,7 @@ async fn native_disconnect_clears_background_dsh_binding_and_stays_suspended() {
     auto::reconcile(&NoWindow, &runtime.state, false).await;
     let status = runtime.state.dsh.cached_status();
     crate::commands::bind_dsh_targets(&NoWindow, &runtime.state, AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()], status.instance_id.unwrap(), status.connection_revision).await.unwrap();
+        vec![], status.instance_id.unwrap(), status.connection_revision).await.unwrap();
     let disconnected = crate::commands::disconnect_dsh(&NoWindow, &runtime.state).await.unwrap();
     assert!(!disconnected.connected);
     assert_eq!(disconnected.auto_phase, "suspended");
@@ -921,9 +985,9 @@ async fn native_disconnect_clears_background_dsh_binding_and_stays_suspended() {
 }
 
 #[tokio::test]
-async fn native_startup_discovers_without_settings_and_is_read_only_and_idempotent() {
+async fn native_startup_is_read_only_until_an_enabled_protection_gets_a_low_reading() {
     let server = Server::start(Behavior::AutoBridge).await;
-    let runtime = AutoRuntime::new(&server).await;
+    let runtime = AutoRuntime::configured(&server, true).await;
     let local = Arc::new(crate::pause_control::testing::ScriptedTransport::new());
     runtime
         .state
@@ -972,6 +1036,8 @@ async fn native_startup_discovers_without_settings_and_is_read_only_and_idempote
             .unwrap(),
         disk
     );
+    assert_no_pause(&server).await;
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 0);
     let usage = crate::commands::refresh_usage(&NoWindow, &dsh)
         .await
         .unwrap();
@@ -981,7 +1047,13 @@ async fn native_startup_discovers_without_settings_and_is_read_only_and_idempote
                 .preference(crate::config::Provider::Dsh)
                 .five_hour_threshold_percent
     );
-    assert_no_pause(&server).await;
+    timeout(Duration::from_secs(3), async {
+        while dsh.dsh_control.lock().unwrap().running {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 2);
     assert!(local.calls().is_empty());
     let text = String::from_utf8(disk).unwrap();
     assert!(!text.contains("0123456789abcdef"));
@@ -1038,7 +1110,7 @@ async fn prepared_connection_waiting_for_commit_cannot_override_provider_change(
     });
     timeout(
         Duration::from_secs(2),
-        server.fixture.sessions_read.notified(),
+        server.fixture.status_read.notified(),
     )
     .await
     .unwrap();
@@ -1076,21 +1148,15 @@ async fn automatic_reconnect_and_active_account_change_clear_targets_without_res
         &NoWindow,
         &runtime.state,
         AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()],
+        vec![],
         status.instance_id.clone().unwrap(),
         status.connection_revision,
     )
     .await
     .unwrap();
-    assert_eq!(
-        runtime.state.settings.lock().await.dsh_session_ids,
-        [AUTO_SESSION]
-    );
+    assert!(runtime.state.settings.lock().await.dsh_session_ids.is_empty());
     auto::reconcile(&NoWindow, &runtime.state, false).await;
-    assert_eq!(
-        runtime.state.settings.lock().await.dsh_session_ids,
-        [AUTO_SESSION]
-    );
+    assert!(runtime.state.settings.lock().await.dsh_session_ids.is_empty());
     let dsh = runtime.state.monitors.get(crate::config::Provider::Dsh);
     server.fixture.active_b.store(true, Ordering::Release);
     let generation = dsh.source_generation.load(Ordering::Acquire);
@@ -1108,7 +1174,7 @@ async fn automatic_reconnect_and_active_account_change_clear_targets_without_res
         &NoWindow,
         &runtime.state,
         AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()],
+        vec![],
         status.instance_id.clone().unwrap(),
         status.connection_revision
     )
@@ -1127,7 +1193,7 @@ async fn automatic_reconnect_and_active_account_change_clear_targets_without_res
         &NoWindow,
         &runtime.state,
         AUTO_ACCOUNT_B.into(),
-        vec![AUTO_SESSION.into()],
+        vec![],
         status.instance_id.unwrap(),
         status.connection_revision
     )
@@ -1183,6 +1249,42 @@ async fn multiple_companions_are_ambiguous_and_discovery_never_changes_other_pro
 }
 
 #[tokio::test]
+async fn weekly_dsh_confirmed_reset_uses_the_matching_profile_and_submits_once() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let source = runtime.state.monitors.get(crate::config::Provider::Dsh);
+    crate::weekly_activation::tests::exercise_dsh_rollover(&source).await;
+    let requests = server.fixture.requests.lock().await;
+    let activations: Vec<_> = requests.iter().filter(|r| r["method"] == WEEKLY_ACTIVATE).collect();
+    assert_eq!(activations.len(), 1);
+    let payload = &activations[0]["payload"];
+    assert_eq!(payload["accountId"], AUTO_ACCOUNT);
+    assert_eq!(payload["model"], "fixture");
+    assert_eq!(payload["effort"], "low");
+}
+
+#[tokio::test]
+async fn rotation_keeps_fresh_quota_only_while_the_dsh_binding_is_valid() {
+    use crate::{commands::refresh_usage, config::Provider, display::tick};
+    for code in [502, 401, 403] {
+        let server = Server::start(Behavior::AutoBridge).await;
+        let runtime = AutoRuntime::new(&server).await;
+        auto::reconcile(&NoWindow, &runtime.state, false).await;
+        let dsh = runtime.state.monitors.get(Provider::Dsh);
+        refresh_usage(&NoWindow, &dsh).await.unwrap();
+        let now = std::time::Instant::now();
+        let eligible = |snapshot: crate::display::Snapshot| snapshot.candidates.iter().any(|c| c.provider == Provider::Dsh);
+        assert!(eligible(tick(&NoWindow, &runtime.state, now, false).await));
+        server.fixture.quota_http_status.store(code, Ordering::Release);
+        assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
+        assert_eq!(eligible(tick(&NoWindow, &runtime.state, now, false).await), code == 502);
+        assert_eq!(dsh.has_reading.load(Ordering::Acquire), code == 502);
+        assert!(dsh.config_manager.burn_rate_state_path().is_file());
+    }
+}
+
+#[tokio::test]
 async fn quota_uses_one_bound_connection_without_session_discovery() {
     let server = Server::start(Behavior::AutoBridge).await;
     let runtime = AutoRuntime::new(&server).await;
@@ -1211,8 +1313,8 @@ async fn attached_profile_skips_unrelated_hosts_and_still_rejects_live_twins() {
     let path = runtime.directory.join("dsh-bridges").join(format!("{id}.json"));
     record["instanceId"] = json!(id);
     for (profile, phase, methods) in [
-        ("b", "ready", ["codex-subscription/status", "session/list"]),
-        ("a", "ambiguous", ["codex-subscription/status", "codex-subscription/status"]),
+        ("b", "ready", vec!["codex-subscription/status"]),
+        ("a", "ambiguous", vec!["codex-subscription/status", "codex-subscription/status"]),
     ] {
         record["profileId"] = json!(profile.repeat(64));
         tokio::fs::write(&path, record.to_string()).await.unwrap();
@@ -1222,7 +1324,12 @@ async fn attached_profile_skips_unrelated_hosts_and_still_rejects_live_twins() {
         assert_eq!(requests.iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(), methods);
         let status = runtime.state.dsh_auto.status(&runtime.state.dsh);
         assert_eq!(status.auto_phase, phase);
-        assert_eq!(status.connection_revision, revision);
+        if phase == "ready" {
+            assert_eq!(status.connection_revision, revision);
+        } else {
+            assert!(!status.connected);
+            assert!(status.connection_revision > revision);
+        }
     }
 }
 
@@ -1278,7 +1385,7 @@ async fn restarted_companion_selects_the_same_profile_but_never_inherits_target_
         &NoWindow,
         &runtime.state,
         AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()],
+        vec![],
         old.instance_id.clone().unwrap(),
         old.connection_revision,
     )
@@ -1314,11 +1421,166 @@ async fn restarted_companion_selects_the_same_profile_but_never_inherits_target_
         &NoWindow,
         &runtime.state,
         AUTO_ACCOUNT.into(),
-        vec![AUTO_SESSION.into()],
+        vec![],
         old.instance_id.unwrap(),
         old.connection_revision
     )
     .await
     .is_err());
     assert_no_pause(&server).await;
+}
+
+#[tokio::test]
+async fn discovery_is_low_quota_only_and_idle_preflights_do_not_exhaust_future_protection() {
+    let server = Server::start(Behavior::Good).await;
+    let (runtime, mut sample) = pause_fixture(&server, &[SECOND_SESSION]).await;
+    sample.five_hour.used_percent = Some(80.0);
+    assert_eq!(observe_pause(&runtime, &sample).await.summary, "armed");
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 0);
+    sample.five_hour.used_percent = Some(100.0);
+    for preflight in [2, 4] {
+        server.fixture.idle_on_list.store(preflight, Ordering::Release);
+        let status = observe_pause(&runtime, &sample).await;
+        assert!(status.targets.is_empty());
+        assert!(status.reason.is_none());
+        assert_no_pause(&server).await;
+    }
+    let status = observe_pause(&runtime, &sample).await;
+    assert_eq!(status.summary, "pauseRequested");
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 6);
+    crate::commands::process_usage_error(&NoWindow, &runtime).await;
+    assert_eq!(observe_pause(&runtime, &sample).await.summary, "pauseRequested");
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+    std::fs::remove_dir_all(runtime.config_manager.runtime_dir()).unwrap();
+}
+
+#[tokio::test]
+async fn optional_session_failure_is_visible_and_never_substitutes_a_cached_list() {
+    let server = Server::start(Behavior::Good).await;
+    let (runtime, sample) = pause_fixture(&server, &[]).await;
+    server.fixture.fail_list.store(true, Ordering::Release);
+    let status = observe_pause(&runtime, &sample).await;
+    assert_eq!(status.reason.as_deref(), Some("dshSessionsUnavailable"));
+    assert!(runtime.dsh.cached_status().connected);
+    assert_no_pause(&server).await;
+    server.fixture.switch_on_list.store(true, Ordering::Release);
+    assert_eq!(observe_pause(&runtime, &sample).await.summary, "needsAttention");
+    assert_no_pause(&server).await;
+    server.fixture.active_b.store(false, Ordering::Release);
+    assert_eq!(observe_pause(&runtime, &sample).await.summary, "pauseRequested");
+    assert_eq!(prompted(&server).await, [AUTO_SESSION]);
+    std::fs::remove_dir_all(runtime.config_manager.runtime_dir()).unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_optional_session_service_cannot_disconnect_the_companion() {
+    let server = Server::start(Behavior::Bridge).await;
+    let manager = Manager::default();
+    let record = fixture_record(&server.origin).await;
+    let prepared = manager.prepare_bridge_in_directory(&record.path, &record.directory).await.unwrap();
+    manager.installation().await.install(prepared);
+    server.fixture.hang_list.store(true, Ordering::Release);
+    let listing = manager.active_sessions("a");
+    tokio::pin!(listing);
+    tokio::select! {
+        _ = server.fixture.list_started.notified() => {}
+        _ = &mut listing => panic!("expected the optional session service"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(listing.await.is_err());
+    tokio::time::resume();
+    assert!(manager.cached_status().connected);
+    assert!(manager.read_usage("a").await.is_ok());
+    assert_eq!(manager.active_sessions("a").await.unwrap(), [AUTO_SESSION]);
+    assert_no_pause(&server).await;
+}
+
+#[tokio::test]
+async fn transient_subscription_failure_keeps_stored_identity_until_positive_verification() {
+    use crate::config::Provider;
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let before = runtime.state.config_manager.load_settings();
+    for changed in [false, true] {
+        server.fixture.fail_status.store(true, Ordering::Release);
+        auto::reconcile(&NoWindow, &runtime.state, false).await;
+        assert!(!runtime.state.dsh.cached_status().connected);
+        assert!(dsh.last_usage().is_none());
+        assert_eq!(runtime.state.config_manager.load_settings(), before);
+        assert_eq!(runtime.state.settings.lock().await.dsh_account_id, AUTO_ACCOUNT);
+        server.fixture.active_b.store(changed, Ordering::Release);
+        auto::reconcile(&NoWindow, &runtime.state, false).await;
+        let settings = runtime.state.config_manager.load_settings();
+        assert_eq!(settings.dsh_account_id, if changed { AUTO_ACCOUNT_B } else { AUTO_ACCOUNT });
+        assert!(!settings.preference(Provider::Dsh).protection_enabled);
+        assert!(runtime.state.dsh.cached_status().connected);
+        assert_no_pause(&server).await;
+    }
+}
+
+#[tokio::test]
+async fn verified_discovery_does_not_count_weekly_bindings_as_companions() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::new(&server).await;
+    let root = runtime.directory.join("dsh-bridges");
+    for index in 0..70 {
+        tokio::fs::write(root.join(format!("weekly-{index}.json")), "{}").await.unwrap();
+    }
+    let choices = auto::available_instances(&root).await.unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].id, runtime.id);
+    assert!(!serde_json::to_string(&choices).unwrap().contains("token"));
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    assert!(runtime.state.dsh.cached_status().connected);
+    for _ in 0..64 {
+        tokio::fs::write(root.join(format!("{}.json", Uuid::new_v4())), "{}").await.unwrap();
+    }
+    assert!(auto::available_instances(&root).await.is_err());
+    assert_no_pause(&server).await;
+}
+
+#[tokio::test]
+async fn failed_upgrade_keeps_authenticated_quota_reads_but_not_unsafe_writes() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::configured(&server, true).await;
+    runtime.state.dsh_auto.failed_upgrade();
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let status = runtime.state.dsh_auto.status(&runtime.state.dsh);
+    assert_eq!(status.auto_phase, "upgrade-failed");
+    let dsh = runtime.state.monitors.get(crate::config::Provider::Dsh);
+    assert!(dsh.dsh.read_usage(AUTO_ACCOUNT).await.is_ok());
+    assert!(dsh.dsh.active_sessions(AUTO_ACCOUNT).await.is_err());
+    assert_eq!(dsh.dsh.weekly_rpc(&runtime.id, WEEKLY_ACTIVATE, json!({}), &|| {
+        panic!("the old bridge is read-only")
+    }).await, Err(WeeklyFailure::NotSent));
+    assert_no_pause(&server).await;
+    runtime.state.dsh_auto.retry(&runtime.state.dsh);
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    assert!(!runtime.state.dsh.cached_status().read_only);
+}
+
+#[tokio::test]
+async fn checked_companion_receives_the_bound_account_but_never_consumes_a_skipped_target() {
+    let server = Server::start(Behavior::AutoBridge).await;
+    let runtime = AutoRuntime::configured(&server, true).await;
+    let mut record: Value = serde_json::from_slice(&tokio::fs::read(&runtime.record).await.unwrap()).unwrap();
+    record["checkedSteer"] = json!(true);
+    tokio::fs::write(&runtime.record, record.to_string()).await.unwrap();
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let dsh = runtime.state.monitors.get(crate::config::Provider::Dsh);
+    let sample = dsh.dsh.read_usage(AUTO_ACCOUNT).await.unwrap();
+    *server.fixture.prompt_reply.lock().unwrap() = json!({"accepted":false,"skipped":true});
+    assert!(observe_pause(&dsh, &sample).await.targets.is_empty());
+    *server.fixture.prompt_reply.lock().unwrap() = json!({"accepted":true});
+    assert_eq!(observe_pause(&dsh, &sample).await.accepted_request_count, 1);
+    assert_eq!(observe_pause(&dsh, &sample).await.accepted_request_count, 1);
+    let requests = server.fixture.requests.lock().await;
+    let prompts: Vec<_> = requests.iter().filter(|r| r["method"] == "session/prompt").collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().all(|r| r["payload"]["expectedAccountId"] == AUTO_ACCOUNT));
 }

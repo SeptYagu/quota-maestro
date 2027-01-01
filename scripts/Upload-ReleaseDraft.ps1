@@ -5,8 +5,9 @@ param(
     [Parameter(Mandatory)][string]$ExpectedCommit
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ReleaseAssets.ps1')
 . (Join-Path $PSScriptRoot 'ReleaseDraftPolicy.ps1')
-$files = @(Get-ChildItem -LiteralPath $AssetDirectory -File)
+$files = @(Get-VerifiedReleaseFiles $AssetDirectory $Tag)
 Assert-RemoteReleaseTag -Repository $Repository -Tag $Tag -ExpectedCommit $ExpectedCommit
 $release = Get-GitHubReleaseDraft -Repository $Repository -Tag $Tag -ExpectedCommit $ExpectedCommit
 $pending = @(Get-DraftAssetsToUpload -Release $release -Tag $Tag -Files $files -ExpectedCommit $ExpectedCommit)

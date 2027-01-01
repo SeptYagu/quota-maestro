@@ -2,7 +2,7 @@
 //! Codex Usage Overlay registers with Claude Code.
 
 use agent_bridge::claude as shared;
-use agent_bridge::{read_json, read_stdin, record_block, run_chained, unix_now, BridgeConfig, GuardDecision, ShellMode};
+use agent_bridge::{read_json, read_stdin, record_block, run_chained, unix_now, GuardDecision, ShellMode};
 use serde_json::{json, Value};
 use std::io::Write;
 
@@ -106,7 +106,7 @@ fn statusline() {
     let quota = shared::parse_statusline(&input, now);
     let observe_cache = read_json::<shared::GuardConfig>(&dir.join(shared::GUARD_FILE))
         .is_some_and(|config| config.observe_cache);
-    let account_id = (observe_cache || quota.is_some()).then(shared::account_identity).flatten();
+    let account_id = shared::account_identity();
     if observe_cache {
         if let Err(error) = shared::cache::record(&dir, &input, account_id.clone(), now) {
             eprintln!("Could not store the Claude cache observation: {error}");
@@ -116,19 +116,27 @@ fn statusline() {
         Some(mut next) => {
             next.account_id = account_id;
             if shared::should_write(stored.as_ref(), &next) {
-                if let Err(error) = agent_bridge::write_json_atomic(&dir.join(shared::SNAPSHOT_FILE), &next) {
-                    eprintln!("Could not store the Claude rate limits: {error}");
-                }
+                shared::publish_snapshot(&dir, &next, false, shared::account_identity)
+                    .unwrap_or_else(|error| {
+                        eprintln!("Could not store the Claude rate limits: {error}");
+                        Some(next)
+                    })
+            } else {
+                Some(next)
             }
-            Some(next)
         }
-        None => stored,
+        None => stored.filter(|s| s.matches_account(account_id.as_deref())),
     };
 
-
-    let config: BridgeConfig = read_json(&dir.join(shared::BRIDGE_FILE)).unwrap_or_default();
-    if let Some(output) = config
-        .chained_command()
+    let config = shared::profile::settings_path()
+        .map(|path| shared::profile::BridgeProfile::new(&path, &dir).and_then(|profile| profile.load()))
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            None
+        });
+    if let Some(output) = config.as_ref()
+        .and_then(shared::BridgeConfig::chained_command)
         .and_then(|command| run_chained(command, &raw, ShellMode::PreferGitBash))
     {
         let _ = std::io::stdout().write_all(&output);
@@ -161,6 +169,12 @@ fn hook(kind: Hook) {
     let GuardDecision::Block(reason) = shared::guard_decision(config.as_ref(), snapshot.as_ref(), now) else {
         return;
     };
+    // A legacy snapshot with no account, or unavailable metadata, cannot
+    // establish whose request this would block. Never count such a request.
+    let Some(account) = shared::account_identity() else { return };
+    if !snapshot.is_some_and(|s| s.matches_account(Some(&account))) {
+        return;
+    }
     record_block(&dir, shared::GUARD_STATE_FILE, now);
     let output = match kind {
         Hook::Prompt => json!({ "decision": "block", "reason": reason }),

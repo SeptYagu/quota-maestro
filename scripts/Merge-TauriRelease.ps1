@@ -11,6 +11,7 @@ param(
 # Combines the per-architecture release outputs into one set of assets with a
 # single latest.json and SHA256SUMS.txt, checking every file against its hash.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ReleaseAssets.ps1')
 $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
 $generated = @('latest.json', 'SHA256SUMS.txt')
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
@@ -86,14 +87,6 @@ foreach ($platform in $platforms.Keys) {
         throw "Manifest signature does not match $name.sig"
     }
 }
-foreach ($name in $checksums.Keys) {
-    $path = Join-Path $outputPath $name
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release asset: $name" }
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $checksums[$name]) {
-        throw "Checksum mismatch: $name"
-    }
-}
-
 $orderedPlatforms = [ordered]@{}
 foreach ($platform in $expectedPlatforms) { $orderedPlatforms[$platform] = $platforms[$platform] }
 $manifest = [ordered]@{
@@ -108,4 +101,5 @@ $names = [string[]]$checksums.Keys
 [Array]::Sort($names, [StringComparer]::Ordinal)
 $checksumLines = foreach ($name in $names) { "$($checksums[$name])  $name" }
 [IO.File]::WriteAllText((Join-Path $outputPath 'SHA256SUMS.txt'), (($checksumLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+$null = Get-VerifiedReleaseFiles $outputPath $Tag
 Write-Output "Merged $($platforms.Count) updater platforms and $($checksums.Count) checksummed assets into $outputPath"
