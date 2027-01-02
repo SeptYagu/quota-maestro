@@ -16,8 +16,9 @@ interface OverlayViewProps {
   settings: OverlaySettings;
   provider?: Provider;
   usage: CodexUsage | null;
-  /** Accounts of the displayed DSH subscription, in DSH's order. */
-  accounts?: DshAccountReading[];
+  /** The DSH account on display while several take turns, and its short name. */
+  account?: DshAccountReading;
+  accountTag?: string;
   isLoading: boolean;
   dockState?: DockStateInfo;
   monitors?: Partial<Record<Provider, MonitorSnapshot>>;
@@ -90,21 +91,6 @@ function availabilityHint(quotas: ReturnType<typeof quotaReadings>, usage: Codex
   return hints.join(' · ');
 }
 
-/** One line per account. A single account keeps the ordinary capsule. */
-function accountLines(settings: OverlaySettings, provider: Provider, accounts: DshAccountReading[] | undefined, usage: CodexUsage | null, t: TFunction) {
-  if (settings.dshShowAllAccounts === false || !accounts || accounts.length < 2) return null;
-  return accounts.map(account => {
-    const reading = account.active ? usage : account.usage;
-    const quotas = quotaReadings(settings, provider, reading, t);
-    // The children of the capsule ignore the pointer, so only its own tooltip
-    // can tell a shortened name or the age of a retained reading.
-    const summary = [account.label, account.active && t('dshAccountActive'),
-      ...quotas.map(q => `${q.label} ${q.percent ?? '--'}%`),
-      account.failed && t('dshAccountStale', { time: formatReadingTime(reading?.fetchedAt, true) })].filter(Boolean).join(' · ');
-    return { ...account, reading, quotas, summary };
-  });
-}
-
 // Retain all providers in the parent for instant switching, but only pass
 // the visible reading, sign-in state and next-provider hint to the capsule.
 export const OverlayView: React.FC<OverlayViewProps> = ({ monitors = {}, provider, ...props }) => {
@@ -126,7 +112,7 @@ type CapsuleProps = Omit<OverlayViewProps, 'monitors' | 'provider'> & {
 };
 
 const OverlayCapsule = React.memo(function OverlayCapsule({
-  settings, activeProvider, nextProvider, usage, accounts, isLoading, dockState, onCycleProvider, signInKind, expiresAt, miniMaxError,
+  settings, activeProvider, nextProvider, usage, account, accountTag, isLoading, dockState, onCycleProvider, signInKind, expiresAt, miniMaxError,
 }: CapsuleProps) {
   const { t } = useTranslation();
   const [, refreshTimezone] = useState(0);
@@ -139,6 +125,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   const lastInvalidationRef = useRef(0);
   const [sizeInvalidation, setSizeInvalidation] = useState(0);
   const [dprComp, setDprComp] = useState(1);
+  const scale = settings.scalePercent / 100;
   const layout = settings.overlayLayout === 'stacks' ? 'stacks' : 'grouped';
   const collapsed = Boolean(dockState?.docked && !dockState.expanded);
   // Claude has no credit balance; Antigravity shows credits only when reported.
@@ -146,25 +133,24 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   const showLogo = settings.showProviderLogo;
   const [switching, setSwitching] = useState(false);
   const providerLabel = (target: Provider) => t(PROVIDER_LABEL_KEY[target]);
-  const logoHint = nextProvider ? t('switchProviderHint', { current: providerLabel(activeProvider), next: providerLabel(nextProvider) })
-    : t('singleProviderHint', { current: providerLabel(activeProvider) });
+  // "DSH A2" while accounts take turns, otherwise just the source.
+  const sourceLabel = [providerLabel(activeProvider), accountTag].filter(Boolean).join(' ');
+  const logoHint = nextProvider ? t('switchProviderHint', { current: sourceLabel, next: providerLabel(nextProvider) })
+    : t('singleProviderHint', { current: sourceLabel });
   // An expired Claude Code login keeps the last reading on screen, dimmed and
   // badged, so it is not mistaken for a current one.
   const signInExpired = signInKind === 'expired' || Boolean(miniMaxError);
   const readingTime = formatReadingTime(usage?.fetchedAt);
   const quotas = quotaReadings(settings, activeProvider, usage, t);
   const hint = availabilityHint(quotas, usage, t);
-  const lines = accountLines(settings, activeProvider, accounts, usage, t);
-  // A long account list shrinks to stay on the screen. The heights allowed per
-  // row include the gap and are slightly generous.
-  const listHeight = lines && !collapsed ? lines.length * (layout === 'stacks' ? 86 : 58) + 16 : 0;
-  const scale = Math.min(settings.scalePercent / 100, (window.screen.availHeight || Infinity) * dprComp / listHeight);
   const statusTitle = miniMaxError ? t('minimax.' + miniMaxError, { defaultValue: t('minimax.minimaxResponse') }) : signInExpired
-    ? `${providerLabel(activeProvider)} · ${t('signInExpiredTooltip', { time: readingTime })}`
-    : `${providerLabel(activeProvider)} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
+    ? `${sourceLabel} · ${t('signInExpiredTooltip', { time: readingTime })}`
+    : `${sourceLabel} · ${usage ? t('tooltipUpdated', { time: readingTime }) : t('loadingTooltip')}`
       + (signInKind === 'expiring' && expiresAt
         ? ` ${t('signInExpiringTooltip', { time: formatReadingTime(expiresAt, true) })}` : '');
-  const surfaceTitle = [statusTitle, hint, ...(lines ?? []).map(line => line.summary)].filter(Boolean).join('\n');
+  const accountTitle = account && [account.label, account.active && t('dshAccountActive')].filter(Boolean).join(' · ');
+  const surfaceTitle = [statusTitle, accountTitle, hint].filter(Boolean).join('\n');
+  const tag = accountTag && <span className="overlay-account-tag">{accountTag}</span>;
   const attentionBadge = signInExpired
     ? <span role="img" aria-label={miniMaxError ? statusTitle : t('signInExpiredBadge')} className="overlay-attention">!</span> : null;
 
@@ -222,7 +208,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
       lastSizeRef.current = { width: 0, height: 0, factor: 1 };
     }
     void fitCapsuleSize();
-  }, [scale, layout, showCredits, activeProvider, showLogo, settings.providerPreferences, settings.showBurnRate, settings.language, settings.dshShowAllAccounts, usage, accounts, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
+  }, [scale, layout, showCredits, activeProvider, showLogo, settings.providerPreferences, settings.showBurnRate, settings.language, usage, accountTag, fitCapsuleSize, dprComp, dockState, sizeInvalidation]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -289,19 +275,20 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
   if (collapsed) {
     const edge = dockState?.edge ?? 'left';
     const pillLogo = settings.quotaCarouselEnabled && showLogo;
+    const pillMark = Boolean(pillLogo || tag);
     const quotaLabel = quotas.map(quota => quota.name).join(' / ');
     return (
       <main className="overlay-shell overlay-shell-pill">
-        <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
+        <h1 className="sr-only">QuotaMaestro · {sourceLabel}</h1>
         <div
           ref={rootRef}
           className="overlay-surface overlay-pill-host"
           data-dock-edge={edge}
-          data-provider-logo={pillLogo || undefined}
+          data-provider-logo={pillMark || undefined}
           data-attention={signInExpired ? 'sign-in' : undefined}
           title={signInExpired || settings.quotaCarouselEnabled ? surfaceTitle : hint || undefined}
           role="group"
-          aria-label={settings.quotaCarouselEnabled ? `${providerLabel(activeProvider)} · ${quotaLabel}` : quotaLabel}
+          aria-label={settings.quotaCarouselEnabled ? `${sourceLabel} · ${quotaLabel}` : quotaLabel}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
           onContextMenu={handleContextMenu}
@@ -310,7 +297,7 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
             transform: `scale(${scale / dprComp})`,
           } as React.CSSProperties}
         >
-          <div key={activeProvider} className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
+          <div key={sourceLabel} className={`overlay-pill-bars ${edge === 'top' || edge === 'bottom' ? 'overlay-pill-rotated' : ''}`}>
             {quotas.map((quota) => {
               const percent = quota.unlimited ? 100 : quota.percent === null || quota.percent === undefined
                 ? null : Math.max(0, Math.min(100, quota.percent));
@@ -347,9 +334,10 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
               );
             })}
           </div>
-          {pillLogo && (
+          {pillMark && (
             <span className="overlay-pill-logo" aria-hidden="true">
-              <ProviderLogo provider={activeProvider} size={14} />
+              {pillLogo && <ProviderLogo provider={activeProvider} size={14} />}
+              {tag}
             </span>
           )}
           {attentionBadge}
@@ -358,10 +346,9 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
     );
   }
 
-  const readings = { hidden: !!dockState?.hidden, onTimezoneChange: timezoneChanged, settings, showCredits };
   return (
     <main className="overlay-shell">
-      <h1 className="sr-only">QuotaMaestro · {providerLabel(activeProvider)}</h1>
+      <h1 className="sr-only">QuotaMaestro · {sourceLabel}</h1>
       <div
         ref={rootRef}
         data-layout={layout}
@@ -373,7 +360,6 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
         onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); }}
         onContextMenu={handleContextMenu}
         data-attention={signInExpired ? 'sign-in' : undefined}
-        data-accounts={lines?.length}
         title={surfaceTitle}
         style={{
           '--overlay-alpha': (100 - settings.backgroundTransparencyPercent) / 100,
@@ -382,9 +368,9 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
         } as React.CSSProperties}
         className={`overlay-surface overlay-capsule overlay-${layout}`}
       >
-        {showLogo && (
+        {(showLogo || tag) && (
           <>
-            <button type="button" className="overlay-provider" aria-label={logoHint} title={logoHint}
+            {showLogo ? <button type="button" className="overlay-provider" aria-label={logoHint} title={logoHint}
               disabled={!nextProvider || !onCycleProvider || switching}
               onMouseDown={event => { event.stopPropagation(); }}
               onDoubleClick={event => { event.preventDefault(); event.stopPropagation(); }}
@@ -395,18 +381,14 @@ const OverlayCapsule = React.memo(function OverlayCapsule({
                 try { await onCycleProvider(); } finally { setSwitching(false); }
               }}>
               <ProviderLogo provider={activeProvider} />
-            </button>
+              {tag}
+            </button> : tag}
             {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
           </>
         )}
-        {lines ? <div className="overlay-accounts">
-          {lines.map(line => <div key={line.id} role="group" aria-label={line.label} aria-current={line.active || undefined}
-            data-failed={line.failed || undefined} className="overlay-account">
-            <span className="overlay-account-name">{line.label}</span>
-            <CapsuleReadings {...readings} divided={false} showBurnRate={settings.showBurnRate && line.active} quotas={line.quotas} usage={line.reading} />
-          </div>)}
-        </div> : <CapsuleReadings {...readings} divided={layout === 'grouped'} showBurnRate={settings.showBurnRate} quotas={quotas} usage={usage} />}
-        {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}
+        {/* Only the active account is followed closely enough for a burn rate. */}
+        <CapsuleReadings hidden={!!dockState?.hidden} onTimezoneChange={timezoneChanged} settings={settings} quotas={quotas} showCredits={showCredits}
+          showBurnRate={settings.showBurnRate && account?.active !== false} usage={usage} isLoading={isLoading} />
         {attentionBadge}
       </div>
     </main>
@@ -417,13 +399,11 @@ function countdowns(quotas: ReturnType<typeof quotaReadings>) {
   return quotas.map(q => formatResetCountdown(q.reset, q.key !== 'five'));
 }
 
-function CapsuleReadings({ settings, quotas, showCredits, showBurnRate, divided, usage, hidden, onTimezoneChange }: {
+function CapsuleReadings({ settings, quotas, showCredits, showBurnRate, usage, isLoading, hidden, onTimezoneChange }: {
   hidden: boolean;
   onTimezoneChange: () => void;
   settings: OverlaySettings; quotas: ReturnType<typeof quotaReadings>; showCredits: boolean; showBurnRate: boolean;
-  /** Draw separators as elements. The account grid draws its own. */
-  divided: boolean;
-  usage: CodexUsage | null;
+  usage: CodexUsage | null; isLoading: boolean;
 }) {
   const { t } = useTranslation();
   const layout = settings.overlayLayout;
@@ -463,8 +443,8 @@ function CapsuleReadings({ settings, quotas, showCredits, showBurnRate, divided,
       const percent = quota.percent;
       const tone = quota.unlimited ? 'unlimited' : usageTone(percent);
       return <React.Fragment key={quota.key}>
-        {index > 0 && divided && <span aria-hidden="true" className="overlay-divider" />}
-        <div className="overlay-quota" data-quota={quota.key} role="group" aria-label={quota.name}>
+        {index > 0 && layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
+        <div className="overlay-quota" role="group" aria-label={quota.name}>
           <div className="overlay-reading">
             <span className="overlay-label" title={quota.name}>{quota.label}</span>
             <span className={`overlay-value overlay-${tone}`}>{quota.unlimited ? '∞' : percent == null ? '--%' : `${percent}%`}</span>
@@ -481,7 +461,7 @@ function CapsuleReadings({ settings, quotas, showCredits, showBurnRate, divided,
       </React.Fragment>;
     })}
     {showCredits && <>
-      {divided && <span aria-hidden="true" className="overlay-divider" />}
+      {layout === 'grouped' && <span aria-hidden="true" className="overlay-divider" />}
       <div className="overlay-credit" role="group" aria-label={t('creditsLabel')}>
         <div className="overlay-reading">
           <span className="overlay-label" title={t('creditsLabel')}>{layout === 'stacks' ? t('creditsLabel') : t('creditsShort')}</span>
@@ -492,5 +472,6 @@ function CapsuleReadings({ settings, quotas, showCredits, showBurnRate, divided,
           : bonusLabel && <div className="overlay-meta-row">{bonusLabel}</div>}
       </div>
     </>}
+    {isLoading && <span role="status" aria-label={t('refreshing')} className="overlay-loading" />}
   </>;
 }

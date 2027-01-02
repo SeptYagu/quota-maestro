@@ -602,6 +602,10 @@ it('explains a hidden overlay on the rotation page and clears the reason on resu
   expect(view.getByRole('status').textContent).toBe('轮播已暂停（浮窗已隐藏） · 2 个合格来源');
   view.rerender(<SettingsView {...props} display={{ ...display, revision: 2, status: 'rotating', pauseReasons: [] }} />);
   expect(view.getByRole('status').textContent).toBe('自动轮播中 · 2 个合格来源');
+  // Accounts of one source take turns, but are not sources of their own.
+  const accounts = [1, 2].map(number => ({ provider: 'dsh' as const, account: { id: `${number}`, number }, sourceKey: 'dsh', sourceGeneration: 1 }));
+  view.rerender(<SettingsView {...props} display={{ ...display, revision: 3, status: 'rotating', pauseReasons: [], candidates: [...display.candidates, ...accounts] }} />);
+  expect(view.getByRole('status').textContent).toBe('自动轮播中 · 3 个合格来源');
   expect(props.onPatchSettings).not.toHaveBeenCalled();
 });
 
@@ -1577,9 +1581,9 @@ describe('compact settings', () => {
     expect(view.onPatchSettings).not.toHaveBeenCalled();
   });
 
-  it('offers the account list for DSH only and saves the choice', async () => {
+  it('offers to rotate through all accounts for DSH only and saves the choice', async () => {
     const view = await mount();
-    const toggle = { name: 'Show all accounts' };
+    const toggle = { name: 'Rotate through all accounts' };
     expect(view.panel('codex').queryByRole('checkbox', toggle)).toBeNull();
     const checkbox = view.panel('dsh').getByRole('checkbox', toggle) as HTMLInputElement;
     expect(checkbox.checked).toBe(true);

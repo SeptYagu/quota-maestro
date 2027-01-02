@@ -154,7 +154,7 @@ Only enable this diagnostic interface if you need pause and trust other programs
 
 ### DSH Codex subscription
 
-With DSH monitoring on, the overlay finds a running DSH Desktop and sets up its bundled companion through Desktop's own CLI. It then reads the subscription quota. No manual plugin install or pairing is needed on the default Windows profile. If DSH has several subscription accounts, the overlay shows one row for each. You can turn this off in settings. Protection and history follow the active account only. From v1.12.9, enabling low-quota pause covers eligible active sessions on the current subscription. The app checks them again after a restart. Upgrades keep the switch and retire the previous selection list. Turn pause off for read-only monitoring. See the [DSH setup and limits](docs/dsh-subscription.md) and the [companion protocol](integrations/dsh-bridge/README.md).
+With DSH monitoring on, the overlay finds a running DSH Desktop and sets up its bundled companion through Desktop's own CLI. It then reads the subscription quota. No manual plugin install or pairing is needed on the default Windows profile. If DSH has several subscription accounts, quota rotation shows them one at a time as A1, A2 and so on. You can turn this off in settings. Protection and history follow the active account only. From v1.12.9, enabling low-quota pause covers eligible active sessions on the current subscription. The app checks them again after a restart. Upgrades keep the switch and retire the previous selection list. Turn pause off for read-only monitoring. See the [DSH setup and limits](docs/dsh-subscription.md) and the [companion protocol](integrations/dsh-bridge/README.md).
 
 ### Weekly activation
 

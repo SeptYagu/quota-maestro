@@ -13,10 +13,24 @@ use std::{
 };
 use tauri::Manager;
 
+/// One account of a source whose accounts take turns on the overlay. The
+/// overlay and the tray call it "A1", "A2"… after its number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    pub number: u32,
+    /// The account the source itself is using. A manual choice shows this one.
+    #[serde(skip)]
+    pub active: bool,
+}
+/// One slide of the rotation: a source, or one account of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub provider: Provider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
     pub source_key: String,
     pub source_generation: u64,
 }
@@ -26,6 +40,9 @@ pub struct Snapshot {
     pub revision: u64,
     pub settings_revision: u64,
     pub effective_provider: Provider,
+    /// The account on display while several of the source take turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
     pub manual_provider: Provider,
     pub source_key: String,
     pub source_generation: u64,
@@ -40,6 +57,7 @@ pub struct Snapshot {
 struct DisplaySettings {
     revision: u64,
     mouse_passthrough: bool,
+    dsh_accounts: bool,
     sources: [SourceSettings; Provider::ALL.len()],
 }
 
@@ -57,7 +75,12 @@ impl DisplaySettings {
                 interval: pref.carousel_included.then_some(pref.refresh_interval_seconds),
             }
         });
-        Self { revision, mouse_passthrough: settings.mouse_passthrough, sources }
+        Self {
+            revision,
+            mouse_passthrough: settings.mouse_passthrough,
+            dsh_accounts: settings.dsh_show_all_accounts,
+            sources,
+        }
     }
 
     fn source(&self, provider: Provider) -> &SourceSettings {
@@ -81,6 +104,7 @@ impl Controller {
                 revision: 0,
                 settings_revision: 0,
                 effective_provider: s.provider,
+                account: None,
                 manual_provider: s.provider,
                 source_key: crate::config::source_key(s),
                 source_generation: 0,
@@ -141,6 +165,7 @@ impl Controller {
         self.snapshot.interval_seconds = s.quota_carousel_interval_seconds;
         if manual || !s.quota_carousel_enabled {
             self.snapshot.effective_provider = s.provider;
+            self.snapshot.account = None;
         }
         if manual {
             self.resume_until = None;
@@ -211,6 +236,25 @@ impl Controller {
         reasons
     }
 
+    /// Where the slide on display is in the rotation. Without a named account
+    /// (at startup and after a manual choice) the source's active one is meant.
+    fn position(&self) -> Option<usize> {
+        self.snapshot.candidates.iter().position(|slide| {
+            slide.provider == self.snapshot.effective_provider
+                && match (&slide.account, &self.snapshot.account) {
+                    (Some(account), Some(shown)) => account.id == shown.id,
+                    (Some(account), None) => account.active,
+                    (None, _) => true,
+                }
+        })
+    }
+
+    fn show(&mut self, index: usize) {
+        let slide = &self.snapshot.candidates[index];
+        self.snapshot.effective_provider = slide.provider;
+        self.snapshot.account.clone_from(&slide.account);
+    }
+
     fn advance(
         &mut self,
         candidates: Vec<Candidate>,
@@ -225,6 +269,12 @@ impl Controller {
         let pause_changed = self.snapshot.pause_reasons != pauses;
         self.snapshot.candidates = candidates;
         self.snapshot.pause_reasons = pauses;
+        if self.snapshot.carousel_enabled {
+            // Name the account as soon as it is known. Its number can change too.
+            if let Some(index) = self.position() {
+                self.show(index);
+            }
+        }
         let held = self.manual_until.is_some_and(|at| now < at);
         let paused = !self.snapshot.pause_reasons.is_empty();
         let restarted = (was_paused && !paused)
@@ -243,31 +293,20 @@ impl Controller {
             && !restarted
             && !self.resume_until.is_some_and(|until| now < until)
         {
-            let current = self.snapshot.effective_provider;
-            if !self.snapshot.candidates.is_empty()
-                && !self
-                    .snapshot
-                    .candidates
-                    .iter()
-                    .any(|c| c.provider == current)
-            {
-                self.snapshot.effective_provider = self.snapshot.candidates[0].provider;
-                self.restart(now);
-            } else if self.snapshot.candidates.len() >= 2 {
-                if self.deadline.is_some_and(|at| now >= at) {
-                    let index = self
-                        .snapshot
-                        .candidates
-                        .iter()
-                        .position(|c| c.provider == current)
-                        .unwrap_or(0);
-                    self.snapshot.effective_provider = self.snapshot.candidates
-                        [(index + 1) % self.snapshot.candidates.len()]
-                    .provider;
-                    self.restart(now);
-                } else if self.deadline.is_none() {
+            match self.position() {
+                None if !self.snapshot.candidates.is_empty() => {
+                    self.show(0);
                     self.restart(now);
                 }
+                Some(index) if self.snapshot.candidates.len() >= 2 => {
+                    if self.deadline.is_some_and(|at| now >= at) {
+                        self.show((index + 1) % self.snapshot.candidates.len());
+                        self.restart(now);
+                    } else if self.deadline.is_none() {
+                        self.restart(now);
+                    }
+                }
+                _ => {}
             }
         }
         if paused && pause_changed {
@@ -330,16 +369,39 @@ fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Ca
         if blocked {
             continue;
         }
-        let valid = state
-            .displayable_reading_at()
-            .is_some_and(|at| fresh_reading(at, now, interval as i64));
-        if valid && state.has_reading.load(Ordering::Acquire) && state.is_current() {
-            result.push(Candidate {
-                provider,
-                source_key: source.key.clone(),
-                source_generation: state.source_generation.load(Ordering::Acquire),
-            });
+        let fresh = |at: Option<i64>| at.is_some_and(|at| fresh_reading(at, now, interval as i64));
+        // The source's own reading. For DSH it belongs to the active account.
+        let own = fresh(state.displayable_reading_at()) && state.has_reading.load(Ordering::Acquire);
+        let slides: Vec<Option<Account>> = {
+            let accounts = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
+            if settings.dsh_accounts && accounts.len() > 1 {
+                accounts
+                    .iter()
+                    .zip(crate::dsh::AccountReading::numbers(&accounts))
+                    .filter(|(line, _)| {
+                        if line.account.active {
+                            own
+                        } else {
+                            fresh(line.usage.as_ref().and_then(|usage| usage.displayable_at()))
+                        }
+                    })
+                    .map(|(line, number)| {
+                        Some(Account { id: line.account.id.clone(), number, active: line.account.active })
+                    })
+                    .collect()
+            } else {
+                own.then_some(None).into_iter().collect()
+            }
+        };
+        if !state.is_current() {
+            continue;
         }
+        result.extend(slides.into_iter().map(|account| Candidate {
+            provider,
+            account,
+            source_key: source.key.clone(),
+            source_generation: state.source_generation.load(Ordering::Acquire),
+        }));
     }
     result
 }
@@ -428,12 +490,18 @@ async fn update_locked<S: TrayPresentationSink>(
             display.snapshot.revision += 1;
         }
         let selection_changed = before.effective_provider != provider
+            || before.account != display.snapshot.account
             || before.source_key != display.snapshot.source_key
             || before.source_generation != display.snapshot.source_generation;
         let _tray = owner.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
         owner
             .displayed_provider
             .store(provider.index(), Ordering::Release);
+        owner
+            .displayed_account
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone_from(&display.snapshot.account);
         owner
             .carousel_enabled
             .store(display.snapshot.carousel_enabled, Ordering::Release);
@@ -559,6 +627,7 @@ mod tests {
             .into_iter()
             .map(|provider| Candidate {
                 provider,
+                account: None,
                 source_key: provider.key().into(),
                 source_generation: 0,
             })
@@ -778,6 +847,77 @@ mod tests {
             false,
         );
         assert_eq!(c.snapshot.status, "waiting");
+    }
+    /// Codex, a DSH that is using the second of its two accounts, and MiniMax.
+    fn with_accounts() -> Vec<Candidate> {
+        let all = candidates();
+        let dsh = |id: &str, number, active| Candidate {
+            account: Some(Account { id: id.into(), number, active }),
+            ..all[2].clone()
+        };
+        vec![all[0].clone(), dsh("a", 1, false), dsh("b", 2, true), all[4].clone()]
+    }
+    fn show_at(c: &mut Controller, now: Instant, slides: Vec<Candidate>) -> (Provider, Option<u32>) {
+        c.advance(slides, BTreeSet::new(), now, true, false);
+        (c.snapshot.effective_provider, c.snapshot.account.as_ref().map(|account| account.number))
+    }
+    #[test]
+    fn accounts_take_turns_at_the_place_of_their_source() {
+        let (mut c, now) = controller(8);
+        let turns: Vec<_> = (1..=5)
+            .map(|turn| show_at(&mut c, now + Duration::from_secs(8 * turn), with_accounts()))
+            .collect();
+        assert_eq!(turns, [
+            (Provider::Dsh, Some(1)),
+            (Provider::Dsh, Some(2)),
+            (Provider::MiniMax, None),
+            (Provider::Codex, None),
+            (Provider::Dsh, Some(1)),
+        ]);
+    }
+    #[test]
+    fn a_manual_choice_shows_the_active_account_and_no_rotation_names_none() {
+        let (mut c, start) = controller(8);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(show_at(&mut c, at(8), with_accounts()), (Provider::Dsh, Some(1)));
+        let mut s = OverlaySettings {
+            provider: Provider::Dsh,
+            quota_carousel_enabled: true,
+            ..Default::default()
+        };
+        c.configure(&s, true, at(9));
+        for held in [9, 38] {
+            assert_eq!(show_at(&mut c, at(held), with_accounts()), (Provider::Dsh, Some(2)));
+            assert_eq!(c.snapshot.status, "manualHold");
+        }
+        assert_eq!(show_at(&mut c, at(39), with_accounts()), (Provider::MiniMax, None));
+        s.quota_carousel_enabled = false;
+        c.configure(&s, false, at(40));
+        assert_eq!(show_at(&mut c, at(40), with_accounts()), (Provider::Dsh, None));
+    }
+    #[test]
+    fn an_account_that_drops_out_gives_way_like_a_source_and_a_last_one_loses_its_name() {
+        let (mut c, start) = controller(8);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let without_second = || {
+            let mut slides = with_accounts();
+            slides.remove(2);
+            slides
+        };
+        show_at(&mut c, at(8), with_accounts());
+        assert_eq!(show_at(&mut c, at(16), with_accounts()), (Provider::Dsh, Some(2)));
+        // Someone is pointing at it: nothing moves until they leave.
+        c.interactions.insert("hover".into());
+        assert_eq!(show_at(&mut c, at(17), without_second()), (Provider::Dsh, Some(2)));
+        c.interactions.clear();
+        assert_eq!(show_at(&mut c, at(18), without_second()), (Provider::Dsh, Some(2)));
+        assert_eq!(show_at(&mut c, at(26), without_second()), (Provider::Codex, None));
+        assert_eq!(show_at(&mut c, at(34), with_accounts()), (Provider::Dsh, Some(1)));
+        // With one account left there is nothing to name, until DSH has a
+        // second one again. The dwell goes on through both changes.
+        assert_eq!(show_at(&mut c, at(35), candidates()), (Provider::Dsh, None));
+        assert_eq!(show_at(&mut c, at(36), with_accounts()), (Provider::Dsh, Some(2)));
+        assert_eq!(show_at(&mut c, at(42), with_accounts()), (Provider::MiniMax, None));
     }
     #[test]
     fn committed_interval_resets_deadline_without_changing_page() {

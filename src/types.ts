@@ -114,8 +114,6 @@ export interface DshAccountReading {
   /** Null for the active account, whose reading is the snapshot's own `usage`,
    * and for an account that has not been read yet. */
   usage: CodexUsage | null;
-  /** The latest poll could not read this account, so `usage` is an older one. */
-  failed: boolean;
 }
 
 export interface MonitorSnapshot {
@@ -398,11 +396,16 @@ export interface AgyDiscovery {
   settingMissing: boolean;
 }
 
+/** One account of a source whose accounts take turns on the overlay. */
+export interface DisplayAccount { id: string; number: number }
+
 export interface DisplayState {
   revision: number; settingsRevision: number;
   effectiveProvider: Provider; manualProvider: Provider;
+  /** Only while the rotation shows several accounts of the source in turn. */
+  account?: DisplayAccount;
   sourceKey: string; sourceGeneration: number;
   carouselEnabled: boolean; intervalSeconds: number;
-  candidates: Array<{provider: Provider; sourceKey: string; sourceGeneration: number}>;
+  candidates: Array<{provider: Provider; account?: DisplayAccount; sourceKey: string; sourceGeneration: number}>;
   pauseReasons: string[]; status: 'off'|'waiting'|'paused'|'manualHold'|'rotating';
 }

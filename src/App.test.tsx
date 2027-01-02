@@ -869,27 +869,42 @@ describe('main usage startup', () => {
     expect(screen.getByText('68%')).toBeTruthy();
   });
 
-  it('lists the accounts of the displayed DSH source and drops them with it', async () => {
-    const settings: OverlaySettings = { ...DEFAULT_SETTINGS, provider: 'dsh' };
+  it('shows the DSH account whose turn it is and never puts a name on another account', async () => {
+    const settings: OverlaySettings = { ...DEFAULT_SETTINGS, provider: 'dsh', quotaCarouselEnabled: true };
     const accounts = [
-      { id: 'a', label: 'Work', active: true, usage: null, failed: false },
-      { id: 'b', label: 'Home', active: false, usage: { ...cached, fiveHourRemainingPercent: 41 }, failed: false },
+      { id: 'a', label: 'Account 1', active: true, usage: null },
+      { id: 'b', label: 'Account 2', active: false, usage: { ...cached, fiveHourRemainingPercent: 41 } },
     ];
+    const selected: DisplayState = {
+      revision: 1, settingsRevision: 0, effectiveProvider: 'dsh', manualProvider: 'dsh', account: { id: 'a', number: 1 },
+      sourceKey: 'source', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 8,
+      candidates: [], pauseReasons: [], status: 'rotating',
+    };
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'get_settings') return { revision: 0, settings, sourceKey: 'source', sourceGeneration: 1 };
       if (command === 'get_dock_state') return { docked: false, edge: null, expanded: true, hidden: false };
+      if (command === 'get_display_state') return selected;
       if (command === 'get_monitor_snapshots') {
         return [{ ...makeSnapshot('dsh', { ...cached, sourceKey: 'source', sourceGeneration: 1 }, 1, 'source', 1), accounts }];
       }
       return null;
     });
-    render(<App />);
-    await screen.findByText('41%');
-    expect(screen.getByText('69%')).toBeTruthy();
-    act(() => events.emit('settings_updated', { revision: 1, settings, sourceKey: 'source', sourceGeneration: 2 }));
-    expect(screen.queryByText('69%')).toBeNull();
-    expect(screen.queryByText('41%')).toBeNull();
-    expect(screen.queryByText('Home')).toBeNull();
+    const { container } = render(<App />);
+    await screen.findByText('69%');
+    const shown = () => [container.querySelector('.overlay-account-tag')?.textContent, container.querySelector('.overlay-value')?.textContent];
+    const turn = (revision: number, next: Partial<DisplayState>) =>
+      act(() => events.emit('display_updated', { ...selected, ...next, revision }));
+    expect(shown()).toEqual(['A1', '69%']);
+    turn(2, { account: { id: 'b', number: 2 } });
+    expect(shown()).toEqual(['A2', '41%']);
+    // The list may already be without an account that is still on display.
+    turn(3, { account: { id: 'removed', number: 3 } });
+    expect(shown()).toEqual([undefined, '69%']);
+    turn(4, { account: undefined });
+    expect(shown()).toEqual([undefined, '69%']);
+    // Nothing of a source that has been replaced is shown.
+    turn(5, { account: { id: 'b', number: 2 }, sourceGeneration: 2 });
+    expect(shown()).toEqual([undefined, '--%']);
   });
 
   it('holds early identified monitor snapshot until matching settings arrive', async () => {

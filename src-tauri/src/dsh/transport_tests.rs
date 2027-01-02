@@ -1322,27 +1322,83 @@ async fn every_account_is_published_beside_the_active_reading() {
     let first = published().await;
     assert_eq!(first["usage"]["fiveHourRemainingPercent"], 10);
     assert_eq!(first["accounts"][0],
-        json!({"id":AUTO_ACCOUNT,"label":"A","active":true,"usage":null,"failed":false}));
+        json!({"id":AUTO_ACCOUNT,"label":"A","active":true,"usage":null}));
     let other = &first["accounts"][1];
-    assert_eq!((&other["id"], &other["label"], &other["active"], &other["failed"]),
-        (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false), &json!(false)));
+    assert_eq!((&other["id"], &other["label"], &other["active"]),
+        (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false)));
     assert_eq!((&other["usage"]["fiveHourRemainingPercent"], &other["usage"]["weekRemainingPercent"]),
         (&json!(75), &json!(20)));
 
-    // An account that cannot be read keeps its last reading, marked as such.
+    // An account that cannot be read keeps its last reading.
     server.fixture.b_readable.store(false, Ordering::Release);
     refresh_usage(&NoWindow, &dsh).await.unwrap();
-    let second = published().await["accounts"].clone();
-    assert_eq!(second[1]["failed"], true);
-    assert_eq!(second[1]["usage"], other["usage"]);
+    assert!(dsh.dsh_accounts.lock().unwrap()[1].failed);
+    assert_eq!(published().await["accounts"], first["accounts"]);
     // So does the whole list while DSH is briefly unavailable.
     server.fixture.quota_http_status.store(502, Ordering::Release);
     assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
-    assert_eq!(published().await["accounts"], second);
+    assert_eq!(published().await["accounts"], first["accounts"]);
     // Nothing is shown once the subscription can no longer be verified.
     server.fixture.quota_http_status.store(401, Ordering::Release);
     assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
     assert!(published().await.get("accounts").is_none());
+}
+
+#[tokio::test]
+async fn accounts_take_turns_on_the_overlay_and_in_the_tray() {
+    use crate::{
+        commands::{apply_settings_patch, refresh_usage},
+        config::Provider,
+        display::{tick, Snapshot},
+        tray::{runtime_presentation, TrayReadStatus},
+    };
+    let server = Server::start(Behavior::AutoBridge).await;
+    server.fixture.b_readable.store(true, Ordering::Release);
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    apply_settings_patch(&NoWindow, &runtime.state, json!({"quotaCarouselEnabled":true}), false).await.unwrap();
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let start = std::time::Instant::now();
+    let at = |seconds| tick(&NoWindow, &runtime.state, start + Duration::from_secs(seconds), false);
+    let slides = |snapshot: &Snapshot| -> Vec<Option<u32>> {
+        snapshot.candidates.iter().map(|slide| slide.account.as_ref().map(|account| account.number)).collect()
+    };
+    let tooltip = || async {
+        let settings = dsh.settings.lock().await.clone();
+        runtime_presentation(&dsh, &settings, TrayReadStatus::Success).tooltip
+    };
+
+    let first = at(0).await;
+    assert_eq!(slides(&first), [Some(1), Some(2)]);
+    assert_eq!(serde_json::to_value(&first).unwrap()["account"], json!({"id":AUTO_ACCOUNT,"number":1}));
+    assert!(tooltip().await.starts_with("DSH A1 | 5H 10% | WK 40%"));
+    let second = at(9).await;
+    assert_eq!(serde_json::to_value(&second).unwrap()["account"], json!({"id":AUTO_ACCOUNT_B,"number":2}));
+    assert_eq!((second.source_key, second.source_generation), (first.source_key, first.source_generation));
+    assert!(tooltip().await.starts_with("DSH A2 | 5H 75% | WK 20%"));
+
+    // A failed read keeps the last reading in the rotation while it is fresh.
+    server.fixture.b_readable.store(false, Ordering::Release);
+    refresh_usage(&NoWindow, &dsh).await.unwrap();
+    assert_eq!(slides(&at(10).await), [Some(1), Some(2)]);
+    assert!(tooltip().await.starts_with("DSH A2 | Codex "));
+    let age = |seconds: i64| dsh.dsh_accounts.lock().unwrap()[1].usage.as_mut().unwrap().fetched_at -= seconds;
+    age(1000);
+    let skipped = at(11).await;
+    assert_eq!(slides(&skipped), [Some(1)]);
+    assert_eq!(skipped.account.unwrap().id, AUTO_ACCOUNT);
+    age(-1000);
+    // The active account may be the one that cannot be read.
+    dsh.has_reading.store(false, Ordering::Release);
+    assert_eq!(slides(&at(12).await), [Some(2)]);
+    dsh.has_reading.store(true, Ordering::Release);
+
+    apply_settings_patch(&NoWindow, &runtime.state, json!({"dshShowAllAccounts":false}), false).await.unwrap();
+    let single = at(40).await;
+    assert_eq!(slides(&single), [None]);
+    assert!(serde_json::to_value(&single).unwrap().get("account").is_none());
+    assert!(tooltip().await.starts_with("DSH | 5H 10% | WK 40%"));
 }
 
 #[tokio::test]
