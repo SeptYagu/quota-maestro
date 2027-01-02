@@ -37,9 +37,9 @@ export function ProtectionStatusView({ settings, provider, compact = false }: {
   }
   const message = protectionMessage(t, targetProvider, protection);
   if (compact) {
-    return message ? <div role="status" aria-label={t('protectionStatus')} className="tray-menu-item text-xs opacity-80">
+    return message ? <p role="status" aria-label={t('protectionStatus')} className="tray-menu-status">
       {`${t(PROVIDER_LABEL_KEY[targetProvider])} · ${message}`}
-    </div> : null;
+    </p> : null;
   }
   if (!message && pending.length === 0 && !resumeError) return null;
   const cancel = async () => {

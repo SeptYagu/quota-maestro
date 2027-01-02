@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Docked quota bars are coloured by position in five fixed 20% bands, from red to green, in both themes. The numbers in the expanded overlay and the tray icon keep their three level colours.
+- Settings and the tray menu are much shorter. Status text appears only when something needs attention, and each problem is reported once. Long explanations, diagnostics and connection details are gone instead of folded away. Saved settings are unchanged.
+
+### Removed
+
+- The tray menu no longer repeats the language and startup settings or the rotation status. Both settings stay under **Settings → General**.
+- Settings drop the read-only Codex and Antigravity workspace browsers, the history of weekly resets behind weekly activation, the button that reapplied a working connection, and the cache token counts. The Antigravity sign-in button appears only when a sign-in may be needed.
 
 ## [1.13.0] - 2027-01-01
 

@@ -114,7 +114,7 @@ Whenever a new sign-in is needed, an **Open sign-in window** button appears unde
 
 Disconnect before uninstalling, or Claude Code keeps calling the removed bridge.
 
-Turn on **Observe prompt cache** in Claude settings. With the Claude Code 2.1.251 or later statusline connected, it shows each recent main conversation's cache state, estimated expiry, and cache tokens read or written in the last response. Observation uses local statusline data and sends no keep-alive messages.
+Turn on **Observe prompt cache** in Claude settings. With the Claude Code 2.1.251 or later statusline connected, it shows each recent main conversation's cache state and estimated expiry. Observation uses local statusline data and sends no keep-alive messages.
 
 ### Antigravity
 

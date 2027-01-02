@@ -330,14 +330,16 @@ html, body, #root {
   white-space: nowrap;
   cursor: default;
 }
-/* Preserve the 10px padding on each side used by trayMenuWidthForText. */
-.tray-menu .tray-menu-item[role=status] {
-  background: var(--subtle);
+/* Wraps inside the popup like the other notices, so a long message never widens it. */
+.tray-menu-status {
+  border-radius: 5px;
+  background: var(--accent-subtle);
   box-shadow: inset 3px 0 var(--accent);
-  color: var(--secondary);
-  opacity: 1;
+  padding: 7px 10px;
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1.35;
 }
-.tray-menu .tray-menu-item[role=status]:first-child { color: var(--accent); background: var(--accent-subtle); }
 .tray-menu button.tray-menu-item:hover:enabled { background: var(--hover); }
 .tray-menu button.tray-menu-item:focus-visible { outline-offset: -2px; }
 .tray-menu .tray-menu-item[aria-checked=true] > span:last-child { color: var(--accent); font-weight: 700; }

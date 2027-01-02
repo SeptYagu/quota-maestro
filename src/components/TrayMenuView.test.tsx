@@ -80,6 +80,10 @@ const laidOutWidth = (call: number) => {
 };
 
 it('reports a protection problem of the source on show and is silent otherwise', async () => {
+  // Here longer text is wider, so the menu would grow if the notice were measured.
+  vi.spyOn(Range.prototype, 'getBoundingClientRect').mockImplementation(function (this: Range) {
+    return { width: this.toString().length * 10 } as DOMRect;
+  });
   const display: DisplayState = {
     revision: 1, settingsRevision: 1, effectiveProvider: 'claude', manualProvider: 'codex',
     sourceKey: 'claude', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
@@ -91,6 +95,8 @@ it('reports a protection problem of the source on show and is silent otherwise',
   } };
   render(<TrayMenuView settings={settings} display={display} onPatchSettings={vi.fn()} />);
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_auto_pause_status', { provider: 'claude' }));
+  const layouts = () => tauri.invoke.mock.calls.filter(([command]) => command === 'layout_tray_menu');
+  await waitFor(() => expect(layouts()).toHaveLength(1));
   const report = (revision: number, summary: string) => act(() => {
     tauri.listeners.get('auto_pause_status_changed')!({ payload: { provider: 'claude', enabled: true, revision, summary } });
   });
@@ -98,6 +104,7 @@ it('reports a protection problem of the source on show and is silent otherwise',
   expect(screen.queryByRole('status')).toBeNull();
   report(2, 'quotaLow');
   expect(screen.getByRole('status').textContent).toBe('Claude · Quota low, blocking new requests.');
+  expect(layouts()).toHaveLength(1);
 });
 
 it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {
