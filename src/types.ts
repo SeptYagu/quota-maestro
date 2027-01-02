@@ -90,7 +90,7 @@ export function defaultProviderPreference(provider: Provider): ProviderPreferenc
 export type OrdinarySetting =
   | 'quotaCarouselEnabled' | 'quotaCarouselIntervalSeconds' | 'provider'
   | 'autoPauseFiveHourMessage' | 'autoPauseWeeklyMessage' | 'minimaxPauseMessage'
-  | 'claudeLivePolling' | 'claudeCacheObservation'
+  | 'dshShowAllAccounts' | 'claudeLivePolling' | 'claudeCacheObservation'
   | 'antigravityLivePolling' | 'antigravityPool' | 'antigravityCliPath'
   | 'showProviderLogo' | 'overlayLayout' | 'theme' | 'scalePercent'
   | 'backgroundTransparencyPercent' | 'showCredits'
@@ -105,6 +105,19 @@ export type SettingsPatch = Partial<Pick<OverlaySettings, OrdinarySetting>> & {
   providerPreferences?: Partial<Record<Provider, Partial<ProviderPreference>>>;
 };
 
+/** One account of a DSH subscription. Only the active one drives protection,
+ * history, notifications and burn rate; the others are display only. */
+export interface DshAccountReading {
+  id: string;
+  label: string;
+  active: boolean;
+  /** Null for the active account, whose reading is the snapshot's own `usage`,
+   * and for an account that has not been read yet. */
+  usage: CodexUsage | null;
+  /** The latest poll could not read this account, so `usage` is an older one. */
+  failed: boolean;
+}
+
 export interface MonitorSnapshot {
   provider: Provider;
   sourceKey: string;
@@ -115,6 +128,8 @@ export interface MonitorSnapshot {
   health: 'disabled' | 'checking' | 'current' | 'stale' | 'failed' | 'needsSetup' | 'signInExpired';
   error: string | null;
   usage: CodexUsage | null;
+  /** Every account of a DSH subscription, in DSH's order. */
+  accounts?: DshAccountReading[];
   /** Claude Code's terminal login needs the person (Claude live reading). */
   signIn?: SignInAlert | null;
   weeklyWindowEvidence?: {
@@ -147,6 +162,8 @@ export interface OverlaySettings {
   dshInstanceId: string;
   dshAccountId: string;
   dshSessionIds: string[];
+  /** List every account of the DSH subscription on the overlay, not only the active one. */
+  dshShowAllAccounts?: boolean;
   claudeLivePolling: boolean;
   claudeCacheObservation: boolean;
   antigravityLivePolling?: boolean;
@@ -214,6 +231,7 @@ export const DEFAULT_SETTINGS: OverlaySettings = {
   dshInstanceId: '',
   dshAccountId: '',
   dshSessionIds: [],
+  dshShowAllAccounts: true,
   claudeLivePolling: false,
   claudeCacheObservation: false,
   antigravityLivePolling: true,

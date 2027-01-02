@@ -281,8 +281,9 @@ async fn read_antigravity_live(
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
+    let mut accounts = Vec::new();
     let result = state.dsh.read_bound_usage(
-        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url,
+        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url, &mut accounts,
     ).await;
     let _source_commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation
@@ -292,9 +293,13 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
     if matches!(result, Err(crate::dsh::UsageError::Binding(_))) {
         // Keep historical observations but withdraw the current display until
         // a successful read publishes freshly verified account data.
-        state.has_reading.store(false, Ordering::Release);
-        *state.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        state.withdraw_dsh_reading();
         state.display_wake.notify_one();
+    } else if !accounts.is_empty() {
+        // Without a confirmed account list, keep the lines already on display.
+        let mut shown = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
+        crate::dsh::AccountReading::keep_last(&mut accounts, &shown);
+        *shown = accounts;
     }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     reader.observation = None;

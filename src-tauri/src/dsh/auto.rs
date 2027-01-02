@@ -529,8 +529,7 @@ async fn suspend_unverified<S: TrayPresentationSink>(
         runtime.source_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }).is_err() { return; }
-    runtime.has_reading.store(false, Ordering::Release);
-    *runtime.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    runtime.withdraw_dsh_reading();
     *runtime.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = None;
     crate::commands::process_usage_error(sink, &runtime).await;
     runtime.status_wake.notify_one();

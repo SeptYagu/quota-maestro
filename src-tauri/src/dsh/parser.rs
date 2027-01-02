@@ -1,7 +1,7 @@
 //! Strict parsing of the public dsh-codex-subscription 3.2.3 projections.
 //! No local Codex file, pipe, OAuth credential or alternate provider is consulted.
-use super::Account;
-use crate::codex::{QuotaSnapshot, RawCodexUsage};
+use super::{Account, AccountReading};
+use crate::codex::{client::pro_plan, QuotaSnapshot, RawCodexUsage};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -65,13 +65,16 @@ pub(super) fn accounts(value: &Value) -> Result<Vec<Account>, String> {
     Ok(result)
 }
 
+fn account_row<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+    value["accounts"].as_array()?.iter().find(|row| row["id"] == id)
+}
+
 // The status and quota projections can expose different account fields.
 // Keep this signal local to the current poll, never in the connection cache.
 pub(super) fn accounts_with_plan(value: &Value, requested: &str) -> Result<(Vec<Account>, bool), String> {
     let identities = accounts(value)?;
-    let pro = value["accounts"].as_array().into_iter().flatten()
-        .find(|row| row["id"] == requested && row["active"] == true)
-        .is_some_and(|row| crate::codex::client::pro_plan(&[row]) == Some(true));
+    let pro = account_row(value, requested)
+        .is_some_and(|row| row["active"] == true && pro_plan(&[row]) == Some(true));
     Ok((identities, pro))
 }
 
@@ -177,7 +180,7 @@ fn parse_usage(
         }
         if seconds == 18_000 && window["usedPercent"].is_null()
             && window["remainingPercent"].is_null() && window["resetsAt"].is_null()
-            && crate::codex::client::pro_plan(&[row, reading, codex[0]]).unwrap_or(verified_pro)
+            && pro_plan(&[row, reading, codex[0]]).unwrap_or(verified_pro)
         {
             pro_placeholder = true;
             continue;
@@ -273,6 +276,24 @@ pub(super) fn fresh_usage(
         );
     }
     Ok((raw, fetched_ms))
+}
+
+/// One line per account, in DSH's order. An account that cannot be read never
+/// affects the others. The active account's own reading stays with `fresh_usage`.
+pub(super) fn account_readings(
+    value: &Value, status: &Value, accounts: Vec<Account>, active_id: &str, now_ms: i64,
+) -> Result<Vec<AccountReading>, String> {
+    selected_usage(value, active_id, Some(&accounts))?;
+    Ok(accounts.into_iter().map(|account| {
+        if account.active {
+            return AccountReading { account, usage: None, failed: false };
+        }
+        let pro = account_row(status, &account.id).is_some_and(|row| pro_plan(&[row]) == Some(true));
+        let usage = account_row(value, &account.id)
+            .and_then(|row| parse_usage(row, &account.id, now_ms, pro).ok())
+            .map(|(raw, _)| raw.to_ui(None, None));
+        AccountReading { failed: usage.is_none(), account, usage }
+    }).collect())
 }
 
 fn session_rows(value: &Value) -> Result<&Vec<Value>, String> {
@@ -392,6 +413,43 @@ mod tests {
         assert!(parse(&data).unwrap().0.weekly_only());
         data["accounts"][0]["usage"]["planName"] = json!("Plus");
         assert!(parse(&data).is_err());
+    }
+
+    #[test]
+    fn every_account_is_read_on_its_own_and_listed_in_dsh_order() {
+        let status = json!({"authenticated":true, "provider":"openai-codex", "accounts":[
+            {"id":"b", "label":"B", "active":false},
+            {"id":"active-a", "label":"A", "active":true},
+            {"id":"pro", "label":"C", "active":false, "planName":"ChatGPT Pro"},
+            {"id":"broken", "label":"D", "active":false}
+        ]});
+        let row = |id: &str| {
+            let mut row = reading()["accounts"][0].clone();
+            row["id"] = json!(id);
+            row
+        };
+        let mut data = json!({"accounts":[row("active-a"), row("b"), row("pro"), {"id":"broken","error":"offline"}]});
+        // Only an account's own Pro plan can explain its blank five-hour window.
+        data["accounts"][2]["usage"]["rateLimits"][0]["windows"][1] = json!({"windowSeconds":18000});
+        let list = |data: &Value| account_readings(data, &status, accounts(&status).unwrap(), "active-a", NOW);
+        let summary = |data: &Value| list(data).unwrap().into_iter().map(|line| {
+            let usage = line.usage.map(|u| (u.five_hour_remaining_percent, u.week_remaining_percent, u.weekly_only()));
+            (line.account.id, line.failed, usage)
+        }).collect::<Vec<_>>();
+        let expected = [
+            ("b".to_owned(), false, Some((Some(78), Some(29), false))),
+            ("active-a".to_owned(), false, None),
+            ("pro".to_owned(), false, Some((None, Some(29), true))),
+            ("broken".to_owned(), true, None),
+        ];
+        assert_eq!(summary(&data), expected);
+        // The active account reports its own failure through `fresh_usage`.
+        data["accounts"][0] = json!({"id":"active-a","error":"offline"});
+        assert_eq!(summary(&data), expected);
+        data["accounts"][1]["usage"]["rateLimits"][0]["windows"][1] = json!({"windowSeconds":18000});
+        assert!(list(&data).unwrap()[0].failed);
+        data["accounts"].as_array_mut().unwrap().pop();
+        assert!(list(&data).is_err());
     }
 
     #[test]

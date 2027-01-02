@@ -1101,6 +1101,7 @@ pub(crate) mod tests {
                 &settings.dsh_account_id,
                 &settings.dsh_instance_id,
                 &settings.dsh_base_url,
+                &mut Vec::new(),
             )
             .await
             .unwrap();

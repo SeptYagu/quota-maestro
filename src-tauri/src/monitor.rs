@@ -85,6 +85,10 @@ pub struct Snapshot {
     pub health: String,
     pub error: Option<String>,
     pub usage: Option<SnapshotUsage>,
+    /// Every account of a DSH subscription, in DSH's order. Other providers
+    /// have none. The active account's reading is `usage` above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<crate::dsh::AccountReading>,
     /// Claude Code's terminal login needs the person (Claude live reading).
     pub sign_in: Option<crate::claude::live::SignInAlert>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,6 +434,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         source_generation: generation,
         presentation: p.metadata,
     });
+    let accounts = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let enabled = state.monitor_enabled.load(Ordering::Acquire);
     let available = enabled && state.has_reading.load(Ordering::Acquire);
     let (phase, error) = {
@@ -479,6 +484,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         health: health.into(),
         error: if state.provider == Provider::MiniMax { last_error } else { error.or(last_error) },
         usage,
+        accounts,
         sign_in,
         weekly_window_evidence: enabled.then(|| {
             state.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).evidence()

@@ -28,6 +28,7 @@ enum Behavior {
 struct Fixture {
     behavior: Behavior,
     active_b: AtomicBool,
+    b_readable: AtomicBool,
     ws_alive: AtomicBool,
     pong_count: AtomicUsize,
     requests: Mutex<Vec<Value>>,
@@ -69,6 +70,7 @@ impl Server {
         let fixture = Arc::new(Fixture {
             behavior,
             active_b: AtomicBool::new(false),
+            b_readable: AtomicBool::new(false),
             ws_alive: AtomicBool::new(false),
             pong_count: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
@@ -288,6 +290,9 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
             let mut usage = json!({"accounts":[{"id":a,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":90,"remainingPercent":10,"resetsAt":fetched/1000+10000},{"windowSeconds":604800,"usedPercent":60,"remainingPercent":40,"resetsAt":fetched/1000+600000}]}]}},{"id":b,"error":"Fixture account not signed in"}]});
             if state.behavior == Behavior::ProStatus {
                 usage["accounts"][0]["usage"]["rateLimits"][0]["windows"][0] = json!({"windowSeconds":18000});
+            }
+            if state.b_readable.load(Ordering::Acquire) {
+                usage["accounts"][1] = json!({"id":b,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":25,"remainingPercent":75,"resetsAt":fetched/1000+7200},{"windowSeconds":604800,"usedPercent":80,"remainingPercent":20,"resetsAt":fetched/1000+300000}]}]}});
             }
             usage
         }
@@ -1292,13 +1297,52 @@ async fn quota_uses_one_bound_connection_without_session_discovery() {
     let dsh = runtime.state.monitors.get(crate::config::Provider::Dsh);
     server.fixture.requests.lock().await.clear();
     for (instance, origin) in [("other", server.origin.as_str()), (runtime.id.as_str(), "http://127.0.0.1:1")] {
-        assert!(dsh.dsh.read_bound_usage(AUTO_ACCOUNT, instance, origin).await.is_err());
+        assert!(dsh.dsh.read_bound_usage(AUTO_ACCOUNT, instance, origin, &mut Vec::new()).await.is_err());
     }
     assert!(server.fixture.requests.lock().await.is_empty());
     crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
     let requests = server.fixture.requests.lock().await;
     assert_eq!(requests.iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(),
         ["codex-subscription/status", "codex-subscription/usage/accounts", "codex-subscription/status"]);
+}
+
+#[tokio::test]
+async fn every_account_is_published_beside_the_active_reading() {
+    use crate::{commands::refresh_usage, config::Provider};
+    let server = Server::start(Behavior::AutoBridge).await;
+    server.fixture.b_readable.store(true, Ordering::Release);
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    let published = || async {
+        let snapshot = runtime.state.monitors.snapshot(Provider::Dsh).await.unwrap();
+        serde_json::to_value(snapshot).unwrap()
+    };
+    refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let first = published().await;
+    assert_eq!(first["usage"]["fiveHourRemainingPercent"], 10);
+    assert_eq!(first["accounts"][0],
+        json!({"id":AUTO_ACCOUNT,"label":"A","active":true,"usage":null,"failed":false}));
+    let other = &first["accounts"][1];
+    assert_eq!((&other["id"], &other["label"], &other["active"], &other["failed"]),
+        (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false), &json!(false)));
+    assert_eq!((&other["usage"]["fiveHourRemainingPercent"], &other["usage"]["weekRemainingPercent"]),
+        (&json!(75), &json!(20)));
+
+    // An account that cannot be read keeps its last reading, marked as such.
+    server.fixture.b_readable.store(false, Ordering::Release);
+    refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let second = published().await["accounts"].clone();
+    assert_eq!(second[1]["failed"], true);
+    assert_eq!(second[1]["usage"], other["usage"]);
+    // So does the whole list while DSH is briefly unavailable.
+    server.fixture.quota_http_status.store(502, Ordering::Release);
+    assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
+    assert_eq!(published().await["accounts"], second);
+    // Nothing is shown once the subscription can no longer be verified.
+    server.fixture.quota_http_status.store(401, Ordering::Release);
+    assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
+    assert!(published().await.get("accounts").is_none());
 }
 
 #[tokio::test]
@@ -1506,11 +1550,13 @@ async fn transient_subscription_failure_keeps_stored_identity_until_positive_ver
     let dsh = runtime.state.monitors.get(Provider::Dsh);
     crate::commands::refresh_usage(&NoWindow, &dsh).await.unwrap();
     let before = runtime.state.config_manager.load_settings();
+    assert_eq!(dsh.dsh_accounts.lock().unwrap().len(), 2);
     for changed in [false, true] {
         server.fixture.fail_status.store(true, Ordering::Release);
         auto::reconcile(&NoWindow, &runtime.state, false).await;
         assert!(!runtime.state.dsh.cached_status().connected);
         assert!(dsh.last_usage().is_none());
+        assert!(dsh.dsh_accounts.lock().unwrap().is_empty());
         assert_eq!(runtime.state.config_manager.load_settings(), before);
         assert_eq!(runtime.state.settings.lock().await.dsh_account_id, AUTO_ACCOUNT);
         server.fixture.active_b.store(changed, Ordering::Release);

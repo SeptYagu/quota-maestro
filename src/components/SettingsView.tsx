@@ -844,6 +844,9 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
           </label>
           {autoDisplay && <p id={`${provider}-quota-display-hint`} className={hint}>{t('quotaDisplayHint')}</p>}
         </div>
+        {provider === 'dsh' && <Toggle label={t('dshShowAllAccounts')} checked={settings.dshShowAllAccounts !== false}
+          onChange={dshShowAllAccounts => onPatchSettings({ dshShowAllAccounts })}
+          hintText={t('dshShowAllAccountsHint')} hintId="dsh-show-all-accounts-hint" />}
         {!weeklyOnly && <BurnRateOptions provider={provider} algorithm={preference.fiveHourBurnRateAlgorithm ?? 'legacy'} usage={monitors[provider]?.usage} onPatchSettings={onPatchSettings} />}
       </Section>
     </div>

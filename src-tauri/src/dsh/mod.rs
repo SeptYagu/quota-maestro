@@ -19,7 +19,7 @@ mod parser;
 pub(crate) mod setup;
 mod url;
 
-use crate::codex::RawCodexUsage;
+use crate::codex::{CodexUsage, RawCodexUsage};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{
     header::{HeaderValue, COOKIE, LOCATION, SET_COOKIE},
@@ -77,6 +77,29 @@ pub struct Account {
     pub id: String,
     pub label: String,
     pub active: bool,
+}
+/// One line of the overlay's account list. Display only: protection, history,
+/// burn rate and notifications keep following the bound active account.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountReading {
+    #[serde(flatten)]
+    pub account: Account,
+    /// `None` for the active account, whose reading is published separately,
+    /// and for an account that has not been read yet.
+    pub usage: Option<CodexUsage>,
+    /// The latest poll could not read this account, so `usage` is an older one.
+    pub failed: bool,
+}
+impl AccountReading {
+    /// An account that could not be read this time keeps its last reading.
+    pub(crate) fn keep_last(next: &mut [Self], previous: &[Self]) {
+        for line in next.iter_mut().filter(|line| line.failed) {
+            line.usage = previous.iter()
+                .find(|old| old.account.id == line.account.id)
+                .and_then(|old| old.usage.clone());
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -402,17 +425,20 @@ impl Manager {
 
     #[cfg(test)]
     async fn read_usage(&self, account_id: &str) -> Result<RawCodexUsage, String> {
-        self.read_usage_inner(account_id, None).await.map_err(UsageError::message)
+        self.read_usage_inner(account_id, None, &mut Vec::new()).await.map_err(UsageError::message)
     }
 
+    /// Returns the bound active account's reading. `readings` receives one line
+    /// per account as soon as their identities are confirmed, so the others are
+    /// still reported when the active account's own row is unusable.
     pub(crate) async fn read_bound_usage(
-        &self, account_id: &str, instance: &str, origin: &str,
+        &self, account_id: &str, instance: &str, origin: &str, readings: &mut Vec<AccountReading>,
     ) -> Result<RawCodexUsage, UsageError> {
-        self.read_usage_inner(account_id, Some((instance, origin))).await
+        self.read_usage_inner(account_id, Some((instance, origin)), readings).await
     }
 
     async fn read_usage_inner(
-        &self, account_id: &str, expected: Option<(&str, &str)>,
+        &self, account_id: &str, expected: Option<(&str, &str)>, readings: &mut Vec<AccountReading>,
     ) -> Result<RawCodexUsage, UsageError> {
         let mut state = self.inner.lock().await;
         let connection = live_connection(&state).map_err(UsageError::Binding)?;
@@ -436,16 +462,19 @@ impl Manager {
         };
         let accounts = || async {
             let status = connection.rpc("codex-subscription/status", json!({})).await.map_err(rpc_error)?;
-            parser::accounts_with_plan(&status, account_id).map_err(UsageError::Binding)
+            let (accounts, pro) = parser::accounts_with_plan(&status, account_id).map_err(UsageError::Binding)?;
+            Ok::<_, UsageError>((accounts, pro, status))
         };
         let (raw, fetched_ms) = timeout(Duration::from_secs(20), async {
-            let (before, was_pro) = accounts().await?;
+            let (before, was_pro, _) = accounts().await?;
             parser::active_account(&before, account_id).map_err(UsageError::Binding)?;
             let reading = connection
                 .rpc("codex-subscription/usage/accounts", json!({"force":true}))
                 .await.map_err(rpc_error)?;
-            let (after, is_pro) = accounts().await?;
+            let (after, is_pro, status) = accounts().await?;
             parser::consistent_identity(&before, &after, account_id).map_err(UsageError::Binding)?;
+            *readings = parser::account_readings(&reading, &status, after, account_id, now_ms())
+                .map_err(UsageError::Temporary)?;
             parser::fresh_usage(
                 &reading, account_id, now_ms(), started_ms, previous_ms, &before, was_pro && is_pro,
             ).map_err(UsageError::Temporary)

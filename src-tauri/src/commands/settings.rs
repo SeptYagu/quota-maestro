@@ -290,6 +290,8 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub dsh_session_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub dsh_show_all_accounts: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub claude_live_polling: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub claude_cache_observation: Option<bool>,
@@ -367,6 +369,9 @@ impl SettingsPatch {
         }
         if let Some(v) = &self.dsh_session_ids {
             settings.dsh_session_ids = v.clone();
+        }
+        if let Some(v) = self.dsh_show_all_accounts {
+            settings.dsh_show_all_accounts = v;
         }
         if let Some(v) = self.claude_live_polling {
             settings.claude_live_polling = v;
@@ -956,7 +961,8 @@ mod settings_patch_tests {
 
     #[test]
     fn boolean_preferences_accept_only_booleans_and_survive_the_persistence_chain() {
-        let cases: [(&str, bool, fn(&OverlaySettings) -> bool); 8] = [
+        let cases: [(&str, bool, fn(&OverlaySettings) -> bool); 9] = [
+            ("dshShowAllAccounts", true, |s| s.dsh_show_all_accounts),
             ("showPercentageGrid", false, |s| s.show_percentage_grid),
             ("recordUsageHistory", true, |s| s.record_usage_history),
             ("historyShowUsed", false, |s| s.history_show_used),
