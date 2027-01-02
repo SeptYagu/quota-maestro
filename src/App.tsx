@@ -12,6 +12,7 @@ import { TrayMenuView } from './components/TrayMenuView';
 import { HistoryView } from './components/HistoryView';
 import { useDisplayState } from './hooks/useDisplayState';
 import { useProviderMonitors } from './hooks/useProviderMonitors';
+import { accountTag } from './providers';
 import { WindowActivity, useWindowActivity } from './hooks/useWindowActivity';
 
 export const App: React.FC = () => {
@@ -153,13 +154,18 @@ export const App: React.FC = () => {
       && (expectedSourceGeneration === undefined || monitor.sourceGeneration === expectedSourceGeneration)
     ),
   );
-  const displayedUsage = matchesSource ? monitor?.usage ?? null : null;
+  // The rotation shows the accounts of a DSH subscription one at a time. The
+  // active account's reading is the source's own.
+  const account = matchesSource ? monitor?.accounts?.find(({ id }) => id === display?.account?.id) : undefined;
+  const reading = account && !account.active ? account.usage : monitor?.usage;
+  const displayedUsage = matchesSource ? reading ?? null : null;
   return (
     <OverlayView
       settings={settings}
       provider={effectiveProvider}
       usage={displayedUsage}
-      accounts={matchesSource ? monitor?.accounts : undefined}
+      account={account}
+      accountTag={account && accountTag(display?.account)}
       isLoading={monitor?.health === 'checking'}
       dockState={dockState ?? undefined}
       monitors={monitors}

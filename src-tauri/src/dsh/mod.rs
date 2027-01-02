@@ -28,6 +28,7 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -78,7 +79,7 @@ pub struct Account {
     pub label: String,
     pub active: bool,
 }
-/// One line of the overlay's account list. Display only: protection, history,
+/// The latest reading of one account. Display only: protection, history,
 /// burn rate and notifications keep following the bound active account.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -89,9 +90,23 @@ pub struct AccountReading {
     /// and for an account that has not been read yet.
     pub usage: Option<CodexUsage>,
     /// The latest poll could not read this account, so `usage` is an older one.
+    #[serde(skip)]
     pub failed: bool,
 }
 impl AccountReading {
+    /// The numbers behind "A1", "A2"…: those in DSH's own names ("Account 2")
+    /// if every account has a different one, otherwise the positions in its list.
+    pub(crate) fn numbers(lines: &[Self]) -> Vec<u32> {
+        let named: Vec<u32> = lines.iter().filter_map(|line| {
+            line.account.label.strip_prefix("Account ")?.parse::<u32>().ok().filter(|n| (1..1000).contains(n))
+        }).collect();
+        if named.iter().collect::<HashSet<_>>().len() == lines.len() {
+            named
+        } else {
+            (1..=lines.len() as u32).collect()
+        }
+    }
+
     /// An account that could not be read this time keeps its last reading.
     pub(crate) fn keep_last(next: &mut [Self], previous: &[Self]) {
         for line in next.iter_mut().filter(|line| line.failed) {

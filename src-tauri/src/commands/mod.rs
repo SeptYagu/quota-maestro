@@ -40,6 +40,8 @@ pub struct AppServices {
     #[cfg(windows)]
     pub audio: OnceLock<crate::audio::AudioHandle>,
     pub displayed_provider: std::sync::atomic::AtomicU8,
+    /// Changes together with the provider, under the tray gate.
+    pub(crate) displayed_account: StdMutex<Option<crate::display::Account>>,
     pub display: StdMutex<crate::display::Controller>,
     pub display_wake: tokio::sync::Notify,
     pub status_wake: tokio::sync::Notify,
@@ -159,13 +161,8 @@ impl ProviderRuntime {
 
     /// Copy just the timestamp, never the balance strings, on carousel ticks.
     pub(crate) fn displayable_reading_at(&self) -> Option<i64> {
-        let cache = self.presentation.lock().unwrap_or_else(|p| p.into_inner());
-        let usage = &cache.published.as_ref()?.usage;
-        (usage.five_hour_remaining_percent.is_some()
-            || usage.week_remaining_percent.is_some()
-            || usage.minimax.five_hour_unlimited || usage.minimax.week_unlimited
-            || (usage.has_credits && usage.credits_balance.is_some()))
-        .then_some(usage.fetched_at)
+        self.presentation.lock().unwrap_or_else(|p| p.into_inner())
+            .published.as_ref().and_then(|p| p.usage.displayable_at())
     }
 
     /// Staleness applies to every published reading, even one with no
@@ -198,6 +195,16 @@ impl ProviderRuntime {
 
     pub(crate) fn is_displayed(&self) -> bool {
         self.is_current() && self.displayed_provider.load(Ordering::Acquire) == self.provider.index()
+    }
+
+    /// The account of this source now on display while several take turns,
+    /// and its number.
+    pub(crate) fn displayed_account(&self) -> Option<(u32, crate::dsh::AccountReading)> {
+        if self.provider != Provider::Dsh { return None; }
+        let shown = self.services.displayed_account.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        let line = self.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner())
+            .iter().find(|line| line.account.id == shown.id).cloned()?;
+        Some((shown.number, line))
     }
 
     pub(crate) fn record_weekly_read(
@@ -273,6 +280,7 @@ impl AppState {
             #[cfg(windows)]
             audio: OnceLock::new(),
             displayed_provider: std::sync::atomic::AtomicU8::new(settings.provider.index()),
+            displayed_account: Default::default(),
             display: StdMutex::new(crate::display::Controller::new(&settings)),
             display_wake: Default::default(),
             status_wake: Default::default(),

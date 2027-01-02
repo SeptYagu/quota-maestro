@@ -28,6 +28,7 @@ enum Behavior {
 struct Fixture {
     behavior: Behavior,
     active_b: AtomicBool,
+    a_unreadable: AtomicBool,
     b_readable: AtomicBool,
     ws_alive: AtomicBool,
     pong_count: AtomicUsize,
@@ -70,6 +71,7 @@ impl Server {
         let fixture = Arc::new(Fixture {
             behavior,
             active_b: AtomicBool::new(false),
+            a_unreadable: AtomicBool::new(false),
             b_readable: AtomicBool::new(false),
             ws_alive: AtomicBool::new(false),
             pong_count: AtomicUsize::new(0),
@@ -291,8 +293,11 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
             if state.behavior == Behavior::ProStatus {
                 usage["accounts"][0]["usage"]["rateLimits"][0]["windows"][0] = json!({"windowSeconds":18000});
             }
+            if state.a_unreadable.load(Ordering::Acquire) {
+                usage["accounts"][0] = json!({"id":a,"error":"Fixture account not signed in"});
+            }
             if state.b_readable.load(Ordering::Acquire) {
-                usage["accounts"][1] = json!({"id":b,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":25,"remainingPercent":75,"resetsAt":fetched/1000+7200},{"windowSeconds":604800,"usedPercent":80,"remainingPercent":20,"resetsAt":fetched/1000+300000}]}]}});
+                usage["accounts"][1] = json!({"id":b,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":25,"remainingPercent":75,"resetsAt":fetched/1000+7200},{"windowSeconds":604800,"usedPercent":97,"remainingPercent":3,"resetsAt":fetched/1000+300000}]}]}});
             }
             usage
         }
@@ -817,6 +822,27 @@ impl crate::commands::UsageSource for NoWindow {
         crate::commands::read_dsh_usage(state, &settings, generation).await
     }
 }
+/// Like `NoWindow`, but remembers the text the tray shows.
+#[derive(Default)]
+struct Tray(std::sync::Mutex<String>);
+impl Tray {
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+impl crate::tray::TrayPresentationSink for Tray {
+    fn present(&self, frame: crate::tray::TrayPresentation) {
+        *self.0.lock().unwrap() = frame.tooltip;
+    }
+    fn app_handle(&self) -> Option<&tauri::AppHandle> {
+        None
+    }
+}
+impl crate::commands::UsageSource for Tray {
+    async fn read_usage(&self, state: &crate::commands::ProviderRuntime) -> Result<RawCodexUsage, String> {
+        crate::commands::UsageSource::read_usage(&NoWindow, state).await
+    }
+}
 struct AutoRuntime {
     directory: std::path::PathBuf,
     state: Arc<crate::commands::AppState>,
@@ -1322,27 +1348,141 @@ async fn every_account_is_published_beside_the_active_reading() {
     let first = published().await;
     assert_eq!(first["usage"]["fiveHourRemainingPercent"], 10);
     assert_eq!(first["accounts"][0],
-        json!({"id":AUTO_ACCOUNT,"label":"A","active":true,"usage":null,"failed":false}));
+        json!({"id":AUTO_ACCOUNT,"label":"A","active":true,"usage":null}));
     let other = &first["accounts"][1];
-    assert_eq!((&other["id"], &other["label"], &other["active"], &other["failed"]),
-        (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false), &json!(false)));
+    assert_eq!((&other["id"], &other["label"], &other["active"]),
+        (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false)));
     assert_eq!((&other["usage"]["fiveHourRemainingPercent"], &other["usage"]["weekRemainingPercent"]),
-        (&json!(75), &json!(20)));
+        (&json!(75), &json!(3)));
 
-    // An account that cannot be read keeps its last reading, marked as such.
+    // An account that cannot be read keeps its last reading.
     server.fixture.b_readable.store(false, Ordering::Release);
     refresh_usage(&NoWindow, &dsh).await.unwrap();
-    let second = published().await["accounts"].clone();
-    assert_eq!(second[1]["failed"], true);
-    assert_eq!(second[1]["usage"], other["usage"]);
+    assert!(dsh.dsh_accounts.lock().unwrap()[1].failed);
+    assert_eq!(published().await["accounts"], first["accounts"]);
     // So does the whole list while DSH is briefly unavailable.
     server.fixture.quota_http_status.store(502, Ordering::Release);
     assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
-    assert_eq!(published().await["accounts"], second);
+    assert_eq!(published().await["accounts"], first["accounts"]);
     // Nothing is shown once the subscription can no longer be verified.
     server.fixture.quota_http_status.store(401, Ordering::Release);
     assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
     assert!(published().await.get("accounts").is_none());
+}
+
+#[tokio::test]
+async fn accounts_take_turns_on_the_overlay_and_in_the_tray() {
+    use crate::{
+        commands::{apply_settings_patch, refresh_usage},
+        config::Provider,
+        display::{tick, Snapshot},
+    };
+    let server = Server::start(Behavior::AutoBridge).await;
+    server.fixture.b_readable.store(true, Ordering::Release);
+    let runtime = AutoRuntime::new(&server).await;
+    let tray = Tray::default();
+    auto::reconcile(&tray, &runtime.state, false).await;
+    apply_settings_patch(&tray, &runtime.state, json!({"quotaCarouselEnabled":true}), false).await.unwrap();
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    refresh_usage(&tray, &dsh).await.unwrap();
+    let start = std::time::Instant::now();
+    let at = |seconds| tick(&tray, &runtime.state, start + Duration::from_secs(seconds), false);
+    let slides = |snapshot: &Snapshot| -> Vec<Option<u32>> {
+        snapshot.candidates.iter().map(|slide| slide.account.as_ref().map(|account| account.number)).collect()
+    };
+
+    let first = at(0).await;
+    assert_eq!(slides(&first), [Some(1), Some(2)]);
+    assert_eq!(serde_json::to_value(&first).unwrap()["account"], json!({"id":AUTO_ACCOUNT,"number":1}));
+    assert!(tray.text().starts_with("DSH A1 | 5H 10% | WK 40%"));
+    let second = at(9).await;
+    assert_eq!(serde_json::to_value(&second).unwrap()["account"], json!({"id":AUTO_ACCOUNT_B,"number":2}));
+    assert_eq!((second.source_key, second.source_generation), (first.source_key, first.source_generation));
+    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 3%"));
+
+    // A failed read keeps the last reading in the rotation while it is fresh.
+    // The tray says so, whether this account failed or all of them.
+    server.fixture.quota_http_status.store(502, Ordering::Release);
+    assert!(refresh_usage(&tray, &dsh).await.is_err());
+    assert!(tray.text().starts_with("DSH A2 | Codex "));
+    server.fixture.quota_http_status.store(0, Ordering::Release);
+    refresh_usage(&tray, &dsh).await.unwrap();
+    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 3%"));
+    server.fixture.b_readable.store(false, Ordering::Release);
+    refresh_usage(&tray, &dsh).await.unwrap();
+    assert!(tray.text().starts_with("DSH A2 | Codex "));
+    assert_eq!(slides(&at(10).await), [Some(1), Some(2)]);
+    let age = |seconds: i64| dsh.dsh_accounts.lock().unwrap()[1].usage.as_mut().unwrap().fetched_at -= seconds;
+    age(1000);
+    let skipped = at(11).await;
+    assert_eq!(slides(&skipped), [Some(1)]);
+    assert_eq!(skipped.account.unwrap().id, AUTO_ACCOUNT);
+    assert!(tray.text().starts_with("DSH A1 | 5H 10% | WK 40%"));
+    age(-1000);
+    // The active account may be the one that cannot be read.
+    dsh.has_reading.store(false, Ordering::Release);
+    assert_eq!(slides(&at(12).await), [Some(2)]);
+    dsh.has_reading.store(true, Ordering::Release);
+
+    apply_settings_patch(&tray, &runtime.state, json!({"dshShowAllAccounts":false}), false).await.unwrap();
+    assert!(tray.text().starts_with("DSH | 5H 10% | WK 40%"));
+    let single = at(40).await;
+    assert_eq!(slides(&single), [None]);
+    assert!(serde_json::to_value(&single).unwrap().get("account").is_none());
+}
+
+#[tokio::test]
+async fn other_accounts_keep_their_turns_while_the_active_one_cannot_be_read() {
+    use crate::{commands::{apply_settings_patch, refresh_usage}, config::Provider, display::tick};
+    let server = Server::start(Behavior::AutoBridge).await;
+    server.fixture.a_unreadable.store(true, Ordering::Release);
+    server.fixture.b_readable.store(true, Ordering::Release);
+    let runtime = AutoRuntime::new(&server).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    apply_settings_patch(&NoWindow, &runtime.state, json!({"quotaCarouselEnabled":true}), false).await.unwrap();
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    // The failures of the active account slow the polls down to five minutes.
+    for _ in 0..4 {
+        assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
+    }
+    assert_eq!(dsh.polling.lock().unwrap().effective_interval_seconds, 300);
+    dsh.dsh_accounts.lock().unwrap()[1].usage.as_mut().unwrap().fetched_at -= 299;
+    let turns = || async {
+        let snapshot = tick(&NoWindow, &runtime.state, std::time::Instant::now(), false).await;
+        snapshot.candidates.into_iter().filter_map(|slide| slide.account.map(|account| account.number)).collect::<Vec<_>>()
+    };
+    assert_eq!(turns().await, [2]);
+    // Its own failure lets the last reading expire as usual.
+    server.fixture.b_readable.store(false, Ordering::Release);
+    assert!(refresh_usage(&NoWindow, &dsh).await.is_err());
+    assert!(turns().await.is_empty());
+}
+
+/// The safety boundary: only the active account is ever acted on or recorded.
+#[tokio::test]
+async fn a_low_quota_on_another_account_reaches_neither_protection_nor_history() {
+    use crate::{commands::{apply_settings_patch, refresh_usage}, config::Provider};
+    let server = Server::start(Behavior::AutoBridge).await;
+    server.fixture.b_readable.store(true, Ordering::Release);
+    let runtime = AutoRuntime::configured(&server, true).await;
+    auto::reconcile(&NoWindow, &runtime.state, false).await;
+    // The active account has 10% and 40% left. The other one is down to 3%
+    // of its week, which would be low enough to act on.
+    apply_settings_patch(&NoWindow, &runtime.state, json!({"providerPreferences":{"dsh":{
+        "fiveHourThresholdPercent":5, "weeklyThresholdPercent":5}}}), false).await.unwrap();
+    let dsh = runtime.state.monitors.get(Provider::Dsh);
+    refresh_usage(&NoWindow, &dsh).await.unwrap();
+    let other = dsh.dsh_accounts.lock().unwrap()[1].usage.clone().unwrap();
+    assert_eq!(other.week_remaining_percent, Some(3));
+    // Not even a search for running sessions has started.
+    assert!(!dsh.dsh_control.lock().unwrap().running);
+    assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 0);
+    assert_no_pause(&server).await;
+    let history = &runtime.state.history;
+    let series = history.series().unwrap();
+    assert_eq!(series, [crate::history::series_key(Provider::Dsh, &*runtime.state.settings.lock().await)]);
+    let rows = history.read(&series[0], now_ms() / 1000).rows;
+    assert_eq!(rows.iter().map(|row| (row.fh.unwrap().u, row.wk.unwrap().u)).collect::<Vec<_>>(), [(90.0, 60.0)]);
 }
 
 #[tokio::test]

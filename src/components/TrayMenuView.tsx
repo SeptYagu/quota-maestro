@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
 import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
 import { APP_VERSION } from '../version';
-import { PROVIDER_LABEL_KEY } from '../providers';
+import { accountTag, PROVIDER_LABEL_KEY } from '../providers';
 import { carouselStatusKey } from '../carouselStatus';
 import { ProtectionStatusView } from './ProtectionStatus';
 
@@ -493,7 +493,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
           </p>
         ) : <>
           {display?.carouselEnabled && <div className="tray-menu-item text-xs" role="status">
-            {`${t(PROVIDER_LABEL_KEY[display.effectiveProvider])} · ${t(carouselStatusKey(display))}`}
+            {`${[t(PROVIDER_LABEL_KEY[display.effectiveProvider]), accountTag(display.account)].filter(Boolean).join(' ')} · ${t(carouselStatusKey(display))}`}
           </div>}
           <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
           {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}

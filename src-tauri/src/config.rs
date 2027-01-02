@@ -341,8 +341,8 @@ pub struct OverlaySettings {
     pub dsh_account_id: String,
     #[serde(default)]
     pub dsh_session_ids: Vec<String>,
-    /// Whether the overlay lists every account of the DSH subscription instead
-    /// of the active one only. A single account looks the same either way.
+    /// Whether every account of the DSH subscription takes a turn in the quota
+    /// rotation instead of the active one only.
     #[serde(default = "default_true")]
     pub dsh_show_all_accounts: bool,
     /// Whether the Claude provider reads limits from the usage endpoint with

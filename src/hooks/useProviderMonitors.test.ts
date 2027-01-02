@@ -57,15 +57,15 @@ describe('mergeMonitorSnapshot', () => {
 
   it('reuses an unchanged account list and follows every change to it', () => {
     const accounts = [
-      { id: 'a', label: 'A', active: true, usage: null, failed: false },
-      { id: 'b', label: 'B', active: false, usage, failed: false },
+      { id: 'a', label: 'A', active: true, usage: null },
+      { id: 'b', label: 'B', active: false, usage },
     ];
     const current = mergeMonitorSnapshot({}, { ...snapshot, accounts });
     const heartbeat = mergeMonitorSnapshot(current, { ...snapshot, revision: 6, accounts: accounts.map(line => ({ ...line })) });
     expect(heartbeat.codex?.revision).toBe(6);
     expect(heartbeat.codex?.accounts).toBe(accounts);
-    const failed = [accounts[0], { ...accounts[1], failed: true }];
-    expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 7, accounts: failed }).codex?.accounts).toBe(failed);
+    const changed = [accounts[0], { ...accounts[1], usage: { ...usage, fetchedAt: usage.fetchedAt + 1 } }];
+    expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 7, accounts: changed }).codex?.accounts).toBe(changed);
     expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 7 }).codex?.accounts).toBeUndefined();
   });
 
