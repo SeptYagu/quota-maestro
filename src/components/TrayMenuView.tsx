@@ -186,6 +186,10 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   const scaleReadyRef = useRef(false);
   const lastLayoutKey = useRef('');
   const layoutRevision = useRef(0);
+  // The CSS height last asked of the backend, and a viewport height already found
+  // taller than that (so one wrong size triggers one re-layout, not a loop).
+  const requestedCssHeight = useRef(0);
+  const reportedTallViewport = useRef(0);
 
   const applySnapshot = useCallback((snapshot: UpdateSnapshot) => {
     if (latestUpdate.current && snapshot.revision <= latestUpdate.current.revision) return;
@@ -223,6 +227,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     const key = `${generation}:${height}:${width}:${dprComp}`;
     if (lastLayoutKey.current === key) return;
     lastLayoutKey.current = key;
+    requestedCssHeight.current = height;
     const revision = ++layoutRevision.current;
     try {
       await invoke('layout_tray_menu', {
@@ -253,6 +258,7 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
       cancelRelease();
       generationRef.current = event.payload;
       recoveryRef.current?.retry();
+      reportedTallViewport.current = 0;
       void refreshSnapshot();
       void measureMenu();
     }).then((fn) => { if (active) unlistenOpen = fn; else fn(); }).catch(console.error)
@@ -281,6 +287,28 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   }, [measureMenu]);
 
   useLayoutEffect(() => { void measureMenu(); });
+
+  // The window should be exactly as tall as the menu that was measured. If it
+  // comes out taller, the menu sits above empty space, so lay it out again.
+  // A shorter window is fine: the backend caps it at the work area and the
+  // menu scrolls.
+  useEffect(() => {
+    const onResize = () => {
+      const requested = requestedCssHeight.current;
+      const viewport = window.innerHeight;
+      if (!requested || viewport <= 0 || document.visibilityState === 'hidden') return;
+      if (viewport <= requested + 1.5) {
+        reportedTallViewport.current = 0;
+        return;
+      }
+      if (reportedTallViewport.current === viewport) return;
+      reportedTallViewport.current = viewport;
+      lastLayoutKey.current = '';
+      void measureMenu();
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [measureMenu]);
 
   useEffect(() => {
     invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
