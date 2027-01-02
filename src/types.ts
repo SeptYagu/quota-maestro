@@ -160,7 +160,7 @@ export interface OverlaySettings {
   dshInstanceId: string;
   dshAccountId: string;
   dshSessionIds: string[];
-  /** List every account of the DSH subscription on the overlay, not only the active one. */
+  /** Let every account of the DSH subscription take a turn in the rotation, not only the active one. */
   dshShowAllAccounts?: boolean;
   claudeLivePolling: boolean;
   claudeCacheObservation: boolean;

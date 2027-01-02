@@ -296,7 +296,7 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
         state.withdraw_dsh_reading();
         state.display_wake.notify_one();
     } else if !accounts.is_empty() {
-        // Without a confirmed account list, keep the lines already on display.
+        // Without a confirmed account list, keep the readings of the last one.
         let mut shown = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
         crate::dsh::AccountReading::keep_last(&mut accounts, &shown);
         *shown = accounts;
