@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "codex-usage-overlay"
-version = "1.12.9"
+version = "1.14.0-preview.1"
 dependencies = [
  "agent-bridge",
  "anyhow",

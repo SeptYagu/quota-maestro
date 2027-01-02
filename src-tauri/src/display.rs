@@ -615,7 +615,7 @@ mod tests {
             let seconds = Duration::from_secs(interval as u64);
             advance(&mut c, now + seconds - Duration::from_millis(1));
             assert_eq!(c.snapshot.effective_provider, Provider::Codex);
-            for (i, p) in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::Codex]
+            for (i, p) in [Provider::Claude, Provider::Dsh, Provider::Antigravity, Provider::MiniMax, Provider::Codex]
                 .into_iter()
                 .enumerate()
             {

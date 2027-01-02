@@ -1303,6 +1303,7 @@ mod tests {
             five_hour_resets_at,
             week_resets_at,
             fetched_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity: Default::default(),
         }

@@ -85,6 +85,10 @@ pub struct Snapshot {
     pub health: String,
     pub error: Option<String>,
     pub usage: Option<SnapshotUsage>,
+    /// Every account of a DSH subscription, in DSH's order. Other providers
+    /// have none. The active account's reading is `usage` above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<crate::dsh::AccountReading>,
     /// Claude Code's terminal login needs the person (Claude live reading).
     pub sign_in: Option<crate::claude::live::SignInAlert>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,7 +175,8 @@ impl Registry {
             let binding_changed = (provider == Provider::Dsh && old.dsh_profile_id != next.dsh_profile_id) ||
                 crate::config::source_key_for(provider, &old)
                     != crate::config::source_key_for(provider, &next);
-            let message_changed = provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message);
+            let message_changed = (provider == Provider::Codex && (old.auto_pause_five_hour_message != next.auto_pause_five_hour_message || old.auto_pause_weekly_message != next.auto_pause_weekly_message))
+                || (provider == Provider::MiniMax && old.minimax_pause_message != next.minimax_pause_message);
             // Every runtime holds the full settings, so source-specific fields
             // only count for the provider that owns them.
             let claude_live_changed = provider == Provider::Claude
@@ -201,7 +206,8 @@ impl Registry {
             }
             let dsh_sessions_changed =
                 provider == Provider::Dsh && old.dsh_session_ids != next.dsh_session_ids;
-            let urgent = message_changed || dsh_sessions_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
+            let urgent = (provider == Provider::MiniMax && next.show_credits && !old.show_credits)
+                || message_changed || dsh_sessions_changed || old_pref.refresh_interval_seconds != next_pref.refresh_interval_seconds || binding_changed
                 || previous.monitor_enabled.load(Ordering::Acquire) != enabled
                 || claude_live_changed
                 || antigravity_live_changed
@@ -379,6 +385,7 @@ impl Registry {
     pub fn shutdown(&self) {
         for state in self.all() {
             state.revoked.store(true, Ordering::Release);
+            state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).cancel();
             state.monitor_enabled.store(false, Ordering::Release);
             state.source_generation.fetch_add(1, Ordering::AcqRel);
             state.codex_read_invalidated.notify_waiters();
@@ -427,6 +434,7 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         source_generation: generation,
         presentation: p.metadata,
     });
+    let accounts = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let enabled = state.monitor_enabled.load(Ordering::Acquire);
     let available = enabled && state.has_reading.load(Ordering::Acquire);
     let (phase, error) = {
@@ -474,8 +482,9 @@ async fn build_snapshot_locked(state: &ProviderRuntime) -> Option<Snapshot> {
         monitor_enabled: enabled,
         available,
         health: health.into(),
-        error: error.or(last_error),
+        error: if state.provider == Provider::MiniMax { last_error } else { error.or(last_error) },
         usage,
+        accounts,
         sign_in,
         weekly_window_evidence: enabled.then(|| {
             state.weekly_window.lock().unwrap_or_else(|p| p.into_inner()).evidence()
@@ -489,6 +498,7 @@ async fn snapshot_runtime(state: &ProviderRuntime) -> Option<Snapshot> {
 }
 
 async fn revoke(state: &Arc<ProviderRuntime>) {
+    state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).cancel();
     state.pending_reset_fetches.lock().await.cancel_all();
     crate::pause_control::clear_active_periods(state);
     state

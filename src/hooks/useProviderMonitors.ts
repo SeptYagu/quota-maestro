@@ -35,7 +35,9 @@ export function mergeMonitorSnapshot(current: Partial<Record<Provider, MonitorSn
     && next.sourceGeneration === old.sourceGeneration
     && (usageIsOlder(next.usage, old.usage) || sameUsage(next.usage, old.usage))
     ? { ...next, usage: old.usage } : next;
-  return { ...current, [next.provider]: safe };
+  // Keep an unchanged account list too, or every heartbeat redraws the overlay.
+  const accounts = JSON.stringify(old?.accounts) === JSON.stringify(next.accounts) ? old?.accounts : next.accounts;
+  return { ...current, [next.provider]: accounts ? { ...safe, accounts } : safe };
 }
 
 export function useProviderMonitors(enabled = true) {

@@ -63,6 +63,10 @@ pub struct ProviderRuntime {
     pub refresh_guard: Mutex<()>,
     pub source_generation: AtomicU64,
     pub dsh_control: StdMutex<crate::dsh_control::ControlState>,
+    /// Display-only lines for every account of the bound DSH subscription.
+    pub(crate) dsh_accounts: StdMutex<Vec<crate::dsh::AccountReading>>,
+    pub(crate) minimax_control: StdMutex<crate::minimax::pause::Control>,
+    pub(crate) minimax_worker: Mutex<()>,
     pub last_refresh_result: StdMutex<Option<Result<CodexUsage, String>>>,
     pub reader: StdMutex<ReaderState>,
     pub polling: StdMutex<crate::polling::PollState>,
@@ -128,6 +132,9 @@ impl ProviderRuntime {
             refresh_guard: Mutex::new(()),
             source_generation: AtomicU64::new(generation),
             dsh_control: StdMutex::new(Default::default()),
+            dsh_accounts: StdMutex::new(Vec::new()),
+            minimax_control: StdMutex::new(Default::default()),
+            minimax_worker: Mutex::new(()),
             last_refresh_result: StdMutex::new(None),
             reader: StdMutex::new(ReaderState::load(&scoped_config)),
             polling: StdMutex::new(crate::polling::PollState::default()),
@@ -156,6 +163,7 @@ impl ProviderRuntime {
         let usage = &cache.published.as_ref()?.usage;
         (usage.five_hour_remaining_percent.is_some()
             || usage.week_remaining_percent.is_some()
+            || usage.minimax.five_hour_unlimited || usage.minimax.week_unlimited
             || (usage.has_credits && usage.credits_balance.is_some()))
         .then_some(usage.fetched_at)
     }
@@ -171,6 +179,13 @@ impl ProviderRuntime {
     pub(crate) fn last_usage(&self) -> Option<CodexUsage> {
         self.presentation.lock().unwrap_or_else(|p| p.into_inner())
             .published.as_ref().map(|p| p.usage.clone())
+    }
+
+    /// Withdraw the DSH display until an account is verified and read again.
+    pub(crate) fn withdraw_dsh_reading(&self) {
+        self.has_reading.store(false, Ordering::Release);
+        *self.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        self.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
     #[cfg(test)]

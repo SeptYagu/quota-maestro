@@ -1,5 +1,6 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import { minimax } from './locales/minimax';
 import russian from './locales/ru-RU.json';
 import weeklyActivation from './locales/weekly-activation';
 import workspaceSessions from './locales/workspace-sessions';
@@ -7,10 +8,10 @@ import { agySetup } from './locales/agy-setup';
 import { claudeLogin } from './locales/claude-login';
 
 const resources = {
-  'ru-RU': { translation: { ...russian, weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'], claudeLogin: claudeLogin['ru-RU'] } },
+  'ru-RU': { translation: { ...russian, minimax: minimax['ru-RU'], weeklyActivation: weeklyActivation['ru-RU'], workspaceSessions: workspaceSessions['ru-RU'], agySetup: agySetup['ru-RU'], claudeLogin: claudeLogin['ru-RU'] } },
   'en-US': {
     translation: {
-      weeklyActivation: weeklyActivation['en-US'],
+      minimax: minimax['en-US'], weeklyActivation: weeklyActivation['en-US'],
       overlayManuallyHidden: "Overlay is hidden by the tray toggle.",
       overlayShown: "Overlay is shown.",
       showHiddenOverlay: "Show overlay",
@@ -219,6 +220,9 @@ const resources = {
       dshAccount: "DSH subscription account",
       dshChooseAccount: "Select an account",
       dshAccountActive: "Active in DSH",
+      dshAccountStale: "Read failed (last reading: {{time}})",
+      dshShowAllAccounts: "Show all accounts",
+      dshShowAllAccountsHint: "One row per DSH account. Edge bars, protection, history and reset notifications follow the account active in DSH.",
       dshUnavailableAccount: "Selected account unavailable",
       dshBindingHint: "Protection checks the active subscription and running Codex sessions. DSH may omit the account for a turn. A session that ends just as the pause is sent could restart.",
       dshPauseHint: "Sends a message only to active Codex sessions on this DSH connection and subscription. Check that work has stopped in DSH.",
@@ -473,7 +477,7 @@ const resources = {
   },
   'zh-CN': {
     translation: {
-      weeklyActivation: weeklyActivation['zh-CN'],
+      minimax: minimax['zh-CN'], weeklyActivation: weeklyActivation['zh-CN'],
       overlayManuallyHidden: "悬浮窗已手动隐藏。",
       overlayShown: "悬浮窗已显示。",
       showHiddenOverlay: "显示悬浮窗",
@@ -682,6 +686,9 @@ const resources = {
       dshAccount: "DSH 订阅账户",
       dshChooseAccount: "选择账户",
       dshAccountActive: "DSH 中当前启用",
+      dshAccountStale: "本次读取失败（上次读数：{{time}}）",
+      dshShowAllAccounts: "显示所有账户",
+      dshShowAllAccountsHint: "每个 DSH 账户一行。贴边额度条、保护、历史和重置通知只跟随 DSH 中当前启用的账户。",
       dshUnavailableAccount: "已选账户不可用",
       dshBindingHint: "保护会核对活动订阅和正在运行的 Codex 会话。DSH 可能不提供当前轮次所属的账户。若会话恰好在发送暂停请求时结束，可能被重新唤醒。",
       dshPauseHint: "仅限当前订阅的活动 Codex 会话。请在 DSH 中确认任务已停止。",
@@ -934,7 +941,7 @@ const resources = {
   },
   'zh-Hant': {
     translation: {
-      weeklyActivation: weeklyActivation['zh-Hant'],
+      minimax: minimax['zh-Hant'], weeklyActivation: weeklyActivation['zh-Hant'],
       overlayManuallyHidden: "浮動視窗已手動隱藏。",
       overlayShown: "浮動視窗已顯示。",
       showHiddenOverlay: "顯示浮動視窗",
@@ -1143,6 +1150,9 @@ const resources = {
       dshAccount: "DSH 訂閱帳戶",
       dshChooseAccount: "選擇帳戶",
       dshAccountActive: "DSH 中目前啟用",
+      dshAccountStale: "本次讀取失敗（上次讀數：{{time}}）",
+      dshShowAllAccounts: "顯示所有帳戶",
+      dshShowAllAccountsHint: "每個 DSH 帳戶一列。貼邊額度條、保護、歷史和重置通知只跟隨 DSH 中目前啟用的帳戶。",
       dshUnavailableAccount: "已選帳戶無法使用",
       dshBindingHint: "保護會核對使用中的訂閱和執行中的 Codex 工作階段。DSH 可能不提供本輪所屬的帳戶。若工作階段在傳送暫停要求時剛好結束，可能會重新啟動。",
       dshPauseHint: "僅傳送給目前 DSH 連線和訂閱下使用中的 Codex 工作階段。請在 DSH 確認工作已停止。",

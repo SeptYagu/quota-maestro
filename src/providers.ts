@@ -7,6 +7,7 @@ export const PROVIDER_LABEL_KEY = Object.freeze({
   claude: 'providerClaude',
   dsh: 'providerDsh',
   antigravity: 'providerAntigravity',
+  minimax: 'minimax.name',
 } as const satisfies Record<Provider, string>);
 
 export const PROVIDER_ORDER = Object.freeze(Object.keys(PROVIDER_LABEL_KEY) as Provider[]);

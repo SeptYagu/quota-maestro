@@ -266,7 +266,7 @@ export const HistoryView: React.FC<{
                 </div>
                 <p className="viz-hint">{t(showUsed ? 'historyTimelineHintUsed' : 'historyTimelineHint')}</p>
                 {kinds.some(kind => thresholds[kind] !== undefined) && (
-                  <p className="viz-hint">{t(view.provider === 'dsh' ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
+                  <p className="viz-hint">{t(view.provider === 'minimax' ? 'minimax.threshold' : view.provider === 'dsh' ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
                 )}
                 <TimelineChart view={view} kinds={kinds} thresholds={thresholds} showUsed={showUsed} />
               </section>

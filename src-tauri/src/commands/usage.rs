@@ -23,6 +23,7 @@ impl UsageSource for AppHandle {
         let generation = state.source_generation.load(Ordering::Acquire);
         let settings = state.settings.lock().await.clone();
         match state.provider {
+            Provider::MiniMax => return crate::minimax::read(state, generation, settings.show_credits).await,
             Provider::Claude => {
                 let result = read_claude_usage(state, generation, settings.claude_live_polling).await;
                 if let Ok(_commit) = claude_live_commit(state, generation).await {
@@ -280,8 +281,9 @@ async fn read_antigravity_live(
 }
 
 pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySettings, generation: u64) -> Result<RawCodexUsage, String> {
+    let mut accounts = Vec::new();
     let result = state.dsh.read_bound_usage(
-        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url,
+        &settings.dsh_account_id, &settings.dsh_instance_id, &settings.dsh_base_url, &mut accounts,
     ).await;
     let _source_commit = state.source_commit.lock().await;
     if state.source_generation.load(Ordering::Acquire) != generation
@@ -291,9 +293,13 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
     if matches!(result, Err(crate::dsh::UsageError::Binding(_))) {
         // Keep historical observations but withdraw the current display until
         // a successful read publishes freshly verified account data.
-        state.has_reading.store(false, Ordering::Release);
-        *state.presentation.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        state.withdraw_dsh_reading();
         state.display_wake.notify_one();
+    } else if !accounts.is_empty() {
+        // Without a confirmed account list, keep the lines already on display.
+        let mut shown = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
+        crate::dsh::AccountReading::keep_last(&mut accounts, &shown);
+        *shown = accounts;
     }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     reader.observation = None;
@@ -530,6 +536,10 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
         if !state.monitor_enabled.load(Ordering::Acquire) || !state.is_current() {
             return Err("Usage source is disabled or no longer current".into());
         }
+        if state.provider == Provider::MiniMax {
+            // A new read supersedes the previous scan, even when this read fails.
+            state.minimax_control.lock().unwrap_or_else(|p| p.into_inner()).cancel();
+        }
         state.source_generation.load(Ordering::Acquire)
     };
     *state.last_refresh_result.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -537,7 +547,7 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
 
     state.polling.lock().unwrap_or_else(|p| p.into_inner()).started(std::time::Instant::now());
     state.config_manager.write_status("reading", None);
-    let raw_result = if matches!(state.provider, Provider::Codex | Provider::Claude) {
+    let raw_result = if matches!(state.provider, Provider::Codex | Provider::Claude | Provider::MiniMax) {
         // Subscribe before rechecking the generation. Dropping the read also
         // drops its kill-on-drop CLI child, stderr drain and pending retries.
         let invalidated = state.codex_read_invalidated.notified();
@@ -583,8 +593,8 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
             });
             let (estimate,candidates)=estimate;
             let usage = raw.to_ui(estimate.five_hour_per_hour, estimate.weekly_per_hour);
-            // Smart Pause acts on Codex sessions only; the Claude
-            // guard runs inside Claude Code's hooks instead.
+            // Cooperative session requests use the source-specific transports
+            // below. Hook-based guards run in their own clients.
             let pref = source_settings.preference(state.provider);
             let (display_only, stale) = {
                 let reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
@@ -618,6 +628,8 @@ pub(crate) async fn refresh_usage<S: UsageSource>(sink: &S, state: &Arc<Provider
                 crate::pause_control::schedule(state, settings, usage.clone(), account_id);
             } else if state.provider == Provider::Dsh {
                 crate::dsh_control::schedule(state, source_settings.clone(), raw.clone(), generation);
+            } else if state.provider == Provider::MiniMax {
+                crate::minimax::pause::schedule(state, &source_settings, &raw, generation);
             }
             Ok(usage)
         }
@@ -696,7 +708,7 @@ mod refresh_coalescing_tests {
         }
     }
     fn sample() -> RawCodexUsage {
-        RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None }
+        RawCodexUsage { account_id: Some("test".into()), five_hour: Default::default(), weekly: Default::default(), credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: reader::unix_now(), minimax: Default::default(), weekly_only: false, antigravity_weekly: None, quota_pool: None, notification_five_hour: None, captured_windows: None }
     }
     #[tokio::test]
     async fn disabled_codex_releases_the_read_without_waiting_for_a_cli_timeout() {
@@ -817,6 +829,7 @@ mod shadow_refresh_tests {
             credits_balance: None,
             has_credits: false,
             fetched_at: at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             quota_pool: None, notification_five_hour: None, captured_windows: None,

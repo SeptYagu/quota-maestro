@@ -9,7 +9,7 @@ node scripts/layout-review/review.cjs --chromium /usr/bin/chromium --axe /path/t
 
 - Use `--playwright /path/to/node_modules/playwright` if Node cannot resolve the module.
 - Use `--output <directory>` to change the destination from `output/layout-review`. Use a fresh directory for each comparison. PNGs and `review.json` are overwritten on subsequent runs.
-- Omit `--only` for a complete review. The subsets are `--only snapshots`, `--only interactions`, `--only states` and `--only layouts`. Without `--axe`, the layout checks still run but the accessibility scan count is zero.
+- Omit `--only` for a complete review. The subsets are `--only snapshots`, `--only interactions`, `--only states`, `--only minimax` and `--only layouts`. Without `--axe`, the layout checks still run but the accessibility scan count is zero.
 - For a before/after comparison, run the same absolute path to `review.cjs` from a separate checkout of the original commit with `--only snapshots`. Use the same browser, fonts and viewport settings. The screenshot stylesheet hides the project's public contact address in the footer.
 
 Vite binds to loopback on port 1428 or the next free port. The test-only HTML transform initializes Tauri's mock IPC and mock windows before importing the real React entry. Browser requests outside that origin are blocked. Time is fixed at 2026-12-28 18:00 in Asia/Shanghai. All provider, settings, sign-in status and history inputs are synthetic. The script never starts the native executable.

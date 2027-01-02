@@ -20,7 +20,7 @@ function fields(patch: SettingsPatch) {
   const result = Object.entries(global).map(([path, value]) => ({
     path, value,
     target: path.startsWith('antigravity') ? 'antigravity' : path.startsWith('claude') ? 'claude'
-      : path.startsWith('autoPause') ? 'codex' : 'common',
+      : path.startsWith('minimax') ? 'minimax' : path.startsWith('autoPause') ? 'codex' : 'common',
     patch: { [path]: value } as SettingsPatch,
   }));
   for (const [target, preferences] of Object.entries(providerPreferences ?? {})) {

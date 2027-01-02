@@ -24,7 +24,7 @@ const paths = {
 export type IconName = keyof typeof paths | Provider;
 
 export function WindowIcon({ name, size = 20 }: { name: IconName; size?: number }) {
-  if (name === 'antigravity' || name === 'claude' || name === 'codex') {
+  if (name === 'minimax' || name === 'antigravity' || name === 'claude' || name === 'codex') {
     return <ProviderLogo provider={name} size={size} />;
   }
   return <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24"

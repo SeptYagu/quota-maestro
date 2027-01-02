@@ -869,6 +869,29 @@ describe('main usage startup', () => {
     expect(screen.getByText('68%')).toBeTruthy();
   });
 
+  it('lists the accounts of the displayed DSH source and drops them with it', async () => {
+    const settings: OverlaySettings = { ...DEFAULT_SETTINGS, provider: 'dsh' };
+    const accounts = [
+      { id: 'a', label: 'Work', active: true, usage: null, failed: false },
+      { id: 'b', label: 'Home', active: false, usage: { ...cached, fiveHourRemainingPercent: 41 }, failed: false },
+    ];
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') return { revision: 0, settings, sourceKey: 'source', sourceGeneration: 1 };
+      if (command === 'get_dock_state') return { docked: false, edge: null, expanded: true, hidden: false };
+      if (command === 'get_monitor_snapshots') {
+        return [{ ...makeSnapshot('dsh', { ...cached, sourceKey: 'source', sourceGeneration: 1 }, 1, 'source', 1), accounts }];
+      }
+      return null;
+    });
+    render(<App />);
+    await screen.findByText('41%');
+    expect(screen.getByText('69%')).toBeTruthy();
+    act(() => events.emit('settings_updated', { revision: 1, settings, sourceKey: 'source', sourceGeneration: 2 }));
+    expect(screen.queryByText('69%')).toBeNull();
+    expect(screen.queryByText('41%')).toBeNull();
+    expect(screen.queryByText('Home')).toBeNull();
+  });
+
   it('holds early identified monitor snapshot until matching settings arrive', async () => {
     const initial = deferred<SettingsEnvelope>();
     tauri.invoke.mockImplementation(async (command: string) => {

@@ -773,6 +773,7 @@ mod auto_pause_tests {
             credits_balance: None,
             has_credits: false,
             fetched_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             quota_pool: None, notification_five_hour: None, captured_windows: None,

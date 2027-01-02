@@ -88,18 +88,20 @@ pub enum Provider {
     Claude,
     Dsh,
     Antigravity,
+    MiniMax,
     #[default]
     Codex,
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Dsh, Self::Antigravity];
+    pub const ALL: [Self; 5] = [Self::Codex, Self::Claude, Self::Dsh, Self::Antigravity, Self::MiniMax];
     pub fn index(self) -> u8 {
         match self {
             Self::Codex => 0,
             Self::Claude => 1,
             Self::Dsh => 2,
             Self::Antigravity => 3,
+            Self::MiniMax => 4,
         }
     }
     pub fn key(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Dsh => "dsh",
             Self::Antigravity => "antigravity",
+            Self::MiniMax => "minimax",
         }
     }
 }
@@ -172,7 +175,7 @@ impl ProviderPreference {
     pub fn default_for(provider: Provider) -> Self {
         Self {
             quota_display_mode: QuotaDisplayMode::Auto,
-            monitor_enabled: true,
+            monitor_enabled: provider != Provider::MiniMax,
             carousel_included: true,
             five_hour_burn_rate_algorithm: FiveHourBurnRateAlgorithm::Legacy,
             protection_enabled: false,
@@ -210,6 +213,7 @@ pub fn source_key_for(provider: Provider, settings: &OverlaySettings) -> String 
     match provider {
         Provider::Codex => "codex".into(),
         Provider::Claude => "claude".into(),
+        Provider::MiniMax => "minimax".into(),
         Provider::Antigravity => format!("antigravity-{}", settings.antigravity_pool.key()),
         Provider::Dsh => {
             let identity = serde_json::to_string(&(
@@ -268,7 +272,7 @@ pub fn same_source_for(
     right: &OverlaySettings,
 ) -> bool {
     match provider {
-        Provider::Codex | Provider::Claude => true,
+        Provider::Codex | Provider::Claude | Provider::MiniMax => true,
         Provider::Dsh => {
             left.dsh_base_url == right.dsh_base_url
                 && left.dsh_instance_id == right.dsh_instance_id
@@ -315,6 +319,8 @@ pub struct OverlaySettings {
     pub auto_pause_five_hour_message: String,
     #[serde(default, deserialize_with = "recover_message")]
     pub auto_pause_weekly_message: String,
+    #[serde(default, deserialize_with = "recover_message")]
+    pub minimax_pause_message: String,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default = "default_provider_preferences")]
@@ -335,6 +341,10 @@ pub struct OverlaySettings {
     pub dsh_account_id: String,
     #[serde(default)]
     pub dsh_session_ids: Vec<String>,
+    /// Whether the overlay lists every account of the DSH subscription instead
+    /// of the active one only. A single account looks the same either way.
+    #[serde(default = "default_true")]
+    pub dsh_show_all_accounts: bool,
     /// Whether the Claude provider reads limits from the usage endpoint with
     /// Claude Code's login token, instead of only from the statusline bridge.
     /// Off by default: it reads a credential, so it is never armed silently.
@@ -442,6 +452,7 @@ impl Default for OverlaySettings {
             // setting, not from the OS locale at construction time.
             auto_pause_five_hour_message: String::new(),
             auto_pause_weekly_message: String::new(),
+            minimax_pause_message: String::new(),
             schema_version: CURRENT_SCHEMA_VERSION,
             provider_preferences: default_provider_preferences(),
             provider: Provider::default(),
@@ -450,6 +461,7 @@ impl Default for OverlaySettings {
             dsh_profile_id: String::new(),
             dsh_account_id: String::new(),
             dsh_session_ids: Vec::new(),
+            dsh_show_all_accounts: default_true(),
             claude_live_polling: false,
             claude_cache_observation: false,
             antigravity_live_polling: default_true(),
@@ -572,6 +584,12 @@ impl OverlaySettings {
                 .entry(key.into())
                 .or_insert_with(|| ProviderPreference::default_for(provider));
 
+            // Reading the desktop login and contacting MiniMax is opt-in.
+            if provider == Provider::MiniMax {
+                if !has_key("monitorEnabled") { pref.monitor_enabled = false; }
+                if !has_key("protectionEnabled") { pref.protection_enabled = false; }
+                continue;
+            }
             // This path loads existing files only. New installs start in Auto.
             if !has_key("quotaDisplayMode") {
                 pref.quota_display_mode = if settings.show_five_hour_quota {
@@ -1284,7 +1302,7 @@ mod tests {
             legacy["autoPauseOnLowQuota"] = json!(true);
             let mut migrated = OverlaySettings::from_json_migrated(&legacy).unwrap();
             for target in Provider::ALL {
-                assert_eq!(migrated.preference(target).protection_enabled, provider == target);
+                assert_eq!(migrated.preference(target).protection_enabled, provider == target && target != Provider::MiniMax);
             }
             let first = serde_json::to_value(&migrated).unwrap();
             migrated.migrate();
@@ -1821,6 +1839,21 @@ mod partial_migration_repair_tests {
             assert_eq!(manager.initialize_settings().unwrap(), settings);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn minimax_is_opt_in_even_during_legacy_migration() {
+        let settings = OverlaySettings::from_json_migrated(&serde_json::json!({
+            "schemaVersion": 5, "providerPreferences": {"codex":{"monitorEnabled":true}}
+        })).unwrap();
+        assert!(!settings.preference(Provider::MiniMax).monitor_enabled);
+        assert!(settings.preference(Provider::Codex).monitor_enabled);
+        assert_eq!(settings.preference(Provider::MiniMax).quota_display_mode, QuotaDisplayMode::Auto);
+        let enabled = OverlaySettings::from_json_migrated(&serde_json::json!({
+            "schemaVersion": 5, "providerPreferences": {"minimax":{"monitorEnabled":true}}
+        })).unwrap();
+        assert!(enabled.preference(Provider::MiniMax).monitor_enabled);
+        assert!(!enabled.preference(Provider::MiniMax).protection_enabled);
     }
 
     #[test]

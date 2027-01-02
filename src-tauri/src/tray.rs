@@ -164,6 +164,10 @@ fn quota_frame(
     let mut tooltip = match status {
         TrayReadStatus::Pending => "QuotaMaestro".to_string(),
         TrayReadStatus::Error => match (crate::commands::resolve_locale(&settings.language), settings.provider) {
+            ("zh-CN", crate::config::Provider::MiniMax) => "MiniMax Code 用量读取失败",
+            ("zh-Hant", crate::config::Provider::MiniMax) => "MiniMax Code 用量讀取失敗",
+            ("ru-RU", crate::config::Provider::MiniMax) => "Не удалось прочитать лимиты MiniMax Code",
+            (_, crate::config::Provider::MiniMax) => "Failed to read MiniMax Code usage",
             ("zh-CN", crate::config::Provider::Claude) => "Claude 用量读取失败",
             ("zh-CN", crate::config::Provider::Antigravity) => "Antigravity 用量读取失败",
             ("zh-CN", _) => "Codex 用量读取失败",
@@ -191,7 +195,10 @@ fn quota_frame(
                 "ru-RU" => "нет данных",
                 _ => "unavailable",
             };
+            let five_unlimited = usage.is_some_and(|u| u.minimax.five_hour_unlimited);
+            let week_unlimited = usage.is_some_and(|u| u.minimax.week_unlimited);
             let reading = |label: &str, value: Option<u32>| match value {
+                _ if (label == five_label && five_unlimited) || (label == week_label && week_unlimited) => format!("{label} ∞"),
                 Some(percent) => format!("{label} {percent}%"),
                 None => format!("{label} --% ({unavailable})"),
             };
@@ -200,6 +207,8 @@ fn quota_frame(
                 parts.push("Claude".to_string());
             } else if antigravity {
                 parts.push("Antigravity".to_string());
+            } else if settings.provider == crate::config::Provider::MiniMax {
+                parts.push("MiniMax Code".to_string());
             }
             let five = usage.and_then(|u| u.five_hour_remaining_percent);
             let week = usage.and_then(|u| u.week_remaining_percent);
@@ -210,15 +219,18 @@ fn quota_frame(
                 parts.push(reading(week_label, week));
             }
             // In a fixed, unavailable slot the tooltip can still report the other quota.
-            if mode == QuotaLayout::WeeklyOnly && week.is_none() && five.is_some() {
+            if mode == QuotaLayout::WeeklyOnly && week.is_none() && !week_unlimited && (five.is_some() || five_unlimited) {
                 parts.push(reading(five_label, five));
-            } else if mode == QuotaLayout::FiveHourOnly && five.is_none() && week.is_some() {
+            } else if mode == QuotaLayout::FiveHourOnly && five.is_none() && !five_unlimited && (week.is_some() || week_unlimited) {
                 parts.push(reading(week_label, week));
             }
             if settings.show_credits && ((!claude && !antigravity) || visible_usage.is_some_and(|u| u.has_credits)) {
                 let credits = visible_usage.map(|u| u.credits_display.as_str()).unwrap_or("—");
                 let credits = if russian { credits.replace('.', ",") } else { credits.to_owned() };
                 parts.push(format!("{credits_label} {credits}"));
+                if let Some(bonus) = visible_usage.and_then(|u| u.minimax.bonus_credits_display.as_deref()) {
+                    parts.push(format!("BCR {}", if russian { bonus.replace('.', ",") } else { bonus.to_string() }));
+                }
             }
             parts.join(" | ")
         }
@@ -1472,6 +1484,7 @@ mod tests {
             five_hour: QuotaSnapshot { used_percent: Some(10.0), resets_at: None, window_duration_mins: Some(300) },
             weekly: window(21.0),
             credits_display: "—".into(), credits_balance: None, has_credits: false, fetched_at: 1,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: false, gemini: None }),
             quota_pool: None, notification_five_hour: None, captured_windows: None,
@@ -1481,6 +1494,7 @@ mod tests {
         // Older Argon snapshots still use the protected pool's weekly reading.
         let argon_pool = RawCodexUsage {
             weekly: window(58.0),
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: Some(AntigravityWeeklies { argon: Some(window(58.0)), weekly_is_argon: true, gemini: Some(window(21.0)) }),
             quota_pool: None, notification_five_hour: None, captured_windows: None,
@@ -1639,7 +1653,7 @@ mod tests {
                     account_id: Some("offline-test-account".into()),
                     five_hour: crate::codex::QuotaSnapshot { used_percent: Some(20.0), resets_at: Some(50000), window_duration_mins: Some(300) },
                     weekly: crate::codex::QuotaSnapshot { used_percent: Some(70.0), resets_at: Some(90000), window_duration_mins: Some(10080) },
-                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, weekly_only: false, antigravity_weekly: None,
+                    credits_display: "12.50".into(), credits_balance: Some("12.50".into()), has_credits: true, fetched_at: 10000, minimax: Default::default(), weekly_only: false, antigravity_weekly: None,
                     quota_pool: None, notification_five_hour: None, captured_windows: None,
                 };
                 // Warm real crossing history while 5H presentation is hidden

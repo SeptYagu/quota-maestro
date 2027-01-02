@@ -158,6 +158,7 @@ pub fn series_key(provider: Provider, settings: &OverlaySettings) -> String {
     match provider {
         Provider::Codex => "codex".into(),
         Provider::Claude => "claude".into(),
+        Provider::MiniMax => "minimax".into(),
         Provider::Antigravity => "antigravity".into(),
         Provider::Dsh => match crate::config::dsh_history_identity(settings) {
             Some((profile, account)) => format!("dsh-profile-{}", account_key(&format!("{profile}:{account}"))),
@@ -171,6 +172,7 @@ pub fn provider_of(series: &str) -> Option<Provider> {
     match series {
         "codex" => Some(Provider::Codex),
         "claude" => Some(Provider::Claude),
+        "minimax" => Some(Provider::MiniMax),
         "antigravity" => Some(Provider::Antigravity),
         s if s.starts_with("dsh-") => Some(Provider::Dsh),
         _ => None,
@@ -278,6 +280,7 @@ mod tests {
             credits_balance: None,
             has_credits: false,
             fetched_at,
+            minimax: Default::default(),
             weekly_only: false,
             antigravity_weekly: None,
             notification_five_hour: None, captured_windows: None,
@@ -404,6 +407,22 @@ mod tests {
         assert_ne!(original, manual);
         settings.dsh_instance_id = "host-3".into();
         assert_ne!(manual, series_key(provider, &settings));
+    }
+
+    #[test]
+    fn minimax_records_only_finite_windows_and_separates_logins() {
+        let mut usage = raw(NOW, 12.345, 0.0);
+        usage.weekly = QuotaSnapshot::default();
+        usage.minimax.week_unlimited = true;
+        let a = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_eq!(a.fh.unwrap().u, 12.35);
+        assert_eq!(a.wk, None);
+        usage.account_id = Some("new-login".into());
+        let b = record_for(Provider::MiniMax, &usage, NOW).unwrap();
+        assert_ne!(a.acct, b.acct);
+        usage.five_hour = QuotaSnapshot::default();
+        usage.minimax.five_hour_unlimited = true;
+        assert!(record_for(Provider::MiniMax, &usage, NOW).is_none());
     }
 
     #[test]

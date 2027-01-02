@@ -24,9 +24,16 @@ html, body, #root {
   --overlay-border: #d7dde6;
   /* RGB channels shared by opaque dividers and translucent pill tracks. */
   --overlay-rule: 203, 210, 221;
+  --overlay-unlimited: #087e91;
   --overlay-healthy: #16703a;
   --overlay-warning: #875400;
   --overlay-low: #bf3030;
+  /* Docked pill colour bands, one per 20% of the bar: 1 is 0–20%, 5 is 80–100%. */
+  --overlay-band-1: #c6001a;
+  --overlay-band-2: #d36d00;
+  --overlay-band-3: #dfb100;
+  --overlay-band-4: #6aaf00;
+  --overlay-band-5: #00773b;
 }
 
 .overlay-capsule {
@@ -51,9 +58,15 @@ html, body, #root {
     --overlay-secondary: #c6d1e1;
     --overlay-border: #454b58;
     --overlay-rule: 76, 83, 98;
+    --overlay-unlimited: #65d7e8;
     --overlay-healthy: #75d98e;
     --overlay-warning: #ffc857;
     --overlay-low: #ff7373;
+    --overlay-band-1: #fe4120;
+    --overlay-band-2: #febb7c;
+    --overlay-band-3: #fdff7a;
+    --overlay-band-4: #90fe92;
+    --overlay-band-5: #00ff55;
   }
 }
 
@@ -76,6 +89,9 @@ html, body, #root {
 .overlay-meter.overlay-unknown { background: repeating-linear-gradient(90deg, currentColor 0 3px, transparent 3px 6px); }
 .overlay-label { color: var(--overlay-secondary); font-size: 11px; font-weight: 600; letter-spacing: .035em; }
 .overlay-value { font-size: 21px; font-weight: 650; line-height: 1.15; }
+.overlay-bonus { font-size: 11px; }
+.overlay-unlimited { color: var(--overlay-unlimited); }
+.overlay-pill-fill.overlay-unlimited { background: currentColor; }
 .overlay-healthy { color: var(--overlay-healthy); }
 .overlay-warning { color: var(--overlay-warning); }
 .overlay-low { color: var(--overlay-low); }
@@ -90,6 +106,60 @@ html, body, #root {
 .overlay-provider:focus-visible { outline: 2px solid var(--overlay-healthy); outline-offset: 3px; }
 .overlay-divider { width: 1px; height: 33px; background: rgb(var(--overlay-rule)); flex: 0 0 1px; opacity: .65; }
 .overlay-stacks .overlay-reading { flex-direction: column; align-items: flex-start; gap: 5px; }
+/* One row per DSH account. Fixed columns keep a weekly-only account's reading
+   under the other weekly readings. Cells carry the spacing themselves, so that
+   a column which no account fills takes no room. */
+.overlay-accounts { display: grid; grid-template-columns: repeat(4, auto); row-gap: 10px; }
+.overlay-stacks > .overlay-accounts { row-gap: 14px; }
+.overlay-account { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.overlay-stacks .overlay-account { align-items: start; }
+.overlay-account > :where(.overlay-quota, .overlay-credit) { position: relative; margin-left: 25px; }
+.overlay-account > [data-quota="week"] { grid-column: 3; }
+.overlay-account > [data-quota="five"] { grid-column: 2; }
+.overlay-account > .overlay-credit { grid-column: 4; }
+.overlay-grouped .overlay-account > :where(.overlay-quota, .overlay-credit)::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 16.5px);
+  left: -13px;
+  width: 1px;
+  height: 33px;
+  background: rgb(var(--overlay-rule));
+  opacity: .65;
+}
+.overlay-capsule[data-accounts] > .overlay-divider { align-self: stretch; height: auto; }
+/* A row has room for two lines of a long name. The mark stays out of the text,
+   or an address without spaces would start below it. */
+.overlay-account-name {
+  position: relative;
+  align-self: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 108px;
+  padding-left: 12px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  color: var(--overlay-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+/* Filled for the account that DSH uses now, hollow for the others. */
+.overlay-account-name::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 3px);
+  left: 0;
+  width: 6px;
+  height: 6px;
+  box-sizing: border-box;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+.overlay-account[aria-current] > .overlay-account-name { color: var(--overlay-text); font-weight: 650; }
+.overlay-account[aria-current] > .overlay-account-name::before { background: currentColor; }
 .overlay-loading { position: absolute; top: 4px; right: 4px; width: 3px; height: 3px; border-radius: 50%; background: var(--overlay-healthy); }
 /* An expired Claude Code login: the last reading stays, dimmed, under a badge. */
 .overlay-attention {
@@ -107,7 +177,8 @@ html, body, #root {
 }
 [data-attention="sign-in"] .overlay-quota,
 [data-attention="sign-in"] .overlay-credit,
-[data-attention="sign-in"] .overlay-pill-bars { opacity: .5; }
+[data-attention="sign-in"] .overlay-pill-bars,
+.overlay-account[data-failed] > :where(.overlay-quota, .overlay-credit) { opacity: .5; }
 .overlay-pill-host .overlay-attention { top: 4px; left: calc(50% - 5.5px + var(--pill-shift-x)); }
 .overlay-pill-host[data-dock-edge="top"] .overlay-attention,
 .overlay-pill-host[data-dock-edge="bottom"] .overlay-attention { top: calc(50% - 5.5px + var(--pill-shift-y)); left: 4px; }
@@ -154,10 +225,12 @@ html, body, #root {
 .overlay-pill-host[data-dock-edge="top"]::before,
 .overlay-pill-host[data-dock-edge="bottom"]::before { width: var(--pill-length); height: 32px; }
 .overlay-pill-bars {
+  /* Each track's full length; the fill's colour bands are laid out against it. */
+  --pill-track-length: 72px;
   position: relative;
   display: flex;
   width: 24px;
-  height: 72px;
+  height: var(--pill-track-length);
   align-items: stretch;
   justify-content: center;
   gap: 6px;
@@ -210,15 +283,28 @@ html, body, #root {
   width: 5px;
   height: 5px;
   box-sizing: border-box;
-  border: 1px solid var(--overlay-low);
+  /* The colour of the 0–20% band, where the endpoint sits. */
+  border: 1px solid var(--overlay-band-1);
   border-radius: 50%;
 }
+/* The fill shows the five colour bands up to the remaining percentage. The band
+   image is the length of the whole track and pinned to its bottom, so each band
+   keeps its place on the track (red at 0–20%, green at 80–100%) whatever the
+   fill's height, rather than the whole fill taking one colour from the level. */
 .overlay-pill-fill {
   position: absolute;
   right: 0;
   bottom: 0;
   left: 0;
   border-radius: inherit;
+  background: linear-gradient(
+    to top,
+    var(--overlay-band-1) 0 20%,
+    var(--overlay-band-2) 20% 40%,
+    var(--overlay-band-3) 40% 60%,
+    var(--overlay-band-4) 60% 80%,
+    var(--overlay-band-5) 80%
+  ) left bottom / 100% var(--pill-track-length) no-repeat;
   transition: height .18s ease-out;
 }
 /* Percentage grid: nine hairlines that split each pill bar into ten 10% cells.
@@ -233,9 +319,6 @@ html, body, #root {
   z-index: 1;
   pointer-events: none;
 }
-.overlay-pill-fill.overlay-healthy { background: var(--overlay-healthy); }
-.overlay-pill-fill.overlay-warning { background: var(--overlay-warning); }
-.overlay-pill-fill.overlay-low { background: var(--overlay-low); }
 
 @media (prefers-reduced-motion: reduce) {
   .overlay-pill-fill { transition: none; }
@@ -243,12 +326,19 @@ html, body, #root {
 
 @media (forced-colors: active) {
   /* Let Windows recolor text and surfaces. Preserve the data marks using its palette. */
-  .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider {
+  .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider,
+  .overlay-account > ::before, .overlay-account-name::before {
     forced-color-adjust: none;
     color: CanvasText;
+    --overlay-unlimited: CanvasText;
     --overlay-healthy: CanvasText;
     --overlay-warning: CanvasText;
     --overlay-low: CanvasText;
+    --overlay-band-1: CanvasText;
+    --overlay-band-2: CanvasText;
+    --overlay-band-3: CanvasText;
+    --overlay-band-4: CanvasText;
+    --overlay-band-5: CanvasText;
   }
   .overlay-pill-track {
     background: Canvas;
@@ -262,7 +352,8 @@ html, body, #root {
   .overlay-pill-tick { background: linear-gradient(90deg, CanvasText 25%, Canvas 25% 75%, CanvasText 75%); }
   .overlay-meter { background: linear-gradient(Canvas 50%, GrayText 50%); }
   .overlay-attention { background: CanvasText; color: Canvas; }
-  .overlay-loading, .overlay-divider { background: CanvasText; }
+  .overlay-loading, .overlay-divider,
+  .overlay-grouped .overlay-account > :where(.overlay-quota, .overlay-credit)::before { background: CanvasText; }
 }
 
 .tray-menu.window-ui { background: transparent; font: inherit; }

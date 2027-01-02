@@ -49,14 +49,16 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   await settings.locator('.settings-content select').selectOption('ru-RU');
   await settings.waitForFunction(() => document.documentElement.lang === 'ru-RU');
   await settings.locator('#settings-tab-general').press('End');
-  await focused(settings, '#settings-tab-antigravity');
+  await focused(settings, '#settings-tab-minimax');
   await settings.setViewportSize({ width: 360, height: 780 });
-  assert.equal(await settings.locator('.settings-picker').inputValue(), 'antigravity');
+  assert.equal(await settings.locator('.settings-picker').inputValue(), 'minimax');
   await selectPage(settings, 'codex');
+  await settle(settings); // Let the translated sticky header finish resizing.
   for (const button of await settings.locator('.source-header nav button').all()) {
     await button.press('Enter');
     const id = await button.getAttribute('aria-controls');
     await focused(settings, '#' + id);
+    await settle(settings);
     const heading = await settings.locator('#' + id).boundingBox();
     const header = await settings.locator('.source-header').boundingBox();
     assert(heading.y >= header.y + header.height - 1 && heading.y + heading.height <= 740, id);

@@ -13,6 +13,7 @@ import { appIcon, type IconName, WindowIcon } from './WindowIcon';
 import { APP_VERSION } from '../version';
 import { useTranslation } from 'react-i18next';
 import { languageOptions } from '../i18n';
+import { PauseMessageInput } from './PauseMessageInput';
 import { CodexOptions } from './CodexOptions';
 import { type CatalogState, useWorkspaceCatalog, WorkspaceCatalogView, WorkspaceSessions } from './WorkspaceSessions';
 import { type AntigravityCliSetup, useAntigravityCliSetup } from '../hooks/useAntigravityCliSetup';
@@ -261,7 +262,7 @@ export const SettingsView = ({ settings, savedSettings = settings, onPatchSettin
       <div ref={content} id="settings-tab-panel" role="tabpanel" aria-labelledby={`settings-tab-${activePage}`}
         tabIndex={0} className="settings-content">
         {'provider' in page
-          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
+          ? <ProviderPage key={page.provider} provider={page.provider} label={t(page.label)} settings={settings} savedSettings={savedSettings} savePatch={onPatchSettings} monitors={monitors} displayed={displayed} weeklyEditor={page.provider === 'claude' || page.provider === 'minimax' ? undefined : weekly[page.provider]} antigravityWorkspaces={antigravityWorkspaces} cliSetup={cliSetup} claudeLogin={claudeLogin} />
           : <div className="settings-page" data-app-settings={page.id}>
             <h2>{t(page.label)}</h2>
             {page.id === 'general' && <GeneralPage setAutostart={queue?.setAutostart} settings={settings} savePatch={onPatchSettings} isInstalled={isInstalled} notificationStatus={notificationStatus} />}
@@ -602,9 +603,11 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
     setConfirmStop(false);
     patchPreference({ monitorEnabled: false, protectionEnabled: false });
   };
-  const autoPauseDisabled = !protectionEnabled;
   // Claude has no credit balance and is protected by Claude Code hooks instead
   // of a Codex pause request.
+  const minimax = provider === 'minimax';
+  // Enabling protection can immediately deliver a message on the first reading.
+  const autoPauseDisabled = minimax ? !preference.monitorEnabled : !protectionEnabled;
   const claude = provider === 'claude';
   const antigravity = provider === 'antigravity';
   const dsh = provider === 'dsh';
@@ -628,7 +631,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
     || (settings.antigravityLivePolling && monitor?.sourceKey === `antigravity-${settings.antigravityPool ?? 'auto'}`))
     ? monitor?.weeklyWindowEvidence : undefined;
   const weeklyTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
-  const guardLabel = t(claude ? 'claudeGuardOnLowQuota' : antigravity ? 'antigravityGuardOnLowQuota' : dsh ? 'dshPauseOnLowQuota' : 'autoPauseOnLowQuota');
+  const guardLabel = t(minimax ? 'minimax.pause' : claude ? 'claudeGuardOnLowQuota' : antigravity ? 'antigravityGuardOnLowQuota' : dsh ? 'dshPauseOnLowQuota' : 'autoPauseOnLowQuota');
   const weeklyOnly = preference.monitorEnabled && monitor?.health === 'current' && isWeeklyOnly(provider, monitor.usage);
   const autoDisplay = !weeklyOnly && (preference.quotaDisplayMode ?? 'auto') === 'auto';
   const sectionId = (name: string) => `${provider}-${name}-title`;
@@ -703,6 +706,12 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
             <button type="button" className="rounded bg-red-700 text-white px-3 py-1" onClick={stopBoth}>{t('stopMonitorBoth')}</button>
           </div>}
         </div>}
+        {provider === 'minimax' && <div className={hint}>
+          <p>{t('minimax.connection')}</p>
+          {preference.monitorEnabled && monitor?.error && <p role="status" className="text-amber-700 dark:text-amber-300">
+            {t('minimax.' + monitor.error, { defaultValue: t('minimax.minimaxResponse') })}
+          </p>}
+        </div>}
         {claude && <ClaudeConnectionView settings={settings} onPatchSettings={onPatchSettings} login={claudeLogin} />}
         {antigravity && <AntigravityConnectionView settings={settings} onPatchSettings={onPatchSettings} setup={cliSetup} />}
         {dsh && <DshConnectionView settings={settings} onCatalogBinding={setDshBinding} />}
@@ -735,7 +744,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
         )}
         {provider === 'codex' && preference.monitorEnabled && <WorkspaceSessions provider="codex" />}
         {antigravity && preference.monitorEnabled && <WorkspaceCatalogView provider="antigravity" state={antigravityWorkspaces} autoLoad={cliSetup.dataRevision > 0} />}
-        {provider !== 'claude' && weeklyEditor && <details ref={weeklyDetails} className="settings-disclosure">
+        {provider !== 'claude' && provider !== 'minimax' && weeklyEditor && <details ref={weeklyDetails} className="settings-disclosure">
           <summary>{t('weeklyActivation.title')}
             {weeklyEditor.pending && !weeklyEditor.writeError && <span className="ml-2 text-xs">{t('weeklyActivation.saving')}</span>}
             {(weeklyEditor.writeError || weeklyEditor.readError) && <span className="ml-2 text-amber-700 dark:text-amber-300">!</span>}
@@ -754,7 +763,7 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
           <span className="setting-copy">
             <span>{guardLabel}</span>
             <span id={`${provider}-guard-hint`} className={hint}>
-              {t(claude ? 'claudeGuardHint' : antigravity ? 'antigravityGuardHint' : dsh ? 'dshPauseHint' : 'autoPauseHint')}
+              {t(minimax ? 'minimax.pauseHint' : claude ? 'claudeGuardHint' : antigravity ? 'antigravityGuardHint' : dsh ? 'dshPauseHint' : 'autoPauseHint')}
             </span>
           </span>
           <input type="checkbox" aria-label={guardLabel} aria-describedby={`${provider}-guard-hint`}
@@ -771,13 +780,21 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
                 <span>{t(item.label)}</span>
                 <span className="setting-value">{item.value}%</span>
               </div>
-              <input aria-label={t(item.label)} title={t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')} aria-describedby={`${provider}-threshold-hint`} type="range" min={dsh ? 0 : 1} max={item.max} step="1" disabled={autoPauseDisabled} value={item.value}
+              <input aria-label={t(item.label)} title={t(minimax ? 'minimax.threshold' : dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')} aria-describedby={`${provider}-threshold-hint`} type="range" min={dsh ? 0 : 1} max={item.max} step="1" disabled={autoPauseDisabled} value={item.value}
                 onChange={(e) => patchPreference({ [item.key]: parseInt(e.target.value, 10) }, true)} className={slider} />
             </div>
           ))}
         </div>
-        <p id={`${provider}-threshold-hint`} className={dsh ? hint : 'sr-only'}>{t(dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
+        <p id={`${provider}-threshold-hint`} className={dsh ? hint : 'sr-only'}>{t(minimax ? 'minimax.threshold' : dsh ? 'quotaThresholdZeroHint' : 'quotaThresholdRoundedHint')}</p>
         {!claude && !antigravity && <ProtectionStatusView settings={settings} provider={provider} />}
+        {minimax && <details className="settings-disclosure">
+          <summary>{t('minimax.options')}</summary>
+          <p className={hint}>{t('minimax.sidecar')}</p>
+          <PauseMessageInput id="minimax-message" label={t('minimax.message')}
+            value={settings.minimaxPauseMessage || t('minimax.template')}
+            defaultValue={t('minimax.template')} hint={t('minimax.templateHint')}
+            disabled={autoPauseDisabled} onSave={minimaxPauseMessage => onPatchSettings({ minimaxPauseMessage })} />
+        </details>}
         {provider === 'codex' && <details className="settings-disclosure">
           <summary>{t('codexOptions')}</summary>
           <CodexOptions settings={settings} weeklyOnly={weeklyOnly} disabled={autoPauseDisabled} onPatchSettings={onPatchSettings} />
@@ -827,6 +844,9 @@ function ProviderPage({ provider, label, settings, savedSettings, savePatch, mon
           </label>
           {autoDisplay && <p id={`${provider}-quota-display-hint`} className={hint}>{t('quotaDisplayHint')}</p>}
         </div>
+        {provider === 'dsh' && <Toggle label={t('dshShowAllAccounts')} checked={settings.dshShowAllAccounts !== false}
+          onChange={dshShowAllAccounts => onPatchSettings({ dshShowAllAccounts })}
+          hintText={t('dshShowAllAccountsHint')} hintId="dsh-show-all-accounts-hint" />}
         {!weeklyOnly && <BurnRateOptions provider={provider} algorithm={preference.fiveHourBurnRateAlgorithm ?? 'legacy'} usage={monitors[provider]?.usage} onPatchSettings={onPatchSettings} />}
       </Section>
     </div>

@@ -11,7 +11,7 @@ const { chromium } = require(values.playwright || 'playwright');
 const fixture = fs.readFileSync(path.join(__dirname, 'fixture.js'), 'utf8');
 const save = (file, data) => fs.writeFileSync(path.join(values.output, file), JSON.stringify(data, null, 2) + '\n');
 const report = { captures: {}, interactions: [], layouts: [], accessibility: [] };
-const tabs = ['general', 'overlay', 'rotation', 'history', 'codex', 'claude', 'dsh', 'antigravity'];
+const tabs = ['general', 'overlay', 'rotation', 'history', 'codex', 'claude', 'dsh', 'antigravity', 'minimax'];
 
 async function settle(page) {
   await page.evaluate(async () => {
@@ -129,6 +129,7 @@ async function run() {
     }
     const helpers = { open, tabs, selectPage, settle, capture, report, axe: values.axe };
     if (!values.only || values.only === 'snapshots') await snapshots(open);
+    if (!values.only || values.only === 'minimax') await require('./minimax.cjs')(helpers);
     if (!values.only || values.only === 'interactions') await require('./interactions.cjs')(helpers);
     if (!values.only || values.only === 'states') await require('./states.cjs')(helpers);
     if (!values.only || values.only === 'layouts') await require('./layouts.cjs')(helpers);

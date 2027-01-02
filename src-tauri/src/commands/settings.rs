@@ -280,6 +280,8 @@ pub struct SettingsPatch {
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub auto_pause_weekly_message: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub minimax_pause_message: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
     pub provider: Option<Provider>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub provider_preferences: Option<std::collections::BTreeMap<Provider, ProviderPreferencePatch>>,
@@ -287,6 +289,8 @@ pub struct SettingsPatch {
     pub dsh_account_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub dsh_session_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_some")]
+    pub dsh_show_all_accounts: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
     pub claude_live_polling: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_some")]
@@ -346,6 +350,9 @@ impl SettingsPatch {
         if let Some(v) = &self.auto_pause_five_hour_message {
             settings.auto_pause_five_hour_message = v.clone();
         }
+        if let Some(v) = &self.minimax_pause_message {
+            settings.minimax_pause_message = v.clone();
+        }
         if let Some(v) = &self.auto_pause_weekly_message {
             settings.auto_pause_weekly_message = v.clone();
         }
@@ -362,6 +369,9 @@ impl SettingsPatch {
         }
         if let Some(v) = &self.dsh_session_ids {
             settings.dsh_session_ids = v.clone();
+        }
+        if let Some(v) = self.dsh_show_all_accounts {
+            settings.dsh_show_all_accounts = v;
         }
         if let Some(v) = self.claude_live_polling {
             settings.claude_live_polling = v;
@@ -452,6 +462,13 @@ pub(crate) fn validate_settings_patch(patch: &Value, allow_auto_start: bool) -> 
     }
     let parsed: SettingsPatch =
         serde_json::from_value(patch.clone()).map_err(|e| format!("Invalid settings patch: {e}"))?;
+    if parsed
+        .minimax_pause_message
+        .as_deref()
+        .is_some_and(|s| !crate::pause_message::valid_message(s))
+    {
+        return Err("Invalid settings field: minimaxPauseMessage".into());
+    }
     if parsed.auto_start.is_some() && !allow_auto_start {
         return Err("Invalid settings field: autoStart".into());
     }
@@ -944,7 +961,8 @@ mod settings_patch_tests {
 
     #[test]
     fn boolean_preferences_accept_only_booleans_and_survive_the_persistence_chain() {
-        let cases: [(&str, bool, fn(&OverlaySettings) -> bool); 8] = [
+        let cases: [(&str, bool, fn(&OverlaySettings) -> bool); 9] = [
+            ("dshShowAllAccounts", true, |s| s.dsh_show_all_accounts),
             ("showPercentageGrid", false, |s| s.show_percentage_grid),
             ("recordUsageHistory", true, |s| s.record_usage_history),
             ("historyShowUsed", false, |s| s.history_show_used),

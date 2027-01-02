@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The overlay shows every Codex subscription account in DSH at once, one row per account, for any number of accounts. The account active in DSH is marked. An account that cannot be read keeps its last reading, dimmed. Turn off **Show all accounts** in the DSH settings to show only the active account. Protection, weekly activation, history, burn rate, reset notifications, the tray and edge bars still follow the active account.
+
+### Changed
+
+- Docked quota bars are coloured by position in five fixed 20% bands, from red to green, in both themes. The numbers in the expanded overlay and the tray icon keep their three level colours.
+
+## [1.13.0] - 2027-01-01
+
+### Added
+
+- MiniMax Code for Windows in China is an optional provider. The native reader supports 5-hour and weekly quotas, unlimited windows, purchased and bonus credits, history, burn rate, rotation and reset notifications.
+- MiniMax can request a pause in eligible running chats through its local Diagnostic Sidecar. Thresholds and messages are editable before activation. Delivery records survive restarts. See the [release notes](docs/releases/v1.13.0.md) for setup and verification limits.
+
 ## [1.12.9] - 2026-12-30
 
 ### Changed
