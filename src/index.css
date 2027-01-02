@@ -117,13 +117,16 @@ html, body, #root {
   opacity: .65;
 }
 .overlay-capsule[data-accounts] > .overlay-divider { align-self: stretch; height: auto; }
-/* A row has room for two lines of a long name. */
+/* A row has room for two lines of a long name. The mark stays out of the text,
+   or an address without spaces would start below it. */
 .overlay-account-name {
+  position: relative;
   align-self: center;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  max-width: 96px;
+  max-width: 108px;
+  padding-left: 12px;
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: normal;
@@ -135,14 +138,14 @@ html, body, #root {
 /* Filled for the account that DSH uses now, hollow for the others. */
 .overlay-account-name::before {
   content: '';
-  display: inline-block;
+  position: absolute;
+  top: calc(50% - 3px);
+  left: 0;
   width: 6px;
   height: 6px;
-  margin-right: 6px;
   box-sizing: border-box;
   border: 1px solid currentColor;
   border-radius: 50%;
-  vertical-align: 1px;
 }
 .overlay-account[aria-current] > .overlay-account-name { color: var(--overlay-text); font-weight: 650; }
 .overlay-account[aria-current] > .overlay-account-name::before { background: currentColor; }
