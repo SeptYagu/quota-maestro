@@ -414,7 +414,6 @@ describe('settings synchronization', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Show overlay' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Show overlay' })).toBeNull());
-    expect(screen.getByText('Overlay is shown.')).toBeTruthy();
   });
 
   it('loads preferences and saves only the changed field', async () => {
@@ -551,7 +550,7 @@ describe('settings synchronization', () => {
     }));
     await act(async () => events.emit('settings_updated', { revision: 2, settings: { ...settings, theme: 'dark' } }));
     expect((screen.getByRole('combobox', { name: 'Keep history' }) as HTMLSelectElement).value).toBe('3m');
-    expect(screen.getByRole('alert').textContent).toContain('Retention was saved');
+    expect(screen.getByRole('alert').textContent).toContain('Some history could not be deleted.');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry cleanup' })); });
     expect(tauri.invoke).toHaveBeenCalledWith('retry_history_cleanup');
     expect(tauri.invoke.mock.calls.some(([name]) => name === 'patch_settings')).toBe(false);

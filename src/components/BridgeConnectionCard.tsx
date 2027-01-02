@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import type { AntigravityConnectionStatus, ClaudeConnectionStatus, OverlaySettings } from '../types';
 import { providerPreference } from '../providerSettings';
+import { formatDateTime } from '../i18n';
+import { protectionMessage } from '../protectionMessage';
 import { useProtectionStatus } from '../hooks/useProtectionStatus';
 import { useCoalescedRead, useWindowVisible } from '../hooks/useWindowActivity';
 import { GuardSyncNotice } from './GuardSyncNotice';
@@ -37,9 +39,7 @@ interface BridgeConnectionCardProps<P extends keyof BridgeStatus> {
   provider: P;
   liveChecked: boolean;
   onToggleLive: (checked: boolean) => void;
-  renderConnectHint: (status: BridgeStatus[P]) => React.ReactNode;
   renderLiveFailure: (status: BridgeStatus[P], formatFailure: (reason: string) => string) => string | null;
-  renderSnapshotText: (status: BridgeStatus[P], formatTime: (seconds: number) => string) => string;
   refreshRevision?: number;
   onStatus?: (status: BridgeStatus[P]) => void;
   children?: (status: BridgeStatus[P] | null) => React.ReactNode;
@@ -50,19 +50,18 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
   provider,
   liveChecked,
   onToggleLive,
-  renderConnectHint,
   renderLiveFailure,
-  renderSnapshotText,
   refreshRevision,
   onStatus,
   children,
 }: BridgeConnectionCardProps<P>) {
   type S = BridgeStatus[P];
   const { prefix, statusCommand, connectCommand, disconnectCommand } = BRIDGES[provider];
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const pref = providerPreference(settings, provider);
   const protectionEnabled = pref.monitorEnabled && pref.protectionEnabled;
-  const { summary: guardSummary, pendingGuard, retryGuard } = useProtectionStatus(provider, protectionEnabled);
+  const protection = useProtectionStatus(provider, protectionEnabled);
+  const { pendingGuard, retryGuard } = protection;
   const [status, setStatus] = useState<S | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -143,24 +142,14 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
   const connected = Boolean(status?.statusLine && status.hooks);
   const partly = Boolean(status && !connected && (status.statusLine || status.hooks));
   const stateLabel = connected ? t(`${prefix}Connected`) : partly ? t(`${prefix}PartlyConnected`) : t(`${prefix}NotConnected`);
-  const formatTime = (seconds: number) => new Date(seconds * 1000).toLocaleString(i18n.resolvedLanguage);
   const liveFailure = status
     ? renderLiveFailure(status, (reason) =>
         t(`quotaReadFailures.${reason}`, { defaultValue: t('quotaReadFailures.rpc') }))
     : null;
 
-  const connectButton = (
-    <button
-      type="button"
-      disabled={busy || !status?.bridgeAvailable}
-      aria-describedby={`${provider}-connection-effect`}
-      onClick={() => { void run(connectCommand); }}
-      className="rounded-md bg-cyan-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      {busy ? t(`${prefix}Working`) : connected ? t('reapplyConnection') : t(`${prefix}Connect`)}
-    </button>
-  );
-  const guardLabel = t(`${prefix}ProtectionSummaries.${guardSummary}`);
+  const attention = protection.summary === 'needsAttention';
+  // A failed live reading already explains why protection needs attention.
+  const guardMessage = attention && liveFailure ? null : protectionMessage(t, provider, protection);
 
   return (
     <div className="space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5" aria-label={t(`${prefix}Connection`)} role="group">
@@ -173,9 +162,19 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
       {status && !status.bridgeAvailable && (
         <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t(`${prefix}BridgeMissing`)}</p>
       )}
-      <p id={`${provider}-connection-effect`} className="setting-hint">{t('connectionEffect')}</p>
+      {status && !connected && <p id={`${provider}-connection-effect`} className="setting-hint">{t('connectionEffect')}</p>}
       <div className="flex flex-wrap gap-2">
-        {!connected && connectButton}
+        {!connected && (
+          <button
+            type="button"
+            disabled={busy || !status?.bridgeAvailable}
+            aria-describedby={`${provider}-connection-effect`}
+            onClick={() => { void run(connectCommand); }}
+            className="rounded-md bg-cyan-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? t(`${prefix}Working`) : t(`${prefix}Connect`)}
+          </button>
+        )}
         {(connected || partly) && (
           <button
             type="button"
@@ -197,25 +196,17 @@ export function BridgeConnectionCard<P extends keyof BridgeStatus>({
           className="w-4 h-4 rounded text-cyan-600 accent-cyan-500 cursor-pointer"
         />
       </label>
-      <details className="settings-disclosure text-xs">
-        <summary>{t('connectionDetails')}</summary>
-        {status && renderConnectHint(status)}
-        {connected && connectButton}
-        {!pendingGuard && guardSummary === 'off' && <p className="setting-hint">{guardLabel}</p>}
-        <p className="setting-hint">{t(`${prefix}LivePollingHint`)}</p>
-        {!!status?.snapshotCapturedAt && <p className="setting-hint">{renderSnapshotText(status, formatTime)}</p>}
-      </details>
       {liveFailure && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{liveFailure}</p>}
       {children?.(status)}
       {status && !status.snapshotCapturedAt && !liveFailure && <p className="setting-hint">{t(`${prefix}NoSnapshot`)}</p>}
-      {pendingGuard ? <GuardSyncNotice key={provider} sync={pendingGuard} retry={retryGuard} /> : guardSummary !== 'off' && (
-        <p className={`text-xs ${guardSummary === 'needsAttention' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}`}>
-          {guardLabel}
+      {pendingGuard ? <GuardSyncNotice key={provider} sync={pendingGuard} retry={retryGuard} /> : guardMessage && (
+        <p className={`text-xs ${attention ? 'text-amber-700 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}`}>
+          {guardMessage}
         </p>
       )}
       {status && status.blockedCount > 0 && status.lastBlockedAt !== null && (
         <p className="text-xs text-slate-600 dark:text-slate-300">
-          {t(`${prefix}Blocked`, { count: status.blockedCount, time: formatTime(status.lastBlockedAt) })}
+          {t(`${prefix}Blocked`, { count: status.blockedCount, time: formatDateTime(status.lastBlockedAt) })}
         </p>
       )}
       {(actionError ?? status?.error) && (

@@ -46,8 +46,8 @@ beforeEach(async () => {
   });
   injectedTextWidth = 260;
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    const radios = this.querySelectorAll('[role="menuitemradio"]').length;
-    return { height: 100 + radios * 30 } as DOMRect;
+    // Six commands are always there; an update adds one.
+    return { height: 40 + this.querySelectorAll('[role="menuitem"]').length * 10 } as DOMRect;
   });
   // jsdom implements `Range` but not its layout methods, so the net-text probe has
   // no `getBoundingClientRect`. This stand-in reports `injectedTextWidth` for every
@@ -79,32 +79,25 @@ const laidOutWidth = (call: number) => {
   return (layouts[call - 1][1] as { widthLogical: number }).widthLogical;
 };
 
-it('shows the provider and the reason rotation paused as one measurable tray label', async () => {
+it('reports a protection problem of the source on show and is silent otherwise', async () => {
   const display: DisplayState = {
     revision: 1, settingsRevision: 1, effectiveProvider: 'claude', manualProvider: 'codex',
     sourceKey: 'claude', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
-    candidates: [], status: 'paused', pauseReasons: [],
+    candidates: [], status: 'paused', pauseReasons: ['hidden'],
   };
-  const menu = (pauseReasons: string[], status: DisplayState['status'] = 'paused') =>
-    <TrayMenuView settings={DEFAULT_SETTINGS} display={{ ...display, status, pauseReasons }} onPatchSettings={vi.fn()} />;
-  const view = render(menu(['hidden']));
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', expect.anything()));
-  const label = screen.getByText('Claude · Rotation paused (overlay hidden)');
-  expect(label.childNodes).toHaveLength(1);
-  view.rerender(menu(['hover']));
-  expect(label.textContent).toBe('Claude · Rotation paused (pointer over overlay)');
-  view.rerender(menu(['focus']));
-  expect(label.textContent).toBe('Claude · Rotation paused (overlay control focused)');
-  view.rerender(menu(['hover', 'interaction']));
-  expect(label.textContent).toBe('Claude · Rotation paused (dragging or menu open)');
-  view.rerender(menu(['unknown']));
-  expect(label.textContent).toBe('Claude · Rotation paused');
-  view.rerender(menu([], 'manualHold'));
-  expect(label.textContent).toBe('Claude · Manual selection · 30-second hold');
-  view.rerender(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()}
-    display={{ ...display, effectiveProvider: 'dsh', account: { id: 'b', number: 2 } }} />);
-  expect(label.textContent).toBe('DSH Codex subscription A2 · Rotation paused');
-  expect(label.childNodes).toHaveLength(1);
+  const { claude } = DEFAULT_SETTINGS.providerPreferences;
+  const settings = { ...DEFAULT_SETTINGS, providerPreferences: {
+    ...DEFAULT_SETTINGS.providerPreferences, claude: { ...claude, monitorEnabled: true, protectionEnabled: true },
+  } };
+  render(<TrayMenuView settings={settings} display={display} onPatchSettings={vi.fn()} />);
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_auto_pause_status', { provider: 'claude' }));
+  const report = (revision: number, summary: string) => act(() => {
+    tauri.listeners.get('auto_pause_status_changed')!({ payload: { provider: 'claude', enabled: true, revision, summary } });
+  });
+  report(1, 'armed');
+  expect(screen.queryByRole('status')).toBeNull();
+  report(2, 'quotaLow');
+  expect(screen.getByRole('status').textContent).toBe('Claude · Quota low, blocking new requests.');
 });
 
 it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {
@@ -152,7 +145,7 @@ it('measures a recovery menu, keeps normal actions unavailable, and retries once
   expect(screen.queryByRole('menuitemcheckbox')).toBeNull();
   fireEvent.click(screen.getByRole('menuitem', { name: 'Settings…' }));
   expect(tauri.invoke).toHaveBeenCalledWith('open_settings_window');
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Exit QuotaMaestro' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Exit' }));
   expect(tauri.invoke).toHaveBeenCalledWith('exit_app');
   fireEvent.click(screen.getByRole('menuitem', { name: 'Retry' }));
   expect(retry).toHaveBeenCalledOnce();
@@ -181,32 +174,17 @@ it('uses the new page on reload and keeps the newest opening while the handshake
   expect(tauri.invoke).toHaveBeenCalledWith('dismiss_tray_menu', { generation: 4, page: 9 });
 });
 
-it('remeasures tray content when the language list opens and closes', async () => {
+it('remeasures tray content when an update offer appears and goes away', async () => {
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
-    generation: 3,
-    page: 8,
-    revision: 1,
-    heightLogical: 120,
-    widthLogical: 300,
-  }));
-  fireEvent.click(screen.getByRole('menuitem', { name: /Language \/ 语言/ }));
-  expect(screen.getByRole('menuitemradio', { name: 'Русский' })).toBeTruthy();
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
-    generation: 3,
-    page: 8,
-    revision: 2,
-    heightLogical: 270,
-    widthLogical: 300,
-  }));
-  fireEvent.click(screen.getByRole('menuitem', { name: /Language \/ 语言/ }));
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', {
-    generation: 3,
-    page: 8,
-    revision: 3,
-    heightLogical: 120,
-    widthLogical: 300,
-  }));
+  const laidOut = (revision: number, heightLogical: number) => waitFor(() =>
+    expect(tauri.invoke).toHaveBeenCalledWith('layout_tray_menu', { generation: 3, page: 8, revision, heightLogical, widthLogical: 300 }));
+  const emit = (payload: object) => act(() => { tauri.listeners.get('update_snapshot')!({ payload }); });
+  await laidOut(1, 120);
+  emit({ ...updateSnapshot, revision: 1, ready: false });
+  expect(screen.getByRole('menuitem', { name: 'Update to v1.2.1' })).toBeTruthy();
+  await laidOut(2, 130);
+  emit({ ...updateSnapshot, revision: 2, checked: false, available: null, ready: false });
+  await laidOut(3, 120);
 });
 
 it('widens the tray popup to the measured net text width', async () => {
@@ -226,18 +204,15 @@ it('widens the tray popup to the measured net text width', async () => {
 it('shrinks the popup back to the floor when the longest label gets shorter', async () => {
   // A long label first widens the popup...
   injectedTextWidth = 340;
-  render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
+  const menu = () => <TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />;
+  const view = render(menu());
   await waitFor(() => expect(laidOutWidth(1)).toBe(380));
 
   // ...then a shorter one must contract it again instead of latching at the widest
   // value ever seen (the non-contractive `scrollWidth` fixed point).
   injectedTextWidth = 196;
-  fireEvent.click(screen.getByRole('menuitem', { name: /Language \/ 语言/ }));
+  view.rerender(menu());
   await waitFor(() => expect(laidOutWidth(2)).toBe(280));
-
-  injectedTextWidth = 220;
-  fireEvent.click(screen.getByRole('menuitem', { name: /Language \/ 语言/ }));
-  await waitFor(() => expect(laidOutWidth(3)).toBe(280));
 });
 
 it('never sizes the popup from the container-bound scrollWidth', async () => {
@@ -256,7 +231,7 @@ it('shows the client version in the check-for-updates menu item', async () => {
   cleanup();
   await i18n.changeLanguage('zh-CN');
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  expect(screen.getByRole('menuitem', { name: `检查更新 (当前版本: v${APP_VERSION})` })).toBeTruthy();
+  expect(screen.getByRole('menuitem', { name: `检查更新 (v${APP_VERSION})` })).toBeTruthy();
 });
 
 it('navigates enabled menu commands with arrows and Home/End', () => {
@@ -264,7 +239,7 @@ it('navigates enabled menu commands with arrows and Home/End', () => {
   const first = screen.getAllByRole('menuitem')[0];
   first.focus();
   fireEvent.keyDown(window, { key: 'End' });
-  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Exit QuotaMaestro' }));
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Exit' }));
   fireEvent.keyDown(window, { key: 'ArrowDown' });
   expect(document.activeElement).toBe(first);
   fireEvent.keyDown(window, { key: 'ArrowUp' });
@@ -302,7 +277,7 @@ it('uses the status line as the install action and allows retry after a failed i
   });
   vi.spyOn(console, 'error').mockImplementation(() => {});
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  fireEvent.click(await screen.findByRole('menuitem', { name: 'Version 1.2.1 available — click to install' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Update to v1.2.1' }));
   await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Retry installation' })).toBeTruthy());
   fireEvent.click(screen.getByRole('menuitem', { name: 'Retry installation' }));
   await waitFor(() => expect(installAttempts).toBe(2));
@@ -318,7 +293,7 @@ it('shows a prepared update in the status line with an immediate install action'
     return null;
   });
   render(<TrayMenuView settings={{ ...DEFAULT_SETTINGS, autoInstallUpdates: true }} onPatchSettings={() => {}} />);
-  fireEvent.click(await screen.findByRole('menuitem', { name: 'Version 1.2.1 ready — install now' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Install v1.2.1 now' }));
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('install_update'));
 });
 
@@ -332,7 +307,7 @@ it('explains an MSI block during manual checking without offering an unsafe retr
   vi.spyOn(console, 'error').mockImplementation(() => {});
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
-  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
+  expect((await screen.findByRole('alert')).textContent).toContain('installed with an MSI');
   expect(screen.queryByRole('menuitem', { name: 'Retry installation' })).toBeNull();
 });
 
@@ -350,16 +325,16 @@ it('does not replace a manual MSI warning with an older startup snapshot', async
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('get_update_error'));
   fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
-  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
+  expect((await screen.findByRole('alert')).textContent).toContain('installed with an MSI');
   await act(async () => { releaseSnapshot(null); await snapshot; });
-  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
+  expect(screen.getByRole('alert').textContent).toContain('installed with an MSI');
 });
 
 it('shows automatic MSI check failures and clears the warning after a successful recheck', async () => {
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
   await waitFor(() => expect(tauri.listeners.has('update_check_blocked')).toBe(true));
   act(() => { tauri.listeners.get('update_check_blocked')?.({ payload: 'update-msi-check-unavailable' }); });
-  expect(screen.getByRole('alert').textContent).toContain('installation could not be checked');
+  expect(screen.getByRole('alert').textContent).toContain('Could not check how this copy was installed');
   act(() => { tauri.listeners.get('update_check_unblocked')?.({ payload: null }); });
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -374,13 +349,13 @@ it('keeps an MSI warning when older update events arrive after it', async () => 
     tauri.listeners.get('update_available')?.({ payload: stale });
     tauri.listeners.get('update_progress')?.({ payload: { downloaded: 1, total: 2 } });
   });
-  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
-  expect(screen.queryByRole('menuitem', { name: /install now/ })).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('installed with an MSI');
+  expect(screen.queryByRole('menuitem', { name: /^Install v/ })).toBeNull();
   act(() => {
     tauri.listeners.get('update_check_unblocked')?.({ payload: null });
     tauri.listeners.get('update_available')?.({ payload: stale });
   });
-  expect(screen.getByRole('menuitem', { name: 'Version 1.2.1 available — click to install' })).toBeTruthy();
+  expect(screen.getByRole('menuitem', { name: 'Update to v1.2.1' })).toBeTruthy();
 });
 
 it('does not replace an MSI warning with an older manual check result', async () => {
@@ -397,8 +372,8 @@ it('does not replace an MSI warning with an older manual check result', async ()
   fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
   act(() => { tauri.listeners.get('update_check_blocked')?.({ payload: 'update-msi-detected' }); });
   await act(async () => { releaseCheck({ version: '1.2.1', currentVersion: '1.2.0' }); await check; });
-  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
-  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('installed with an MSI');
+  expect(screen.queryByRole('menuitem', { name: /^Update to v/ })).toBeNull();
 });
 
 it('restores an MSI warning instead of offering a stale prepared update', async () => {
@@ -411,8 +386,8 @@ it('restores an MSI warning instead of offering a stale prepared update', async 
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  expect((await screen.findByRole('alert')).textContent).toContain('registered as an MSI installation');
-  expect(screen.queryByRole('menuitem', { name: /ready — install now/ })).toBeNull();
+  expect((await screen.findByRole('alert')).textContent).toContain('installed with an MSI');
+  expect(screen.queryByRole('menuitem', { name: /^Install v/ })).toBeNull();
 });
 
 it('drops an update offer and in-flight results when the channel changes', async () => {
@@ -427,16 +402,16 @@ it('drops an update offer and in-flight results when the channel changes', async
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await screen.findByRole('menuitem', { name: /click to install/ });
+  await screen.findByRole('menuitem', { name: /^Update to v/ });
   act(() => { tauri.listeners.get('update_channel_changed')?.({ payload: null }); });
-  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^Update to v/ })).toBeNull();
   fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
   act(() => {
     tauri.listeners.get('update_channel_changed')?.({ payload: null });
     tauri.listeners.get('update_progress')?.({ payload: { downloaded: 1, total: 2 } });
   });
   await act(async () => { completeCheck(update); await oldCheck; });
-  expect(screen.queryByRole('menuitem', { name: /click to install/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^Update to v/ })).toBeNull();
   expect(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }).hasAttribute('disabled')).toBe(false);
 });
 
@@ -468,14 +443,13 @@ it('keeps a verified package visible after a failed manual check and reopening t
   });
   vi.spyOn(console, 'error').mockImplementation(() => {});
   render(<TrayMenuView settings={{...DEFAULT_SETTINGS, autoInstallUpdates: true}} onPatchSettings={() => {}} />);
-  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  await screen.findByRole('menuitem', { name: /^Install v/ });
   fireEvent.click(screen.getByRole('menuitem', { name: 'Check for Updates (v' + APP_VERSION + ')' }));
   expect((await screen.findByRole('alert')).textContent).toContain('offline');
-  expect(screen.getByRole('menuitem', { name: /ready — install now/ })).toBeTruthy();
+  expect(screen.getByRole('menuitem', { name: /^Install v/ })).toBeTruthy();
   act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
   await waitFor(() => expect(reads).toBe(3));
-  expect(screen.getByText(i18n.t('autoInstallUpdatesHint'))).toBeTruthy();
-  fireEvent.click(screen.getByRole('menuitem', { name: /ready — install now/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /^Install v/ }));
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('install_update', { expectedRevision: 6 }));
 });
 
@@ -490,8 +464,8 @@ it('restores the ready button after a cancelled exit when the snapshot listener 
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  fireEvent.click(await screen.findByRole('menuitem', { name: /ready — install now/ }));
-  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  fireEvent.click(await screen.findByRole('menuitem', { name: /^Install v/ }));
+  await screen.findByRole('menuitem', { name: /^Install v/ });
   expect(reads).toBe(2);
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -506,7 +480,7 @@ it('loads the initial revision even if the snapshot listener fails to register',
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  await screen.findByRole('menuitem', { name: /^Install v/ });
   expect(tauri.invoke).toHaveBeenCalledWith('get_update_snapshot');
   expect(tauri.invoke).not.toHaveBeenCalledWith('get_available_update');
 });
@@ -525,7 +499,7 @@ it('ignores queued legacy callbacks as soon as a revisioned snapshot arrives', a
   });
   expect(screen.getByText(i18n.t('upToDate'))).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
-  expect(screen.queryByRole('menuitem', { name: /install now/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^Install v/ })).toBeNull();
 });
 
 it('reloads a single update snapshot on reopen after automatic installation was disabled offline', async () => {
@@ -539,19 +513,19 @@ it('reloads a single update snapshot on reopen after automatic installation was 
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  await screen.findByRole('menuitem', { name: /^Install v/ });
   act(() => tauri.listeners.get('tray_menu_opened')?.({ payload: 4 }));
-  await screen.findByRole('menuitem', { name: /available — click to install/ });
+  await screen.findByRole('menuitem', { name: /^Update to v/ });
   act(() => {
     tauri.listeners.get('update_snapshot')?.({ payload: updateSnapshot });
     tauri.listeners.get('update_ready')?.({ payload: updateSnapshot.available });
   });
-  expect(screen.queryByRole('menuitem', { name: /ready — install now/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^Install v/ })).toBeNull();
   expect(reads).toBe(2);
   for (const stale of ['check_for_updates', 'get_available_update', 'get_update_error', 'get_update_ready', 'get_update_installing']) {
     expect(tauri.invoke).not.toHaveBeenCalledWith(stale);
   }
-  fireEvent.click(screen.getByRole('menuitem', { name: /available — click to install/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /^Update to v/ }));
   await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith('install_update', { expectedRevision: 6 }));
 });
 
@@ -570,11 +544,11 @@ it('a newer snapshot clears an offer and takes priority over delayed loading, re
   emit({ ...updateSnapshot, revision: 9, error: 'update-msi-detected', installing: true });
   await act(async () => { release(updateSnapshot); await initial; });
   emit({ ...updateSnapshot, revision: 8, installing: true, progress: { downloaded: 1, total: 2 } });
-  expect(screen.getByRole('alert').textContent).toContain('registered as an MSI installation');
+  expect(screen.getByRole('alert').textContent).toContain('installed with an MSI');
   emit({ ...updateSnapshot, revision: 10, available: null, ready: false });
   emit(updateSnapshot);
   expect(screen.queryByRole('alert')).toBeNull();
-  expect(screen.queryByRole('menuitem', { name: /install now/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^Install v/ })).toBeNull();
   expect(screen.getByText(i18n.t('upToDate'))).toBeTruthy();
 });
 
@@ -590,10 +564,10 @@ it('refreshes a stale ready click after a missed invalidation instead of offerin
   });
   vi.spyOn(console, 'error').mockImplementation(() => {});
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  fireEvent.click(await screen.findByRole('menuitem', { name: /ready — install now/ }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: /^Install v/ }));
   await waitFor(() => expect(reads).toBe(2));
   expect(tauri.invoke).toHaveBeenCalledWith('install_update', { expectedRevision: 5 });
-  expect(screen.queryByRole('menuitem', { name: /Retry installation|install now/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^(Retry installation|Install v)/ })).toBeNull();
 });
 
 it('does not revive an older offer after manual checking when a newer empty snapshot has arrived', async () => {
@@ -607,13 +581,13 @@ it('does not revive an older offer after manual checking when a newer empty snap
     return null;
   });
   render(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={() => {}} />);
-  await screen.findByRole('menuitem', { name: /ready — install now/ });
+  await screen.findByRole('menuitem', { name: /^Install v/ });
   fireEvent.click(screen.getByRole('menuitem', { name: `Check for Updates (v${APP_VERSION})` }));
   act(() => tauri.listeners.get('update_snapshot')?.({
     payload: { ...updateSnapshot, revision: 6, available: null, checked: false, ready: false },
   }));
   await act(async () => { release(updateSnapshot.available); await check; });
-  expect(screen.queryByRole('menuitem', { name: /click to install|install now/ })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: /^(Update to|Install) v/ })).toBeNull();
   expect(tauri.invoke).not.toHaveBeenCalledWith('get_update_ready');
 });
 

@@ -3,11 +3,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
-import { languageOptions } from '../i18n';
 import { OverlaySettings, DisplayState, SettingsPatch } from '../types';
 import { APP_VERSION } from '../version';
-import { accountTag, PROVIDER_LABEL_KEY } from '../providers';
-import { carouselStatusKey } from '../carouselStatus';
 import { ProtectionStatusView } from './ProtectionStatus';
 
 interface UpdateInfo {
@@ -35,7 +32,6 @@ interface TrayMenuViewProps {
   canRelease?: () => boolean;
   recovery?: { failed: boolean; retry: () => void };
   notices?: React.ReactNode;
-  setAutostart?: (enable: boolean) => void;
   settings: OverlaySettings;
   display?: DisplayState;
   onPatchSettings: (patch: SettingsPatch) => void;
@@ -79,7 +75,7 @@ const textNodeWidth = (node: Node): number => {
 
 /**
  * Net text width of one menu item: the widest of its text nodes. Rows whose label is
- * split across inline spans (e.g. the language row's trailing chevron) are driven by
+ * split across inline spans (e.g. a checked row's trailing check mark) are driven by
  * their longest part, and the unwrapped `Range` measurement above reports that part's
  * intrinsic width rather than a container-clipped one.
  */
@@ -129,10 +125,8 @@ const updateFromSnapshot = (snapshot: UpdateSnapshot): UpdateState => {
   return { kind: checked ? 'current' : 'idle' };
 };
 
-export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, setAutostart, recovery, canRelease }) => {
+export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSettings, display, notices, recovery, canRelease }) => {
   const { t } = useTranslation();
-  const [isInstalled, setIsInstalled] = useState(false);
-  const [languageOpen, setLanguageOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateState & { revision?: number }>({ kind: 'idle' });
   const latestUpdate = useRef<UpdateSnapshot | null>(null);
   const [legacyUpdates, setLegacyUpdates] = useState(false);
@@ -283,7 +277,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
   useLayoutEffect(() => { void measureMenu(); });
 
   useEffect(() => {
-    invoke<boolean>('is_installed_version').then(setIsInstalled).catch(() => setIsInstalled(false));
     let active = true;
     let stop: (() => void) | undefined;
     const subscribe = async () => {
@@ -467,10 +460,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
     }
   };
 
-  const chooseLanguage = (language: string) => {
-    onPatchSettings({ language });
-  };
-
   const progressText = (progress: UpdateProgress) => {
     const percent = progress.total && progress.total > 0
       ? Math.min(99, Math.floor((progress.downloaded / progress.total) * 100))
@@ -492,19 +481,13 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
             {t(recovery.failed ? 'settingsLoadFailed' : 'settingsLoading')}
           </p>
         ) : <>
-          {display?.carouselEnabled && <div className="tray-menu-item text-xs" role="status">
-            {`${[t(PROVIDER_LABEL_KEY[display.effectiveProvider]), accountTag(display.account)].filter(Boolean).join(' ')} · ${t(carouselStatusKey(display))}`}
-          </div>}
           <ProtectionStatusView settings={settings} provider={display?.effectiveProvider ?? settings.provider} compact />
           {updateState.kind === 'current' && <p role="status" className="px-2.5 py-1 text-xs text-slate-500">{t('upToDate')}</p>}
-          {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{t('installingUpdate')} {progressText(updateState.progress)}</p>}
+          {updateState.kind === 'installing' && <p role="status" className="px-2.5 py-1 text-xs text-cyan-700 dark:text-cyan-300">{progressText(updateState.progress)}</p>}
           {updateState.kind === 'ownership' && (
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600 whitespace-normal break-words">
               {t(updateState.reason === 'msi' ? 'updateMsiBlocked' : 'updateMsiCheckUnavailable')}
             </p>
-          )}
-          {updateState.kind === 'ready' && settings.autoInstallUpdates && (
-            <p className="px-2.5 py-1 text-xs text-slate-500 whitespace-normal">{t('autoInstallUpdatesHint')}</p>
           )}
           {(updateState.kind === 'error' || (updateState.kind === 'ready' && updateState.message)) && (
             <p role="alert" className="px-2.5 py-1 text-xs text-rose-600">{t('updateFailed')}{updateState.message && <span className="block break-words">{updateState.message}</span>}</p>
@@ -549,31 +532,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
             <div className="tray-menu-separator" role="separator" />
             <button
               className="tray-menu-item justify-between"
-              role="menuitem"
-              aria-expanded={languageOpen}
-              onClick={() => setLanguageOpen((open) => !open)}
-            >
-              <span>{t('menuLanguage')}</span><span aria-hidden="true">{languageOpen ? '⌄' : '›'}</span>
-            </button>
-            {languageOpen && (
-              <div role="group" aria-label={t('menuLanguage')} className="ml-3 border-l border-slate-200 dark:border-slate-700 pl-2">
-                {languageOptions.map(([language, label]) => (
-                  <button
-                    key={language}
-                    role="menuitemradio"
-                    autoFocus={settings.language === language}
-                    aria-checked={settings.language === language}
-                    className="tray-menu-item justify-between"
-                    onClick={() => chooseLanguage(language)}
-                  >
-                    <span>{t(label)}</span><span aria-hidden="true">{settings.language === language ? '✓' : ''}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <button
-              className="tray-menu-item justify-between"
               role="menuitemcheckbox"
               aria-checked={settings.autoEdgeHide}
               onClick={() => onPatchSettings({ autoEdgeHide: !settings.autoEdgeHide })}
@@ -591,19 +549,6 @@ export const TrayMenuView: React.FC<TrayMenuViewProps> = ({ settings, onPatchSet
               <span>{t('menuMousePassthrough')}</span>
               <span aria-hidden="true">{settings.mousePassthrough ? '✓' : ''}</span>
             </button>
-
-            {isInstalled && (
-              <button type="button" className="tray-menu-item justify-between" role="menuitemcheckbox"
-                aria-checked={settings.autoStart} onClick={() => {
-                  const enable = !settings.autoStart;
-                  if (setAutostart) return setAutostart(enable);
-                  invoke('set_autostart', { enable }).catch(error => console.error('Autostart update failed:', error));
-                }}>
-                <span>{t('menuAutoStart')}</span>
-                <span aria-hidden="true">{settings.autoStart ? '✓' : ''}</span>
-              </button>
-            )}
-
           </>}
           <div className="tray-menu-separator" role="separator" />
           <button className="tray-menu-item" role="menuitem" onClick={() => runMenuAction(() => invoke('exit_app'))}>

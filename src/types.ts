@@ -130,13 +130,6 @@ export interface MonitorSnapshot {
   accounts?: DshAccountReading[];
   /** Claude Code's terminal login needs the person (Claude live reading). */
   signIn?: SignInAlert | null;
-  weeklyWindowEvidence?: {
-    pool: Exclude<AntigravityPool, 'auto'> | 'codex';
-    early?: boolean;
-    priorEndedAt: number;
-    newEndsAt: number;
-    observedAt: number;
-  };
 }
 
 /** `expiresAt` is when the login stops (expiring) or stopped (expired)

@@ -234,8 +234,12 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
   </>;
 
   return <section role="group" aria-label={t('dshConnection')} className="space-y-2 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5">
-    <h3 className="text-sm font-semibold">{t('dshConnection')}</h3>
-    <p role="status" className="text-xs">{t(label)}</p>
+    <div className="flex items-center justify-between gap-2">
+      <h3 className="text-sm font-semibold">{t('dshConnection')}</h3>
+      <span role="status" className={`text-xs ${connected && !connectionFailed ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
+        {t(label)}
+      </span>
+    </div>
     {ambiguous && picker}
     {upgradeFailed && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('protectionReasons.dshUpgradeFailed')}</p>}
     {status?.autoPhase === 'restart-required' && <p className="text-xs text-amber-700 dark:text-amber-300">{t('dshRestartHint')}</p>}
@@ -243,7 +247,6 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
       <button type="button" disabled={!!busy} onClick={() => { void run('retry'); }} className="rounded-md border border-slate-300 dark:border-slate-600 px-2 py-1 text-xs disabled:opacity-50">{t(busy === 'retry' ? 'dshWorking' : 'dshRetry')}</button>
       <button type="button" disabled={!!busy} onClick={() => { void run('setup'); }} className="rounded-md bg-cyan-600 px-2 py-1 text-xs text-white disabled:opacity-50">{t(busy === 'setup' ? 'dshWorking' : 'dshAutoSetup')}</button>
     </div>}
-    {connectionFailed && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('dshConnectionFailed')}</p>}
     {connected && status?.sessionsError && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('protectionReasons.dshSessionsUnavailable')}</p>}
     {failed === 'binding' && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('dshBindingFailed')}</p>}
     <label htmlFor="dsh-account" className="block text-xs font-medium">{t('dshAccount')}</label>
@@ -264,8 +267,6 @@ export function DshConnectionView({ settings, onCatalogBinding }: DshConnectionV
       <summary className="cursor-pointer">{t('dshManualConnection')}</summary>
       {advanced && <>
         {origin && <p className="break-all text-slate-500 dark:text-slate-400">{origin}</p>}
-        <p>{t('dshAutoHint')}</p>
-        <p>{t('dshBindingHint')}</p>
         {!ambiguous && picker}
         <form onSubmit={event => { event.preventDefault(); void run('manual'); }} className="space-y-1.5">
           <label htmlFor="dsh-connection-url" className="block text-xs font-medium">{t('dshConnectionUrl')}</label>

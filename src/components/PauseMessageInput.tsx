@@ -11,6 +11,7 @@ export function PauseMessageInput({ id, label, value, defaultValue, disabled, hi
     const valid=draft.trim().length>0 && draft.length<=2000;
     setInvalid(!valid);if(valid && draft!==value)onSave(draft);
   };
+  const described=[hint && `${id}-hint`,invalid && `${id}-error`].filter(Boolean).join(' ') || undefined;
   return <div className="space-y-1">
     <div className="flex items-center justify-between gap-2 text-xs">
       <label htmlFor={id} className="font-semibold">{label}</label>
@@ -19,9 +20,9 @@ export function PauseMessageInput({ id, label, value, defaultValue, disabled, hi
         className="rounded border px-2 py-1 disabled:opacity-50">{t('pauseRestore')}</button>
     </div>
     <textarea id={id} rows={4} maxLength={2000} disabled={disabled} value={draft} aria-invalid={invalid}
-      aria-describedby={`${id}-hint${invalid?` ${id}-error`:''}`} onBlur={save} onChange={event=>{setDraft(event.target.value);setInvalid(false);}}
+      aria-describedby={described} onBlur={save} onChange={event=>{setDraft(event.target.value);setInvalid(false);}}
       className="w-full min-w-0 resize-y select-text rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 p-2 text-xs leading-relaxed disabled:opacity-50" />
-    <p id={`${id}-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">{hint ?? t('pauseMessageHint')}</p>
+    {hint && <p id={`${id}-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">{hint}</p>}
     {invalid && <p id={`${id}-error`} role="alert" className="text-xs text-rose-600">{t('pauseMessageInvalid')}</p>}
   </div>;
 }

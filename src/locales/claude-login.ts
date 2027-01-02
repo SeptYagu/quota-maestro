@@ -1,9 +1,9 @@
 export const claudeLogin = {
   'en-US': {
     open: 'Open sign-in window',
-    opened: 'Finish signing in in the Claude Code window and your browser. Limits are read again when the window closes.',
-    signedIn: 'Signed in to Claude Code. Live readings resume.',
-    notSignedIn: 'Claude Code is still not signed in. If the window closed with an error, run claude auth login in a terminal to read it.',
+    opened: 'Finish signing in in the opened window and your browser.',
+    signedIn: 'Signed in.',
+    notSignedIn: 'Sign-in was not completed. Run claude auth login in a terminal to see why.',
     error: {
       missing: 'Claude Code was not found. Install it, or run claude auth login in a terminal.',
       busy: 'A sign-in window is already open.',
@@ -13,9 +13,9 @@ export const claudeLogin = {
   },
   'zh-CN': {
     open: '打开登录窗口',
-    opened: '请在 Claude Code 窗口和浏览器中完成登录。窗口关闭后会重新读取额度。',
-    signedIn: '已登录 Claude Code，实时读数已恢复。',
-    notSignedIn: 'Claude Code 仍未登录。如果窗口因出错而关闭，请在终端运行 claude auth login 查看原因。',
+    opened: '请在打开的窗口和浏览器中完成登录。',
+    signedIn: '登录成功。',
+    notSignedIn: '登录未完成。可在终端运行 claude auth login 查看原因。',
     error: {
       missing: '未找到 Claude Code。请先安装，或在终端运行 claude auth login。',
       busy: '登录窗口已经打开。',
@@ -25,9 +25,9 @@ export const claudeLogin = {
   },
   'zh-Hant': {
     open: '開啟登入視窗',
-    opened: '請在 Claude Code 視窗和瀏覽器中完成登入。視窗關閉後會重新讀取額度。',
-    signedIn: '已登入 Claude Code，即時讀數已恢復。',
-    notSignedIn: 'Claude Code 仍未登入。如果視窗因錯誤而關閉，請在終端機執行 claude auth login 查看原因。',
+    opened: '請在開啟的視窗和瀏覽器中完成登入。',
+    signedIn: '登入成功。',
+    notSignedIn: '登入未完成。可在終端機執行 claude auth login 查看原因。',
     error: {
       missing: '找不到 Claude Code。請先安裝，或在終端機執行 claude auth login。',
       busy: '登入視窗已經開啟。',
@@ -37,9 +37,9 @@ export const claudeLogin = {
   },
   'ru-RU': {
     open: 'Открыть окно входа',
-    opened: 'Завершите вход в окне Claude Code и в браузере. Когда окно закроется, лимиты будут прочитаны снова.',
-    signedIn: 'Вход в Claude Code выполнен. Данные снова обновляются.',
-    notSignedIn: 'Вход в Claude Code так и не выполнен. Если окно закрылось с ошибкой, выполните claude auth login в терминале, чтобы её увидеть.',
+    opened: 'Завершите вход в открывшемся окне и в браузере.',
+    signedIn: 'Вход выполнен.',
+    notSignedIn: 'Вход не завершён. Чтобы узнать причину, выполните claude auth login в терминале.',
     error: {
       missing: 'Claude Code не найден. Установите его или выполните claude auth login в терминале.',
       busy: 'Окно входа уже открыто.',

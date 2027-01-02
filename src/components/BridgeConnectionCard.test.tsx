@@ -21,8 +21,7 @@ const disconnected = {
   statusLine: false, hooks: false, bridgeAvailable: true, cliAvailable: true,
   cacheObservations: [], blockedCount: 0, snapshotCapturedAt: null,
 };
-const connected = { ...disconnected, statusLine: true, hooks: true, snapshotCapturedAt: 1_789_000_000,
-  claudeVersion: '2.1.316', antigravityVersion: '1.5.16' };
+const connected = { ...disconnected, statusLine: true, hooks: true, snapshotCapturedAt: 1_789_000_000 };
 
 type Bridge = 'claude' | 'antigravity';
 const status = (provider: Bridge, revision: number, appliedRevision: number | null, error: string | null) => ({
@@ -30,10 +29,10 @@ const status = (provider: Bridge, revision: number, appliedRevision: number | nu
   guardSync: { desiredRevision: 7, appliedRevision, error },
 });
 
-function card(provider: Bridge) {
-  const props = { settings: DEFAULT_SETTINGS, onPatchSettings: vi.fn() };
+function card(provider: Bridge, settings = DEFAULT_SETTINGS) {
+  const props = { settings, onPatchSettings: vi.fn() };
   return render(provider === 'claude' ? <ClaudeConnectionView {...props} login={{ phase: null, error: null, revision: 0, open: vi.fn() }} /> :
-    <AntigravityConnectionView {...props} setup={{
+    <AntigravityConnectionView {...props} sessionsNeedSignIn={false} setup={{
       stage: null, error: null, version: null, auth: null, refreshRevision: 0, dataRevision: 0,
       install: vi.fn(), signIn: vi.fn(), observeStatus: vi.fn(),
     }} />);
@@ -51,10 +50,10 @@ afterEach(() => {
 
 describe.each(['claude', 'antigravity'] as const)('%s connection', provider => {
   it.each([
-    ['en-US', 'Guard settings are out of sync'],
-    ['zh-CN', '保护设置尚未同步'],
-    ['zh-Hant', '保護設定尚未同步'],
-    ['ru-RU', 'Настройки защиты не синхронизированы'],
+    ['en-US', 'Protection settings are out of sync. The old ones may still apply.'],
+    ['zh-CN', '保护设置尚未同步，旧设置可能仍在生效。'],
+    ['zh-Hant', '保護設定尚未同步，舊設定可能仍在生效。'],
+    ['ru-RU', 'Настройки защиты не синхронизированы, могут действовать прежние.'],
   ])('reports unapplied settings in %s and retries for the selected provider', async (language, message) => {
     await i18n.changeLanguage(language);
     let finish!: () => void;
@@ -68,12 +67,7 @@ describe.each(['claude', 'antigravity'] as const)('%s connection', provider => {
     });
     card(provider);
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain(message);
-    expect(alert.textContent).toContain('File in use');
-    expect(alert.textContent).toContain('3');
-    expect(alert.textContent).toContain('7');
-    const applied = i18n.t(`${provider}ProtectionSummaries.off`);
-    expect(screen.queryByText(applied)).toBeNull();
+    expect(alert.textContent).toBe(message + 'File in use');
     expect(screen.getByRole('group', { name: i18n.t(`${provider}Connection`) })).toBeTruthy();
     const retry = screen.getByRole('button', { name: i18n.t('retry') }) as HTMLButtonElement;
     fireEvent.click(retry);
@@ -81,7 +75,7 @@ describe.each(['claude', 'antigravity'] as const)('%s connection', provider => {
     expect(tauri.invoke).toHaveBeenCalledWith('retry_guard_config', { provider });
     await act(async () => { finish(); });
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.getByText(applied)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('retry') })).toBeNull();
   });
 
   it('rejects an older retry result after a newer failure and remains retryable after IPC failure', async () => {
@@ -120,16 +114,30 @@ describe.each(['claude', 'antigravity'] as const)('%s connection', provider => {
     });
     card(provider);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByText(i18n.t('connectionEffect'))).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: i18n.t(`${provider}Connect`) })); });
     await act(async () => { stale(); });
     expect(tauri.invoke).toHaveBeenCalledWith(`${provider}_connect`);
     expect(screen.getByText(i18n.t(`${provider}Connected`))).toBeTruthy();
     expect(screen.queryByText(i18n.t(`${provider}Connect`))).toBeNull();
-    const repair = screen.getByText(i18n.t('reapplyConnection'));
-    expect(repair.closest('details')?.open).toBe(false);
-    expect(screen.getByText(provider === 'claude' ? /2\.1\.316/ : /1\.5\.16/)).toBeTruthy();
+    expect(screen.queryByText(i18n.t('connectionEffect'))).toBeNull();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: i18n.t(`${provider}Disconnect`) })); });
     expect(tauri.invoke).toHaveBeenCalledWith(`${provider}_disconnect`);
     expect(screen.getByText(i18n.t(`${provider}NotConnected`))).toBeTruthy();
+  });
+
+  it.each([
+    ['timeout', 'Live reading failed: Timed out.'],
+    [null, 'Quota read failed. Protection may not work.'],
+  ])('gives one reason when protection cannot rely on the quota (live failure: %s)', async (readFailure, message) => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'get_auto_pause_status'
+      ? { provider, revision: 1, enabled: true, summary: 'needsAttention', reason: 'quotaReadFailed', guardSync: null }
+      : { ...connected, readFailure });
+    const { providerPreferences } = DEFAULT_SETTINGS;
+    const view = card(provider, { ...DEFAULT_SETTINGS, claudeLivePolling: true, antigravityLivePolling: true, providerPreferences: {
+      ...providerPreferences, [provider]: { ...providerPreferences[provider], monitorEnabled: true, protectionEnabled: true },
+    } });
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(view.container.textContent!.match(/failed/g)).toHaveLength(1);
   });
 });

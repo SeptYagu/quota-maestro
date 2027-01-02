@@ -19,15 +19,10 @@ export function GuardSyncNotice({ sync, retry, compact = false }: {
     catch { setFailedRevision(sync.desiredRevision); }
     finally { setBusy(false); }
   };
-  const label = t('guardSyncWarning', {
-    applied: sync.appliedRevision ?? t('guardSyncUnknown'),
-    desired: sync.desiredRevision,
-  });
   return <div className="space-y-1 text-xs text-amber-700 dark:text-amber-300">
     <div id={noticeId} role={compact ? 'status' : 'alert'} aria-label={t('protectionStatus')}
       className={compact ? 'px-2.5 py-1' : undefined} title={compact ? sync.error ?? undefined : undefined}>
-      <p>{label}</p>
-      {!compact && <p>{t('guardSyncHint')}</p>}
+      <p>{t('guardSyncWarning')}</p>
       {!compact && sync.error && <p className="break-all">{sync.error}</p>}
       {failedRevision === sync.desiredRevision && <p>{t('guardSyncRetryFailed')}</p>}
     </div>

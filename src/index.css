@@ -340,9 +340,7 @@ html, body, #root {
 .tray-menu .tray-menu-item[role=status]:first-child { color: var(--accent); background: var(--accent-subtle); }
 .tray-menu button.tray-menu-item:hover:enabled { background: var(--hover); }
 .tray-menu button.tray-menu-item:focus-visible { outline-offset: -2px; }
-.tray-menu .tray-menu-item[aria-checked=true] > span:last-child,
-.tray-menu .tray-menu-item[aria-expanded] > span:last-child { color: var(--accent); font-weight: 700; }
-.tray-menu .tray-menu-item[role=menuitemradio][aria-checked=true] { background: var(--accent-subtle); }
+.tray-menu .tray-menu-item[aria-checked=true] > span:last-child { color: var(--accent); font-weight: 700; }
 .tray-menu .tray-menu-item:disabled { color: var(--secondary); }
 .tray-menu-separator { height: 1px; margin: 5px 4px; background: var(--line); }
 

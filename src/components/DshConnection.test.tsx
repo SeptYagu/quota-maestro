@@ -41,7 +41,7 @@ async function settle() { await act(async () => {}); }
 async function poll() { await act(async () => { await vi.advanceTimersByTimeAsync(3_000); }); }
 async function openAdvanced() {
   fireEvent.click(screen.getByText(i18n.t('dshManualConnection')));
-  return screen.findByLabelText('DSH connection link') as Promise<HTMLInputElement>;
+  return screen.findByLabelText('Pairing link') as Promise<HTMLInputElement>;
 }
 function connectionActions() { return tauri.invoke.mock.calls.filter(([name]) => name !== 'dsh_connection_status'); }
 function chooseAccount(id = 'a') {
@@ -71,11 +71,11 @@ it('mounts passively and polls only cached status every three seconds, with no m
   vi.useFakeTimers();
   render(<DshConnectionView settings={settings} />);
   await settle();
-  expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
+  expect(screen.getByRole('status').textContent).toBe('Connecting to DSH…');
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
   expect(screen.getByRole('heading', { name: i18n.t('dshConnection') })).toBeTruthy();
   expect(screen.getByRole('button', { name: i18n.t('dshRetry') })).toBeTruthy();
-  expect(screen.queryByLabelText('DSH connection link')).toBeNull();
+  expect(screen.queryByLabelText('Pairing link')).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_999); });
   expect(tauri.invoke).toHaveBeenCalledTimes(1);
@@ -85,12 +85,12 @@ it('mounts passively and polls only cached status every three seconds, with no m
 
 it.each([
   ['inactive', 'Not connected'],
-  ['connecting', 'Looking for / connecting to DSH…'],
-  ['setting-up', 'Configuring connection automatically…'],
-  ['restart-required', 'Waiting for DSH hot reload'],
-  ['ambiguous', 'Multiple DSH instances found; automatic connection needs attention'],
+  ['connecting', 'Connecting to DSH…'],
+  ['setting-up', 'Setting up…'],
+  ['restart-required', 'Waiting for DSH to reload'],
+  ['ambiguous', 'Several DSH instances found, choose one'],
   ['suspended', 'Automatic connection suspended'],
-  ['error', 'Automatic connection failed'],
+  ['error', 'Connection failed'],
 ])('shows native automatic phase %s without starting work', async (autoPhase, label) => {
   cached = { ...disconnected, autoPhase };
   render(<DshConnectionView settings={settings} />);
@@ -98,8 +98,7 @@ it.each([
   expect(screen.getByRole('status').textContent).toBe(label);
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
   if (autoPhase === 'restart-required') {
-    expect(screen.getByText(/restart DSH yourself/)).toBeTruthy();
-    expect(screen.getByText(/will not restart DSH/)).toBeTruthy();
+    expect(screen.getByText('If nothing changes, restart DSH.')).toBeTruthy();
   }
 });
 
@@ -121,7 +120,7 @@ it.each(['ready', 'connected-unbound'])('shows %s without requiring session sele
 
 it.each([
   ['Retry connection', 'dsh_auto_retry', 'connecting'],
-  ['Set up connection automatically', 'dsh_auto_setup', 'setting-up'],
+  ['Set up automatically', 'dsh_auto_setup', 'setting-up'],
 ])('runs %s only on click, with no arguments, and then reads cached status', async (label, command, autoPhase) => {
   cached = { ...disconnected, autoPhase: 'error' };
   const pending = deferred<void>();
@@ -133,7 +132,7 @@ it.each([
   expect(tauri.invoke).toHaveBeenCalledWith(command);
   expect(tauri.invoke.mock.calls.find(([name]) => name === command)?.length).toBe(1);
   expect((screen.getByRole('button', { name: 'Working…' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: label === 'Retry connection' ? 'Set up connection automatically' : 'Retry connection' }));
+  fireEvent.click(screen.getByRole('button', { name: label === 'Retry connection' ? 'Set up automatically' : 'Retry connection' }));
   expect(tauri.invoke.mock.calls.filter(([name]) => name === command)).toHaveLength(1);
   cached = { ...disconnected, autoPhase, autoRevision: 2 };
   await act(async () => { pending.resolve(); });
@@ -272,7 +271,7 @@ it('coalesces 12 seconds of polls into one follow-up and rejects a later older c
   expect(screen.getByRole('status').textContent).toContain('Connected');
   cached = { ...disconnected, autoRevision: 6, autoPhase: 'setting-up' };
   await poll();
-  expect(screen.getByRole('status').textContent).toBe('Configuring connection automatically…');
+  expect(screen.getByRole('status').textContent).toBe('Setting up…');
 });
 
 it('unlocks a completed retry while consecutive 12-second reads keep a follow-up queued', async () => {
@@ -304,18 +303,19 @@ it('invalidates reads started before an explicit retry, even with a misleading h
   fireEvent.click(screen.getByRole('button', { name: 'Retry connection' }));
   await settle();
   await act(async () => { old.resolve({ ...connected, autoRevision: 99 }); });
-  expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
+  expect(screen.getByRole('status').textContent).toBe('Connecting to DSH…');
   expect(screen.queryByRole('checkbox')).toBeNull();
 });
 
 it('disables stale binding controls after status failure and recovers through polling', async () => {
   vi.useFakeTimers();
   cached = connected;
-  render(<DshConnectionView settings={boundAccount} />);
+  const { container } = render(<DshConnectionView settings={boundAccount} />);
   await settle();
   tauri.invoke.mockRejectedValueOnce(new Error('secret-status-error'));
   await poll();
-  expect(screen.getByRole('alert').textContent).not.toContain('secret-status-error');
+  expect(screen.getByRole('status').textContent).toBe('Connection failed');
+  expect(container.textContent).not.toContain('secret-status-error');
   expect((screen.getByLabelText('DSH subscription account') as HTMLSelectElement).disabled).toBe(true);
   expect(screen.queryByRole('checkbox')).toBeNull();
   await poll();
@@ -329,7 +329,7 @@ it('cancels polling on unmount and ignores late status/action results without po
   const action = deferred<void>();
   tauri.invoke.mockImplementation((command: string) => command === 'dsh_connection_status' ? status.promise : action.promise);
   const view = render(<DshConnectionView settings={boundAccount} />);
-  fireEvent.click(screen.getByRole('button', { name: 'Set up connection automatically' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Set up automatically' }));
   view.unmount();
   await act(async () => { status.resolve(connected); action.resolve(); });
   await poll();
@@ -344,7 +344,7 @@ it('rejects an obsolete mount response when StrictMode replays the effect', asyn
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status']]);
   await act(async () => { old.resolve({ ...connected, autoRevision: 99 }); });
   expect(tauri.invoke.mock.calls).toEqual([['dsh_connection_status'], ['dsh_connection_status']]);
-  expect(screen.getByRole('status').textContent).toBe('Looking for / connecting to DSH…');
+  expect(screen.getByRole('status').textContent).toBe('Connecting to DSH…');
 });
 
 it('keeps optional advanced pairing local, password-masked and cleared on success or collapse', async () => {
@@ -352,20 +352,20 @@ it('keeps optional advanced pairing local, password-masked and cleared on succes
   vi.stubGlobal('localStorage', { setItem });
   render(<DshConnectionView settings={settings} />);
   await settle();
-  expect(screen.queryByLabelText('DSH connection link')).toBeNull();
+  expect(screen.queryByLabelText('Pairing link')).toBeNull();
   const input = await openAdvanced();
   expect(input.type).toBe('password');
   const connectionUrl = 'http://127.0.0.1:3210/connect?token=test-pairing-secret';
   fireEvent.change(input, { target: { value: connectionUrl } });
   cached = connected;
-  fireEvent.click(screen.getByRole('button', { name: 'Pair with link' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
   await settle();
   expect(connectionActions()).toEqual([['dsh_connect', { connectionUrl }]]);
   expect(input.value).toBe('');
   expect(setItem).not.toHaveBeenCalled();
   fireEvent.change(input, { target: { value: connectionUrl } });
   fireEvent.click(screen.getByText(i18n.t('dshManualConnection')));
-  await waitFor(() => expect(screen.queryByLabelText('DSH connection link')).toBeNull());
+  await waitFor(() => expect(screen.queryByLabelText('Pairing link')).toBeNull());
   expect((await openAdvanced()).value).toBe('');
 });
 
@@ -377,9 +377,9 @@ it('never renders or logs raw errors/auto messages or secret URL components', as
   expect(container.textContent).not.toContain('secret');
   await openAdvanced();
   expect(screen.getByText('http://127.0.0.1:3210')).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('DSH connection link'), { target: { value: 'http://dsh.test/connect?token=secret' } });
+  fireEvent.change(screen.getByLabelText('Pairing link'), { target: { value: 'http://dsh.test/connect?token=secret' } });
   tauri.invoke.mockRejectedValueOnce(new Error('secret'));
-  fireEvent.click(screen.getByRole('button', { name: 'Pair with link' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
   await settle();
   expect(container.textContent).not.toContain('secret');
   expect(log).not.toHaveBeenCalled();

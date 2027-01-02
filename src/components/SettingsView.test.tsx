@@ -45,6 +45,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const shortTime = (seconds: number, language = 'en-US') =>
+  new Date(seconds * 1000).toLocaleString(language, { dateStyle: 'short', timeStyle: 'short' });
+
 async function mount(overrides: Partial<OverlaySettings> = {}) {
   const onPatchSettings = vi.fn();
   const view = render(<SettingsView settings={{ ...DEFAULT_SETTINGS, ...overrides }} onPatchSettings={onPatchSettings} />);
@@ -91,7 +94,6 @@ it('allows MiniMax thresholds and messages to be set before opting into pause', 
     minimax: { ...DEFAULT_SETTINGS.providerPreferences.minimax, monitorEnabled: true, protectionEnabled: false },
   } });
   const panel = view.panel('minimax');
-  expect(panel.getByText(i18n.t('minimax.sidecar'))).toBeTruthy();
   const box = panel.getByLabelText(i18n.t('minimax.message')) as HTMLTextAreaElement;
   expect(box.disabled).toBe(false);
   expect((panel.getByRole('checkbox', { name: i18n.t('minimax.pause') }) as HTMLInputElement).checked).toBe(false);
@@ -122,15 +124,13 @@ it('confirms disabling active protection and does not write on cancellation', as
   }, false);
 });
 
-it('restores the exact opacity default and keeps retention distinct from the chart range', async () => {
+it('restores the exact opacity default', async () => {
   const view = await mount({ backgroundTransparencyPercent: 32 });
   view.page('settingsPageOverlay');
   const input = view.getByRole('slider', { name: i18n.t('transparency') }) as HTMLInputElement;
   expect(input.step).toBe('1');
   fireEvent.click(view.getByRole('button', { name: /Reset.*23%/ }));
   expect(view.onPatchSettings).toHaveBeenCalledWith({ backgroundTransparencyPercent: 23 }, true);
-  view.page('settingsPageHistory');
-  expect(view.getByText(i18n.t('recordUsageHistoryHint')).textContent).not.toContain('90');
 });
 
 it('jumps to notifications without unmounting the monitoring controls', async () => {
@@ -163,7 +163,7 @@ describe('Antigravity CLI setup', () => {
     const panel = view.panel('antigravity');
     await act(async () => {});
     expect(panel.getByRole('button', { name: 'Download and install Antigravity CLI' })).toBeTruthy();
-    expect(panel.queryByRole('button', { name: 'Open official CLI sign-in' })).toBeNull();
+    expect(panel.queryByRole('button', { name: 'Sign in to Antigravity CLI' })).toBeNull();
     expect(tauri.invoke).not.toHaveBeenCalledWith('install_antigravity_cli', expect.anything());
   });
 
@@ -193,20 +193,20 @@ describe('Antigravity CLI setup', () => {
     expect(install).not.toHaveBeenCalled();
     expect(workspace).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Download and install Antigravity CLI' })); });
-    expect(panel.getByText(/did not match its SHA-512/)).toBeTruthy();
+    expect(panel.getByText('The download failed its checksum. Try again.')).toBeTruthy();
     expect(workspace).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Retry Antigravity CLI installation' })); });
-    expect(panel.getByText('Downloading from Google…')).toBeTruthy();
+    expect(panel.getByText('Downloading…')).toBeTruthy();
     view.panel('codex');
     panel = view.panel('antigravity');
     await act(async () => {});
-    expect(panel.getByText('Downloading from Google…')).toBeTruthy();
+    expect(panel.getByText('Downloading…')).toBeTruthy();
     await act(async () => { available = true; finishInstall('1.5.25'); });
-    expect(panel.getByText('Antigravity CLI 1.5.25 installed and verified.')).toBeTruthy();
+    expect(panel.getByText('Antigravity CLI 1.5.25 installed.')).toBeTruthy();
     expect(workspace).toHaveBeenCalledTimes(1);
     expect(models).toHaveBeenCalledTimes(1);
-    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Open official CLI sign-in' })); });
-    expect(panel.getByText(/Complete sign-in in the Google CLI window/)).toBeTruthy();
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Sign in to Antigravity CLI' })); });
+    expect(panel.getByText('Finish signing in in the opened window, then close it.')).toBeTruthy();
     await act(async () => { finishAuth(null); });
     expect(workspace).toHaveBeenCalledTimes(2);
     expect(models).toHaveBeenCalledTimes(2);
@@ -219,7 +219,7 @@ describe('Antigravity CLI setup', () => {
 describe('Antigravity weekly model catalog', () => {
   it('distinguishes empty, same-pool, other-pool, fixed and stale results', async () => {
     const model = (id: string, label: string, availability: string, fixedEffort = false) => ({ id, label, availability, efforts: fixedEffort ? [] : ['low'], fixedEffort });
-    const rows = [model('gemini', 'Gemini', 'available'), model('fixed', 'Fixed model', 'available', true),
+    const rows = [model('gemini', 'Gemini Pro', 'available'), model('fixed', 'Fixed model', 'available', true),
       model('claude', 'Claude', 'otherPool'), model('unknown', 'Unknown model', 'unverified')];
     const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce(rows).mockRejectedValueOnce('catalogUnavailable').mockResolvedValueOnce(rows);
     tauri.invoke.mockImplementation(async (command: string) => {
@@ -232,19 +232,19 @@ describe('Antigravity weekly model catalog', () => {
     await act(async () => {});
     const load = () => act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
     await load();
-    expect(panel.getByText(/no supported models or reasoning efforts/)).toBeTruthy();
+    expect(panel.getByText('No models available.')).toBeTruthy();
     await load();
     const option = (name: string) => panel.getByRole('option', { name }) as HTMLOptionElement;
-    expect(option('Gemini · Current pool').disabled).toBe(false);
-    expect(option('Fixed model · Current pool · Fixed effort').disabled).toBe(false);
+    expect(option('Gemini Pro').disabled).toBe(false);
+    expect(option('Fixed model').disabled).toBe(false);
     expect(option('Claude · Other pool').disabled).toBe(true);
-    expect(option('Unknown model · Pool unverified').disabled).toBe(true);
+    expect(option('Unknown model · Pool unknown').disabled).toBe(true);
     await load();
-    expect(panel.getByRole('alert').textContent).toContain('The previous list is stale');
-    expect(option('Gemini · Current pool').disabled).toBe(true);
+    expect(panel.getByRole('alert').textContent).toBe('Could not load the model list.');
+    expect(option('Gemini Pro').disabled).toBe(true);
     await load();
     expect(panel.queryByRole('alert')).toBeNull();
-    expect(option('Gemini · Current pool').disabled).toBe(false);
+    expect(option('Gemini Pro').disabled).toBe(false);
   });
 });
 
@@ -377,7 +377,7 @@ describe('weekly activation scope', () => {
     }
   });
 
-  it('keeps the saved rule while monitoring or live reading is off and shows when evidence is missing', async () => {
+  it('keeps the saved rule and says what blocks it while monitoring or live reading is off', async () => {
     tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status'
       ? { preferences: { enabled: true, model: '', target: null }, last: null } : null);
     const view = await mount({ antigravityLivePolling: false });
@@ -393,13 +393,8 @@ describe('weekly activation scope', () => {
     change(false);
     expect(panel.getByText(i18n.t('weeklyActivation.monitorOff'))).toBeTruthy();
     change(true);
-    expect(panel.getByText(i18n.t('weeklyActivation.waitingReading'))).toBeTruthy();
-    await act(async () => {
-      tauri.listeners.get('monitor_updated')?.({ payload: { provider: 'antigravity', sourceGeneration: 1,
-        sourceKey: 'antigravity-auto', revision: 4, monitorEnabled: true, health: 'current',
-        usage: { weekRemainingPercent: 0, weekResetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
-    });
-    expect(panel.getByText(i18n.t('weeklyActivation.saved'))).toBeTruthy();
+    expect(panel.queryByText(i18n.t('weeklyActivation.monitorOff'))).toBeNull();
+    expect(panel.queryByText(i18n.t('weeklyActivation.liveOff'))).toBeNull();
     expect(tauri.invoke.mock.calls.some(([name]) => name === 'configure_weekly_activation')).toBe(false);
   });
 });
@@ -453,11 +448,11 @@ describe('settings tabs', () => {
     const view = render(<SettingsView {...props} overlayHidden />);
     await act(async () => {});
     fireEvent.click(view.getByRole('tab', { name: 'Overlay' }));
-    expect(view.getByRole('status').textContent).toBe('Overlay is hidden by the tray toggle.');
+    expect(view.getByRole('status').textContent).toBe('The overlay is hidden.');
     await act(async () => fireEvent.click(view.getByRole('button', { name: 'Show overlay' })));
     expect(tauri.invoke).toHaveBeenCalledWith('show_overlay_window');
     view.rerender(<SettingsView {...props} overlayHidden={false} />);
-    expect(view.getByRole('status').textContent).toBe('Overlay is shown.');
+    expect(view.queryByRole('status')).toBeNull();
     expect(view.queryByRole('button', { name: 'Show overlay' })).toBeNull();
   });
 
@@ -563,7 +558,7 @@ describe('settings tabs', () => {
 
   it('enables automatic checks when enabling automatic installation', async () => {
     const view = await mount({ autoCheckUpdates: false, autoInstallUpdates: false });
-    fireEvent.click(view.getByRole('checkbox', { name: 'Allow automatic update installation' }));
+    fireEvent.click(view.getByRole('checkbox', { name: 'Install updates on exit' }));
     expect(view.onPatchSettings).toHaveBeenCalledWith({ autoInstallUpdates: true, autoCheckUpdates: true }, false);
   });
 
@@ -579,33 +574,28 @@ describe('settings tabs', () => {
     const antigravity = panel('antigravity');
     fireEvent.change(antigravity.getByRole('combobox', { name: 'Quota pool' }), { target: { value: 'argon' } });
     expect(onPatchSettings).toHaveBeenCalledWith({ antigravityPool: 'argon' }, false);
-    fireEvent.click(antigravity.getByRole('checkbox', { name: 'Read limits live via Antigravity CLI (agy /usage)' }));
+    fireEvent.click(antigravity.getByRole('checkbox', { name: 'Read limits live via Antigravity CLI' }));
     expect(onPatchSettings).toHaveBeenCalledWith({ antigravityLivePolling: false }, false);
   });
 });
 
-it('explains a hidden overlay on the rotation page and clears the reason on resume', async () => {
-  await i18n.changeLanguage('zh-CN');
+it('mentions rotation only while there is nothing to rotate through', async () => {
   const props = { settings: { ...DEFAULT_SETTINGS, quotaCarouselEnabled: true }, onPatchSettings: vi.fn() };
+  const codex = { provider: 'codex' as const, sourceKey: 'codex', sourceGeneration: 1 };
   const display: DisplayState = {
     revision: 1, settingsRevision: 1, effectiveProvider: 'codex', manualProvider: 'codex',
     sourceKey: 'codex', sourceGeneration: 1, carouselEnabled: true, intervalSeconds: 4,
-    candidates: [
-      { provider: 'codex', sourceKey: 'codex', sourceGeneration: 1 },
-      { provider: 'claude', sourceKey: 'claude', sourceGeneration: 1 },
-    ],
-    status: 'paused', pauseReasons: ['focus', 'hidden'],
+    candidates: [codex], status: 'waiting', pauseReasons: [],
   };
   const view = render(<SettingsView {...props} display={display} />);
   await act(async () => {});
-  fireEvent.click(view.getByRole('tab', { name: '额度轮播' }));
-  expect(view.getByRole('status').textContent).toBe('轮播已暂停（浮窗已隐藏） · 2 个合格来源');
-  view.rerender(<SettingsView {...props} display={{ ...display, revision: 2, status: 'rotating', pauseReasons: [] }} />);
-  expect(view.getByRole('status').textContent).toBe('自动轮播中 · 2 个合格来源');
-  // Accounts of one source take turns, but are not sources of their own.
-  const accounts = [1, 2].map(number => ({ provider: 'dsh' as const, account: { id: `${number}`, number }, sourceKey: 'dsh', sourceGeneration: 1 }));
-  view.rerender(<SettingsView {...props} display={{ ...display, revision: 3, status: 'rotating', pauseReasons: [], candidates: [...display.candidates, ...accounts] }} />);
-  expect(view.getByRole('status').textContent).toBe('自动轮播中 · 3 个合格来源');
+  fireEvent.click(view.getByRole('tab', { name: 'Quota rotation' }));
+  expect(view.getByRole('status').textContent).toBe('Rotation needs at least two available providers or accounts.');
+  const candidates = [codex, { ...codex, provider: 'claude' as const, sourceKey: 'claude' }];
+  view.rerender(<SettingsView {...props} display={{ ...display, revision: 2, candidates, status: 'rotating' }} />);
+  expect(view.queryByRole('status')).toBeNull();
+  view.rerender(<SettingsView {...props} display={{ ...display, revision: 3, candidates, status: 'paused', pauseReasons: ['hidden'] }} />);
+  expect(view.queryByRole('status')).toBeNull();
   expect(props.onPatchSettings).not.toHaveBeenCalled();
 });
 
@@ -773,10 +763,10 @@ describe('usage history settings', () => {
     });
     const view = await mount();
     await act(async () => { view.page('settingsPageHistory'); });
-    expect(view.getByText(/Unreadable lines preserved/).textContent).toContain('2');
+    expect(view.getByText('Unreadable lines in the history files: 2')).toBeTruthy();
     fireEvent.click(view.getByRole('button', { name: 'Clear history' }));
     await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Delete' })); });
-    expect(view.getByText(/Some files may have been deleted/)).toBeTruthy();
+    expect(view.getByText('Some history could not be deleted. Try again.')).toBeTruthy();
     expect(view.queryByRole('button', { name: 'Retry cleanup' })).toBeNull();
     fireEvent.click(view.getByRole('button', { name: 'Clear history' }));
     fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
@@ -861,28 +851,28 @@ describe('Claude Code sign-in', () => {
     return panel;
   };
 
-  it('says the login expired and to run /login, with its end date when recorded', async () => {
+  it('says once that the login expired, with its end date when recorded', async () => {
     const at = 1_800_000_000;
     const panel = await mountWith({ kind: 'expired', expiresAt: at }, 'authentication');
-    expect(panel.getByText('Claude Code sign-in expired; run /login in a terminal. The last reading is retained')).toBeTruthy();
-    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in expired at ${new Date(at * 1000).toLocaleString('en-US')} and can no longer renew. Run claude in a terminal and type /login. Until then the overlay keeps the last stored reading.`);
+    expect(panel.getByRole('alert').textContent).toBe(`The CLI sign-in expired at ${shortTime(at)}. Sign in again.`);
+    // The monitoring switch above does not repeat it.
+    expect(panel.getAllByText(/expired/)).toHaveLength(1);
   });
 
   it('names a refused login without a date', async () => {
     const panel = await mountWith({ kind: 'expired', expiresAt: null }, 'authentication');
-    expect(panel.getByRole('alert').textContent).toContain("Claude Code's terminal sign-in can no longer renew.");
+    expect(panel.getByRole('alert').textContent).toBe('The CLI sign-in is no longer valid. Sign in again.');
   });
 
   it('warns ahead of the end date while reads still succeed', async () => {
     const at = 1_800_100_000;
     const panel = await mountWith({ kind: 'expiring', expiresAt: at }, null);
-    expect(panel.getByText('Quota is up to date')).toBeTruthy();
-    expect(panel.getByRole('alert').textContent).toBe(`Claude Code's terminal sign-in stops renewing at ${new Date(at * 1000).toLocaleString('en-US')}. Run /login in a terminal before then to keep live readings.`);
+    expect(panel.getByRole('alert').textContent).toBe(`The CLI sign-in expires at ${shortTime(at)}. Sign in again before then.`);
   });
 
   it('keeps the setup message when no login is stored', async () => {
     const panel = await mountWith(null, 'authentication');
-    expect(panel.getByRole('alert').textContent).toContain('No usable terminal login.');
+    expect(panel.getByRole('alert').textContent).toContain('The Claude Code CLI is not signed in.');
   });
 
   const mountLogin = async (signInResult: (args: { finished: { onmessage: (signedIn: boolean) => void } }) => unknown) => {
@@ -907,20 +897,20 @@ describe('Claude Code sign-in', () => {
     let panel = view.panel('claude');
     await act(async () => { fireEvent.click(loginButton(panel)!); });
     expect(tauri.invoke).toHaveBeenCalledWith('sign_in_claude_cli', { finished: expect.anything() });
-    expect(panel.getByText(/Finish signing in in the Claude Code window and your browser/)).toBeTruthy();
+    expect(panel.getByText('Finish signing in in the opened window and your browser.')).toBeTruthy();
     expect(loginButton(panel)!.disabled).toBe(true);
     // Switching provider pages keeps the open window's state.
     view.panel('codex');
     panel = view.panel('claude');
     await act(async () => {});
-    expect(panel.getByText(/Finish signing in in the Claude Code window and your browser/)).toBeTruthy();
+    expect(panel.getByText('Finish signing in in the opened window and your browser.')).toBeTruthy();
     expect(loginButton(panel)!.disabled).toBe(true);
     const reads = readStatus.mock.calls.length;
     state.signIn = null;
     await act(async () => { finish(true); });
     expect(readStatus.mock.calls.length).toBeGreaterThan(reads);
-    expect(panel.getByText('Signed in to Claude Code. Live readings resume.')).toBeTruthy();
-    expect(panel.queryByText(/can no longer renew/)).toBeNull();
+    expect(panel.getByText('Signed in.')).toBeTruthy();
+    expect(panel.queryByText(/no longer valid/)).toBeNull();
     expect(loginButton(panel)).toBeNull();
     expect(tauri.invoke.mock.calls.filter(([command]) => command === 'sign_in_claude_cli')).toHaveLength(1);
   });
@@ -931,8 +921,8 @@ describe('Claude Code sign-in', () => {
     const panel = view.panel('claude');
     await act(async () => { fireEvent.click(loginButton(panel)!); });
     await act(async () => { finish(false); });
-    expect(panel.getByText(/Claude Code is still not signed in\. If the window closed with an error, run claude auth login/)).toBeTruthy();
-    expect(panel.getByText(/can no longer renew/)).toBeTruthy();
+    expect(panel.getByText('Sign-in was not completed. Run claude auth login in a terminal to see why.')).toBeTruthy();
+    expect(panel.getByText(/no longer valid/)).toBeTruthy();
     expect(loginButton(panel)!.disabled).toBe(false);
   });
 
@@ -971,7 +961,7 @@ describe('weekly activation persistence', () => {
   it.each(['codex', 'dsh'] as const)('does not retry a failed %s enable after choosing its alternative', async first => {
     const second = first === 'codex' ? 'dsh' : 'codex';
     const writes: string[] = [];
-    const enabled = 'Activate after the next confirmed weekly rollover';
+    const enabled = 'Send a message after each weekly reset';
     let saved = '';
     tauri.invoke.mockImplementation(async (command: string, args?: { provider: string }) => {
       const provider = args?.provider;
@@ -1024,7 +1014,7 @@ describe('weekly activation persistence', () => {
     const panel = view.panel(provider);
     await act(async () => {});
     await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load available models' })); });
-    const enabled = panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' }) as HTMLInputElement;
+    const enabled = panel.getByRole('checkbox', { name: 'Send a message after each weekly reset' }) as HTMLInputElement;
     const model = panel.getByRole('combobox', { name: 'Model' }) as HTMLSelectElement;
     const changeModel = () => act(async () => { fireEvent.change(model, { target: { value: 'new-model' } }); });
     const close = tauri.onCloseRequested.mock.calls.at(-1)![0];
@@ -1037,7 +1027,7 @@ describe('weekly activation persistence', () => {
     await changeModel();
     expect(enabled.checked).toBe(false);
     expect(panel.getByText(/Changes not saved/)).toBeTruthy();
-    expect(panel.getByText('The last confirmed rule is still active:')).toBeTruthy();
+    expect(panel.getByText('The previous rule is still on.')).toBeTruthy();
     expect(tauri.invoke.mock.calls.some(([name]) => name === 'set_local_weekly_model')).toBe(false);
     await act(async () => { await close({ preventDefault: vi.fn() }); });
     expect(tauri.hide).not.toHaveBeenCalled();
@@ -1070,7 +1060,7 @@ describe('weekly activation persistence', () => {
     });
     const view = await mount();
     const panel = view.panel('codex');
-    const enabled = () => panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' });
+    const enabled = () => panel.getByRole('checkbox', { name: 'Send a message after each weekly reset' });
     await act(async () => {});
     await act(async () => { fireEvent.click(enabled()); });
     expect(writes).toEqual([{ enabled: true, model: '', target: null }]);
@@ -1117,7 +1107,7 @@ describe('weekly activation persistence', () => {
     holdCodexReads = true;
     const dsh = view.panel('dsh');
     await act(async () => {});
-    await act(async () => { fireEvent.click(dsh.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+    await act(async () => { fireEvent.click(dsh.getByRole('checkbox', { name: 'Send a message after each weekly reset' })); });
     expect(saved.dsh.enabled).toBe(true);
     const codex = view.panel('codex');
     await act(async () => { fireEvent.click(codex.getByRole('button', { name: 'Load available models' })); });
@@ -1158,7 +1148,7 @@ describe('weekly activation persistence', () => {
     });
     const codex = view.panel('codex');
     await act(async () => {});
-    await act(async () => { fireEvent.click(codex.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+    await act(async () => { fireEvent.click(codex.getByRole('checkbox', { name: 'Send a message after each weekly reset' })); });
     await act(async () => { finishAntigravity(); });
     const hiddenBeforeSecondWrite = tauri.hide.mock.calls.length;
     await act(async () => { finishCodex(); await closing; });
@@ -1192,14 +1182,14 @@ describe('weekly activation persistence', () => {
       const view = await mount();
       let panel = view.panel('antigravity');
       await act(async () => {});
-      const picker = within(panel.getByRole('group', { name: 'Choose workspace' }));
-      await act(async () => { fireEvent.click(picker.getByRole('button', { name: 'View workspaces and sessions' })); });
+      const picker = () => panel.getByRole('combobox', { name: 'Workspace' }) as HTMLSelectElement;
+      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Load sessions' })); });
       expect(writes).toHaveLength(0);
-      await act(async () => { fireEvent.click(picker.getByText(/Use workspace/)); });
+      await act(async () => { fireEvent.change(picker(), { target: { value: workspace } }); });
       expect(saved).toEqual({ enabled: false, model: '', target: { workspace, session: '', message: '', effort: '' } });
       act(() => { view.page('settingsPageGeneral'); });
       panel = view.panel('antigravity');
-      expect(panel.getByText(workspace)).toBeTruthy();
+      expect(picker().value).toBe(workspace);
       const message = panel.getByRole('textbox', { name: 'Message' });
       act(() => { message.focus(); fireEvent.compositionStart(message); fireEvent.change(message, { target: { value: 'ni' } }); });
       await act(async () => { await vi.advanceTimersByTimeAsync(350); });
@@ -1243,13 +1233,13 @@ describe('weekly activation persistence', () => {
     const panel = view.panel('antigravity');
     await act(async () => {});
     const message = panel.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
-    const enabled = panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' }) as HTMLInputElement;
+    const enabled = panel.getByRole('checkbox', { name: 'Send a message after each weekly reset' }) as HTMLInputElement;
     await act(async () => { fireEvent.change(message, { target: { value: 'updated' } }); fireEvent.blur(message); });
     rejectWrite = true;
     await act(async () => { fireEvent.click(enabled); });
     expect(enabled.checked).toBe(false);
     expect(message.value).toBe('updated');
-    expect(panel.getByText('The last confirmed rule is still active:')).toBeTruthy();
+    expect(panel.getByText('The previous rule is still on.')).toBeTruthy();
     const onClose = tauri.onCloseRequested.mock.calls.at(-1)![0];
     await act(async () => { await onClose({ preventDefault: vi.fn() }); });
     expect(tauri.hide).not.toHaveBeenCalled();
@@ -1263,32 +1253,30 @@ describe('weekly activation persistence', () => {
 });
 
 describe('weekly activation receipts', () => {
-  it.each(['zh-CN', 'zh-Hant', 'en-US', 'ru-RU'])('uses the chosen app locale for storage, deletion and receipts (%s)', async language => {
+  it.each(['zh-CN', 'zh-Hant', 'en-US', 'ru-RU'])('uses the chosen app locale for deletion and receipts (%s)', async language => {
     const recordedAt = 1_800_000_100;
     const storage = { asOf: recordedAt, totalBytes: 1234567, firstAt: 1_700_000_000, lastAt: recordedAt,
-      deleteBytesEstimate: 12345, deleteRecords: 12, deleteBefore: 1_790_000_000, cleanupError: null };
+      deleteBytesEstimate: 12345, deleteRecords: 23456, deleteBefore: 1_790_000_000, cleanupError: null };
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === 'preview_usage_history_retention') return storage;
       if (command === 'weekly_activation_status') return {
-        preferences: { enabled: true, model: '', target: null }, session: null,
-        last: { status: 'unknown', model: 'gemini', effort: 'low', requestId: 'original', recordedAt },
+        preferences: { enabled: true, model: '', target: null }, session: null, retryMatches: true,
+        last: { status: 'unknown', model: 'gemini', effort: 'low', requestId: 'original', recordedAt, targetHint: '#abcs1234 · …12345678' },
       };
       return null;
     });
     await i18n.changeLanguage(language);
     const view = await mount({ language });
     await act(async () => { view.page('settingsPageHistory'); });
-    const date = new Date(recordedAt * 1000).toLocaleString(language);
-    expect(view.container.textContent).toContain(date);
-    expect(view.container.textContent).toContain(storage.totalBytes.toLocaleString(language));
     const retention = view.container.querySelector('select:has(option[value="3m"])')!;
     await act(async () => { fireEvent.change(retention, { target: { value: '3m' } }); });
     const confirmation = view.getByRole('group', { name: i18n.t('historyRetentionConfirmTitle') });
-    expect(confirmation.textContent).toContain(storage.deleteBytesEstimate.toLocaleString(language));
-    expect(confirmation.textContent).toContain(new Date(storage.deleteBefore * 1000).toLocaleString(language));
-    view.panel('antigravity');
+    expect(confirmation.textContent).toContain(storage.deleteRecords.toLocaleString(language));
+    expect(confirmation.textContent).toContain(shortTime(storage.deleteBefore, language));
+    const panel = view.panel('antigravity');
     await act(async () => {});
-    expect(view.container.textContent).toContain(date);
+    // An uncertain delivery names the session to check.
+    expect(panel.getByText(`${shortTime(recordedAt, language)} · #abcs1234 · …12345678 · ${i18n.t('weeklyActivation.unknown')}`)).toBeTruthy();
   });
 
   it.each([false, undefined])('withholds replay for changed or legacy receipts (match=%s)', async retryMatches => {
@@ -1301,11 +1289,11 @@ describe('weekly activation receipts', () => {
     const panel = view.panel('antigravity');
     await act(async () => {});
     expect(panel.getByText(i18n.t('weeklyActivation.retryChanged'))).toBeTruthy();
-    expect(panel.queryByRole('button', { name: 'Review manual retry' })).toBeNull();
-    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+    expect(panel.queryByRole('button', { name: 'Send again…' })).toBeNull();
+    expect(panel.queryByRole('button', { name: 'Send anyway' })).toBeNull();
   });
 
-  it.each(['unavailable', 'modelUnavailable'])('rechecks an unsent %s receipt with its own target and time', async failure => {
+  it.each(['unavailable', 'modelUnavailable'])('offers to resend an unsent %s receipt', async failure => {
     tauri.invoke.mockImplementation(async (command: string) => command === 'weekly_activation_status' ? {
       preferences: { enabled: true, model: '', target: null }, session: null, retryMatches: true,
       accountTag: 'ac539ca1', verifiedTarget: { pool: 'gemini', model: 'gemini', effort: 'low' },
@@ -1315,12 +1303,9 @@ describe('weekly activation receipts', () => {
     const view = await mount();
     const panel = view.panel('antigravity');
     await act(async () => {});
-    expect(panel.getByText(/Account #ac539ca1/)).toBeTruthy();
-    expect(panel.getByText(/…12345678/)).toBeTruthy();
-    expect(panel.getByText(/Detected /)).toBeTruthy();
-    expect(panel.getByText(/Recorded /)).toBeTruthy();
-    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
-    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Recheck and send' })); });
+    expect(panel.getByText(`${shortTime(1010)} · ${i18n.t('weeklyActivation.' + failure)}`)).toBeTruthy();
+    expect(panel.queryByRole('button', { name: 'Send anyway' })).toBeNull();
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Retry sending' })); });
     expect(tauri.invoke).toHaveBeenCalledWith('retry_antigravity_weekly_activation', { requestId: 'receipt' });
   });
 
@@ -1336,10 +1321,10 @@ describe('weekly activation receipts', () => {
     const view = await mount();
     const panel = view.panel('antigravity');
     await act(async () => {});
-    fireEvent.click(panel.getByRole('button', { name: 'Review manual retry' }));
-    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send again' })); });
+    fireEvent.click(panel.getByRole('button', { name: 'Send again…' }));
+    await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send anyway' })); });
     expect(panel.getByText(i18n.t('weeklyActivation.retryChanged'))).toBeTruthy();
-    expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+    expect(panel.queryByRole('button', { name: 'Send anyway' })).toBeNull();
   });
 
   it('does not let the confirmation for request A authorize request B', async () => {
@@ -1354,15 +1339,15 @@ describe('weekly activation receipts', () => {
       const view = await mount();
       const panel = view.panel('antigravity');
       await act(async () => {});
-      const open = () => fireEvent.click(panel.getByRole('button', { name: 'Review manual retry' }));
+      const open = () => fireEvent.click(panel.getByRole('button', { name: 'Send again…' }));
       act(open);
-      expect(panel.getByRole('button', { name: 'Send again' })).toBeTruthy();
+      expect(panel.getByRole('button', { name: 'Send anyway' })).toBeTruthy();
       requestId = 'request-b';
       await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
-      expect(panel.queryByRole('button', { name: 'Send again' })).toBeNull();
+      expect(panel.queryByRole('button', { name: 'Send anyway' })).toBeNull();
       expect(tauri.invoke.mock.calls.filter(([name]) => name === 'retry_antigravity_weekly_activation')).toEqual([]);
       act(open);
-      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send again' })); });
+      await act(async () => { fireEvent.click(panel.getByRole('button', { name: 'Send anyway' })); });
       expect(tauri.invoke).toHaveBeenCalledWith('retry_antigravity_weekly_activation', { requestId: 'request-b' });
     } finally {
       vi.useRealTimers();
@@ -1388,7 +1373,7 @@ describe('weekly activation receipts', () => {
       failRead = false;
       await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
       expect(panel.queryByText('Activation settings could not be loaded or saved.')).toBeNull();
-      await act(async () => { fireEvent.click(panel.getByRole('checkbox', { name: 'Activate after the next confirmed weekly rollover' })); });
+      await act(async () => { fireEvent.click(panel.getByRole('checkbox', { name: 'Send a message after each weekly reset' })); });
       await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
       expect(panel.getByText(/Changes not saved/)).toBeTruthy();
     } finally {
@@ -1397,101 +1382,63 @@ describe('weekly activation receipts', () => {
   });
 });
 
-describe('weekly window evidence', () => {
-  it.each([false, true])('displays the verified rollover for its observed source (early: %s)', async (early) => {
-    tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'get_monitor_snapshots') return [{
-        provider: 'codex', sourceKey: 'codex', sourceGeneration: 0, revision: 1,
-        monitorEnabled: true, available: true, health: 'current', error: null, usage: null,
-        weeklyWindowEvidence: { pool: 'codex', early, priorEndedAt: 1_800_000_000, newEndsAt: 1_800_604_800, observedAt: 1_800_000_020 },
-      }];
-      return null;
+describe('Antigravity CLI sessions', () => {
+  const workspace = 'D:\\source\\project';
+  const catalog = (notices: string[], sessions: object[] = []) => ({ notices: ['desktopHistoryNotVerified', ...notices], groups: [
+    { id: 'desk:1', kind: 'desktopProject', label: 'Desktop-only', paths: [], host: null, sessions: [] },
+    { id: 'cli:1', kind: 'cliDirectory', label: null, paths: [workspace], host: null, sessions },
+  ] });
+  const mountSessions = async (list: () => Promise<unknown>, extra: (command: string) => unknown = () => null) => {
+    tauri.invoke.mockImplementation(async (command: string, args?: { preferences: object }) => {
+      if (command === 'weekly_activation_status') return { preferences: { enabled: false, model: '', target: null }, session: null, last: null };
+      if (command === 'configure_weekly_activation') return { preferences: args!.preferences, session: null, last: null };
+      if (command === 'weekly_activation_models') return [];
+      return command === 'list_antigravity_workspaces' ? list() : extra(command);
     });
     const view = await mount();
-    const panel = view.panel('codex');
-    const evidence = panel.getByRole('group', { name: 'Weekly window rollover observed' });
-    expect(evidence.textContent).toContain('New window ends');
-    expect(evidence.textContent).toContain(early ? 'Early reset first observed' : 'Previous window ended');
-    expect(view.panel('claude').queryByText('Weekly window rollover observed')).toBeNull();
-  });
-
-  it('browses Codex projects, duplicate labels, empty and no-project groups without changing settings', async () => {
-    const workspace = 'D:\\source\\project';
-    const session = {
-      threadId: '4a55300d-ab0a-4651-a6d0-61f56a7d756b',
-      hostId: 'host-one', title: 'Working session', status: 'idle',
-    };
-    const inspect = vi.fn()
-      .mockResolvedValueOnce({ notices: [], groups: [
-        { id: 'p1', kind: 'codexProject', label: 'Duplicate', paths: [workspace], host: 'Local', sessions: [session] },
-        { id: 'p2', kind: 'codexProject', label: 'Duplicate', paths: ['Other'], host: 'Remote', sessions: [] },
-        { id: 'p3', kind: 'noProject', label: null, paths: [], host: 'Local', sessions: [{ ...session, title: 'Independent' }] },
-      ] })
-      .mockRejectedValueOnce('bridgeUnavailable');
-    tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'list_codex_workspaces') return inspect();
-      return null;
-    });
-    const view = await mount();
-    const panel = view.panel('codex');
-    expect(inspect).not.toHaveBeenCalled();
-    const click = (name: string) => act(async () => { fireEvent.click(panel.getByRole('button', { name })); });
-    await click('View workspaces and sessions');
-    expect(panel.getAllByText('Duplicate')).toHaveLength(2);
-    expect(panel.getByText(workspace)).toBeTruthy();
-    expect(panel.getByText('No sessions in this workspace.')).toBeTruthy();
-    expect(panel.getByText('No project')).toBeTruthy();
-    expect(panel.getByText('Independent')).toBeTruthy();
-    expect(panel.getByText('Working session')).toBeTruthy();
-    expect(panel.getAllByText('Idle · host-one · 6a7d756b')).toHaveLength(2);
-    expect(panel.queryByText(session.threadId)).toBeNull();
-    expect(panel.getByText(/Browsing does not open/)).toBeTruthy();
-    await click('Refresh workspaces and sessions');
-    expect(panel.queryByText('Working session')).toBeNull();
-    expect(panel.getByRole('alert').textContent).toContain('Could not read the Codex desktop project and session lists.');
-    expect(view.onPatchSettings).not.toHaveBeenCalled();
-    expect(view.panel('claude').queryByRole('button', { name: 'View workspaces and sessions' })).toBeNull();
-  });
-
-  it('distinguishes Antigravity CLI results, desktop-only coverage, and authentication', async () => {
-    const workspace = 'D:\\source\\project';
-    const desktop = { id: 'desk:1', kind: 'desktopProject', label: 'Desktop-only', paths: [], host: null, sessions: [] };
-    const inspect = vi.fn()
-      .mockResolvedValueOnce({ notices: ['desktopHistoryNotVerified', 'cliKnownSessions'], groups: [desktop, {
-        id: 'cli:1', kind: 'cliDirectory', label: null, paths: [workspace], host: null, sessions: [{
-          threadId: 'session-opaque-id', title: 'Saved conversation', hostId: null, status: null, targetWorkspace: workspace,
-        }],
-      }] })
-      .mockResolvedValueOnce({ notices: ['cliEmpty'], groups: [] })
-      .mockResolvedValueOnce({ notices: ['authenticationRequired', 'desktopHistoryNotVerified'], groups: [desktop] });
-    tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'list_antigravity_workspaces') return inspect();
-      return null;
-    });
-    const view = await mount({ providerPreferences: {
-      ...DEFAULT_SETTINGS.providerPreferences,
-      antigravity: { ...DEFAULT_SETTINGS.providerPreferences.antigravity, monitorEnabled: true },
-    } });
     const panel = view.panel('antigravity');
-    const report = within(panel.getByRole('group', { name: 'Antigravity workspaces and sessions' }));
-    expect(inspect).not.toHaveBeenCalled();
-    const click = (name: string) => act(async () => { fireEvent.click(report.getByRole('button', { name })); });
-    await click('View workspaces and sessions');
-    expect(report.getByText('Desktop-only')).toBeTruthy();
-    expect(report.getByText(/Desktop and IDE conversation history is not verified/)).toBeTruthy();
-    expect(report.getByText('Saved conversation')).toBeTruthy();
-    expect(report.getByText('paque-id')).toBeTruthy();
-    expect(report.queryByText(/idle|active/i)).toBeNull();
-    expect(report.queryByText('session-opaque-id')).toBeNull();
-    expect(report.queryByText(/Use workspace/)).toBeNull();
-    await click('Refresh workspaces and sessions');
-    expect(report.getByText('Antigravity CLI reported no saved sessions.')).toBeTruthy();
-    await click('Refresh workspaces and sessions');
-    expect(report.getByText(/Sign in to Antigravity CLI/)).toBeTruthy();
-    expect(report.getByText('Desktop-only')).toBeTruthy();
-    expect(report.queryByText(workspace)).toBeNull();
+    await act(async () => {});
+    const click = (name: string) => act(async () => { fireEvent.click(panel.getByRole('button', { name })); });
+    const options = (name: string) => Array.from((panel.getByRole('combobox', { name }) as HTMLSelectElement).options, option => option.textContent);
+    return { view, panel, click, options };
+  };
+
+  it('offers only sessions whose workspace is known, and only after a click', async () => {
+    const list = vi.fn().mockResolvedValueOnce(catalog(['cliKnownSessions'], [
+      { threadId: 'session-opaque-id', title: 'Saved conversation', hostId: null, status: null, targetWorkspace: workspace },
+      { threadId: 'session-without-folder', title: 'Unroutable', hostId: null, status: null },
+    ])).mockResolvedValueOnce(catalog(['cliEmpty']));
+    const { view, panel, click, options } = await mountSessions(list);
+    expect(list).not.toHaveBeenCalled();
+    expect(options('Workspace')).toEqual(['Choose a workspace']);
+    await click('Load sessions');
+    expect(options('Workspace')).toEqual(['Choose a workspace', workspace]);
+    await act(async () => { fireEvent.change(panel.getByRole('combobox', { name: 'Workspace' }), { target: { value: workspace } }); });
+    expect(options('CLI session')).toEqual(['Choose a session', 'Saved conversation · paque-id']);
+    await click('Refresh');
+    expect(panel.getByText('No sessions available.')).toBeTruthy();
     expect(view.onPatchSettings).not.toHaveBeenCalled();
-    expect(tauri.invoke.mock.calls.some(([command]) => command === 'list_codex_workspaces')).toBe(false);
+  });
+
+  it.each([
+    ['listingUnsupported', 'This version of Antigravity CLI does not support session listing.'],
+    ['acpUnavailable', 'Could not read the session list.'],
+  ])('reports %s instead of an empty list', async (notice, text) => {
+    const { panel, click } = await mountSessions(async () => catalog([notice]));
+    await click('Load sessions');
+    expect(panel.getByRole('alert').textContent).toBe(text);
+    expect(panel.queryByText('No sessions available.')).toBeNull();
+  });
+
+  it('offers the CLI sign-in when only the session list needs it', async () => {
+    const connected = { statusLine: true, hooks: true, bridgeAvailable: true, cliAvailable: true, readFailure: null,
+      snapshotCapturedAt: 1_800_000_000, blockedCount: 0, compatibleCli: { path: 'D:/fixture/agy.exe', version: '1.5.25' } };
+    const list = vi.fn().mockResolvedValueOnce(catalog(['cliKnownSessions'])).mockResolvedValueOnce(catalog(['authenticationRequired']));
+    const { panel, click } = await mountSessions(list, command => command === 'antigravity_connection_status' ? connected : null);
+    expect(panel.queryByRole('button', { name: 'Sign in to Antigravity CLI' })).toBeNull();
+    await click('Refresh');
+    expect(panel.getByRole('alert').textContent).toBe('Sign in to Antigravity CLI first.');
+    expect(panel.getByRole('button', { name: 'Sign in to Antigravity CLI' })).toBeTruthy();
   });
 });
 
@@ -1528,9 +1475,7 @@ describe('Claude Code cache observations', () => {
       view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, claudeCacheObservation: true }}
         onPatchSettings={view.onPatchSettings} />);
     });
-    expect(panel.getByText('Session …00000001 · Warm at last observation')).toBeTruthy();
-    expect(panel.getByText('Last response tokens read 30,000, written 0')).toBeTruthy();
-    expect(panel.getByText(/Estimated expiry .*\(1 hour\)/)).toBeTruthy();
+    expect(panel.getByRole('listitem').textContent).toBe(`Session …00000001 · Active · expires around ${shortTime(observed.expiresAt)}`);
     expect(panel.queryByText(observed.sessionId)).toBeNull();
   });
 });
@@ -1583,45 +1528,64 @@ describe('compact settings', () => {
 
   it('offers to rotate through all accounts for DSH only and saves the choice', async () => {
     const view = await mount();
+    const hint = 'Turn on quota rotation first.';
     const toggle = { name: 'Rotate through all accounts' };
     expect(view.panel('codex').queryByRole('checkbox', toggle)).toBeNull();
     const checkbox = view.panel('dsh').getByRole('checkbox', toggle) as HTMLInputElement;
     expect(checkbox.checked).toBe(true);
     fireEvent.click(checkbox);
     expect(view.onPatchSettings).toHaveBeenCalledExactlyOnceWith({ dshShowAllAccounts: false }, false);
+    expect(view.getByText(hint)).toBeTruthy();
+    view.rerender(<SettingsView settings={{ ...DEFAULT_SETTINGS, quotaCarouselEnabled: true }} onPatchSettings={view.onPatchSettings} />);
+    expect(view.queryByText(hint)).toBeNull();
   });
 
-  it.each(['zh-CN','zh-Hant','en-US','ru-RU'])('keeps scope and connection side effects visible with details folded in %s', async language => {
+  it.each(['zh-CN', 'zh-Hant', 'en-US', 'ru-RU'])('says what protection and connecting do before they are turned on in %s', async language => {
     await i18n.changeLanguage(language);
+    tauri.invoke.mockImplementation(async (command: string) => /^(claude|antigravity)_connection_status$/.test(command)
+      ? { statusLine: false, hooks: false, bridgeAvailable: true, cliAvailable: true, blockedCount: 0, snapshotCapturedAt: null } : null);
     const view = await mount({ language });
-    const local = view.panel('codex');
-    expect(local.getByRole('checkbox', { name: i18n.t('autoPauseOnLowQuota') }).getAttribute('aria-describedby')).toBe('codex-guard-hint');
-    expect(local.getByText(i18n.t('autoPauseHint')).closest('details')).toBeNull();
-    const dsh = view.panel('dsh');
-    expect(dsh.getByRole('checkbox', { name: i18n.t('dshPauseOnLowQuota') }).getAttribute('aria-describedby')).toBe('dsh-guard-hint');
-    expect(dsh.getByText(i18n.t('dshPauseHint')).closest('details')).toBeNull();
-    for (const provider of ['claude', 'antigravity']) {
+    for (const [provider, guard] of [['codex', 'autoPauseOnLowQuota'], ['dsh', 'dshPauseOnLowQuota'],
+      ['claude', 'claudeGuardOnLowQuota'], ['antigravity', 'antigravityGuardOnLowQuota'], ['minimax', 'minimax.pause']]) {
       const page = view.panel(provider);
-      const disclosure = page.getByText(i18n.t('connectionDetails')).closest('details')!;
-      expect(disclosure.open).toBe(false);
-      expect(page.getByText(i18n.t('connectionEffect')).closest('details')).toBeNull();
-      expect(page.getByText(i18n.t(`${provider}LivePollingHint`)).closest('details')).toBe(disclosure);
-      fireEvent.click(disclosure.querySelector('summary')!);
-      expect(disclosure.open).toBe(true);
+      await act(async () => {});
+      const described = page.getByRole('checkbox', { name: i18n.t(guard) }).getAttribute('aria-describedby')!;
+      expect(document.getElementById(described)?.textContent).toBeTruthy();
+      expect(document.getElementById(described)!.closest('details')).toBeNull();
+      if (provider === 'claude' || provider === 'antigravity') {
+        expect(page.getByText(i18n.t('connectionEffect')).closest('details')).toBeNull();
+      }
     }
     expect(view.onPatchSettings).not.toHaveBeenCalled();
-    await act(async () => {});
   });
 
-  it('hides inactive sound settings and the Auto explanation in a fixed quota mode', async () => {
+  it('reports a source problem under the monitoring switch and nothing while readings are current', async () => {
+    const snapshot = { provider: 'codex', sourceKey: 'codex', sourceGeneration: 0, revision: 1, monitorEnabled: true, available: true, usage: null };
+    tauri.invoke.mockImplementation(async (command: string) => command === 'get_monitor_snapshots' ? [{ ...snapshot, health: 'failed' }] : null);
+    const view = await mount();
+    const panel = view.panel('codex');
+    expect(panel.getByRole('status').textContent).toBe('Read failed, showing the last reading.');
+    await act(async () => {
+      tauri.listeners.get('monitor_updated')!({ payload: { ...snapshot, revision: 2, health: 'current' } });
+    });
+    expect(panel.queryByRole('status')).toBeNull();
+  });
+
+  it('marks a source as protected only while its protection is on', async () => {
+    const view = await mount({ providerPreferences: {
+      ...DEFAULT_SETTINGS.providerPreferences, codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, protectionEnabled: true },
+    } });
+    expect(view.panel('codex').getByText('Protection enabled')).toBeTruthy();
+    expect(view.panel('claude').queryByText('Protection enabled')).toBeNull();
+  });
+
+  it('hides the sound setting of a notification that is off', async () => {
     const view = await mount({ providerPreferences: {
       ...DEFAULT_SETTINGS.providerPreferences,
-      codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, fiveHourResetNotification: false, quotaDisplayMode: 'both' },
+      codex: { ...DEFAULT_SETTINGS.providerPreferences.codex, fiveHourResetNotification: false },
     } });
     const panel = view.panel('codex');
     expect(panel.queryByRole('combobox', { name: '5-hour quota reset notification Alert sound' })).toBeNull();
     expect(panel.getByRole('combobox', { name: 'Weekly quota reset notification Alert sound' })).toBeTruthy();
-    expect(panel.queryByText(i18n.t('quotaDisplayHint'))).toBeNull();
-    expect(view.container.querySelector('#codex-quota-display')?.hasAttribute('aria-describedby')).toBe(false);
   });
 });

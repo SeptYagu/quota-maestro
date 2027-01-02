@@ -8,16 +8,13 @@ interface AntigravityConnectionViewProps {
   settings: OverlaySettings;
   onPatchSettings: (patch: SettingsPatch, debounce?: boolean) => void;
   setup: AntigravityCliSetup;
+  /** The session list needs the CLI's own sign-in, even while readings come from the desktop app. */
+  sessionsNeedSignIn: boolean;
 }
 
 const POOLS: AntigravityPool[] = ['auto', 'gemini', 'argon', '3p'];
-/** Running several accounts side by side needs agy's per-profile sign-ins. */
-export const AGY_PROFILES_MIN_VERSION = '1.5.16';
 
-/**
- * Which agy CLI live reading runs, the other copies found, and a path that
- * overrides the search. Empty means the newest installed copy.
- */
+/** A path that overrides the search for the agy CLI. Empty means the newest installed copy. */
 export function AgyCliPanel({ cli, setting, onPatchSettings }: {
   cli?: AgyDiscovery;
   setting: string;
@@ -31,51 +28,20 @@ export function AgyCliPanel({ cli, setting, onPatchSettings }: {
     if (next !== setting) onPatchSettings({ antigravityCliPath: next });
   };
   const chosen = cli?.installations.find(install => install.chosen);
-  const others = cli?.installations.filter(install => !install.chosen) ?? [];
-  const note = 'text-xs text-slate-500 dark:text-slate-400 break-all';
   return (
     <div className="space-y-1.5 pt-1" data-agy-cli>
       {cli?.settingMissing && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{t('antigravityCliSettingMissing')}</p>}
-      {chosen && (
-        <p className={note}>
-          {chosen.version
-            ? t('antigravityCliUsing', { version: chosen.version, path: chosen.path })
-            : t('antigravityCliUsingUnknown', { path: chosen.path })}
-          {chosen.origin === 'ide' && ` ${t('antigravityCliIde')}`}
-          {chosen.origin === 'managed' && ` ${t('agySetup.managed')}`}
-        </p>
-      )}
-      {chosen && !cli?.supportsProfiles && (
-        <p className={note}>{t('antigravityCliProfilesNeeded', { version: AGY_PROFILES_MIN_VERSION })}</p>
-      )}
-      {others.length > 0 && (
-        <div className={note}>
-          <span>{t('antigravityCliOthers')}</span>
-          <ul className="list-disc pl-4">
-            {others.map(install => (
-              <li key={install.path}>
-                {install.version ? `${install.version} · ` : ''}{install.path}
-                {install.incompatible && ` (${t('antigravityCliIncompatible')})`}
-                {install.updating && ` (${t('antigravityCliUpdating')})`}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      <label htmlFor="antigravity-cli-path" className="block text-sm font-medium pt-1">{t('antigravityCliPathLabel')}</label>
       <input
-        id="antigravity-cli-path"
         type="text"
         spellCheck={false}
         value={draft}
-        placeholder={t('antigravityCliPathPlaceholder')}
-        aria-describedby="antigravity-cli-path-hint"
+        aria-label={t('antigravityCliPathLabel')}
+        placeholder={(!setting && chosen?.path) || t('antigravityCliPathPlaceholder')}
         onChange={event => setDraft(event.target.value)}
         onBlur={save}
         onKeyDown={event => { if (event.key === 'Enter') save(); }}
         className="w-full bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-xs rounded-md px-2 py-1 font-mono focus:outline-none focus:ring-1 focus:ring-cyan-500"
       />
-      <p id="antigravity-cli-path-hint" className={note}>{t('antigravityCliPathHint')}</p>
     </div>
   );
 }
@@ -84,7 +50,7 @@ export function AgyCliPanel({ cli, setting, onPatchSettings }: {
  * Connects the bundled `antigravity-usage-bridge` helper to Antigravity CLI
  * (statusline + `PreInvocation` guard hook) and selects which quota pool is projected.
  */
-export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps> = ({ settings, onPatchSettings, setup }) => {
+export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps> = ({ settings, onPatchSettings, setup, sessionsNeedSignIn }) => {
   const { t } = useTranslation();
   const pool = settings.antigravityPool ?? 'auto';
   const live = settings.antigravityLivePolling ?? true;
@@ -97,16 +63,11 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
       onStatus={setup.observeStatus}
       liveChecked={live}
       onToggleLive={(checked) => onPatchSettings({ antigravityLivePolling: checked })}
-      renderConnectHint={(status) =>
-        status.settingsPath && status.hooksPath ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed break-all">
-            {t('antigravityConnectHint', { settingsPath: status.settingsPath, hooksPath: status.hooksPath })}
-          </p>
-        ) : null
-      }
       renderLiveFailure={(status, formatReason) => {
         if (!live) return null;
         if (!status.cliAvailable) {
+          // The path field says so itself.
+          if (status.cli?.settingMissing) return null;
           if (status.cli?.installations.some(installation => installation.updating)) return null;
           if (status.cli?.installations.some(installation => installation.incompatible)) {
             return formatReason('incompatibleExecutable');
@@ -118,16 +79,11 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
         if (status.readFailure === 'missingExecutable') return t('antigravityCliMissing');
         return t('antigravityLiveFailed', { reason: formatReason(status.readFailure) });
       }}
-      renderSnapshotText={(status, formatTime) =>
-        status.snapshotCapturedAt
-          ? status.antigravityVersion
-            ? t('antigravitySnapshotVersion', { version: status.antigravityVersion, time: formatTime(status.snapshotCapturedAt) })
-            : t('antigravitySnapshot', { time: formatTime(status.snapshotCapturedAt) })
-          : t('antigravityNoSnapshot')
-      }
     >
       {(status) => {
         const modelDisplay = status?.activeModelName ?? status?.activeModelId;
+        const needsSignIn = status?.compatibleCli && (status.readFailure === 'authentication' || !status.snapshotCapturedAt
+          || sessionsNeedSignIn || !!setup.version);
         return (
           <>
             <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -144,7 +100,7 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 ))}
               </select>
             </div>
-            {modelDisplay && status?.effectivePool && (
+            {pool === 'auto' && modelDisplay && status?.effectivePool && (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {t('antigravityDetectedModel', {
                   model: modelDisplay,
@@ -152,16 +108,14 @@ export const AntigravityConnectionView: React.FC<AntigravityConnectionViewProps>
                 })}
               </p>
             )}
-            {status && !status.compatibleCli && settings.antigravityCliPath?.trim() &&
+            {status && !status.compatibleCli && !status.cli?.settingMissing && settings.antigravityCliPath?.trim() &&
               <p className="text-xs">{t('agySetup.directPathHint')}</p>}
-            {status && !status.compatibleCli && !settings.antigravityCliPath?.trim() && !setup.version && <div className="space-y-1 text-xs">
-              <p>{t('agySetup.hint')}</p>
-              <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
-                onClick={() => void setup.install()}>{t(setup.stage ? 'agySetup.installing' : setup.error ? 'agySetup.retry' : 'agySetup.install')}</button>
-            </div>}
+            {status && !status.compatibleCli && !settings.antigravityCliPath?.trim() && !setup.version &&
+              <button type="button" className="rounded border px-2 py-1 text-xs disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
+                onClick={() => void setup.install()}>{t(setup.stage ? 'agySetup.installing' : setup.error ? 'agySetup.retry' : 'agySetup.install')}</button>}
             {setup.stage && <p role="status" className="text-xs">{t(`agySetup.stage.${setup.stage}`)}</p>}
             {setup.version && <p role="status" className="text-xs">{t('agySetup.installed', { version: setup.version })}</p>}
-            {status?.compatibleCli && <div className="space-y-1 text-xs">
+            {(needsSignIn || setup.auth) && <div className="space-y-1 text-xs">
               <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={!!setup.stage || !!setup.auth}
                 onClick={() => void setup.signIn()}>{t('agySetup.signIn')}</button>
               {setup.auth === 'open' && <p role="status">{t('agySetup.signInOpened')}</p>}

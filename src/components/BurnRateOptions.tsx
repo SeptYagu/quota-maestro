@@ -1,5 +1,4 @@
 import { useTranslation } from 'react-i18next';
-import { burnRatePresentation } from '../burnRatePresentation';
 import { CodexUsage, FiveHourBurnRateAlgorithm, Provider, SettingsPatch } from '../types';
 
 export function BurnRateOptions({provider,algorithm,usage,onPatchSettings}:{
@@ -7,9 +6,8 @@ export function BurnRateOptions({provider,algorithm,usage,onPatchSettings}:{
   onPatchSettings:(patch:SettingsPatch)=>void;
 }) {
   const {t}=useTranslation();
-  const showStatus = algorithm === 'personalized' || usage?.fallbackReason
-    || (usage?.effectiveAlgorithm && algorithm !== usage.effectiveAlgorithm);
-  return <div>
+  const effective = usage?.effectiveAlgorithm;
+  return <>
     <label className="setting-row setting-select" htmlFor={`${provider}-burn-algorithm`}>
       <span>{t('burnAlgorithm')}</span>
       <select id={`${provider}-burn-algorithm`} value={algorithm}
@@ -18,6 +16,8 @@ export function BurnRateOptions({provider,algorithm,usage,onPatchSettings}:{
         {(['legacy','weighted','personalized'] as const).map(value=><option key={value} value={value}>{t(`burnAlgorithm_${value}`)}</option>)}
       </select>
     </label>
-    {showStatus && <p role="status" className="setting-hint">{burnRatePresentation(usage,t)}</p>}
-  </div>;
+    {effective && effective !== algorithm && <p role="status" className="setting-hint">
+      {t('burnTemporary', { algorithm: t(`burnAlgorithm_${effective}`) })}
+    </p>}
+  </>;
 }
