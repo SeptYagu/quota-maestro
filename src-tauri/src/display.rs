@@ -269,13 +269,17 @@ impl Controller {
         let pause_changed = self.snapshot.pause_reasons != pauses;
         self.snapshot.candidates = candidates;
         self.snapshot.pause_reasons = pauses;
+        let held = self.manual_until.is_some_and(|at| now < at);
         if self.snapshot.carousel_enabled {
+            if held {
+                // A manual choice means the active account, even if DSH changes it now.
+                self.snapshot.account = None;
+            }
             // Name the account as soon as it is known. Its number can change too.
             if let Some(index) = self.position() {
                 self.show(index);
             }
         }
-        let held = self.manual_until.is_some_and(|at| now < at);
         let paused = !self.snapshot.pause_reasons.is_empty();
         let restarted = (was_paused && !paused)
             || resumed
@@ -298,6 +302,8 @@ impl Controller {
                     self.show(0);
                     self.restart(now);
                 }
+                // Without a slide, a source shows its active account.
+                None => self.snapshot.account = None,
                 Some(index) if self.snapshot.candidates.len() >= 2 => {
                     if self.deadline.is_some_and(|at| now >= at) {
                         self.show((index + 1) % self.snapshot.candidates.len());
@@ -369,9 +375,15 @@ fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Ca
         if blocked {
             continue;
         }
-        let fresh = |at: Option<i64>| at.is_some_and(|at| fresh_reading(at, now, interval as i64));
+        let interval = u64::from(interval);
+        let fresh = |at: Option<i64>, interval: u64| {
+            at.is_some_and(|at| fresh_reading(at, now, interval as i64))
+        };
         // The source's own reading. For DSH it belongs to the active account.
-        let own = fresh(state.displayable_reading_at()) && state.has_reading.load(Ordering::Acquire);
+        let own = fresh(state.displayable_reading_at(), interval) && state.has_reading.load(Ordering::Acquire);
+        // While the active account fails, polls slow down. Each of them still
+        // reads the other accounts, whose readings then have to last longer.
+        let pace = state.polling.lock().unwrap_or_else(|p| p.into_inner()).effective_interval_seconds.max(interval);
         let slides: Vec<Option<Account>> = {
             let accounts = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
             if settings.dsh_accounts && accounts.len() > 1 {
@@ -382,7 +394,10 @@ fn inputs(owner: &Arc<AppState>, settings: &DisplaySettings, now: i64) -> Vec<Ca
                         if line.account.active {
                             own
                         } else {
-                            fresh(line.usage.as_ref().and_then(|usage| usage.displayable_at()))
+                            fresh(
+                                line.usage.as_ref().and_then(|usage| usage.displayable_at()),
+                                if line.failed { interval } else { pace },
+                            )
                         }
                     })
                     .map(|(line, number)| {
@@ -886,8 +901,13 @@ mod tests {
             ..Default::default()
         };
         c.configure(&s, true, at(9));
-        for held in [9, 38] {
-            assert_eq!(show_at(&mut c, at(held), with_accounts()), (Provider::Dsh, Some(2)));
+        let mut switched = with_accounts();
+        for (slide, active) in [(1, true), (2, false)] {
+            switched[slide].account.as_mut().unwrap().active = active;
+        }
+        // The choice also follows a switch of the active account in DSH.
+        for (held, slides, number) in [(9, with_accounts(), 2), (20, switched, 1), (38, with_accounts(), 2)] {
+            assert_eq!(show_at(&mut c, at(held), slides), (Provider::Dsh, Some(number)));
             assert_eq!(c.snapshot.status, "manualHold");
         }
         assert_eq!(show_at(&mut c, at(39), with_accounts()), (Provider::MiniMax, None));
@@ -918,6 +938,13 @@ mod tests {
         assert_eq!(show_at(&mut c, at(35), candidates()), (Provider::Dsh, None));
         assert_eq!(show_at(&mut c, at(36), with_accounts()), (Provider::Dsh, Some(2)));
         assert_eq!(show_at(&mut c, at(42), with_accounts()), (Provider::MiniMax, None));
+    }
+    #[test]
+    fn without_any_slide_the_source_goes_back_to_its_active_account() {
+        let (mut c, now) = controller(8);
+        assert_eq!(show_at(&mut c, now + Duration::from_secs(8), with_accounts()), (Provider::Dsh, Some(1)));
+        // DSH left the rotation, or its readings are too old, and so are all others.
+        assert_eq!(show_at(&mut c, now + Duration::from_secs(9), vec![]), (Provider::Dsh, None));
     }
     #[test]
     fn committed_interval_resets_deadline_without_changing_page() {
