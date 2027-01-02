@@ -297,7 +297,7 @@ async fn handle(mut stream: TcpStream, state: Arc<Fixture>) {
                 usage["accounts"][0] = json!({"id":a,"error":"Fixture account not signed in"});
             }
             if state.b_readable.load(Ordering::Acquire) {
-                usage["accounts"][1] = json!({"id":b,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":25,"remainingPercent":75,"resetsAt":fetched/1000+7200},{"windowSeconds":604800,"usedPercent":80,"remainingPercent":20,"resetsAt":fetched/1000+300000}]}]}});
+                usage["accounts"][1] = json!({"id":b,"usage":{"fetchedAt":fetched,"rateLimits":[{"id":"codex","windows":[{"windowSeconds":18000,"usedPercent":25,"remainingPercent":75,"resetsAt":fetched/1000+7200},{"windowSeconds":604800,"usedPercent":97,"remainingPercent":3,"resetsAt":fetched/1000+300000}]}]}});
             }
             usage
         }
@@ -1353,7 +1353,7 @@ async fn every_account_is_published_beside_the_active_reading() {
     assert_eq!((&other["id"], &other["label"], &other["active"]),
         (&json!(AUTO_ACCOUNT_B), &json!("B"), &json!(false)));
     assert_eq!((&other["usage"]["fiveHourRemainingPercent"], &other["usage"]["weekRemainingPercent"]),
-        (&json!(75), &json!(20)));
+        (&json!(75), &json!(3)));
 
     // An account that cannot be read keeps its last reading.
     server.fixture.b_readable.store(false, Ordering::Release);
@@ -1398,7 +1398,7 @@ async fn accounts_take_turns_on_the_overlay_and_in_the_tray() {
     let second = at(9).await;
     assert_eq!(serde_json::to_value(&second).unwrap()["account"], json!({"id":AUTO_ACCOUNT_B,"number":2}));
     assert_eq!((second.source_key, second.source_generation), (first.source_key, first.source_generation));
-    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 20%"));
+    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 3%"));
 
     // A failed read keeps the last reading in the rotation while it is fresh.
     // The tray says so, whether this account failed or all of them.
@@ -1407,7 +1407,7 @@ async fn accounts_take_turns_on_the_overlay_and_in_the_tray() {
     assert!(tray.text().starts_with("DSH A2 | Codex "));
     server.fixture.quota_http_status.store(0, Ordering::Release);
     refresh_usage(&tray, &dsh).await.unwrap();
-    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 20%"));
+    assert!(tray.text().starts_with("DSH A2 | 5H 75% | WK 3%"));
     server.fixture.b_readable.store(false, Ordering::Release);
     refresh_usage(&tray, &dsh).await.unwrap();
     assert!(tray.text().starts_with("DSH A2 | Codex "));
@@ -1466,14 +1466,14 @@ async fn a_low_quota_on_another_account_reaches_neither_protection_nor_history()
     server.fixture.b_readable.store(true, Ordering::Release);
     let runtime = AutoRuntime::configured(&server, true).await;
     auto::reconcile(&NoWindow, &runtime.state, false).await;
-    // The active account has 10% and 40% left. The other one is at 75% and
-    // 20%, which would be low enough for the weekly limit.
+    // The active account has 10% and 40% left. The other one is down to 3%
+    // of its week, which would be low enough to act on.
     apply_settings_patch(&NoWindow, &runtime.state, json!({"providerPreferences":{"dsh":{
-        "fiveHourThresholdPercent":5, "weeklyThresholdPercent":30}}}), false).await.unwrap();
+        "fiveHourThresholdPercent":5, "weeklyThresholdPercent":5}}}), false).await.unwrap();
     let dsh = runtime.state.monitors.get(Provider::Dsh);
     refresh_usage(&NoWindow, &dsh).await.unwrap();
     let other = dsh.dsh_accounts.lock().unwrap()[1].usage.clone().unwrap();
-    assert_eq!(other.week_remaining_percent, Some(20));
+    assert_eq!(other.week_remaining_percent, Some(3));
     // Not even a search for running sessions has started.
     assert!(!dsh.dsh_control.lock().unwrap().running);
     assert_eq!(server.fixture.list_count.load(Ordering::Acquire), 0);
