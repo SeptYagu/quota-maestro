@@ -159,6 +159,7 @@ export const App: React.FC = () => {
       settings={settings}
       provider={effectiveProvider}
       usage={displayedUsage}
+      accounts={matchesSource ? monitor?.accounts : undefined}
       isLoading={monitor?.health === 'checking'}
       dockState={dockState ?? undefined}
       monitors={monitors}

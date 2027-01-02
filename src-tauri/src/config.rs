@@ -341,6 +341,10 @@ pub struct OverlaySettings {
     pub dsh_account_id: String,
     #[serde(default)]
     pub dsh_session_ids: Vec<String>,
+    /// Whether the overlay lists every account of the DSH subscription instead
+    /// of the active one only. A single account looks the same either way.
+    #[serde(default = "default_true")]
+    pub dsh_show_all_accounts: bool,
     /// Whether the Claude provider reads limits from the usage endpoint with
     /// Claude Code's login token, instead of only from the statusline bridge.
     /// Off by default: it reads a credential, so it is never armed silently.
@@ -457,6 +461,7 @@ impl Default for OverlaySettings {
             dsh_profile_id: String::new(),
             dsh_account_id: String::new(),
             dsh_session_ids: Vec::new(),
+            dsh_show_all_accounts: default_true(),
             claude_live_polling: false,
             claude_cache_observation: false,
             antigravity_live_polling: default_true(),

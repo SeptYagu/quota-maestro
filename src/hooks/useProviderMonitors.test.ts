@@ -55,6 +55,20 @@ describe('mergeMonitorSnapshot', () => {
     expect(mergeMonitorSnapshot(current, { ...next, sourceGeneration: 2 }).codex?.usage).toBe(next.usage);
   });
 
+  it('reuses an unchanged account list and follows every change to it', () => {
+    const accounts = [
+      { id: 'a', label: 'A', active: true, usage: null, failed: false },
+      { id: 'b', label: 'B', active: false, usage, failed: false },
+    ];
+    const current = mergeMonitorSnapshot({}, { ...snapshot, accounts });
+    const heartbeat = mergeMonitorSnapshot(current, { ...snapshot, revision: 6, accounts: accounts.map(line => ({ ...line })) });
+    expect(heartbeat.codex?.revision).toBe(6);
+    expect(heartbeat.codex?.accounts).toBe(accounts);
+    const failed = [accounts[0], { ...accounts[1], failed: true }];
+    expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 7, accounts: failed }).codex?.accounts).toBe(failed);
+    expect(mergeMonitorSnapshot(heartbeat, { ...snapshot, revision: 7 }).codex?.accounts).toBeUndefined();
+  });
+
   it('rejects out-of-order revisions and older usage within the same source identity', () => {
     const base = mergeMonitorSnapshot({}, snapshot);
     expect(mergeMonitorSnapshot(base, { ...snapshot, provider: 'unknown' as MonitorSnapshot['provider'] })).toBe(base);

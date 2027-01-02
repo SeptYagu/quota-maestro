@@ -1577,6 +1577,16 @@ describe('compact settings', () => {
     expect(view.onPatchSettings).not.toHaveBeenCalled();
   });
 
+  it('offers the account list for DSH only and saves the choice', async () => {
+    const view = await mount();
+    const toggle = { name: 'Show all accounts' };
+    expect(view.panel('codex').queryByRole('checkbox', toggle)).toBeNull();
+    const checkbox = view.panel('dsh').getByRole('checkbox', toggle) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    expect(view.onPatchSettings).toHaveBeenCalledExactlyOnceWith({ dshShowAllAccounts: false }, false);
+  });
+
   it.each(['zh-CN','zh-Hant','en-US','ru-RU'])('keeps scope and connection side effects visible with details folded in %s', async language => {
     await i18n.changeLanguage(language);
     const view = await mount({ language });

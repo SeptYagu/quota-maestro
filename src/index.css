@@ -106,6 +106,60 @@ html, body, #root {
 .overlay-provider:focus-visible { outline: 2px solid var(--overlay-healthy); outline-offset: 3px; }
 .overlay-divider { width: 1px; height: 33px; background: rgb(var(--overlay-rule)); flex: 0 0 1px; opacity: .65; }
 .overlay-stacks .overlay-reading { flex-direction: column; align-items: flex-start; gap: 5px; }
+/* One row per DSH account. Fixed columns keep a weekly-only account's reading
+   under the other weekly readings. Cells carry the spacing themselves, so that
+   a column which no account fills takes no room. */
+.overlay-accounts { display: grid; grid-template-columns: repeat(4, auto); row-gap: 10px; }
+.overlay-stacks > .overlay-accounts { row-gap: 14px; }
+.overlay-account { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.overlay-stacks .overlay-account { align-items: start; }
+.overlay-account > :where(.overlay-quota, .overlay-credit) { position: relative; margin-left: 25px; }
+.overlay-account > [data-quota="week"] { grid-column: 3; }
+.overlay-account > [data-quota="five"] { grid-column: 2; }
+.overlay-account > .overlay-credit { grid-column: 4; }
+.overlay-grouped .overlay-account > :where(.overlay-quota, .overlay-credit)::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 16.5px);
+  left: -13px;
+  width: 1px;
+  height: 33px;
+  background: rgb(var(--overlay-rule));
+  opacity: .65;
+}
+.overlay-capsule[data-accounts] > .overlay-divider { align-self: stretch; height: auto; }
+/* A row has room for two lines of a long name. The mark stays out of the text,
+   or an address without spaces would start below it. */
+.overlay-account-name {
+  position: relative;
+  align-self: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 108px;
+  padding-left: 12px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  color: var(--overlay-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+/* Filled for the account that DSH uses now, hollow for the others. */
+.overlay-account-name::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 3px);
+  left: 0;
+  width: 6px;
+  height: 6px;
+  box-sizing: border-box;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+.overlay-account[aria-current] > .overlay-account-name { color: var(--overlay-text); font-weight: 650; }
+.overlay-account[aria-current] > .overlay-account-name::before { background: currentColor; }
 .overlay-loading { position: absolute; top: 4px; right: 4px; width: 3px; height: 3px; border-radius: 50%; background: var(--overlay-healthy); }
 /* An expired Claude Code login: the last reading stays, dimmed, under a badge. */
 .overlay-attention {
@@ -123,7 +177,8 @@ html, body, #root {
 }
 [data-attention="sign-in"] .overlay-quota,
 [data-attention="sign-in"] .overlay-credit,
-[data-attention="sign-in"] .overlay-pill-bars { opacity: .5; }
+[data-attention="sign-in"] .overlay-pill-bars,
+.overlay-account[data-failed] > :where(.overlay-quota, .overlay-credit) { opacity: .5; }
 .overlay-pill-host .overlay-attention { top: 4px; left: calc(50% - 5.5px + var(--pill-shift-x)); }
 .overlay-pill-host[data-dock-edge="top"] .overlay-attention,
 .overlay-pill-host[data-dock-edge="bottom"] .overlay-attention { top: calc(50% - 5.5px + var(--pill-shift-y)); left: 4px; }
@@ -271,7 +326,8 @@ html, body, #root {
 
 @media (forced-colors: active) {
   /* Let Windows recolor text and surfaces. Preserve the data marks using its palette. */
-  .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider {
+  .overlay-pill-track, .overlay-meter, .overlay-attention, .overlay-loading, .overlay-divider,
+  .overlay-account > ::before, .overlay-account-name::before {
     forced-color-adjust: none;
     color: CanvasText;
     --overlay-unlimited: CanvasText;
@@ -296,7 +352,8 @@ html, body, #root {
   .overlay-pill-tick { background: linear-gradient(90deg, CanvasText 25%, Canvas 25% 75%, CanvasText 75%); }
   .overlay-meter { background: linear-gradient(Canvas 50%, GrayText 50%); }
   .overlay-attention { background: CanvasText; color: Canvas; }
-  .overlay-loading, .overlay-divider { background: CanvasText; }
+  .overlay-loading, .overlay-divider,
+  .overlay-grouped .overlay-account > :where(.overlay-quota, .overlay-credit)::before { background: CanvasText; }
 }
 
 .tray-menu.window-ui { background: transparent; font: inherit; }

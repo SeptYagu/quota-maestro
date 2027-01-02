@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { Profiler } from 'react';
+import { Profiler, type ComponentProps } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OverlayView } from './OverlayView';
 import { ProviderLogo } from './ProviderLogo';
 import { mergeSettingsPatch } from '../providerSettings';
-import { CodexUsage, DEFAULT_SETTINGS, type QuotaDisplayMode, type Provider } from '../types';
+import { CodexUsage, DEFAULT_SETTINGS, type DshAccountReading, type QuotaDisplayMode, type Provider } from '../types';
 import i18n from '../i18n';
 
 const modeSettings = (quotaDisplayMode: QuotaDisplayMode, provider: Provider = 'codex') =>
@@ -832,6 +832,77 @@ it.each(['weeklyOnly', 'fiveHourOnly'] as const)('preserves manual %s when the o
     dockState={{ docked: true, expanded: false, hidden: false, edge: 'top' }} />);
   expect(screen.getByRole('progressbar').getAttribute('data-quota-state')).toBe('unknown');
   expect(screen.getByRole('group').getAttribute('title')).toContain(weekly ? '5H 69%' : 'WK 62%');
+});
+
+describe('DSH accounts', () => {
+  const settings = { ...DEFAULT_SETTINGS, overlayLayout: 'grouped' as const, showProviderLogo: false };
+  const work: DshAccountReading = { id: 'work', label: 'Work', active: true, usage: null, failed: false };
+  const home: DshAccountReading = { id: 'home', label: 'Home', active: false, failed: false, usage: {
+    ...usage, fiveHourRemainingPercent: 88, weekRemainingPercent: 17, creditsDisplay: '3', fetchedAt: now - 60 } };
+  const spare: DshAccountReading = { id: 'spare', label: 'Spare', active: false, failed: false, usage: {
+    ...usage, weeklyOnly: true, fiveHourRemainingPercent: null, fiveHourResetsAt: null, weekRemainingPercent: 93 } };
+  const docked = { docked: true, edge: 'left' as const, expanded: false, hidden: false };
+  const show = (accounts?: DshAccountReading[], props: Partial<ComponentProps<typeof OverlayView>> = {}) =>
+    <OverlayView settings={settings} provider="dsh" usage={usage} accounts={accounts} isLoading={false} {...props} />;
+  const row = (name: string) => screen.getByRole('group', { name });
+  const title = (container: HTMLElement) => container.querySelector('.overlay-capsule')!.getAttribute('title')!.split('\n');
+
+  it('gives every account a row in DSH order and marks the active one', () => {
+    const { container } = render(show([home, work, spare]));
+    expect([...container.querySelectorAll('.overlay-account-name')].map(node => node.textContent)).toEqual(['Home', 'Work', 'Spare']);
+    for (const text of ['69%', '62%', '16.8%/h', '12.50']) expect(within(row('Work')).getByText(text)).toBeTruthy();
+    expect(row('Work').getAttribute('aria-current')).toBe('true');
+    for (const text of ['88%', '17%', '3.00']) expect(within(row('Home')).getByText(text)).toBeTruthy();
+    expect(row('Home').hasAttribute('aria-current')).toBe(false);
+    // The burn rate is only tracked for the active account.
+    expect(within(row('Home')).queryByText(/%\/h$/)).toBeNull();
+    expect([...row('Spare').querySelectorAll('[data-quota]')].map(node => node.getAttribute('data-quota'))).toEqual(['week']);
+    expect(container.querySelectorAll('.overlay-divider')).toHaveLength(0);
+    expect(title(container).slice(-3)).toEqual([
+      'Home · 5H 88% · WK 17%', 'Work · Active in DSH · 5H 69% · WK 62%', 'Spare · WK 93%']);
+  });
+
+  it.each(['grouped', 'stacks'] as const)('keeps the ordinary %s capsule for a single account and when turned off', overlayLayout => {
+    const base = { ...settings, overlayLayout };
+    const { container, rerender } = render(show(undefined, { settings: base }));
+    const ordinary = container.innerHTML;
+    rerender(show([work], { settings: base }));
+    expect(container.innerHTML).toBe(ordinary);
+    rerender(show([home, work], { settings: base }));
+    expect(container.querySelectorAll('.overlay-account')).toHaveLength(2);
+    rerender(show([home, work], { settings: { ...base, dshShowAllAccounts: false } }));
+    expect(container.innerHTML).toBe(ordinary);
+  });
+
+  it('keeps the last reading of an account that could not be read and says so', () => {
+    const { container } = render(show([work, { ...home, failed: true }, { ...spare, usage: null, failed: true }]));
+    expect(row('Work').hasAttribute('data-failed')).toBe(false);
+    expect(row('Home').hasAttribute('data-failed')).toBe(true);
+    expect(within(row('Home')).getByText('88%')).toBeTruthy();
+    expect(within(row('Spare')).getAllByText('--%')).toHaveLength(2);
+    const last = new Date((now - 60) * 1000).toLocaleString('en-US');
+    expect(title(container).slice(-2)).toEqual([
+      `Home · 5H 88% · WK 17% · Read failed (last reading: ${last})`,
+      'Spare · 5H --% · WK --% · Read failed (last reading: —)']);
+  });
+
+  it('keeps the edge bars on the active account', () => {
+    render(show([home, work], { dockState: docked }));
+    expect(screen.getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['69', '62']);
+  });
+
+  it('shrinks a long list to stay on the screen, but not the edge bars', () => {
+    vi.stubGlobal('screen', { availHeight: 500 });
+    const many = [work, ...Array.from({ length: 9 }, (_, i) => ({ ...home, id: `home-${i}`, label: `Home ${i}` }))];
+    const { container, rerender } = render(show(many));
+    const scale = () => Number(/scale\((.+)\)/.exec(container.querySelector<HTMLElement>('.overlay-surface')!.style.transform)![1]);
+    expect(scale()).toBeGreaterThan(0.8);
+    expect(scale()).toBeLessThan(0.9);
+    rerender(show([work, home]));
+    expect(scale()).toBe(settings.scalePercent / 100);
+    rerender(show(many, { dockState: docked }));
+    expect(scale()).toBe(settings.scalePercent / 100);
+  });
 });
 
 it.each(['codex', 'dsh'] as const)('keeps %s weekly-only subscriptions readable without five-hour warnings', provider => {
