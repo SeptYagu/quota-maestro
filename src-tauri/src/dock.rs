@@ -217,6 +217,16 @@ impl DockManager {
         })
     }
 
+    /// True when a folded-pill correction from the frontend should be acted
+    /// on: the overlay is docked, shown and folded. Once a hover has started
+    /// expanding it the report is stale, and acting on it must not release the
+    /// hover's write-back guard before the measured capsule size arrives
+    /// (spec §3.4).
+    pub(crate) fn wants_pill_refold(&self) -> bool {
+        let info = self.info();
+        info.docked && !info.expanded && !info.hidden
+    }
+
     /// Releases the write-back guard. The pill itself is kept: the rest of the
     /// expanded session is still centred on it.
     fn finish_hover_resize(&self) {
@@ -304,10 +314,53 @@ impl DockManager {
         }
     }
 
-    fn settle(&self, outcome: DragOutcome) {
+    /// Commits `outcome` in memory, writes its rectangle to the window, and
+    /// persists the dock state once the write succeeded.
+    ///
+    /// The order matters. Shrinking the window to a pill fires a `resize` in a
+    /// frontend that still renders the expanded capsule, and that frame writes
+    /// the capsule size straight back and reports it through
+    /// `dock_window_resized`. `window_resized` reads the state without waiting
+    /// for the visibility lock, and only an already folded state makes it
+    /// reassert the pill. Before the commit, the report meets a drag in progress
+    /// or the old expanded/free state, and the pill is left inside a
+    /// capsule-sized window that cuts its bars off.
+    ///
+    /// A failed write puts the previous state back before the window returns to
+    /// `original`, and nothing is persisted.
+    fn settle_then_apply(
+        &self,
+        original: PhysicalRect,
+        outcome: DragOutcome,
+        mut apply: impl FnMut(PhysicalRect) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let previous = {
+            let runtime = lock(&self.runtime);
+            (runtime.state, runtime.expanded, runtime.pointer_inside, runtime.anchor_center, runtime.hover)
+        };
+        // `info` reports the edge from the in-memory copy of the saved state, so
+        // that copy is part of the commit. The file is written on success only.
+        let set_docked = |edge: Option<Edge>| {
+            let mut persisted = lock(&self.persisted);
+            persisted.docked = edge.is_some();
+            persisted.edge = edge;
+        };
+        let previous_edge = {
+            let persisted = lock(&self.persisted);
+            persisted.edge.filter(|_| persisted.docked)
+        };
         self.set_anchor_center(outcome.anchor_center);
         self.finish_drag(outcome.edge);
+        set_docked(outcome.edge);
+        apply_or_restore(original, outcome.rect, |rect| {
+            apply(rect).inspect_err(|_| {
+                set_docked(previous_edge);
+                let mut runtime = lock(&self.runtime);
+                (runtime.state, runtime.expanded, runtime.pointer_inside, runtime.anchor_center, runtime.hover) = previous;
+            })
+        })?;
         self.save_docked(outcome.edge);
+        Ok(())
     }
 
     fn settle_drag(
@@ -316,12 +369,11 @@ impl DockManager {
         outcome: DragOutcome,
         apply: impl FnMut(PhysicalRect) -> Result<(), String>,
     ) -> Result<(), String> {
-        apply_or_restore(original, outcome.rect, apply).inspect_err(|_| self.cancel_drag())?;
+        self.settle_then_apply(original, outcome, apply)?;
         self.config.save_position(&WindowPosition {
             left: outcome.anchor.0 as f64,
             top: outcome.anchor.1 as f64,
         });
-        self.settle(outcome);
         Ok(())
     }
 
@@ -349,8 +401,7 @@ impl DockManager {
         if outcome.edge.is_none() {
             return Ok(false);
         }
-        apply_or_restore(win, outcome.rect, apply)?;
-        self.settle(outcome);
+        self.settle_then_apply(win, outcome, apply)?;
         Ok(true)
     }
 
@@ -839,6 +890,8 @@ pub async fn drag_ended(app: &AppHandle, state: &Arc<AppState>) {
         settings.scale_percent,
     );
 
+    // `settle_drag` commits the fold before it writes, so a capsule size written
+    // back by the still-expanded frontend is folded again.
     if let Err(error) = state.dock.settle_drag(win, outcome, |rect| {
         if outcome.rect.width == win.width && outcome.rect.height == win.height {
             window.set_position(Position::Physical(PhysicalPosition::new(rect.x, rect.y)))
@@ -1158,6 +1211,23 @@ pub fn window_resized(app: &AppHandle, state: &Arc<AppState>) {
         if let Err(error) = result {
             eprintln!("Could not reposition docked overlay: {error}");
         }
+    });
+}
+
+/// The frontend found the folded pill inside a window of another size, such
+/// as a capsule size written by the expanded frame just before the fold. Folds
+/// the window to the pill again. Unlike `window_resized`, this never touches an
+/// expanding or expanded overlay: the report may predate a hover expand, whose
+/// own measured size write must stay the one that ends its guard.
+pub fn pill_mismatch(app: &AppHandle, state: &Arc<AppState>) {
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        if !state.dock.wants_pill_refold() {
+            return;
+        }
+        state.dock.drop_hover();
+        keep_in_work_area(&app, &state).await;
     });
 }
 
@@ -1845,6 +1915,12 @@ mod tests {
             let pill = pill_geometry(edge, area, 1.5, 110, center_of(win));
             assert!(manager.dock_on_enable(win, &monitors, 0, 110, |rect| {
                 assert_eq!(rect, pill);
+                // Already folded when the pill is written, so a capsule size the
+                // expanded frontend writes back is reasserted, not kept.
+                let info = manager.info();
+                assert!(info.docked && !info.expanded);
+                assert_eq!(info.edge, Some(edge));
+                assert_eq!(manager.anchor_center(), Some(center_of(pill)));
                 Ok(())
             }).unwrap());
             assert_eq!(manager.anchor_center(), Some(center_of(pill)));
@@ -1992,6 +2068,7 @@ mod tests {
     #[test]
     fn failed_fold_on_enable_restores_the_window_and_keeps_the_dock_free() {
         let manager = manager_with(DockState::Free, true);
+        manager.set_anchor_center((-750, 40));
         let win = PhysicalRect { x: -900, y: 0, width: 300, height: 80 };
         let writes = std::cell::RefCell::new(Vec::new());
         let result = manager.dock_on_enable(win, &solo(work(), 1.0), 0, 100, |rect| {
@@ -2001,6 +2078,65 @@ mod tests {
         assert_eq!(result.unwrap_err(), "position failed");
         assert_eq!(writes.borrow().as_slice(), &[pill_geometry(Edge::Top, work(), 1.0, 100, center_of(win)), win]);
         assert!(!manager.info().docked && manager.info().expanded);
+        assert_eq!(manager.docked_edge(), None);
+        assert_eq!(manager.anchor_center(), Some((-750, 40)));
+    }
+
+    #[test]
+    fn a_drag_release_is_settled_before_the_pill_is_written() {
+        let manager = manager_with(DockState::Docked(Edge::Left), true);
+        manager.set_anchor_center((40, 500));
+        let win = PhysicalRect { x: -300, y: 460, width: 300, height: 80 };
+        let pill = pill_geometry(Edge::Right, work(), 1.0, 100, center_of(win));
+        let outcome = DragOutcome {
+            rect: pill,
+            anchor: (win.x, win.y),
+            anchor_center: center_of(pill),
+            edge: Some(Edge::Right),
+        };
+        // A `dock_window_resized` arriving while the pill is written must reach
+        // the folded branch: no drag, docked on the new edge, collapsed.
+        let assert_folded = || {
+            assert!(!manager.is_interacting());
+            assert_eq!(manager.docked_edge(), Some(Edge::Right));
+            let info = manager.info();
+            assert!(info.docked && !info.expanded);
+            assert_eq!(info.edge, Some(Edge::Right));
+            assert_eq!(manager.anchor_center(), Some(center_of(pill)));
+        };
+        let assert_previous = || {
+            assert!(!manager.is_interacting());
+            assert_eq!(manager.docked_edge(), Some(Edge::Left));
+            let info = manager.info();
+            assert!(info.docked && info.expanded);
+            assert_eq!(info.edge, Some(Edge::Left));
+            assert_eq!(manager.anchor_center(), Some((40, 500)));
+        };
+
+        // The pill size took but moving it failed: the state it had before the
+        // drag is back by the time the release rectangle is written again.
+        manager.begin_drag();
+        let mut writes = vec![];
+        let result = manager.settle_drag(win, outcome, |rect| {
+            writes.push(rect);
+            if rect == pill {
+                assert_folded();
+                return Err("move denied".into());
+            }
+            assert_previous();
+            Ok(())
+        });
+        assert_eq!(result, Err("move denied".to_string()));
+        assert_eq!(writes, [pill, win]);
+        assert_previous();
+
+        manager.begin_drag();
+        manager.settle_drag(win, outcome, |rect| {
+            assert_eq!(rect, pill);
+            assert_folded();
+            Ok(())
+        }).unwrap();
+        assert_folded();
     }
 
     #[test]
@@ -2526,6 +2662,28 @@ mod tests {
             None,
         );
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (1689, 400, 871, 211));
+    }
+
+    #[test]
+    fn a_pill_correction_cannot_end_a_hover_expand_early() {
+        let manager = manager_with(DockState::Docked(Edge::Left), false);
+        // Folded and shown: a stale capsule-sized window is worth refolding.
+        assert!(manager.wants_pill_refold());
+
+        // Hover opens the expanded session before the provisional resize, so a
+        // correction the frontend sent for that resize finds it expanding.
+        assert!(manager.enter_pill());
+        manager.begin_hover((40, 505), Some((10, 505)));
+        assert!(!manager.wants_pill_refold());
+        assert!(manager.is_awaiting_resize());
+
+        // Only the measured capsule write ends the guard.
+        manager.finish_hover_resize();
+        assert!(!manager.is_awaiting_resize());
+
+        // Free overlays have no pill to restore.
+        let free = manager_with(DockState::Free, true);
+        assert!(!free.wants_pill_refold());
     }
 
     #[test]

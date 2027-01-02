@@ -183,6 +183,7 @@ pub fn run() {
             commands::dock_mouse_enter,
             commands::dock_mouse_leave,
             commands::dock_window_resized,
+            commands::dock_pill_mismatch,
             commands::exit_app,
             exit::settings_exit_ack,
             exit::close_saved_history,
