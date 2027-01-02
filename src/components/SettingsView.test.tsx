@@ -1275,8 +1275,9 @@ describe('weekly activation receipts', () => {
     expect(confirmation.textContent).toContain(shortTime(storage.deleteBefore, language));
     const panel = view.panel('antigravity');
     await act(async () => {});
-    // An uncertain delivery names the session to check.
-    expect(panel.getByText(`${shortTime(recordedAt, language)} · #abcs1234 · …12345678 · ${i18n.t('weeklyActivation.unknown')}`)).toBeTruthy();
+    // An uncertain delivery names the session to check. Some locales put a special space in the time.
+    expect(panel.getByText(`${shortTime(recordedAt, language)} · #abcs1234 · …12345678 · ${i18n.t('weeklyActivation.unknown')}`,
+      { normalizer: text => text })).toBeTruthy();
   });
 
   it.each([false, undefined])('withholds replay for changed or legacy receipts (match=%s)', async retryMatches => {

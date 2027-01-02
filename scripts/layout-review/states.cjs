@@ -116,7 +116,7 @@ module.exports = async ({ open, settle, selectPage, capture, report }) => {
   await dsh.close();
   const setup = await open('settings', 760, 500, offline);
   await selectPage(setup, 'dsh');
-  await setup.getByText('来源不可用或需要配置').waitFor();
+  await setup.getByText('无法读取额度，请检查安装和登录。').waitFor();
   assert(await setup.locator('.source-title button').isDisabled());
   await capture(setup, 'dsh-unavailable-settings');
   assert(!(await calls(setup)).includes('patch_settings'));
@@ -138,17 +138,14 @@ module.exports = async ({ open, settle, selectPage, capture, report }) => {
   const requested = await open('settings', 360, 780, { ...queued, theme: 'dark' });
   await selectPage(requested, 'dsh');
   const status = requested.locator('[data-protection-status]');
-  await status.getByText('已请求暂停，尚未确认停止').waitFor();
-  await status.locator('summary').click();
-  await status.getByText('已接收请求：1 · 已确认中断：0').waitFor();
-  assert.match(await status.innerText(), /请求已接收，尚未确认停止/);
+  await status.getByText('已请求暂停，请确认任务已停止。').waitFor();
   assert.equal(await status.locator('button').count(), 0);
   await status.evaluate(el => el.scrollIntoView({ block: 'center' }));
   await capture(requested, 'dsh-pause-requested');
   assert(!(await calls(requested)).some(cmd => /^(patch_settings|resume_|pause_)/.test(cmd)));
   await requested.close();
   const tray = await open('tray-menu', 280, 460, queued);
-  await tray.getByText('已请求暂停，尚未确认停止').waitFor();
+  await tray.getByText('已请求暂停，请确认任务已停止。').waitFor();
   assert.match(await tray.locator('[role=status]').first().innerText(), /DSH/);
   await capture(tray, 'dsh-pause-tray');
   await tray.close();

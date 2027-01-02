@@ -19,14 +19,14 @@ node scripts/display-controls-qa/check.cjs C:\path\to\node_modules\playwright --
 
 | Entry | Full | Smoke | Coverage | Output directory |
 | --- | ---: | ---: | --- | --- |
-| check | 1480 | 28 | 1152 expanded layouts, 16 weekly pills, 32 overlay settings, 224 protection settings and 56 protection menus | display-qa |
+| check | 1368 | 21 | 1152 expanded layouts, 16 weekly pills, 32 overlay settings, 112 protection settings and 56 protection menus | display-qa |
 | multi-provider | 448 | 8 | 256 provider switches by mouse, Enter or Space and 192 settings pages with control reachability, translations and overflow checks | multi-provider-qa |
 | carousel | 672 | 26 | 512 capsules with rotation on/off, 128 edge bars with provider logos and 32 interval sliders including range, translated accessible name and reachability | carousel-qa |
 | settings-navigation | 192 | 8 | Provider navigation, focus below sticky header, sidebar text, monitoring and 23% transparency | settings-navigation |
 | percentage-grid | 1152 | 6 | Four edges, light/dark, 100%/175%/250%, one/two quotas, grid on/off and partial/full/7%/1%/zero/unknown readings and the hollow 0% marker | percentage-grid |
 | tray-viewport | 6 | 2 | Light/dark at 100%/150%/175%; menu contracts before the window resizes, and its last row remains reachable in a short viewport | tray-viewport |
 
-The navigation suite uses 1, 1.75 and 2.5 at 760×500 and 960×700. Settings include 760×500 and all four locales (en-US, zh-CN, zh-Hant, ru-RU). Protection checks cover armed, low, accepted but unconfirmed, bridge failure, retry, quota failure and stale states with details open and closed.
+The navigation suite uses 1, 1.75 and 2.5 at 760×500 and 960×700. Settings include 760×500 and all four locales (en-US, zh-CN, zh-Hant, ru-RU). Protection checks cover armed, low, accepted but unconfirmed, bridge failure, retry, quota failure and stale states.
 
 ## Overlay size reference
 

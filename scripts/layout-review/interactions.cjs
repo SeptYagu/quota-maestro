@@ -36,13 +36,15 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   await saved(settings, 'theme', 'system');
   pass('Theme patch, media change and visible keyboard focus in forced colors');
 
-  const edge = settings.locator('[aria-describedby="edge-hide-hint"]');
+  const behavior = settings.locator('[aria-labelledby="settings-behavior"] input[type=checkbox]');
+  const edge = behavior.first();
   await edge.click();
   await saved(settings, 'autoEdgeHide', false);
-  assert.equal(await settings.locator('#percentage-grid-hint').count(), 0);
+  assert.equal(await behavior.count(), 2);
   await edge.press('Space');
   await saved(settings, 'autoEdgeHide', true);
-  assert(await settings.locator('[aria-describedby="percentage-grid-hint"]').isChecked());
+  assert.equal(await behavior.count(), 3);
+  assert(await behavior.nth(1).isChecked());
   pass('Edge grid follows visibility without losing the preference');
 
   await settings.locator('#settings-tab-overlay').press('Home');
@@ -242,22 +244,23 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   pass('Empty and disabled history, failed read and retry without stale charts');
 
   const tray = await open('tray-menu', 320, 260, { locale: 'en-US', theme: 'dark' });
-  const menu = tray.locator('[role=menu]');
   await tray.keyboard.press('End');
   await focused(tray, '[role=menu] > button:last-child');
   assert(await tray.locator('main').evaluate(el => el.scrollTop > 0));
   await tray.keyboard.press('Home');
   await focused(tray, '[role=menu] > button:first-child');
-  await menu.locator('[aria-expanded]').click();
-  await focused(tray, '[role=menuitemradio][aria-checked=true]');
-  const expanded = await tray.evaluate(() => fixture.calls.filter(([cmd]) => cmd === 'layout_tray_menu').at(-1)[1]);
-  assert(expanded.heightLogical > 460 && expanded.widthLogical >= 280 && expanded.widthLogical <= 500);
+  const layout = () => tray.evaluate(() => fixture.calls.filter(([cmd]) => cmd === 'layout_tray_menu').at(-1)[1]);
+  const compact = await layout();
+  await tray.evaluate(() => fixture.emit('update_snapshot', { revision: 2, checked: true, ready: true, installing: false,
+    progress: null, error: null, available: { version: '2.0.0', currentVersion: '1.0.0' } }));
+  await tray.waitForFunction(height => fixture.calls.some(([cmd, args]) =>
+    cmd === 'layout_tray_menu' && args.heightLogical > height), compact.heightLogical);
+  const expanded = await layout();
+  assert(expanded.widthLogical >= 280 && expanded.widthLogical <= 500);
   await tray.setViewportSize({ width: Math.ceil(expanded.widthLogical), height: Math.ceil(expanded.heightLogical) });
-  await capture(tray, 'tray-dark-language');
-  await tray.keyboard.press('ArrowDown');
-  await tray.keyboard.press('Enter');
-  await saved(tray, 'language', 'ru-RU');
-  await menu.locator('[aria-expanded]').click();
+  await capture(tray, 'tray-dark-update');
+  await tray.locator('[role=menuitemcheckbox]').first().press('Enter');
+  await saved(tray, 'autoEdgeHide', false);
   await tray.keyboard.press('Escape');
   await command(tray, 'dismiss_tray_menu');
   const dismissal = await tray.evaluate(() => fixture.calls.filter(([cmd]) => cmd === 'dismiss_tray_menu').at(-1)[1]);
@@ -265,7 +268,7 @@ module.exports = async ({ open, selectPage, settle, capture, report }) => {
   assert(!(await calls(tray)).includes('plugin:window|hide'));
   assert(!(await calls(tray)).includes('exit_app'));
   await tray.close();
-  pass('Clamped tray scrolling, language radio, relayout and Escape');
+  pass('Clamped tray scrolling, relayout for an update, saved switch and Escape');
 
   const main = await open('', 900, 240, { expired: true });
   await command(main, 'dock_window_resized');

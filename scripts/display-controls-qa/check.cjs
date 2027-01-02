@@ -64,71 +64,62 @@ run('output/display-qa', async (browser, openPage) => {
                             return r.left >= bounds.left - 1 && r.right <= bounds.right + 1 && r.top >= bounds.top - 1 && r.bottom <= bounds.bottom + 1;
                         });
                         panel.scrollTop = 0;
-                        const hint = document.getElementById('percentage-grid-hint');
                         const descriptions = [...document.querySelectorAll('[aria-describedby]')].every(control =>
                             control.getAttribute('aria-describedby').split(' ').every(id => document.getElementById(id)?.textContent.length > 0));
                         return { rootScroll: document.documentElement.scrollHeight > innerHeight, accessible, descriptions,
                             horizontalOverflow: column.scrollWidth > column.clientWidth,
-                            gridVisible: Boolean(hint),
-                            gridHintValid: !hint || (hint.textContent === window.qa.text('showPercentageGridHint') && /10\s*%/.test(hint.textContent)),
                             checks: column.querySelectorAll('input[type=checkbox]').length };
                     });
                     results.push({ language, dpr, edgeHide, size, settings: m });
-                    if (m.checks !== (edgeHide ? 6 : 5) || !m.accessible || m.horizontalOverflow || !m.descriptions || !m.gridHintValid || m.gridVisible !== edgeHide)
+                    if (m.checks !== (edgeHide ? 6 : 5) || !m.accessible || m.horizontalOverflow || !m.descriptions)
                         failures.push({ language, dpr, edgeHide, size, settings: m });
                     if (dpr === 1) {
-                        if (edgeHide) await page.locator('#percentage-grid-hint').scrollIntoViewIfNeeded();
+                        if (edgeHide) await page.locator('[aria-labelledby="settings-behavior"] input').nth(1).scrollIntoViewIfNeeded();
                         await page.screenshot({ path: `output/display-qa/settings-${language}-${size.width}-${edgeHide ? 'edge' : 'free'}.png` });
                     }
                 }
             for (const language of variants(languages))
+              // Working protection says nothing. A problem is one line, in Settings and in the tray.
               for (const [fixture, expected] of [
-                  ['normal', 'armed'], ['protection-requested', 'pauseRequested'], ['protection-low', 'quotaLow'],
-                  ...['error', 'retrying', 'quota-error', 'stale'].map(name => ['protection-' + name, 'needsAttention']),
+                  ['normal', null], ['protection-requested', 'protectionSummaries.pauseRequested'], ['protection-low', 'protectionSummaries.quotaLow'],
+                  ['protection-error', 'protectionReasons.bridgeUnavailable'], ['protection-retrying', 'protectionReasons.quotaReadRetrying'],
+                  ['protection-quota-error', 'protectionReasons.quotaReadFailed'], ['protection-stale', 'protectionReasons.quotaStale'],
               ]) {
-                for (const size of variants([{ width: 960, height: 620 }, { width: 760, height: 500 }]))
-                  for (const expanded of [false, true]) {
+                for (const size of variants([{ width: 960, height: 620 }, { width: 760, height: 500 }])) {
                     await page.setViewportSize(size);
                     await page.evaluate(({ language, fixture }) => window.qa.render({ language, providerPreferences: { codex: { protectionEnabled: true } } }, null, false, 'settings', fixture), { language, fixture });
                     await page.locator('#settings-tab-codex').click();
-                    await page.locator('[data-protection-status] details').evaluate((details, open) => { details.open = open; }, expanded);
                     const metrics = await page.evaluate(expected => {
                         const panel = document.querySelector('[data-protection-status]');
-                        const column = panel.closest('section');
-                        column.scrollTop = column.scrollHeight;
+                        const column = document.querySelector('[data-provider-settings="codex"]');
+                        panel?.scrollIntoView({ block: 'center' });
                         const r = column.getBoundingClientRect();
                         const overflow = [...column.querySelectorAll('input, button, summary, [data-protection-status]')]
                             .some(el => { const a = el.getBoundingClientRect(); return a.width > 0 && (a.left < r.left - 1 || a.right > r.right + 1); });
                         return { horizontalOverflow: overflow, rootScroll: document.documentElement.scrollHeight > innerHeight,
-                            status: panel.querySelector('[role=status]').firstChild.textContent,
-                            expected: window.qa.text('protectionSummaries.' + expected),
-                            actions: [...panel.querySelectorAll('button')].map(button => button.textContent),
+                            status: panel?.querySelector('[role=status]').textContent ?? null,
+                            expected: expected && window.qa.text(expected),
+                            actions: [...panel?.querySelectorAll('button') ?? []].map(button => button.textContent),
                             expectedActions: [window.qa.text('resumeChat'), window.qa.text('cancelResumePlans')] };
                     }, expected);
-                    results.push({ protection: true, language, fixture, size, expanded, dpr, ...metrics });
+                    results.push({ protection: true, language, fixture, size, dpr, ...metrics });
                     const actions = fixture === 'protection-low' ? metrics.expectedActions : [];
-                    if (metrics.horizontalOverflow || metrics.status !== metrics.expected || metrics.status.startsWith('protectionSummaries.')
+                    if (metrics.horizontalOverflow || metrics.status !== metrics.expected || (expected && metrics.status === expected)
                         || JSON.stringify(metrics.actions) !== JSON.stringify(actions))
-                        failures.push({ language, fixture, size, expanded, dpr, ...metrics });
-                    if (dpr === 1 && fixture === 'protection-requested' && expanded) {
-                        await page.evaluate(() => document.querySelector('[data-protection-status]').parentElement.scrollIntoView({ block: 'start' }));
-                        await page.screenshot({ path: `output/display-qa/protection-${language}-${size.width}.png` });
-                    }
-                    if (dpr === 1 && fixture === 'protection-retrying' && expanded) {
-                        await page.evaluate(() => document.querySelector('[data-protection-status]').parentElement.scrollIntoView({ block: 'start' }));
-                        await page.screenshot({ path: `output/display-qa/quota-retry-${language}-${size.width}.png` });
-                    }
-                  }
+                        failures.push({ language, fixture, size, dpr, ...metrics });
+                    if (dpr === 1 && ['protection-requested', 'protection-retrying'].includes(fixture))
+                        await page.screenshot({ path: `output/display-qa/${fixture}-${language}-${size.width}.png` });
+                }
                 await page.setViewportSize({ width: 500, height: 620 });
                 await page.evaluate(({ language, fixture }) => window.qa.render({ language, providerPreferences: { codex: { protectionEnabled: true } } }, null, false, 'tray', fixture), { language, fixture });
                 const layout = await page.evaluate(() => window.qaTrayLayout);
                 if (layout?.widthLogical) await page.setViewportSize({ width: Math.ceil(layout.widthLogical), height: 620 });
                 const tray = await page.evaluate(expected => ({ width: innerWidth,
-                    expected: window.qa.text('protectionSummaries.' + expected),
+                    expected: expected && `${window.qa.text('providerCodex')} · ${window.qa.text(expected)}`,
                     horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-                    status: document.querySelector('[role=status][aria-label]')?.textContent }), expected);
+                    status: document.querySelector('[role=status][aria-label]')?.textContent ?? null }), expected);
                 results.push({ trayProtection: true, language, fixture, dpr, ...tray });
-                if (tray.horizontalOverflow || !tray.status || tray.status !== tray.expected || tray.status.startsWith('protectionSummaries.')) failures.push({ language, fixture, dpr, ...tray });
+                if (tray.horizontalOverflow || tray.status !== tray.expected) failures.push({ language, fixture, dpr, ...tray });
               }
             await context.close();
         }

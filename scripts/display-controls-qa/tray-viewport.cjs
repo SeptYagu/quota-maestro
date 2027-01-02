@@ -7,26 +7,28 @@ run('output/tray-viewport', async (browser, openPage) => {
         for (const deviceScaleFactor of variants([1, 1.5, 1.75])) {
             const context = await browser.newContext({ colorScheme, deviceScaleFactor, viewport: { width: 400, height: 650 } });
             const page = await openPage(context);
-            await page.evaluate(() => window.qa.render({ language: 'en-US' }, null, false, 'tray'));
+            // A protection warning adds a line above the menu.
+            const show = fixture => page.evaluate(name => window.qa.render({ language: 'en-US',
+                providerPreferences: { codex: { protectionEnabled: true } } }, null, false, 'tray', name), fixture);
+            await show('normal');
             await page.waitForFunction(() => window.qaTrayLayout?.heightLogical > 0);
             const layout = () => page.evaluate(() => window.qaTrayLayout);
             const compact = await layout();
-            const language = page.getByRole('menuitem', { name: /Language/ });
-            await language.click();
+            await show('protection-low');
             await page.waitForFunction(height => window.qaTrayLayout.heightLogical > height, compact.heightLogical);
             const expanded = await layout();
             // Hold the larger native viewport after the menu contracts, adding
             // a pixel to represent DPI rounding. The remaining surface must be
             // painted the same color, not the WebView's default background.
             await page.setViewportSize({ width: 400, height: expanded.heightLogical + 1 });
-            await language.click();
+            await show('normal');
             await page.waitForFunction(height => window.qaTrayLayout.heightLogical === height, compact.heightLogical);
             const surface = await page.getByRole('menu').evaluate(menu => {
                 const viewport = menu.closest('main');
                 const sample = document.elementFromPoint(20, innerHeight - 1);
                 return {
                     statusInMenu: Boolean(menu.querySelector('[role="status"], [role="alert"]')),
-                    hasGapBelowContent: innerHeight - menu.getBoundingClientRect().bottom > 40,
+                    hasGapBelowContent: innerHeight - menu.getBoundingClientRect().bottom > 20,
                     coversBottom: sample === viewport,
                     backgroundColor: getComputedStyle(viewport).backgroundColor,
                 };
@@ -41,7 +43,7 @@ run('output/tray-viewport', async (browser, openPage) => {
             // Native work-area clamp: the last row must still be reachable,
             // and changing only the viewport must not change the requested height.
             await page.setViewportSize({ width: 400, height: 260 });
-            const exit = page.getByRole('menuitem', { name: 'Exit QuotaMaestro' });
+            const exit = page.getByRole('menuitem', { name: 'Exit' });
             await exit.scrollIntoViewIfNeeded();
             assert.equal(await exit.evaluate(item => {
                 const viewport = item.closest('[role="menu"]').closest('main');

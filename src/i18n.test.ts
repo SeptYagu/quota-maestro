@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import i18n, { formatReadingTime, matchSupportedLocale } from './i18n';
+import i18n, { formatDateTime, formatReadingTime, matchSupportedLocale } from './i18n';
 
 const keys = (node: object, prefix = ''): string[] =>
   Object.entries(node).flatMap(([key, value]) => {
@@ -29,4 +29,5 @@ it.each(['zh-CN', 'zh-Hant', 'ru-RU', 'en-US'])('formats timestamps in %s withou
   expect(formatReadingTime(undefined)).toBe('—');
   expect(formatReadingTime(date.getTime() / 1000)).toBe(date.toLocaleTimeString(locale));
   expect(formatReadingTime(date.getTime() / 1000, true)).toBe(date.toLocaleString(locale));
+  expect(formatDateTime(date.getTime() / 1000)).toBe(date.toLocaleString(locale, { dateStyle: 'short', timeStyle: 'short' }));
 });

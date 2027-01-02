@@ -14,7 +14,7 @@ run('output/settings-navigation', async (browser, openPage) => {
           await page.setViewportSize({ width, height });
           await page.evaluate(lang => window.qa.render({ language: lang }, null, false, 'settings'), language);
           await page.locator('#settings-tab-overlay').click();
-          assert.equal(await page.locator('[aria-describedby="transparency-hint"]').inputValue(), '23');
+          assert.equal(await page.locator('[data-app-settings="overlay"] input[type=range]').nth(1).inputValue(), '23');
           for (const provider of ['codex', 'antigravity', 'claude', 'dsh']) {
             await page.locator('#settings-tab-' + provider).click();
             const issues = await page.evaluate(() => {

@@ -525,13 +525,12 @@ describe('settings synchronization', () => {
       ? preview.promise : original(name, args));
     render(<App />);
     fireEvent.click(await screen.findByRole('tab', { name: 'Usage history' }));
-    expect(screen.getByText('Loading usage history…')).toBeTruthy();
+    expect(tauri.invoke).toHaveBeenCalledWith('preview_usage_history_retention', { retention: 'all' });
     fireEvent.change(screen.getByRole('combobox', { name: 'Keep history' }), { target: { value: 'all' } });
     await act(async () => events.emit('settings_exit_requested', { requestId: 1, retry: false }));
     expect(serverSettings.historyRetention).toBe('all');
     expect(tauri.invoke).toHaveBeenCalledWith('settings_exit_ack', { requestId: 1, saved: true });
     await act(async () => preview.resolve(null));
-    expect(screen.queryByText('Loading usage history…')).toBeNull();
   });
 
   it('keeps the saved retention and retries cleanup alone, even after an unrelated settings broadcast', async () => {
@@ -550,7 +549,7 @@ describe('settings synchronization', () => {
     }));
     await act(async () => events.emit('settings_updated', { revision: 2, settings: { ...settings, theme: 'dark' } }));
     expect((screen.getByRole('combobox', { name: 'Keep history' }) as HTMLSelectElement).value).toBe('3m');
-    expect(screen.getByRole('alert').textContent).toContain('Some history could not be deleted.');
+    expect(screen.getByRole('alert').textContent).toContain('History cleanup is incomplete.');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry cleanup' })); });
     expect(tauri.invoke).toHaveBeenCalledWith('retry_history_cleanup');
     expect(tauri.invoke.mock.calls.some(([name]) => name === 'patch_settings')).toBe(false);
