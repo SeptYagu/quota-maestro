@@ -453,6 +453,23 @@ mod tests {
     }
 
     #[test]
+    fn accounts_are_numbered_after_their_names_unless_that_is_ambiguous() {
+        let numbers = |labels: [&str; 2]| {
+            AccountReading::numbers(&labels.map(|label| AccountReading {
+                account: Account { id: "id".into(), label: label.into(), active: false },
+                usage: None,
+                failed: false,
+            }))
+        };
+        assert_eq!(numbers(["Account 1", "Account 2"]), [1, 2]);
+        // Removing an account from DSH does not rename the others.
+        assert_eq!(numbers(["Account 3", "Account 2"]), [3, 2]);
+        for labels in [["Account 2", "Account 2"], ["Work", "Account 1"], ["Account 0", "Account 7"], ["Account 5", "Account 1000"]] {
+            assert_eq!(numbers(labels), [1, 2], "{labels:?}");
+        }
+    }
+
+    #[test]
     fn only_an_explicit_zero_five_hour_row_can_omit_the_reset_time() {
         let mut value = reading();
         let row = &mut value["accounts"][0]["usage"]["rateLimits"][0]["windows"][1];

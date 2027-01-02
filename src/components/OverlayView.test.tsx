@@ -937,74 +937,66 @@ it.each(['weeklyOnly', 'fiveHourOnly'] as const)('preserves manual %s when the o
   expect(screen.getByRole('group').getAttribute('title')).toContain(weekly ? '5H 69%' : 'WK 62%');
 });
 
-describe('DSH accounts', () => {
-  const settings = { ...DEFAULT_SETTINGS, overlayLayout: 'grouped' as const, showProviderLogo: false };
-  const work: DshAccountReading = { id: 'work', label: 'Work', active: true, usage: null, failed: false };
-  const home: DshAccountReading = { id: 'home', label: 'Home', active: false, failed: false, usage: {
-    ...usage, fiveHourRemainingPercent: 88, weekRemainingPercent: 17, creditsDisplay: '3', fetchedAt: now - 60 } };
-  const spare: DshAccountReading = { id: 'spare', label: 'Spare', active: false, failed: false, usage: {
-    ...usage, weeklyOnly: true, fiveHourRemainingPercent: null, fiveHourResetsAt: null, weekRemainingPercent: 93 } };
-  const docked = { docked: true, edge: 'left' as const, expanded: false, hidden: false };
-  const show = (accounts?: DshAccountReading[], props: Partial<ComponentProps<typeof OverlayView>> = {}) =>
-    <OverlayView settings={settings} provider="dsh" usage={usage} accounts={accounts} isLoading={false} {...props} />;
-  const row = (name: string) => screen.getByRole('group', { name });
-  const title = (container: HTMLElement) => container.querySelector('.overlay-capsule')!.getAttribute('title')!.split('\n');
+describe('DSH accounts taking turns', () => {
+  const settings = { ...DEFAULT_SETTINGS, overlayLayout: 'grouped' as const, quotaCarouselEnabled: true };
+  const active = { account: { id: 'a', label: 'Account 1', active: true, usage: null } as DshAccountReading, accountTag: 'A1' };
+  const other = {
+    account: { id: 'b', label: 'Account 2', active: false, usage: null } as DshAccountReading, accountTag: 'A2',
+    usage: { ...usage, fiveHourRemainingPercent: 88 },
+  };
+  const show = (props: Partial<ComponentProps<typeof OverlayView>>) =>
+    <OverlayView settings={settings} provider="dsh" usage={usage} isLoading={false} {...props} />;
 
-  it('gives every account a row in DSH order and marks the active one', () => {
-    const { container } = render(show([home, work, spare]));
-    expect([...container.querySelectorAll('.overlay-account-name')].map(node => node.textContent)).toEqual(['Home', 'Work', 'Spare']);
-    for (const text of ['69%', '62%', '16.8%/h', '12.50']) expect(within(row('Work')).getByText(text)).toBeTruthy();
-    expect(row('Work').getAttribute('aria-current')).toBe('true');
-    for (const text of ['88%', '17%', '3.00']) expect(within(row('Home')).getByText(text)).toBeTruthy();
-    expect(row('Home').hasAttribute('aria-current')).toBe(false);
+  it('names the account on display under the logo and in the tooltips', () => {
+    const { container, rerender } = render(show(active));
+    const tag = () => container.querySelector('.overlay-provider > .overlay-account-tag')?.textContent;
+    const title = () => container.querySelector('.overlay-capsule')!.getAttribute('title')!.split('\n');
+    expect(tag()).toBe('A1');
+    expect(container.querySelector('.overlay-provider')!.getAttribute('title')).toContain('Showing DSH Codex subscription A1.');
+    expect(screen.getByRole('heading').textContent).toBe('QuotaMaestro · DSH Codex subscription A1');
+    expect(title()[0]).toContain('DSH Codex subscription A1 · Last update:');
+    expect(title().slice(1)).toEqual(['Account 1 · Active in DSH']);
     // The burn rate is only tracked for the active account.
-    expect(within(row('Home')).queryByText(/%\/h$/)).toBeNull();
-    expect([...row('Spare').querySelectorAll('[data-quota]')].map(node => node.getAttribute('data-quota'))).toEqual(['week']);
-    expect(container.querySelectorAll('.overlay-divider')).toHaveLength(0);
-    expect(title(container).slice(-3)).toEqual([
-      'Home · 5H 88% · WK 17%', 'Work · Active in DSH · 5H 69% · WK 62%', 'Spare · WK 93%']);
+    expect(screen.getByText('16.8%/h')).toBeTruthy();
+    rerender(show(other));
+    expect(tag()).toBe('A2');
+    expect(title().slice(1)).toEqual(['Account 2']);
+    expect(screen.getByText('88%')).toBeTruthy();
+    expect(container.querySelector('.overlay-burn-rate')).toBeNull();
+    // Another source, or a DSH with a single account, has no name to show.
+    rerender(show({}));
+    expect(tag()).toBeUndefined();
+    expect(title()).toHaveLength(1);
+    expect(screen.getByText('16.8%/h')).toBeTruthy();
   });
 
-  it.each(['grouped', 'stacks'] as const)('keeps the ordinary %s capsule for a single account and when turned off', overlayLayout => {
-    const base = { ...settings, overlayLayout };
-    const { container, rerender } = render(show(undefined, { settings: base }));
-    const ordinary = container.innerHTML;
-    rerender(show([work], { settings: base }));
-    expect(container.innerHTML).toBe(ordinary);
-    rerender(show([home, work], { settings: base }));
-    expect(container.querySelectorAll('.overlay-account')).toHaveLength(2);
-    rerender(show([home, work], { settings: { ...base, dshShowAllAccounts: false } }));
-    expect(container.innerHTML).toBe(ordinary);
+  it('keeps the name without the logo', () => {
+    const { container } = render(show({ ...active, settings: { ...settings, showProviderLogo: false } }));
+    expect(container.querySelector('.overlay-capsule')!.firstElementChild!.textContent).toBe('A1');
+    expect(container.querySelector('.overlay-provider')).toBeNull();
+    expect(container.querySelectorAll('.overlay-divider')).toHaveLength(3);
   });
 
-  it('keeps the last reading of an account that could not be read and says so', () => {
-    const { container } = render(show([work, { ...home, failed: true }, { ...spare, usage: null, failed: true }]));
-    expect(row('Work').hasAttribute('data-failed')).toBe(false);
-    expect(row('Home').hasAttribute('data-failed')).toBe(true);
-    expect(within(row('Home')).getByText('88%')).toBeTruthy();
-    expect(within(row('Spare')).getAllByText('--%')).toHaveLength(2);
-    const last = new Date((now - 60) * 1000).toLocaleString('en-US');
-    expect(title(container).slice(-2)).toEqual([
-      `Home · 5H 88% · WK 17% · Read failed (last reading: ${last})`,
-      'Spare · 5H --% · WK --% · Read failed (last reading: —)']);
+  it.each([true, false])('names the account on the edge bars without moving them from one account to the next (logo: %s)', showProviderLogo => {
+    const pill = { settings: { ...settings, showProviderLogo }, dockState: { docked: true, edge: 'left' as const, expanded: false, hidden: false } };
+    const { container, rerender } = render(show({ ...active, ...pill }));
+    const host = screen.getByRole('group', { name: 'DSH Codex subscription A1 · 5 HOUR / WEEKLY' });
+    const bars = container.querySelector('.overlay-pill-bars');
+    expect(host.getAttribute('data-provider-logo')).toBe('true');
+    expect(host.querySelector('.overlay-pill-logo > .overlay-account-tag')?.textContent).toBe('A1');
+    expect(Boolean(host.querySelector('.overlay-pill-logo > svg'))).toBe(showProviderLogo);
+    rerender(show({ ...other, ...pill }));
+    expect(screen.getByRole('group', { name: /subscription A2 / })).toBe(host);
+    expect(screen.getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['88', '62']);
+    expect(container.querySelector('.overlay-pill-bars')).not.toBe(bars);
   });
 
-  it('keeps the edge bars on the active account', () => {
-    render(show([home, work], { dockState: docked }));
-    expect(screen.getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['69', '62']);
-  });
-
-  it('shrinks a long list to stay on the screen, but not the edge bars', () => {
-    vi.stubGlobal('screen', { availHeight: 500 });
-    const many = [work, ...Array.from({ length: 9 }, (_, i) => ({ ...home, id: `home-${i}`, label: `Home ${i}` }))];
-    const { container, rerender } = render(show(many));
-    const scale = () => Number(/scale\((.+)\)/.exec(container.querySelector<HTMLElement>('.overlay-surface')!.style.transform)![1]);
-    expect(scale()).toBeGreaterThan(0.8);
-    expect(scale()).toBeLessThan(0.9);
-    rerender(show([work, home]));
-    expect(scale()).toBe(settings.scalePercent / 100);
-    rerender(show(many, { dockState: docked }));
-    expect(scale()).toBe(settings.scalePercent / 100);
+  it('fits the window again when only the name changes', async () => {
+    const { rerender } = render(show({ ...active, accountTag: 'A9' }));
+    await waitFor(() => expect(tauri.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 270 })));
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({ width: 277, height: 90 } as DOMRect);
+    rerender(show({ ...active, accountTag: 'A10' }));
+    await waitFor(() => expect(tauri.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 277 })));
   });
 });
 

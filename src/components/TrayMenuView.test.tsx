@@ -101,6 +101,10 @@ it('shows the provider and the reason rotation paused as one measurable tray lab
   expect(label.textContent).toBe('Claude · Rotation paused');
   view.rerender(menu([], 'manualHold'));
   expect(label.textContent).toBe('Claude · Manual selection · 30-second hold');
+  view.rerender(<TrayMenuView settings={DEFAULT_SETTINGS} onPatchSettings={vi.fn()}
+    display={{ ...display, effectiveProvider: 'dsh', account: { id: 'b', number: 2 } }} />);
+  expect(label.textContent).toBe('DSH Codex subscription A2 · Rotation paused');
+  expect(label.childNodes).toHaveLength(1);
 });
 
 it('releases only a still-idle generation after a minute, rechecking unsaved work', async () => {

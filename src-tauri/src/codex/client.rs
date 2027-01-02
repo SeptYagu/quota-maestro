@@ -127,6 +127,15 @@ impl CodexUsage {
             && self.week_remaining_percent.is_some_and(|p| p <= 100)
             && self.week_resets_at.is_none_or(|end| end > self.fetched_at)
     }
+
+    /// When it was read, if it has a quota or a balance that can be shown.
+    pub(crate) fn displayable_at(&self) -> Option<i64> {
+        (self.five_hour_remaining_percent.is_some()
+            || self.week_remaining_percent.is_some()
+            || self.minimax.five_hour_unlimited || self.minimax.week_unlimited
+            || (self.has_credits && self.credits_balance.is_some()))
+        .then_some(self.fetched_at)
+    }
 }
 
 impl RawCodexUsage {

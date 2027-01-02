@@ -392,7 +392,7 @@ function RotationPage({ settings, savePatch, display }: { settings: OverlaySetti
         marks={[`3 ${t('seconds')}`, t('carouselDefault'), `30 ${t('seconds')}`]} onChange={quotaCarouselIntervalSeconds => savePatch({ quotaCarouselIntervalSeconds }, true)} />
       <p className={hint}>{t('carouselHint')}</p>
       {display?.carouselEnabled && <p role="status" className="setting-status">
-        {t(carouselStatusKey(display))} · {display.candidates.length} {t('carouselSources')}
+        {t(carouselStatusKey(display))} · {new Set(display.candidates.map(candidate => candidate.provider)).size} {t('carouselSources')}
       </p>}
     </div>
     <Section id="settings-rotation-providers" title={t('sectionRotationProviders')}>

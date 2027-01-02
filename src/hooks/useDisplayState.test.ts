@@ -17,4 +17,10 @@ describe('display event ordering',()=>{
     expect(mergeDisplayState(fixture,{...fixture,revision:5,
       candidates:[{provider:unknown,sourceKey:'unknown',sourceGeneration:1}]})).toBe(fixture);
   });
+  it('takes the account on display only with an id and a number',()=>{
+    const account={id:'b',number:2};
+    expect(mergeDisplayState(fixture,{...fixture,revision:5,account})?.account).toBe(account);
+    for (const broken of [{id:'b'},{number:2},{id:'b',number:'2'}])
+      expect(mergeDisplayState(fixture,{...fixture,revision:5,account:broken as unknown as DisplayState['account']})).toBe(fixture);
+  });
 });

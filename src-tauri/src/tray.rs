@@ -257,7 +257,20 @@ pub fn runtime_presentation(
     let published = state.presentation.lock().unwrap_or_else(|p| p.into_inner()).published.clone();
     let (usage, layout) = published.as_ref()
         .map_or((None, QuotaLayout::Both), |p| (Some(&p.usage), p.metadata.auto_quota_layout));
-    let mut frame = quota_frame(settings, usage, status, layout);
+    // Follow the DSH account on display. The active one's reading is `published`.
+    let account = state.displayed_account();
+    let mut frame = match &account {
+        Some((_, line)) if !line.account.active => quota_frame(
+            settings,
+            line.usage.as_ref(),
+            if line.failed { TrayReadStatus::Error } else { TrayReadStatus::Success },
+            QuotaLayout::Both,
+        ),
+        _ => quota_frame(settings, usage, status, layout),
+    };
+    if let (Some((number, _)), Some(rest)) = (&account, frame.tooltip.strip_prefix("DSH")) {
+        frame.tooltip = format!("DSH A{number}{rest}");
+    }
     if state.carousel_enabled.load(Ordering::Acquire)&&settings.provider==crate::config::Provider::Codex&&!frame.tooltip.contains("Codex") {frame.tooltip=format!("Codex | {}",frame.tooltip);}
     // The icon keeps the stored reading; the text says why it stopped updating.
     if state.claude_sign_in(settings.claude_live_polling).is_some_and(|alert| alert.kind == crate::claude::live::SignInKind::Expired) {
@@ -289,13 +302,15 @@ pub async fn repaint_runtime<S: TrayPresentationSink>(sink: &S, state: &crate::c
     let protection = crate::pause_control::status::snapshot(state).await;
     let settings = state.settings.lock().await;
     let status = state.tray_read_status.lock().await;
+    let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.is_displayed() { return; }
+    // Draw inside the gate: the account on display can change while its source stays.
     let mut presentation = runtime_presentation(state, &settings, *status);
     if protection.enabled || protection.guard_sync_failed() {
         presentation.tooltip.push('\n');
         presentation.tooltip.push_str(protection.tooltip(&settings.language));
     }
-    let _tray = state.tray_gate.lock().unwrap_or_else(|p| p.into_inner());
-    if state.is_displayed() { sink.present(presentation); }
+    sink.present(presentation);
 }
 
 pub const TRAY_ID: &str = "main-tray";

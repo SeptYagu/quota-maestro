@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The overlay shows every Codex subscription account in DSH at once, one row per account, for any number of accounts. The account active in DSH is marked. An account that cannot be read keeps its last reading, dimmed. Turn off **Show all accounts** in the DSH settings to show only the active account. Protection, weekly activation, history, burn rate, reset notifications, the tray and edge bars still follow the active account.
+- Quota rotation shows every Codex subscription account in DSH, one at a time, for any number of accounts. The overlay, edge bars and tray label them A1, A2 and so on. Turn off **Rotate through all accounts** in the DSH settings to show only the account active in DSH. Without rotation, and after choosing DSH by hand, the overlay shows the active account. Protection, weekly activation, history, burn rate and reset notifications always follow it.
 
 ### Changed
 
