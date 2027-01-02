@@ -295,11 +295,15 @@ pub(crate) async fn read_dsh_usage(state: &ProviderRuntime, settings: &OverlaySe
         // a successful read publishes freshly verified account data.
         state.withdraw_dsh_reading();
         state.display_wake.notify_one();
-    } else if !accounts.is_empty() {
-        // Without a confirmed account list, keep the readings of the last one.
+    } else {
         let mut shown = state.dsh_accounts.lock().unwrap_or_else(|p| p.into_inner());
-        crate::dsh::AccountReading::keep_last(&mut accounts, &shown);
-        *shown = accounts;
+        if accounts.is_empty() {
+            // No confirmed account list: this poll could not read any of them.
+            shown.iter_mut().for_each(|line| line.failed = true);
+        } else {
+            crate::dsh::AccountReading::keep_last(&mut accounts, &shown);
+            *shown = accounts;
+        }
     }
     let mut reader = state.reader.lock().unwrap_or_else(|p| p.into_inner());
     reader.observation = None;
